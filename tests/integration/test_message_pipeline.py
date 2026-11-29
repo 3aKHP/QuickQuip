@@ -9,7 +9,13 @@ from __future__ import annotations
 import pytest
 
 import quickquip.app.message_pipeline as message_pipeline
+from quickquip.chat import config as chat_config
+from quickquip.chat import context_rules as context_rules_module
+from quickquip.chat import rule_switch as rule_switch_module
+from quickquip.chat import text_rules as text_rules_module
+from quickquip.chat import timezone_reply as timezone_reply_module
 from quickquip.chat.repeat_detector import RepeatAction
+from quickquip.chat.timezone_data import TimezoneConfig
 from quickquip.games import game_scores as domain_game_scores
 from quickquip.app.message_pipeline import (
     build_reply,
@@ -19,20 +25,88 @@ from quickquip.app.message_pipeline import (
     rule_switch as global_rule_switch,
 )
 
+_SYNTHETIC_RULES: list[dict] = [
+    {
+        "name": "itest_arrival",
+        "patterns": ["神临", "降临"],
+        "reply_template": "{current_time}，@{sender_name} 驾到",
+        "rate_limit_key": "itest_arrival",
+        "priority": 100,
+    },
+    {
+        "name": "itest_arrival_fallback",
+        "patterns": ["神临"],
+        "reply_template": "低优先级接住了",
+        "rate_limit_key": "itest_arrival",
+        "priority": 50,
+    },
+    {
+        "name": "itest_start",
+        "patterns": [r"^(.+?)[，,]\s*启动[！!]*$"],
+        "reply_template": "该启动$1了",
+        "rate_limit_key": "itest_meme",
+        "priority": 95,
+    },
+    {
+        "name": "itest_play",
+        "patterns": [r"玩(?P<target>.+?)玩的"],
+        "reply_template": "{target}怎么你了",
+        "rate_limit_key": "itest_meme",
+        "priority": 85,
+    },
+    {
+        "name": "itest_sandwich",
+        "patterns": [r"^([\u4e00-\u9fa5])(.{2,})\1的$"],
+        "reply_template": "$2怎么你了！",
+        "rate_limit_key": "itest_meme",
+        "priority": 75,
+    },
+    {
+        "name": "itest_like",
+        "patterns": [r"^我喜欢(.+)$"],
+        "reply_template": "还在$1",
+        "rate_limit_key": "itest_meme",
+        "priority": 60,
+    },
+]
+
 
 @pytest.fixture(autouse=True)
-def _isolate_global_rule_switch():
-    saved = dict(global_rule_switch.disabled)
+def _isolate_pipeline_state(monkeypatch):
+    saved_disabled = {k: set(v) for k, v in global_rule_switch.disabled.items()}
     saved_repeat_states = message_pipeline.repeat_detector.states.copy()
+    saved_text = list(chat_config.TEXT_REPLY_RULES)
+    saved_ctx = list(chat_config.CONTEXT_REPLY_RULES)
+    saved_rates = dict(chat_config.RATE_LIMIT_RULES)
+    saved_tz = chat_config.TIMEZONE_CONFIG
+
     global_rule_switch.disabled.clear()
     message_pipeline.repeat_detector.states.clear()
+    chat_config.RATE_LIMIT_RULES.clear()
+    chat_config.RATE_LIMIT_RULES.update(chat_config._BUILTIN_RATE_LIMIT_RULES)
+    chat_config.TEXT_REPLY_RULES[:] = list(_SYNTHETIC_RULES)
+    chat_config.CONTEXT_REPLY_RULES[:] = []
+    chat_config.TIMEZONE_CONFIG = TimezoneConfig(enabled=True, city_selection="deterministic")
+    text_rules_module.recompile_patterns()
+    context_rules_module.recompile_patterns()
+    timezone_reply_module.recompile_patterns()
+    rule_switch_module.rebuild_switchable_rules()
     try:
         yield
     finally:
         global_rule_switch.disabled.clear()
-        global_rule_switch.disabled.update(saved)
+        global_rule_switch.disabled.update(saved_disabled)
         message_pipeline.repeat_detector.states.clear()
         message_pipeline.repeat_detector.states.update(saved_repeat_states)
+        chat_config.RATE_LIMIT_RULES.clear()
+        chat_config.RATE_LIMIT_RULES.update(saved_rates)
+        chat_config.TEXT_REPLY_RULES[:] = saved_text
+        chat_config.CONTEXT_REPLY_RULES[:] = saved_ctx
+        chat_config.TIMEZONE_CONFIG = saved_tz
+        text_rules_module.recompile_patterns()
+        context_rules_module.recompile_patterns()
+        timezone_reply_module.recompile_patterns()
+        rule_switch_module.rebuild_switchable_rules()
 
 
 def test_detect_kind_wake_sleep_none():
@@ -97,8 +171,7 @@ def test_build_timezone_reply_sleep(frozen_now):
 async def test_resolve_reply_rule_beats_timezone(frozen_now):
     result = await resolve_reply("神临早安", user_id=1, sender_name="测试用户", now=frozen_now)
     assert result is not None
-    assert result["rate_limit_key"] == "divine_arrival"
-    # 不钉梗文案：规则命中且回复由事件上下文渲染（时间与昵称来自事件本身）
+    assert result["rate_limit_key"] == "itest_arrival"
     assert result["reply"]
     assert "@测试用户" in result["reply"]
     assert "2026-03-16 09:19" in result["reply"]
@@ -156,12 +229,10 @@ async def test_single_rich_segment_still_reaches_fourth_repeat_warning():
 @pytest.mark.parametrize(
     ("group_id", "text", "rule_name"),
     [
-        (7101, "@群友，启动", "genshin_start"),
-        (7102, "玩@群友玩的", "play_target"),
-        (7103, "哈@群友哈的", "sandwich_de"),
-        (7104, "我喜欢@群友", "like_reply"),
-        (7105, "不是@群友害了你", "ntk_bushi"),
-        (7106, "恭喜@群友可以称帝了", "ntk_gongxi"),
+        (7101, "@群友，启动", "itest_start"),
+        (7102, "玩@群友玩的", "itest_play"),
+        (7103, "哈@群友哈的", "itest_sandwich"),
+        (7104, "我喜欢@群友", "itest_like"),
     ],
 )
 async def test_capture_rules_only_echo_safe_projected_text(group_id, text, rule_name):
@@ -177,16 +248,26 @@ async def test_capture_rules_only_echo_safe_projected_text(group_id, text, rule_
     assert "[CQ:" not in result["reply"]
 
 
-async def test_rule_switch_blocks_when_group_id_given(frozen_now):
-    global_rule_switch.disable(6001, "divine_arrival")
-    blocked = await resolve_reply(
+async def test_disabled_high_priority_rule_falls_through_to_low_priority(frozen_now):
+    global_rule_switch.disable(6001, "itest_arrival")
+    result = await resolve_reply(
         "神临", user_id=123, sender_name="n", group_id=6001, now=frozen_now
     )
-    assert blocked is None or blocked.get("rule_name") != "divine_arrival"
+    assert result is not None
+    assert result["rule_name"] == "itest_arrival_fallback"
+
+
+async def test_rule_switch_blocks_when_all_matching_rules_disabled(frozen_now):
+    global_rule_switch.disable(6002, "itest_arrival")
+    global_rule_switch.disable(6002, "itest_arrival_fallback")
+    blocked = await resolve_reply(
+        "神临", user_id=123, sender_name="n", group_id=6002, now=frozen_now
+    )
+    assert blocked is None
 
 
 async def test_rule_switch_not_applied_without_group_id(frozen_now):
-    global_rule_switch.disable(6003, "divine_arrival")
+    global_rule_switch.disable(6003, "itest_arrival")
     result = await resolve_reply("神临", user_id=123, sender_name="n", now=frozen_now)
     assert result is not None
-    assert result["rule_name"] == "divine_arrival"
+    assert result["rule_name"] == "itest_arrival"

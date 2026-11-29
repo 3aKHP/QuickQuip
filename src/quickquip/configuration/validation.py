@@ -1,7 +1,6 @@
 """Validate file assets through their domain parsers without changing active configuration."""
 
 from pathlib import Path
-import tomllib
 from dataclasses import fields, is_dataclass
 import math
 from types import UnionType
@@ -58,14 +57,10 @@ def validate_asset_tree(root: Path):
     from quickquip.common.sensitive_filter import SensitiveFilter
     from quickquip.llm.vocab import VocabIndex
     from quickquip.llm.identity import IdentityIndex
-    from quickquip.chat.config import parse_chat_rule_state
+    from quickquip.chat.config import validate_chat_rules_toml
 
     def rules(path):
-        state = parse_chat_rule_state(tomllib.loads(path.read_text(encoding="utf-8")))
-        for name, limits in state[0].items():
-            for field in ("global_limit", "user_limit"):
-                if type(limits.get(field)) is not int or limits[field] < 0:
-                    raise ValueError(f"Invalid {name} quota")
+        validate_chat_rules_toml(path.read_text(encoding="utf-8"))
         return None
 
     parsers = {

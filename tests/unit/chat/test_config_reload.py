@@ -179,3 +179,87 @@ priority = 10
     assert "new_rule_xyz" in rule_switch_module.SWITCHABLE_RULES
     # builtins preserved
     assert "llm_chat" in rule_switch_module.SWITCHABLE_RULES
+
+
+def test_reload_invalid_regex_preserves_previous_state(tmp_path: Path, restore_chat_rules):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "chat_rules.toml").write_text(
+        """
+[rate_limit_rules]
+safe = {global_limit = 6, user_limit = 3}
+
+[[rules]]
+name = 'good_rule'
+patterns = ['^ok$']
+reply_template = 'yes'
+rate_limit_key = 'safe'
+priority = 10
+""",
+        encoding="utf-8",
+    )
+    with _chdir(tmp_path):
+        assert chat_config.reload_chat_rules() is True
+        text_rules_module.recompile_patterns()
+    assert len(chat_config.TEXT_REPLY_RULES) == 1
+
+    # 坏正则：校验失败并返回 False，旧规则保持原封不动
+    (config_dir / "chat_rules.toml").write_text(
+        """
+[[rules]]
+name = 'broken_regex'
+patterns = ['[unclosed']
+reply_template = 'boom'
+rate_limit_key = 'safe'
+priority = 10
+""",
+        encoding="utf-8",
+    )
+    with _chdir(tmp_path):
+        assert chat_config.reload_chat_rules() is False
+        with pytest.raises(chat_config.ChatRulesValidationError):
+            chat_config.reload_chat_rules(strict=True)
+    assert len(chat_config.TEXT_REPLY_RULES) == 1
+    assert chat_config.TEXT_REPLY_RULES[0]["name"] == "good_rule"
+
+
+def test_validation_rejects_duplicate_names_and_bad_llm_context():
+    with pytest.raises(chat_config.ChatRulesValidationError) as exc_info:
+        chat_config.validate_chat_rules_toml(
+            """
+[[rules]]
+name = 'dup'
+patterns = ['a']
+reply_template = '1'
+priority = 1
+
+[[context_rules]]
+name = 'dup'
+type = 'llm_context'
+patterns = ['b']
+reply_template = '2'
+priority = 1
+"""
+        )
+    msg = str(exc_info.value)
+    assert "规则名重复" in msg
+    assert "llm_judge_prompt" in msg
+
+
+def test_clean_example_template_has_zero_active_rules_and_timezone_disabled():
+    root = Path(__file__).resolve().parents[3]
+    example_text = (root / "config" / "chat_rules.toml.example").read_text(encoding="utf-8")
+    state = chat_config.validate_chat_rules_toml(example_text)
+    assert state.text_rules == []
+    assert state.context_rules == []
+    assert state.chain_games == []
+    assert state.timezone.enabled is False
+
+
+def test_three_kingdoms_preset_validates_cleanly():
+    root = Path(__file__).resolve().parents[3]
+    preset_text = (root / "config" / "presets" / "three_kingdoms.toml").read_text(encoding="utf-8")
+    state = chat_config.validate_chat_rules_toml(preset_text)
+    assert len(state.text_rules) == 18
+    assert len(state.context_rules) == 7
+    assert "new_three_kingdoms" in state.rate_limit_rules
