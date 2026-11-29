@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import logging
 import math
 import re
+import string
 import tomllib
 
 from quickquip.chat.timezone_data import (
@@ -100,6 +101,20 @@ def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _validate_format_template(template: str, label: str, errors: list[str]) -> None:
+    try:
+        for _, field_name, _, _ in string.Formatter().parse(template):
+            if field_name is None:
+                continue
+            if field_name == "" or field_name.isdigit():
+                errors.append(
+                    f"{label} 不支持位置占位符 {{{field_name}}}，请使用命名变量或 $1"
+                )
+                return
+    except ValueError as exc:
+        errors.append(f"{label} 模板格式无效（{template!r}）：{exc}")
+
+
 def _validate_blocked_groups(rule: dict, label: str, errors: list[str]) -> None:
     blocked_groups = rule.get("blocked_groups")
     if blocked_groups is not None:
@@ -108,9 +123,14 @@ def _validate_blocked_groups(rule: dict, label: str, errors: list[str]) -> None:
         else:
             for idx_key, values in blocked_groups.items():
                 try:
-                    int(idx_key)
+                    parsed_idx = int(idx_key)
                 except (TypeError, ValueError):
                     errors.append(f"{label}.blocked_groups 的键 {idx_key!r} 须为整数捕获组号")
+                else:
+                    if parsed_idx < 0:
+                        errors.append(
+                            f"{label}.blocked_groups 的键 {idx_key!r} 须为非负整数捕获组号"
+                        )
                 if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
                     errors.append(f"{label}.blocked_groups[{idx_key!r}] 须为字符串列表")
 
@@ -132,8 +152,11 @@ def _validate_reply_templates(rule: dict, label: str, errors: list[str]) -> None
     if not has_single and not has_multi:
         errors.append(f"{label} 须配置 reply_template 或 reply_templates")
         return
-    if has_single and not isinstance(rule["reply_template"], str):
-        errors.append(f"{label}.reply_template 须为字符串")
+    if has_single:
+        if not isinstance(rule["reply_template"], str):
+            errors.append(f"{label}.reply_template 须为字符串")
+        else:
+            _validate_format_template(rule["reply_template"], f"{label}.reply_template", errors)
     if has_multi:
         templates = rule["reply_templates"]
         if not isinstance(templates, list) or not templates:
@@ -143,6 +166,9 @@ def _validate_reply_templates(rule: dict, label: str, errors: list[str]) -> None
                 if not isinstance(entry, dict) or not isinstance(entry.get("template"), str):
                     errors.append(f"{label}.reply_templates[{idx}] 须包含字符串 template")
                     continue
+                _validate_format_template(
+                    entry["template"], f"{label}.reply_templates[{idx}].template", errors
+                )
                 weight = entry.get("weight", 1)
                 if not _is_number(weight) or float(weight) <= 0 or not math.isfinite(float(weight)):
                     errors.append(f"{label}.reply_templates[{idx}].weight 须为正数")

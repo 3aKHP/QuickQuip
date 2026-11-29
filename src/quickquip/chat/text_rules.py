@@ -80,15 +80,18 @@ def render_rule_reply(template: str, context: dict, match: re.Match) -> str:
     rendered = replace_regex_groups(template, match)
     try:
         return rendered.format(**context)
-    except KeyError as exc:
-        logger.warning("text rule template has missing variable %s: %r", exc, template)
+    except (KeyError, ValueError, IndexError) as exc:
+        logger.warning("text rule template format failed (%s): %r", exc, template)
         return rendered
 
 
 def is_rule_match_allowed(rule: dict, match: re.Match) -> bool:
     blocked_groups = rule.get("blocked_groups", {})
     for group_index, blocked_values in blocked_groups.items():
-        group_value = match.group(int(group_index))
+        try:
+            group_value = match.group(int(group_index))
+        except IndexError:
+            continue
         if group_value in blocked_values:
             return False
 

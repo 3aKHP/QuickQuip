@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import time
 import re
+import string
 
 DEFAULT_WAKE_TARGET = time(7, 30)
 DEFAULT_SLEEP_TARGET = time(23, 30)
@@ -182,6 +183,19 @@ def _parse_pattern_list(
     return tuple(raw)
 
 
+def _validate_format_template(template: str, label: str) -> None:
+    try:
+        for _, field_name, _, _ in string.Formatter().parse(template):
+            if field_name is None:
+                continue
+            if field_name == "" or field_name.isdigit():
+                raise ValueError(
+                    f"{label} 不支持位置占位符 {{{field_name}}}，请使用命名变量或 $1"
+                )
+    except ValueError as exc:
+        raise ValueError(f"{label} 模板格式无效（{template!r}）：{exc}") from exc
+
+
 def _parse_template_list(
     raw: object,
     field_name: str,
@@ -195,6 +209,8 @@ def _parse_template_list(
         or not all(isinstance(t, str) and t.strip() for t in raw)
     ):
         raise ValueError(f"timezone.{field_name} 须为非空模板字符串列表")
+    for idx, tmpl in enumerate(raw):
+        _validate_format_template(tmpl, f"timezone.{field_name}[{idx}]")
     return tuple(raw)
 
 

@@ -21,7 +21,7 @@
 | 工具、Skill 与 MCP | [工具名单](#settingstools--工具调用)、[Skill](#settingsskills--skill-系统)、[MCP](#settingsmcp-与-settingsmcpservers--外部-mcp-工具服务) |
 | 定时播报与总结 | [报告设置](#定时群聊报告每日播报--每日总结--群周报--群月报) |
 | 图片、语音、音乐与 ASR | [多模态配置](#configgenerationtoml--多模态生成asr-与-svg-画图) |
-| 主动搭话、文本回复和游戏 | [唤醒](#configawakeningtoml--群聊低频主动唤醒)、[回复规则](#configchat_rulestoml--正则规则语境规则与接龙)、[游戏配置](game-config.md) |
+| 主动搭话、文本回复和游戏 | [唤醒](#configawakeningtoml--群聊低频主动唤醒)、[回复规则](#configchat_rulestoml--作息检测正则规则语境规则与接龙)、[游戏配置](game-config.md) |
 
 字段表用于查询。首次配置一个功能时，可先按对应教程完成操作，再回到这里调整参数。
 

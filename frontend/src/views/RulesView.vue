@@ -395,6 +395,7 @@ async function runDryTest() {
       .split('\n')
       .map(s => s.trim())
       .filter(Boolean)
+      .slice(-20)
     dryRunResult.value = await dryRunRules({
       text,
       group_id: selectedGroup.value || null,

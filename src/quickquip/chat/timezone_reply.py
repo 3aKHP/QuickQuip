@@ -113,8 +113,8 @@ def _render_template(
     }
     try:
         return template.format(**context)
-    except KeyError as exc:
-        logger.warning("timezone template has missing variable %s: %r", exc, template)
+    except (KeyError, ValueError, IndexError) as exc:
+        logger.warning("timezone template format failed (%s): %r", exc, template)
         return (
             f"现在是北京时间{context['current_time']}，"
             f"位于{primary}的@{sender_name} 要{action}了。"

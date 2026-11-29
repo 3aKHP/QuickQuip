@@ -361,8 +361,12 @@ def inspect_context_rules(
             reply_preview = render_rule_reply(
                 preview_reply_template(rule), context, allowed_match
             )
-            status = "llm_judge_required"
-            reason = "首筛命中，实际运行将由 LLM 语境判定决定是否触发（试跑不消耗 LLM）"
+            if winner_found:
+                status = "shadowed"
+                reason = "被更高优先级的规则抢占（不会触发 LLM 判定）"
+            else:
+                status = "llm_judge_required"
+                reason = "首筛命中，实际运行将由 LLM 语境判定决定是否触发（试跑不消耗 LLM）"
         else:
             context_window = int(rule.get("context_window", 5))
             conditions = _COMPILED_CONTEXT_CONDITIONS[rule_index]

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import re
+from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from quickquip.app.web.audit import audit_logger
 from quickquip.chat import config as chat_config
+from quickquip.chat.chain_game import inspect_chain_triggers
 from quickquip.chat.context_rules import inspect_context_rules
 from quickquip.chat.good_girl_chain import GOOD_GIRL_CHAIN_DEF
 from quickquip.chat.reply_probability import resolve_probability
@@ -28,7 +30,9 @@ class RuleDryRunRequest(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
     group_id: str | None = None
     sender_name: str = Field(default="测试用户", max_length=64)
-    recent_messages: list[str] = Field(default_factory=list, max_length=20)
+    recent_messages: list[Annotated[str, Field(max_length=2000)]] = Field(
+        default_factory=list, max_length=20
+    )
 
 
 def _build_rules_metadata() -> list[dict]:
@@ -123,62 +127,6 @@ def _build_rules_metadata() -> list[dict]:
     return result
 
 
-def _inspect_chain_triggers(
-    text: str,
-    *,
-    is_enabled,
-) -> list[dict]:
-    from quickquip.app.message_pipeline import custom_chain_games
-    from quickquip.chat.chain_game import _resolve_chain
-
-    normalized = text.strip()
-    if not normalized:
-        return []
-
-    traces: list[dict] = []
-    winner_found = False
-    all_defs = [GOOD_GIRL_CHAIN_DEF, *custom_chain_games.defs]
-    for def_obj in all_defs:
-        match = def_obj.trigger_pattern.fullmatch(normalized)
-        if match is None:
-            continue
-        rule_name = f"{def_obj.name}_start"
-        enabled = True if is_enabled is None else bool(is_enabled(rule_name))
-        probability = resolve_probability(def_obj.rate_limit_key)
-        resolved = _resolve_chain(def_obj.chain_template, match.groups())
-        reply_preview = resolved[0] if resolved else None
-        if not enabled:
-            status = "disabled"
-            reason = "该接龙规则在当前群已禁用"
-            reply_preview = None
-        elif probability <= 0.0:
-            status = "zero_probability"
-            reason = "有效触发概率为 0"
-            reply_preview = None
-        elif not winner_found:
-            status = "matched"
-            reason = "命中接龙开场触发条件"
-            winner_found = True
-        else:
-            status = "shadowed"
-            reason = "被更靠前的接龙定义抢占"
-        traces.append(
-            {
-                "category": "chain_game",
-                "rule_name": rule_name,
-                "priority": None,
-                "rate_limit_key": def_obj.rate_limit_key,
-                "probability": probability,
-                "matched_pattern": def_obj.trigger_pattern.pattern,
-                "captures": {"positional": list(match.groups()), "named": dict(match.groupdict())},
-                "status": status,
-                "reason": reason,
-                "reply_preview": reply_preview,
-            }
-        )
-    return traces
-
-
 @router.get("/rules")
 def get_rules():
     from quickquip.app.message_pipeline import rule_switch
@@ -201,7 +149,7 @@ def get_rules():
 @router.post("/rules/dry-run")
 def dry_run_rules(body: RuleDryRunRequest):
     """纯只读规则试跑：不改动掷骰状态、不扣限流配额、不发起真实 LLM 调用。"""
-    from quickquip.app.message_pipeline import rule_switch
+    from quickquip.app.message_pipeline import custom_chain_games, rule_switch
 
     group_id = (body.group_id or "").strip() or None
     if group_id is not None and not _GROUP_ID_RE.match(group_id):
@@ -213,7 +161,11 @@ def dry_run_rules(body: RuleDryRunRequest):
         else None
     )
 
-    chain_traces = _inspect_chain_triggers(body.text, is_enabled=is_enabled)
+    chain_traces = inspect_chain_triggers(
+        [GOOD_GIRL_CHAIN_DEF, *custom_chain_games.defs],
+        body.text,
+        is_enabled=is_enabled,
+    )
     chain_won = any(t["status"] == "matched" for t in chain_traces)
 
     text_traces = inspect_text_rules(

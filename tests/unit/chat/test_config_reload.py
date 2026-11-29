@@ -10,6 +10,7 @@ from quickquip.chat import config as chat_config
 from quickquip.chat import context_rules as context_rules_module
 from quickquip.chat import rule_switch as rule_switch_module
 from quickquip.chat import text_rules as text_rules_module
+from quickquip.chat import timezone_reply as timezone_reply_module
 from quickquip.chat.text_rules import match_text_rule
 
 
@@ -31,6 +32,8 @@ def restore_chat_rules():
     chain_snapshot = list(chat_config.CHAIN_GAME_CONFIGS)
     rate_snapshot = dict(chat_config.RATE_LIMIT_RULES)
     switchable_snapshot = set(rule_switch_module.SWITCHABLE_RULES)
+    tz_snapshot = chat_config.TIMEZONE_CONFIG
+    err_snapshot = chat_config.LAST_LOAD_ERROR
     try:
         yield
     finally:
@@ -39,10 +42,13 @@ def restore_chat_rules():
         chat_config.CHAIN_GAME_CONFIGS[:] = chain_snapshot
         chat_config.RATE_LIMIT_RULES.clear()
         chat_config.RATE_LIMIT_RULES.update(rate_snapshot)
+        chat_config.TIMEZONE_CONFIG = tz_snapshot
+        chat_config.LAST_LOAD_ERROR = err_snapshot
         rule_switch_module.SWITCHABLE_RULES.clear()
         rule_switch_module.SWITCHABLE_RULES.update(switchable_snapshot)
         text_rules_module.recompile_patterns()
         context_rules_module.recompile_patterns()
+        timezone_reply_module.recompile_patterns()
 
 
 def test_reload_missing_toml_keeps_builtins(tmp_path: Path, restore_chat_rules):
@@ -263,3 +269,27 @@ def test_three_kingdoms_preset_validates_cleanly():
     assert len(state.text_rules) == 18
     assert len(state.context_rules) == 7
     assert "new_three_kingdoms" in state.rate_limit_rules
+
+
+def test_validation_rejects_malformed_template_and_negative_blocked_group():
+    with pytest.raises(chat_config.ChatRulesValidationError) as exc_info:
+        chat_config.validate_chat_rules_toml(
+            """
+[timezone]
+enabled = true
+wake_templates = ['早安 {broken']
+
+[[rules]]
+name = 'bad_tmpl'
+patterns = ['(a)']
+reply_template = 'hi {0}'
+priority = 1
+
+[rules.blocked_groups]
+'-1' = ['x']
+"""
+        )
+    msg = str(exc_info.value)
+    assert "模板格式无效" in msg
+    assert "位置占位符" in msg
+    assert "非负整数" in msg
