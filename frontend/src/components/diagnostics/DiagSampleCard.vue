@@ -3,7 +3,7 @@
     <div class="diag-card__head">
       <span class="diag-card__icon"><UiIcon name="Send" :size="18" /></span>
       <div>
-        <h3>样本请求<UiInfoTip text="会真实调用所选 provider/model 并计入「用量」页的成本统计，按该模型定价计费。" /></h3>
+        <h3>样本请求<UiInfoTip text="会真实调用所选 provider/model 并计入「LLM 用量」页的成本统计，按该模型定价计费。" /></h3>
         <p>使用已发布版本 {{ publishedVersionText }} 发送一次请求；可能产生模型费用。查看最终解析结果和原始 trace。</p>
       </div>
     </div>

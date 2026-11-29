@@ -63,7 +63,7 @@
 - `docs/admin/skills.md` → `references/docs-admin-skills.md` — Skill 系统（`skills/`） ｜ 关键词：skills/、description、SKILL.md、references/、scripts/、.py、.sh、self-docs、host-healthcheck、settings.skills.catalog_dir
 - `docs/admin/storage-migration.md` → `references/docs-admin-storage-migration.md` — 将配置与运行数据分开存储（存储迁移指南） ｜ 关键词：1.16.3、schema 3、1.16.4、data/llm_config.db、migration_required、init、start.bat、config/managed/config.db、data/config_runtime.db、config/managed/scheduled_messages.json
 - `docs/admin/tool-discovery.md` → `references/docs-admin-tool-discovery.md` — LLM 工具发现配置 ｜ 关键词：always_loaded、query_group_quotes、tool_search、select:名称1,名称2、scope × provider × model、system_prompt、settings.tools、enabled、append、enabled_mode = "replace"
-- `docs/admin/web-admin.md` → `references/docs-admin-web-admin.md` — Web Admin 管理后台 ｜ 关键词：/ops/、.env、WEB_ADMIN_PASSWORD、start.bat、http://127.0.0.1:5104/ops/、ssh -N -L 5104:127.0.0.1:5104 user@server、web-admin、up -d、/ops/#/stats、awakening_*
+- `docs/admin/web-admin.md` → `references/docs-admin-web-admin.md` — Web Admin 管理后台 ｜ 关键词：/ops/、.env、WEB_ADMIN_PASSWORD、start.bat、http://127.0.0.1:5104/ops/、ssh -N -L 5104:127.0.0.1:5104 user@server、web-admin、up -d、/ops/#/stats、/llm effort
 
 ## 开发文档
 

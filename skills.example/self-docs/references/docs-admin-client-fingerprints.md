@@ -150,7 +150,7 @@ accept = "application/json"
 
 Anthropic 协议默认使用 `claude-code`。全局设置 `settings.runtime.claude_code_device_id` 留空时，系统会在首次调用时生成自动身份并写入 `data/client_identity.json`；如需手工指定，请填写 64 位十六进制字符串（保存时自动转为小写，清空后切回文件中的自动值）。若要复用现成客户端的设备身份，建议同时核对本地模板中的操作系统与架构字段是否与来源环境一致。
 
-在渠道中开启 `prompt_caching` 后，模板会自动在 `system` 与对话消息的合适位置插入缓存断点，并按 `cache_ttl` 设置有效期。缓存命中率可在后台“用量”页查看，具体的打点位置与 `anthropic-beta` 推导规则见 [Claude Code 实现说明](../dev/client-fingerprints.md#claude-code-profileclaude-code--anthropic-默认)。
+在渠道中开启 `prompt_caching` 后，模板会自动在 `system` 与对话消息的合适位置插入缓存断点，并按 `cache_ttl` 设置有效期。缓存命中率可在后台“LLM 用量”页查看，具体的打点位置与 `anthropic-beta` 推导规则见 [Claude Code 实现说明](../dev/client-fingerprints.md#claude-code-profileclaude-code--anthropic-默认)。
 
 `system`、`messages`、`tools` 由模板统一组装，不能写入 `extra_body`；启用自动 `user_id` 时，`metadata.user_id`（含显式传入 `null`）同样禁止在 `extra_body` 中覆盖。如需自行指定 `user_id`，请在本地模板中关闭 `metadata_user_id` 并移除对应的 Session 请求头绑定；若需要完全自定义请求体结构，可改选 `legacy-claude` 或编写不声明自动 Body 策略的自定义模板。
 

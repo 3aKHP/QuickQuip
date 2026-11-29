@@ -45,8 +45,10 @@ describe('commandSearch', () => {
     expect(miss).toBe(0)
   })
 
-  it('matches Chinese labels, pinyin initials, paths, and quick actions', () => {
+  it('matches Chinese labels, legacy aliases, pinyin initials, paths, and quick actions', () => {
     expect(searchCommandEntries(entries, '牛牛')[0]?.path).toBe('/niuniu')
+    expect(searchCommandEntries(entries, '资料')[0]?.path).toBe('/llm-about')
+    expect(searchCommandEntries(entries, '身份与词表')[0]?.path).toBe('/llm-about')
     expect(searchCommandEntries(entries, 'ssrz')[0]?.path).toBe('/logs-live')
     expect(searchCommandEntries(entries, 'dsxx')[0]?.path).toBe('/scheduled-messages')
     expect(searchCommandEntries(entries, '/epochs')[0]?.path).toBe('/epochs')

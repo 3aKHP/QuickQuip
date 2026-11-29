@@ -13,14 +13,7 @@
           :aria-current="isActive ? 'page' : undefined"
           @click="navigate"
         >
-          <img
-            class="brand-mark__icon"
-            src="/brand.svg"
-            alt=""
-            width="34"
-            height="34"
-            aria-hidden="true"
-          >
+          <BrandMark class="brand-mark__icon" :size="34" />
         </a>
       </router-link>
 
@@ -95,25 +88,41 @@
           :style="pageIndicatorStyle"
           aria-hidden="true"
         />
-        <router-link
-          v-for="item in activeItems"
-          :key="item.key"
-          :to="item.path"
-          custom
-          v-slot="{ href, navigate, isActive }"
+        <div
+          v-for="(grp, gi) in activeGroups"
+          :key="`${activeSectionKey}:${gi}:${grp.group ?? ''}`"
+          class="section-panel__group"
+          :role="grp.group ? 'group' : undefined"
+          :aria-labelledby="grp.group ? `nav-grp-${activeSectionKey}-${gi}` : undefined"
         >
-          <a
-            :ref="(el) => setPageLinkRef(item.path, el)"
-            :href="href"
-            class="page-link"
-            :class="{ active: isActive }"
-            :aria-current="isActive ? 'page' : undefined"
-            @click="navigate"
+          <h3
+            v-if="grp.group"
+            :id="`nav-grp-${activeSectionKey}-${gi}`"
+            class="section-panel__group-label"
+            :class="{ 'section-panel__group-label--spaced': gi > 0 }"
           >
-            <UiIcon :name="item.icon" :size="17" />
-            <span>{{ item.label }}</span>
-          </a>
-        </router-link>
+            {{ grp.group }}
+          </h3>
+          <router-link
+            v-for="item in grp.items"
+            :key="item.key"
+            :to="item.path"
+            custom
+            v-slot="{ href, navigate, isActive }"
+          >
+            <a
+              :ref="(el) => setPageLinkRef(item.path, el)"
+              :href="href"
+              class="page-link"
+              :class="{ active: isActive }"
+              :aria-current="isActive ? 'page' : undefined"
+              @click="navigate"
+            >
+              <UiIcon :name="item.icon" :size="17" />
+              <span>{{ item.label }}</span>
+            </a>
+          </router-link>
+        </div>
       </nav>
     </div>
   </aside>
@@ -123,7 +132,7 @@
       <UiIcon name="Menu" :size="20" />
     </button>
     <span class="mobile-bar__brand">
-      <img class="mobile-bar__logo" src="/brand.svg" alt="" width="20" height="20" aria-hidden="true">
+      <BrandMark class="mobile-bar__logo" :size="20" />
       <span class="mobile-bar__title">{{ mobileTitle }}</span>
     </span>
     <div class="mobile-bar__actions">
@@ -143,6 +152,7 @@
       <div
         v-if="drawerOpen"
         class="drawer-overlay"
+        :data-domain="activeSectionKey"
         role="dialog"
         aria-modal="true"
         aria-label="导航菜单"
@@ -150,7 +160,7 @@
       >
         <aside class="drawer">
           <div class="drawer__head">
-            <img class="drawer__logo" src="/brand.svg" alt="" width="22" height="22" aria-hidden="true">
+            <BrandMark class="drawer__logo" :size="22" />
             <span>QuickQuip Admin</span>
             <button type="button" class="drawer__close" aria-label="关闭导航菜单" @click="drawerOpen = false">
               <UiIcon name="X" :size="18" />
@@ -170,24 +180,40 @@
                 <UiIcon :name="mobileOpenSections.has(section.key) ? 'ChevronUp' : 'ChevronDown'" :size="16" />
               </button>
               <div v-if="mobileOpenSections.has(section.key)" class="drawer-group__items">
-                <router-link
-                  v-for="item in itemsForSection(section.key)"
-                  :key="item.key"
-                  :to="item.path"
-                  custom
-                  v-slot="{ href, navigate, isActive }"
+                <div
+                  v-for="(grp, gi) in groupsForSection(section.key)"
+                  :key="`${section.key}:${gi}:${grp.group ?? ''}`"
+                  class="drawer-group__subgroup"
+                  :role="grp.group ? 'group' : undefined"
+                  :aria-labelledby="grp.group ? `drawer-grp-${section.key}-${gi}` : undefined"
                 >
-                  <a
-                    :href="href"
-                    class="drawer-link"
-                    :class="{ active: isActive }"
-                    :aria-current="isActive ? 'page' : undefined"
-                    @click="handleDrawerNav($event, navigate)"
+                  <h3
+                    v-if="grp.group"
+                    :id="`drawer-grp-${section.key}-${gi}`"
+                    class="drawer-group__sublabel"
+                    :class="{ 'drawer-group__sublabel--spaced': gi > 0 }"
                   >
-                    <UiIcon :name="item.icon" :size="16" />
-                    <span>{{ item.label }}</span>
-                  </a>
-                </router-link>
+                    {{ grp.group }}
+                  </h3>
+                  <router-link
+                    v-for="item in grp.items"
+                    :key="item.key"
+                    :to="item.path"
+                    custom
+                    v-slot="{ href, navigate, isActive }"
+                  >
+                    <a
+                      :href="href"
+                      class="drawer-link"
+                      :class="{ active: isActive }"
+                      :aria-current="isActive ? 'page' : undefined"
+                      @click="handleDrawerNav($event, navigate)"
+                    >
+                      <UiIcon :name="item.icon" :size="16" />
+                      <span>{{ item.label }}</span>
+                    </a>
+                  </router-link>
+                </div>
               </div>
             </section>
           </div>
@@ -219,8 +245,9 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import type { ComponentPublicInstance } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import UiIcon from '../ui/UiIcon.vue'
+import BrandMark from '../ui/BrandMark.vue'
 import { useMotionPrefs } from '../../composables/useMotionPrefs'
-import type { NavItem, NavSection } from '../../config/nav'
+import { groupNavItems, type NavItem, type NavItemGroup, type NavSection } from '../../config/nav'
 
 const props = defineProps<{
   items: NavItem[]
@@ -313,7 +340,7 @@ const activeSection = computed(() => {
   return props.sections.find(section => section.key === activeSectionKey.value) || props.sections[0]
 })
 
-const activeItems = computed(() => itemsForSection(activeSectionKey.value))
+const activeGroups = computed(() => groupsForSection(activeSectionKey.value))
 
 const mobileTitle = computed(() => {
   const sec = activeSection.value?.label
@@ -338,6 +365,10 @@ const activeDomainVars = computed(() => ({
 
 function itemsForSection(sectionKey: string): NavItem[] {
   return props.items.filter(item => item.section === sectionKey)
+}
+
+function groupsForSection(sectionKey: string): NavItemGroup[] {
+  return groupNavItems(itemsForSection(sectionKey))
 }
 
 function goToSection(sectionKey: string) {
@@ -488,7 +519,7 @@ onBeforeUnmount(() => {
 }
 
 .brand-mark.active {
-  box-shadow: 0 0 0 3px var(--qq-primary-soft);
+  box-shadow: 0 0 0 3px var(--qq-active-domain-soft, var(--qq-primary-soft));
 }
 
 .brand-mark__icon {
@@ -529,7 +560,7 @@ onBeforeUnmount(() => {
 .domain-btn {
   position: relative;
   z-index: 1;
-  height: 58px;
+  height: 52px;
   width: 100%;
   display: flex;
   flex-direction: column;
@@ -707,6 +738,32 @@ onBeforeUnmount(() => {
 
 .section-panel__indicator--animated {
   transition: transform var(--qq-transition-spring);
+}
+
+/* 保持 static 定位且不建层叠上下文，确保 .page-link 的 offsetParent 仍是 .section-panel__nav */
+.section-panel__group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.section-panel__group-label {
+  position: relative;
+  z-index: 1;
+  margin: 2px 0 2px;
+  padding: 2px 12px 2px 14px;
+  color: var(--qq-text-quiet);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.section-panel__group-label--spaced {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--qq-border-soft);
 }
 
 .page-link {
@@ -966,13 +1023,36 @@ onBeforeUnmount(() => {
   padding: var(--qq-gap-xs) 0 var(--qq-gap-sm) var(--qq-gap-md);
 }
 
+.drawer-group__subgroup {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.drawer-group__sublabel {
+  margin: 2px 0 2px;
+  padding: 2px 10px;
+  color: var(--qq-text-quiet);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.drawer-group__sublabel--spaced {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--qq-border-soft);
+}
+
 .drawer-link {
   color: var(--qq-text-muted);
 }
 
 .drawer-link.active {
-  color: var(--qq-primary-ink);
-  background: var(--qq-primary-soft);
+  color: var(--qq-active-domain-ink, var(--qq-primary-ink));
+  background: var(--qq-active-domain-soft, var(--qq-primary-soft));
 }
 
 .drawer__footer {

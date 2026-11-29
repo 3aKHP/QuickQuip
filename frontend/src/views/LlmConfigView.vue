@@ -381,11 +381,11 @@ const SIDEBAR_WORKSHOP_LINKS = [
   { label: '群 LLM 覆盖', path: '/group-settings', icon: 'SlidersHorizontal', desc: '按群开关 LLM、切换模型与人格' },
   { label: '人格管理', path: '/personas', icon: 'Drama', desc: '编辑 config/personas/*.toml 角色设定' },
   { label: 'Skill 仓库', path: '/skills', icon: 'Sparkles', desc: '在线编辑 skills/ 目录下的技能文档与脚本' },
-  { label: '资料词表', path: '/llm-about', icon: 'BookUser', desc: '编辑群友身份与群内黑话 YAML' },
-  { label: '记忆管理', path: '/memory', icon: 'Brain', desc: '按群查看与编辑长期记忆条目' },
+  { label: '身份与词表', path: '/llm-about', icon: 'BookUser', desc: '编辑群友身份与群内黑话 YAML' },
+  { label: '长期记忆', path: '/memory', icon: 'Brain', desc: '按群查看与编辑长期记忆条目' },
   { label: '纪元看板', path: '/epochs', icon: 'Hourglass', desc: '查看各群上下文压缩水位与锚点时间轴' },
-  { label: '用量成本', path: '/llm-usage', icon: 'Activity', desc: '查看 Token 消耗、费用统计与未定价调用' },
-  { label: '诊断中心', path: '/diagnostics', icon: 'Stethoscope', desc: '批量探活、样本请求与运行时重载' },
+  { label: 'LLM 用量', path: '/llm-usage', icon: 'Activity', desc: '查看 Token 消耗、费用统计与未定价调用' },
+  { label: '运维诊断', path: '/diagnostics', icon: 'Stethoscope', desc: '批量探活、样本请求与运行时重载' },
 ]
 
 /** 支持 ?section= 深链（兼容旧书签别名并自动定位子分节） */

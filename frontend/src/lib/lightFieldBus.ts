@@ -1,7 +1,7 @@
 /**
  * LightField 与状态条共享的轻量事件总线（纯 TS，无 Vue/DOM 强依赖）。
  * 负责：
- * - 工作域染色同步（overview / ops / llm / content / system / games）
+ * - 工作域染色同步（overview / ops / llm / content / observe / games / system）
  * - 路由切换跃迁冲量（与顶部 route-trace-sweep 同步）
  * - 关键运维操作的克制声呐脉冲环
  * - API 活跃度脉冲（驱动 StatusBar 实时心电波形）

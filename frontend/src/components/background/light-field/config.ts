@@ -73,14 +73,15 @@ export const LIGHT_TICK_HORIZONTAL_TONE = 0.55
 export const LIGHT_TICK_DOUBLE_TONE = 0.88
 export const LIGHT_RING_TONE = 0.82
 
-/** 六大工作域染色板（紧扣 variables.css 域色体系，切换时形成清晰的流体氛围换色） */
+/** 七大工作域染色板（紧扣 variables.css 域色体系，切换时形成清晰的流体氛围换色） */
 export const DOMAIN_PALETTES: Record<string, DomainPalette> = {
   overview: { primary: [18, 183, 245], secondary: [6, 182, 212] },
   ops:      { primary: [28, 168, 250], secondary: [56, 189, 248] },
   llm:      { primary: [6, 188, 218],  secondary: [16, 185, 168] },
   content:  { primary: [8, 152, 186],  secondary: [20, 184, 166] },
-  system:   { primary: [96, 134, 178], secondary: [56, 168, 216] },
+  observe:  { primary: [20, 184, 166], secondary: [6, 182, 212] },
   games:    { primary: [108, 102, 246], secondary: [56, 189, 248] },
+  system:   { primary: [96, 134, 178], secondary: [56, 168, 216] },
 }
 
 export function resolveDomainPalette(domain: string): DomainPalette {

@@ -24,7 +24,7 @@
      ```dotenv
      OPENAI_API_KEY=sk-你的真实密钥
      ```
-   - **让新的 `.env` 生效**：如果已启用[环境变量在线管理](environment.md)（公开 Docker Compose 模板默认开启），可直接在 Web Admin“系统 → 环境变量”中添加密钥变量，绑定渠道后会自动热更新；若在未启用在线管理时手动编辑了 `.env` 且服务已在运行——源码或懒人包环境请重启 Bot 和 Web，Docker 环境请按[日常维护步骤](deployment.md#日常维护)重新执行 `up -d` 使新环境变量进入容器。
+   - **让新的 `.env` 生效**：如果已启用[环境变量在线管理](environment.md)（公开 Docker Compose 模板默认开启），可直接在 Web Admin“系统安全 → 环境变量”中添加密钥变量，绑定渠道后会自动热更新；若在未启用在线管理时手动编辑了 `.env` 且服务已在运行——源码或懒人包环境请重启 Bot 和 Web，Docker 环境请按[日常维护步骤](deployment.md#日常维护)重新执行 `up -d` 使新环境变量进入容器。
 
 2. **登录后台并添加渠道（Provider）**
    - 打开 Web Admin 后台，进入 **“LLM 工坊 → LLM 配置 → 渠道与模型”**，点击 **“添加渠道”**。
