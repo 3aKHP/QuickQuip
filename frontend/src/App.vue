@@ -14,7 +14,7 @@
       />
 
       <!-- Main layout -->
-      <div v-else-if="authReady" key="layout" class="layout" :class="{ 'layout--receded': paletteOpen }">
+      <div v-else-if="authReady" key="layout" class="layout" :class="{ 'layout--receded': paletteOpen }" :data-domain="activeDomain">
         <StatusBar />
         <div class="layout__body">
           <AppNav

@@ -68,17 +68,28 @@
   --qq-info: #12b7f5;
   --qq-info-soft: rgba(18, 183, 245, 0.12);
 
-  /* ── Domain Colors（六域锚点：蓝青主轴，游戏域蓝紫）── */
-  --qq-domain-ops: #12b7f5;
-  --qq-domain-ops-soft: rgba(18, 183, 245, 0.12);
+  /* ── Domain Colors（七域锚点：晴空蓝/青/湖青/孔雀青绿/靛紫/岩灰）── */
+  --qq-domain-ops: #0284c7;
+  --qq-domain-ops-soft: rgba(2, 132, 199, 0.12);
   --qq-domain-llm: #06b6d4;
   --qq-domain-llm-soft: rgba(6, 182, 212, 0.12);
   --qq-domain-content: #0891b2;
   --qq-domain-content-soft: rgba(8, 145, 178, 0.12);
-  --qq-domain-system: #64748b;
-  --qq-domain-system-soft: rgba(100, 116, 139, 0.12);
+  --qq-domain-observe: #0d9488;
+  --qq-domain-observe-soft: rgba(13, 148, 136, 0.12);
   --qq-domain-games: #6366f1;
   --qq-domain-games-soft: rgba(99, 102, 241, 0.12);
+  --qq-domain-system: #475569;
+  --qq-domain-system-soft: rgba(71, 85, 105, 0.12);
+
+  /* ── Active Domain Shell Tint 默认值（总览域：品牌 QQ 蓝 → 青）── */
+  --qq-active-domain: var(--qq-primary);
+  --qq-active-domain-deep: var(--qq-cyan);
+  --qq-active-domain-ink: var(--qq-primary-ink);
+  --qq-active-domain-soft: var(--qq-primary-soft);
+  --qq-active-domain-border: rgba(18, 183, 245, 0.22);
+  --qq-active-domain-sheen: rgba(18, 183, 245, 0.10);
+  --qq-active-domain-hover: rgba(18, 183, 245, 0.10);
 
   /* ── Epoch Viz（纪元看板语义色：reason 四色 + 窗口构成 + 信封六段）── */
   --qq-epoch-cold: #38bdf8;
@@ -291,16 +302,26 @@
   --qq-accent-soft: rgba(245, 158, 11, 0.16);
 
   /* 域色暗色微调：提高明度保持识别度 */
-  --qq-domain-ops: #34d0f7;
-  --qq-domain-ops-soft: rgba(18, 183, 245, 0.16);
+  --qq-domain-ops: #38bdf8;
+  --qq-domain-ops-soft: rgba(56, 189, 248, 0.16);
   --qq-domain-llm: #22d3ee;
   --qq-domain-llm-soft: rgba(6, 182, 212, 0.16);
   --qq-domain-content: #06b6d4;
   --qq-domain-content-soft: rgba(6, 182, 212, 0.16);
-  --qq-domain-system: #94a3b8;
-  --qq-domain-system-soft: rgba(148, 163, 184, 0.14);
+  --qq-domain-observe: #2dd4bf;
+  --qq-domain-observe-soft: rgba(45, 212, 191, 0.16);
   --qq-domain-games: #818cf8;
   --qq-domain-games-soft: rgba(129, 140, 248, 0.16);
+  --qq-domain-system: #94a3b8;
+  --qq-domain-system-soft: rgba(148, 163, 184, 0.14);
+
+  --qq-active-domain: var(--qq-primary);
+  --qq-active-domain-deep: var(--qq-cyan);
+  --qq-active-domain-ink: var(--qq-primary-ink);
+  --qq-active-domain-soft: var(--qq-primary-soft);
+  --qq-active-domain-border: rgba(18, 183, 245, 0.20);
+  --qq-active-domain-sheen: rgba(52, 208, 247, 0.10);
+  --qq-active-domain-hover: rgba(52, 208, 247, 0.10);
 
   /* Epoch Viz 暗色：提亮保识别，斜纹换深灰阶 */
   --qq-epoch-cold: #7dd3fc;
@@ -378,4 +399,133 @@
   --qq-glare-color: rgba(255, 255, 255, 0.16);
   --qq-beam-primary: rgba(56, 208, 248, 0.92);
   --qq-beam-secondary: rgba(34, 211, 238, 0.68);
+}
+
+/* ── Active Domain Shell Tint（随当前工作域联动壳层玻璃、顶栏与 BrandMark）── */
+[data-domain="ops"] {
+  --qq-active-domain: #0284c7;
+  --qq-active-domain-deep: #0ea5e9;
+  --qq-active-domain-ink: #0369a1;
+  --qq-active-domain-soft: rgba(2, 132, 199, 0.12);
+  --qq-active-domain-border: rgba(2, 132, 199, 0.22);
+  --qq-active-domain-sheen: rgba(2, 132, 199, 0.10);
+  --qq-active-domain-hover: rgba(2, 132, 199, 0.10);
+}
+
+[data-domain="llm"] {
+  --qq-active-domain: #06b6d4;
+  --qq-active-domain-deep: #0891b2;
+  --qq-active-domain-ink: #0e7490;
+  --qq-active-domain-soft: rgba(6, 182, 212, 0.12);
+  --qq-active-domain-border: rgba(6, 182, 212, 0.24);
+  --qq-active-domain-sheen: rgba(6, 182, 212, 0.10);
+  --qq-active-domain-hover: rgba(6, 182, 212, 0.10);
+}
+
+[data-domain="content"] {
+  --qq-active-domain: #0891b2;
+  --qq-active-domain-deep: #0e7490;
+  --qq-active-domain-ink: #155e75;
+  --qq-active-domain-soft: rgba(8, 145, 178, 0.12);
+  --qq-active-domain-border: rgba(8, 145, 178, 0.24);
+  --qq-active-domain-sheen: rgba(8, 145, 178, 0.10);
+  --qq-active-domain-hover: rgba(8, 145, 178, 0.10);
+}
+
+[data-domain="observe"] {
+  --qq-active-domain: #0d9488;
+  --qq-active-domain-deep: #14b8a6;
+  --qq-active-domain-ink: #0f766e;
+  --qq-active-domain-soft: rgba(13, 148, 136, 0.12);
+  --qq-active-domain-border: rgba(13, 148, 136, 0.24);
+  --qq-active-domain-sheen: rgba(13, 148, 136, 0.10);
+  --qq-active-domain-hover: rgba(13, 148, 136, 0.10);
+}
+
+[data-domain="games"] {
+  --qq-active-domain: #6366f1;
+  --qq-active-domain-deep: #818cf8;
+  --qq-active-domain-ink: #4f46e5;
+  --qq-active-domain-soft: rgba(99, 102, 241, 0.12);
+  --qq-active-domain-border: rgba(99, 102, 241, 0.24);
+  --qq-active-domain-sheen: rgba(99, 102, 241, 0.10);
+  --qq-active-domain-hover: rgba(99, 102, 241, 0.10);
+}
+
+[data-domain="system"] {
+  --qq-active-domain: #475569;
+  --qq-active-domain-deep: #64748b;
+  --qq-active-domain-ink: #334155;
+  --qq-active-domain-soft: rgba(71, 85, 105, 0.12);
+  --qq-active-domain-border: rgba(71, 85, 105, 0.22);
+  --qq-active-domain-sheen: rgba(71, 85, 105, 0.09);
+  --qq-active-domain-hover: rgba(71, 85, 105, 0.09);
+}
+
+[data-theme="dark"] [data-domain="ops"] {
+  --qq-active-domain: #38bdf8;
+  --qq-active-domain-deep: #0ea5e9;
+  --qq-active-domain-ink: #38bdf8;
+  --qq-active-domain-soft: rgba(56, 189, 248, 0.16);
+  --qq-active-domain-border: rgba(56, 189, 248, 0.22);
+  --qq-active-domain-sheen: rgba(56, 189, 248, 0.10);
+  --qq-active-domain-hover: rgba(56, 189, 248, 0.10);
+}
+
+[data-theme="dark"] [data-domain="llm"] {
+  --qq-active-domain: #22d3ee;
+  --qq-active-domain-deep: #06b6d4;
+  --qq-active-domain-ink: #22d3ee;
+  --qq-active-domain-soft: rgba(34, 211, 238, 0.16);
+  --qq-active-domain-border: rgba(34, 211, 238, 0.22);
+  --qq-active-domain-sheen: rgba(34, 211, 238, 0.10);
+  --qq-active-domain-hover: rgba(34, 211, 238, 0.10);
+}
+
+[data-theme="dark"] [data-domain="content"] {
+  --qq-active-domain: #06b6d4;
+  --qq-active-domain-deep: #22d3ee;
+  --qq-active-domain-ink: #22d3ee;
+  --qq-active-domain-soft: rgba(6, 182, 212, 0.16);
+  --qq-active-domain-border: rgba(6, 182, 212, 0.22);
+  --qq-active-domain-sheen: rgba(6, 182, 212, 0.10);
+  --qq-active-domain-hover: rgba(6, 182, 212, 0.10);
+}
+
+[data-theme="dark"] [data-domain="observe"] {
+  --qq-active-domain: #2dd4bf;
+  --qq-active-domain-deep: #14b8a6;
+  --qq-active-domain-ink: #2dd4bf;
+  --qq-active-domain-soft: rgba(45, 212, 191, 0.16);
+  --qq-active-domain-border: rgba(45, 212, 191, 0.22);
+  --qq-active-domain-sheen: rgba(45, 212, 191, 0.10);
+  --qq-active-domain-hover: rgba(45, 212, 191, 0.10);
+}
+
+[data-theme="dark"] [data-domain="games"] {
+  --qq-active-domain: #818cf8;
+  --qq-active-domain-deep: #6366f1;
+  --qq-active-domain-ink: #a5b4fc;
+  --qq-active-domain-soft: rgba(129, 140, 248, 0.16);
+  --qq-active-domain-border: rgba(129, 140, 248, 0.24);
+  --qq-active-domain-sheen: rgba(129, 140, 248, 0.10);
+  --qq-active-domain-hover: rgba(129, 140, 248, 0.10);
+}
+
+[data-theme="dark"] [data-domain="system"] {
+  --qq-active-domain: #94a3b8;
+  --qq-active-domain-deep: #64748b;
+  --qq-active-domain-ink: #cbd5e1;
+  --qq-active-domain-soft: rgba(148, 163, 184, 0.15);
+  --qq-active-domain-border: rgba(148, 163, 184, 0.22);
+  --qq-active-domain-sheen: rgba(148, 163, 184, 0.09);
+  --qq-active-domain-hover: rgba(148, 163, 184, 0.09);
+}
+
+[data-domain] {
+  --qq-shell-glass-border: var(--qq-active-domain-border);
+  --qq-shell-glass-sheen: var(--qq-active-domain-sheen);
+  --qq-shell-control-hover: var(--qq-active-domain-hover);
+  --qq-route-trace-color: var(--qq-active-domain);
+  --qq-route-trace-secondary: var(--qq-active-domain-deep);
 }

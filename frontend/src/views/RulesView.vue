@@ -1,6 +1,6 @@
 <template>
   <div>
-    <UiPageHeader title="规则开关与试跑" subtitle="按群开关文本彩蛋、语境规则、接龙与作息检测；规则定义在「配置」页编辑 chat_rules.toml">
+    <UiPageHeader title="规则开关与试跑" subtitle="按群开关文本彩蛋、语境规则、接龙与作息检测；规则定义在「TOML 配置」页编辑 chat_rules.toml">
       <template #actions>
         <UiTag v-if="timezoneSummary" size="sm" :variant="timezoneSummary.enabled ? 'success' : 'info'">
           作息检测：{{ timezoneSummary.enabled ? `全局已启用 (${timezoneSummary.wake_target} / ${timezoneSummary.sleep_target})` : '全局未启用' }}

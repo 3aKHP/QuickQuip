@@ -154,6 +154,7 @@ onUnmounted(() => {
   user-select: none;
   overflow: hidden;
   flex-shrink: 0;
+  transition: border-color var(--qq-transition-slow);
 }
 
 .status-bar__seg {
@@ -172,7 +173,11 @@ onUnmounted(() => {
 .status-bar__page { margin-left: 2px; }
 .seg-clock { padding-right: 0; border-right: 0; }
 
-.accent { color: var(--qq-primary-ink); font-weight: 600; }
+.accent {
+  color: var(--qq-active-domain-ink, var(--qq-primary-ink));
+  font-weight: 600;
+  transition: color var(--qq-transition-slow);
+}
 .quiet  { color: var(--qq-text-muted); }
 
 .dot {
@@ -180,10 +185,11 @@ onUnmounted(() => {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--qq-primary);
-  box-shadow: 0 0 0 2px var(--qq-primary-soft);
+  background: var(--qq-active-domain, var(--qq-primary));
+  box-shadow: 0 0 0 2px var(--qq-active-domain-soft, var(--qq-primary-soft));
   vertical-align: middle;
   animation: dot-pulse 2.8s var(--qq-ease-pulse) infinite;
+  transition: background-color var(--qq-transition-slow);
 }
 
 .dot--err {
@@ -210,7 +216,7 @@ onUnmounted(() => {
 
 .status-bar__ecg-wave {
   fill: none;
-  stroke: var(--qq-primary-ink);
+  stroke: var(--qq-active-domain-ink, var(--qq-primary-ink));
   stroke-width: 1.3;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -218,11 +224,11 @@ onUnmounted(() => {
   stroke-dashoffset: 48;
   opacity: 0.72;
   animation: ecg-sweep 2.8s linear infinite;
-  transition: stroke var(--qq-transition-fast), opacity var(--qq-transition-fast);
+  transition: stroke var(--qq-transition-slow), opacity var(--qq-transition-fast);
 }
 
 .status-bar__ecg--active .status-bar__ecg-wave {
-  stroke: var(--qq-cyan-ink);
+  stroke: var(--qq-active-domain, var(--qq-cyan-ink));
   opacity: 1;
   animation-duration: 0.85s;
 }
@@ -240,7 +246,7 @@ onUnmounted(() => {
 @keyframes dot-pulse {
   0%, 100% {
     opacity: 1;
-    box-shadow: 0 0 0 2px var(--qq-primary-soft);
+    box-shadow: 0 0 0 2px var(--qq-active-domain-soft, var(--qq-primary-soft));
   }
   50% {
     opacity: 0.55;
@@ -278,7 +284,7 @@ onUnmounted(() => {
 
 .status-bar__cmd-btn:hover {
   color: var(--qq-text);
-  border-color: var(--qq-primary-border);
+  border-color: var(--qq-active-domain-border, var(--qq-primary-border));
   background: var(--qq-shell-control-hover);
 }
 
@@ -290,8 +296,9 @@ onUnmounted(() => {
 .status-bar__cmd-kbd {
   font-family: var(--qq-font-mono);
   font-size: 10px;
-  color: var(--qq-primary-ink);
+  color: var(--qq-active-domain-ink, var(--qq-primary-ink));
   font-weight: 600;
+  transition: color var(--qq-transition-slow);
 }
 
 @media (max-width: 640px) {

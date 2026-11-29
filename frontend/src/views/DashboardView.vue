@@ -51,15 +51,15 @@
 
       <!-- Top stat cards -->
       <div class="dash-cards">
-        <UiStatCard class="qq-stagger-item" style="--stagger-i: 3" to="/groups" label="活跃群组" variant="primary" icon="Users" :count-to="data.totalGroups" :count-format="fmt" tip="有过消息统计记录的群数量（自统计开始累计）；机器人自身发言不计入，也不等于机器人当前所在的全部群。" />
-        <UiStatCard class="qq-stagger-item" style="--stagger-i: 4" to="/stats" label="累计消息" icon="MessageCircle" :count-to="data.totalMessages" :count-format="fmt" tip="各群成员消息数合计，机器人自己的回复不计；自统计开始累计、无时间窗口，重启不清零。" />
-        <UiStatCard class="qq-stagger-item" style="--stagger-i: 5" to="/stats" label="活跃用户" icon="Radar" :count-to="data.totalUsers" :count-format="fmt" tip="统计中出现过的不同发言者数，同一 QQ 号跨群只计一次。" />
-        <UiStatCard class="qq-stagger-item" style="--stagger-i: 6" to="/game-economy" label="金币用户" icon="Coins" :count-to="data.goldUserCount" :count-format="fmt" :sub="`总金币 ${fmt(data.totalGold)}`" tip="游戏经济中建有金币账户的用户数（按群开户，同一 QQ 在两个群算两个）；副标题为全部群的金币余额合计。" />
+        <UiStatCard class="qq-stagger-item" style="--stagger-i: 7" to="/groups" label="活跃群组" variant="primary" icon="Users" :count-to="data.totalGroups" :count-format="fmt" tip="有过消息统计记录的群数量（自统计开始累计）；机器人自身发言不计入，也不等于机器人当前所在的全部群。" />
+        <UiStatCard class="qq-stagger-item" style="--stagger-i: 8" to="/stats" label="累计消息" icon="MessageCircle" :count-to="data.totalMessages" :count-format="fmt" tip="各群成员消息数合计，机器人自己的回复不计；自统计开始累计、无时间窗口，重启不清零。" />
+        <UiStatCard class="qq-stagger-item" style="--stagger-i: 9" to="/stats" label="活跃用户" icon="Radar" :count-to="data.totalUsers" :count-format="fmt" tip="统计中出现过的不同发言者数，同一 QQ 号跨群只计一次。" />
+        <UiStatCard class="qq-stagger-item" style="--stagger-i: 10" to="/game-economy" label="金币用户" icon="Coins" :count-to="data.goldUserCount" :count-format="fmt" :sub="`总金币 ${fmt(data.totalGold)}`" tip="游戏经济中建有金币账户的用户数（按群开户，同一 QQ 在两个群算两个）；副标题为全部群的金币余额合计。" />
       </div>
 
       <!-- Row 2: rankings -->
       <div class="dash-row">
-        <UiCard padding="md" shadow="sm" class="dash-half qq-stagger-item" style="--stagger-i: 7">
+        <UiCard padding="md" shadow="sm" class="dash-half qq-stagger-item" style="--stagger-i: 11">
           <div class="dash-card-head">
             <h3 class="section-title">群消息排行 Top 5</h3>
             <router-link to="/stats" class="dash-card-link">查看统计 <UiIcon name="ArrowRight" :size="14" motion="nudge" /></router-link>
@@ -77,7 +77,7 @@
           <UiEmpty v-else compact icon="BarChart3" title="暂无群消息数据" />
         </UiCard>
 
-        <UiCard padding="md" shadow="sm" class="dash-half qq-stagger-item" style="--stagger-i: 8">
+        <UiCard padding="md" shadow="sm" class="dash-half qq-stagger-item" style="--stagger-i: 12">
           <div class="dash-card-head">
             <h3 class="section-title">规则触发 Top 5<UiInfoTip text="机器人各类回复规则的触发次数：chat_rules.toml 关键词/复读等规则、LLM 对话触发（llm_chat）、唤醒规则与无聊主动搭话（awakening_boredom）均计入。" /></h3>
             <router-link to="/rules" class="dash-card-link">规则开关 <UiIcon name="ArrowRight" :size="14" motion="nudge" /></router-link>
@@ -98,7 +98,7 @@
 
       <!-- Row 3: cron + LLM -->
       <div class="dash-row">
-        <UiCard padding="md" shadow="sm" class="dash-half qq-stagger-item" style="--stagger-i: 9">
+        <UiCard padding="md" shadow="sm" class="dash-half qq-stagger-item" style="--stagger-i: 13">
           <div class="dash-card-head">
             <h3 class="section-title">调度器<UiInfoTip text="定时任务（定时消息、节日问候、日报/简报生成等）最近一次执行的状态；「异常」表示最近一次运行报错，详情见调度页。" /></h3>
             <router-link to="/cron-dashboard" class="dash-card-link">调度监控 <UiIcon name="ArrowRight" :size="14" motion="nudge" /></router-link>
@@ -118,7 +118,7 @@
           </div>
         </UiCard>
 
-        <UiCard padding="md" shadow="sm" class="dash-half qq-stagger-item" style="--stagger-i: 10">
+        <UiCard padding="md" shadow="sm" class="dash-half qq-stagger-item" style="--stagger-i: 14">
           <div class="dash-card-head">
             <h3 class="section-title">LLM 对话<UiInfoTip text="llm.db 会话存档中的消息总条数（群聊/私聊/已归档会话合计，用户与机器人轮次都计入），右侧为最近一条的时间。" /></h3>
             <router-link to="/conversations" class="dash-card-link">查看对话 <UiIcon name="ArrowRight" :size="14" motion="nudge" /></router-link>
@@ -316,9 +316,21 @@ onMounted(() => { load() })
 
 .domain-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--qq-gap-sm);
   margin-bottom: var(--qq-gap-lg);
+}
+
+@media (max-width: 1100px) {
+  .domain-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .domain-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .domain-card {
