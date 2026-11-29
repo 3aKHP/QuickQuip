@@ -2,7 +2,7 @@
   <div>
     <UiPageHeader title="规则开关与试跑" subtitle="按群开关文本彩蛋、语境规则、接龙与作息检测；规则定义在「配置」页编辑 chat_rules.toml">
       <template #actions>
-        <UiTag v-if="timezoneSummary" size="sm" :variant="timezoneSummary.enabled ? 'success' : 'neutral'">
+        <UiTag v-if="timezoneSummary" size="sm" :variant="timezoneSummary.enabled ? 'success' : 'info'">
           作息检测：{{ timezoneSummary.enabled ? `全局已启用 (${timezoneSummary.wake_target} / ${timezoneSummary.sleep_target})` : '全局未启用' }}
         </UiTag>
         <UiButton icon="RefreshCw" :loading="loading" @click="load">刷新</UiButton>
@@ -68,7 +68,7 @@
             </template>
             <template v-else>
               <div class="dry-run-winner__head">
-                <UiTag size="sm" variant="neutral">未触发回复</UiTag>
+                <UiTag size="sm" variant="info">未触发回复</UiTag>
                 <span class="muted-reason">无规则胜出（详见下方判定轨迹）</span>
               </div>
             </template>
@@ -78,7 +78,7 @@
             <div v-for="(trace, idx) in allDryTraces" :key="`${trace.category}-${trace.rule_name || idx}`" class="trace-row">
               <div class="trace-row__top">
                 <UiTag size="sm" :variant="traceVariant(trace.status)">{{ traceLabel(trace.status) }}</UiTag>
-                <UiTag size="sm" variant="neutral">{{ categoryLabel(trace.category) }}</UiTag>
+                <UiTag size="sm" variant="cyan">{{ categoryLabel(trace.category) }}</UiTag>
                 <span v-if="trace.rule_name" class="mono-name">{{ trace.rule_name }}</span>
                 <span v-if="trace.priority !== null && trace.priority !== undefined" class="meta-chip">P{{ trace.priority }}</span>
                 <span v-if="trace.probability !== null && trace.probability !== undefined" class="meta-chip">p={{ formatProb(trace.probability) }}</span>
@@ -149,7 +149,7 @@
           <div v-for="group in groupedRules" :key="group.category" class="rule-group">
             <div class="rule-group__header">
               <span class="rule-group__title">{{ group.label }}</span>
-              <UiTag size="sm" variant="neutral">{{ group.items.length }}</UiTag>
+              <UiTag size="sm" variant="info">{{ group.items.length }}</UiTag>
             </div>
             <div class="rule-grid">
               <UiCard
@@ -326,11 +326,11 @@ function traceLabel(status: string): string {
   return labels[status] || status
 }
 
-function traceVariant(status: string): 'success' | 'warning' | 'danger' | 'info' | 'neutral' {
+function traceVariant(status: string): 'success' | 'warn' | 'danger' | 'info' | 'cyan' | 'accent' {
   if (status === 'matched') return 'success'
-  if (status === 'llm_judge_required') return 'info'
-  if (status === 'disabled' || status === 'blocked_group' || status === 'excluded') return 'warning'
-  return 'neutral'
+  if (status === 'llm_judge_required') return 'accent'
+  if (status === 'disabled' || status === 'blocked_group' || status === 'excluded') return 'warn'
+  return 'info'
 }
 
 async function load() {
