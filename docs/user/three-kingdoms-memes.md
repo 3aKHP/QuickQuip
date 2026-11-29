@@ -1,6 +1,6 @@
 # 新三国梗触发指南
 
-这是一份给群友看的说明，介绍机器人内置的《新三国》电视剧梗是怎么触发的。
+这是一份给群友看的说明，介绍可选预设 [`config/presets/three_kingdoms.toml`](../../config/presets/three_kingdoms.toml) 中《新三国》电视剧梗的触发方式。部署者将该预设合入 `config/chat_rules.toml` 后，以下规则生效。
 
 ---
 

@@ -316,10 +316,12 @@ async def test_resolve_reply_exit_gate_blocks_timezone(restore_chat_rules, froze
 
 
 async def test_resolve_reply_exit_gate_allows_timezone_by_default(
-    restore_chat_rules, frozen_now
+    restore_chat_rules, frozen_now, monkeypatch
 ):
     from quickquip.app.message_pipeline import resolve_reply
+    from quickquip.chat.timezone_data import TimezoneConfig
 
+    monkeypatch.setattr(chat_config, "TIMEZONE_CONFIG", TimezoneConfig(enabled=True))
     result = await resolve_reply("早安", user_id=1, sender_name="n", now=frozen_now)
     assert result is not None
     assert result["rate_limit_key"] == "timezone_wake"

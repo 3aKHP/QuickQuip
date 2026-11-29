@@ -2,7 +2,9 @@ import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from time import time
-from typing import Optional
+from typing import Callable, Optional
+
+from quickquip.chat.reply_probability import resolve_probability
 
 # Matches $N or $N[idx], e.g. $1, $2[-1], $1[0]
 _REF_RE = re.compile(r"\$(\d+)(?:\[(-?\d+)\])?")
@@ -223,3 +225,60 @@ class ChainGameManager:
             }
 
         return None
+
+
+def inspect_chain_triggers(
+    defs: list[ChainGameDef],
+    text: str,
+    *,
+    is_enabled: Callable[[str], bool] | None = None,
+) -> list[dict]:
+    """只读诊断：检查消息是否命中接龙开场正则（不创建会话、不修改任何状态）。"""
+    normalized = text.strip()
+    if not normalized:
+        return []
+
+    traces: list[dict] = []
+    winner_found = False
+    for def_obj in defs:
+        match = def_obj.trigger_pattern.fullmatch(normalized)
+        if match is None:
+            continue
+        rule_name = f"{def_obj.name}_start"
+        enabled = True if is_enabled is None else bool(is_enabled(rule_name))
+        probability = resolve_probability(def_obj.rate_limit_key)
+        resolved = _resolve_chain(def_obj.chain_template, match.groups())
+        reply_preview = resolved[0] if resolved else None
+        if not enabled:
+            status = "disabled"
+            reason = "该接龙规则在当前群已禁用"
+            reply_preview = None
+        elif probability <= 0.0:
+            status = "zero_probability"
+            reason = "有效触发概率为 0"
+            reply_preview = None
+        elif not winner_found:
+            status = "matched"
+            reason = "命中接龙开场触发条件"
+            winner_found = True
+        else:
+            status = "shadowed"
+            reason = "被更靠前的接龙定义抢占"
+        traces.append(
+            {
+                "category": "chain_game",
+                "rule_name": rule_name,
+                "priority": None,
+                "rate_limit_key": def_obj.rate_limit_key,
+                "probability": probability,
+                "matched_pattern": def_obj.trigger_pattern.pattern,
+                "captures": {
+                    "positional": list(match.groups()),
+                    "named": dict(match.groupdict()),
+                },
+                "status": status,
+                "reason": reason,
+                "reply_preview": reply_preview,
+            }
+        )
+    return traces

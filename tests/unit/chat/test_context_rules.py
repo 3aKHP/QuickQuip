@@ -170,3 +170,57 @@ async def test_llm_context_length_outcome_fails_closed_quietly(frozen_now, caplo
         )
     assert result is None
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+async def test_disabled_llm_context_rule_skips_llm_call():
+    called = False
+
+    class BoomLLM:
+        async def quick_judge_detailed(self, prompt: str):
+            nonlocal called
+            called = True
+            raise AssertionError("disabled llm_context rule must not invoke LLM")
+
+    res = await match_context_rule(
+        "判断一下",
+        user_id=1,
+        sender_name="u",
+        recent_messages=[{"sender_name": "a", "text": "前情"}],
+        llm_service=BoomLLM(),
+        group_id=100,
+        is_enabled=lambda name: name != "utest_llm_context",
+    )
+    assert res is None
+    assert called is False
+
+
+async def test_context_rule_supports_blocked_named_groups():
+    CONTEXT_REPLY_RULES.append(
+        {
+            "name": "utest_ctx_blocked",
+            "type": "regex_context",
+            "patterns": [r"竟然(?P<word>.+)"],
+            "context_conditions": ["请假"],
+            "reply_template": "竟然{word}",
+            "blocked_named_groups": {"word": ["同意"]},
+            "priority": 100,
+        }
+    )
+    context_rules.recompile_patterns()
+    blocked = await match_context_rule(
+        "竟然同意",
+        user_id=1,
+        sender_name="u",
+        recent_messages=[{"sender_name": "a", "text": "请假"}],
+        group_id=100,
+    )
+    assert blocked is None
+    allowed = await match_context_rule(
+        "竟然不许",
+        user_id=1,
+        sender_name="u",
+        recent_messages=[{"sender_name": "a", "text": "请假"}],
+        group_id=100,
+    )
+    assert allowed is not None
+    assert allowed["reply"] == "竟然不许"

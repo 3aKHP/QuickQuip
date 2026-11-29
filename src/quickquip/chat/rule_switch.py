@@ -30,11 +30,6 @@ _BUILTIN_SWITCHABLE_RULES: set[str] = {
     "awakening_boredom",
     "awakening_relevance",
     "awakening_qa",
-    # 历史保留（曾在硬编码名单中，可能在旧部署里出现）
-    "maggot_arrival",
-    "master_protection",
-    "huaizhen_oversize",
-    "kpl_final",
 }
 
 
