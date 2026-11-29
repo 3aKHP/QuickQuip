@@ -743,7 +743,32 @@ QuickQuip 内部统一的 6 个思考档位（`low` → `ultra`）在发送给�
 
 ---
 
-## `config/chat_rules.toml` — 正则规则、语境规则与接龙
+## `config/chat_rules.toml` — 作息检测、正则规则、语境规则与接龙
+
+`config/chat_rules.toml.example` 为默认零生效规则的干净模板；可选的《新三国》梗预设位于 `config/presets/three_kingdoms.toml`，按需合入即可。保存或热重载时会对 TOML 语法、字段类型、正则表达式与重名规则做完整校验，校验失败时保留当前生效规则。
+
+### 0. `[timezone]` — 作息检测（时区猜测）
+
+```toml
+[timezone]
+enabled = false
+wake_target = "07:30"
+sleep_target = "23:30"
+max_message_length = 40
+city_selection = "weighted"
+```
+
+| 字段 | 说明 | 默认值 |
+|------|------|--------|
+| `enabled` | 全局开关；关闭时所有群均不触发作息检测 | `false` |
+| `wake_target` / `sleep_target` | 起床与睡觉的基准时刻（`HH:MM`） | `"07:30"` / `"23:30"` |
+| `max_message_length` | 参与判定的最大消息字数，超长消息直接跳过 | `40` |
+| `city_selection` | 同 UTC 偏移城市选取方式：`"weighted"`（常见城市优先并随机抽样）或 `"deterministic"`（固定按时区名排序） | `"weighted"` |
+| `wake_patterns` / `sleep_patterns` | 起床与睡觉的触发正则列表（可选，不写使用内置边界正则） | 内置 |
+| `exclude_patterns` | 排除语境正则列表（否定词、他人主语、过去时、疑问句等） | 内置 |
+| `wake_templates` / `sleep_templates` | 回复模板列表（支持多条随机），可用 `{current_time}`、`{sender_name}`、`{primary}`、`{second}`、`{third}`、`{action}` | 内置 |
+
+---
 
 ### 1. `[rate_limit_rules]` — 限流桶定义
 
@@ -851,7 +876,7 @@ chain           = ['第一', '第二', '第三']
    - **“命中”的计数时点**：防连发与保底中的“命中”指的是**掷骰子通过的那一刻**——如果掷骰通过后，因为后续语境不匹配或触及每分钟限流而被拦截，这次防连发窗口依然会被消耗掉（语境规则的连哑同样按第一层快筛正则命中时计算）。
    - **切勿给记分游戏桶调低概率**：复读、接龙和内置游戏是**先推进游戏进度与得分，最后才走限流桶决定是否发出回复文本**。如果把这些游戏桶的 `probability` 设低，会出现“后台已经扣分/加分了，但群里没发结果通知”的怪象，因此游戏桶请保持 `probability = 1`。
    - **覆写系统预定义桶（如 `timezone_wake`、`sts_card_le`、`llm_chat`）必须写全字段！**
-     由于 TOML 表采用整条替换语义，如果你在 `chat_rules.toml` 中覆写系统内置限流桶，**必须把 `global_limit` 和 `user_limit` 一并写全**！如果只写了一个 `{ probability = 0.5 }` 的残缺条目，配置加载时会打出警告并导致限流器构建失败（**服务启动即崩溃**）。此外，若调低了 `llm_chat` 桶的概率，机器人对群友直接 `@` 提问也会偶发沉默，仅建议在确实需要全局降噪时使用（仓库自带的 `config/chat_rules.toml.example` 已提供完整的内置桶覆写示例与新三国规则分层概率预设）。
+     由于 TOML 表采用整条替换语义，在 `chat_rules.toml` 中覆写系统内置限流桶时，**必须把 `global_limit` 和 `user_limit` 一并写全**，缺字段会被配置校验拦截。此外，若调低 `llm_chat` 桶的概率，机器人对群友直接 `@` 提问也会偶发沉默，仅建议在确实需要全局降噪时使用（`config/chat_rules.toml.example` 提供了内置桶覆写示例，新三国预设见 `config/presets/three_kingdoms.toml`）。
 
 ---
 
