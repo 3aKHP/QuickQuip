@@ -136,8 +136,8 @@ pnpm --dir frontend build
 
 ## 两级代码评审
 
-- **Tier 1（默认）**：对所有 Standard PR 和非平凡 Hot-Fix 运行一轮独立、只读的 CR。`.claude/agents/quickquip-cr-reviewer.md` 是可复用的 reviewer 定义；任何未参与实现的合格审查者均可执行相同契约。
-- **Tier 2（Deep-CR）**：仅用于 Huge PR。五个领域 finder 独立寻找候选，再由其他审查者复核证据与置信度。`scripts/check/deep-cr-trigger.sh` 只负责确定是否达到门槛；它不替代实际审查。
+- **Tier 1（默认）**：对所有 Standard PR 和非平凡 Hot-Fix 运行一轮独立、只读的 CR。Claude Code 协作者可使用 `.claude/agents/quickquip-cr-reviewer.md`，Antigravity 协作者可使用 `.agents/skills/quickquip-cr/SKILL.md`；任何未参与实现的合格审查者均可执行相同契约。
+- **Tier 2（Deep-CR）**：仅用于 Huge PR。五个领域 finder 独立寻找候选，再由其他审查者复核证据与置信度。`scripts/check/deep-cr-trigger.sh` 只负责确定是否达到门槛；它不替代实际审查。Antigravity 协作者可通过 `.agents/skills/quickquip-cr/SKILL.md` 调用 `.agents/skills/quickquip-cr/scripts/deep_cr.py` 执行多透镜编排。
 - **Release 专项 CR**：执行“发布专项 CR”中的一轮独立检查，范围包括发布准备差异和选定集成边界；特殊里程碑按维护者确定的清单扩展。
 
 评审输出统一使用：Blocking（合并前修复）、Should-fix（除非记录延后理由否则修复）、Nits（可选）和 Verified claims（可记录于 PR/merge notes）。
