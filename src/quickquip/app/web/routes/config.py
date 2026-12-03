@@ -110,6 +110,13 @@ def put_config(key: str, body: ConfigBody, request: Request):
         tomllib.loads(body.content)
     except tomllib.TOMLDecodeError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    if key == "chat_rules":
+        from quickquip.chat.config import ChatRulesValidationError, validate_chat_rules_toml
+
+        try:
+            validate_chat_rules_toml(body.content)
+        except ChatRulesValidationError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with _lock_for(path):
@@ -130,6 +137,13 @@ def put_config(key: str, body: ConfigBody, request: Request):
         action_queue.enqueue("awakening_reload")
         effect = "auto_reloading"
     elif key == "chat_rules":
+        # 同步刷新 Web 进程内的规则缓存，使「规则开关」与「规则试跑」立即可见最新配置
+        from quickquip.app.message_pipeline import reload_chat_rules_pipeline
+
+        try:
+            reload_chat_rules_pipeline()
+        except Exception:
+            logger.warning("web process chat_rules cache refresh failed", exc_info=True)
         action_queue.enqueue("rules_reload")
         effect = "auto_reloading"
     else:

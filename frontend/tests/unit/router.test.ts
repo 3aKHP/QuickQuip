@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { NAV_ITEMS } from '@/config/nav'
+import { groupNavItems, NAV_ITEMS, NAV_SECTIONS } from '@/config/nav'
 import { router } from '@/router/index'
 
 describe('router redirects', () => {
@@ -29,7 +29,6 @@ describe('router redirects', () => {
 
 describe('NAV_ITEMS routes', () => {
   it('every nav entry resolves to a route named after its key', () => {
-    expect(NAV_ITEMS.length).toBe(29)
     for (const item of NAV_ITEMS) {
       const resolved = router.resolve(item.path)
       expect(resolved.name, `route for ${item.path}`).toBe(item.key)
@@ -47,5 +46,49 @@ describe('NAV_ITEMS routes', () => {
         expect(loaded?.default ?? loaded, `lazy component for ${item.path}`).toBeTruthy()
       }
     }
+  }, 15_000)
+
+  it('NAV_ITEMS invariants hold (unique keys/paths, home first, all sections populated)', () => {
+    expect(NAV_ITEMS[0].key).toBe('home')
+    expect(NAV_ITEMS[0].path).toBe('/')
+    expect(new Set(NAV_ITEMS.map(i => i.key)).size).toBe(NAV_ITEMS.length)
+    expect(new Set(NAV_ITEMS.map(i => i.path)).size).toBe(NAV_ITEMS.length)
+
+    const sectionKeys = new Set(NAV_SECTIONS.map(s => s.key))
+    for (const item of NAV_ITEMS) {
+      expect(sectionKeys.has(item.section), `section ${item.section} for ${item.key}`).toBe(true)
+    }
+    for (const section of NAV_SECTIONS) {
+      const items = NAV_ITEMS.filter(i => i.section === section.key)
+      expect(items.length, `section ${section.key} should not be empty`).toBeGreaterThan(0)
+    }
+  })
+
+  it('groupNavItems handles grouped, ungrouped, empty, mixed, and non-consecutive inputs', () => {
+    expect(groupNavItems([])).toEqual([])
+
+    const observeItems = NAV_ITEMS.filter(i => i.section === 'observe')
+    const grouped = groupNavItems(observeItems)
+    expect(grouped.map(g => g.group)).toEqual(['LLM 排障', '运行监控'])
+    expect(grouped.flatMap(g => g.items).map(i => i.key)).toEqual(observeItems.map(i => i.key))
+
+    const overviewItems = NAV_ITEMS.filter(i => i.section === 'overview')
+    const flat = groupNavItems(overviewItems)
+    expect(flat).toHaveLength(1)
+    expect(flat[0].group).toBeUndefined()
+    expect(flat[0].items.map(i => i.key)).toEqual(overviewItems.map(i => i.key))
+
+    const stub = NAV_ITEMS[0]
+    const mixed = groupNavItems([
+      { ...stub, key: 'a', group: 'G1' },
+      { ...stub, key: 'b', group: '' },
+      { ...stub, key: 'c', group: undefined },
+      { ...stub, key: 'd', group: 'G1' },
+    ])
+    expect(mixed.map(g => [g.group, g.items.map(i => i.key)])).toEqual([
+      ['G1', ['a']],
+      [undefined, ['b', 'c']],
+      ['G1', ['d']],
+    ])
   })
 })

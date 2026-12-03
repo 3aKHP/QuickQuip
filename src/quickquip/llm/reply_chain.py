@@ -7,11 +7,10 @@ messages 拼装等运行时依赖由 service 调用点以绑定可调用现取�
 """
 from __future__ import annotations
 
-import re
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from quickquip.common.sensitive_filter import (
     DEFAULT_OUTPUT_FALLBACK,
@@ -19,14 +18,16 @@ from quickquip.common.sensitive_filter import (
     log_hits as _log_sensitive_hits,
 )
 from quickquip.llm.image_preprocessor import ImageDescription
-from quickquip.llm.rendering import append_web_search_source_block
+from quickquip.llm.persona_compiler import match_persona_lore
+from quickquip.llm.reply_presentation import PreparedReply, plain_reply, prepare_reply
 from quickquip.llm.reply_types import ChatTurnRequest, ReplyResult
-from quickquip.llm.provider import LLMRequest, strip_leading_reasoning_content
+from quickquip.llm.provider import LLMRequest
 from quickquip.llm.session import SessionIdentity
 
 if TYPE_CHECKING:
-    from quickquip.llm.config import ProviderConfig
+    from quickquip.llm.config import PersonaConfig, ProviderConfig
     from quickquip.llm.epoch import EpochKey, EpochParams
+    from quickquip.llm.persona_compiler import PersonaV3Compiled
     from quickquip.llm.provider import LLMResponse
     from quickquip.llm.settings import ResolvedGroupSettings
     from quickquip.llm.tools import LLMConversationMessage, LLMToolSpec
@@ -43,6 +44,7 @@ BUDGET_EXCEEDED_REPLY = (
 )
 
 _EMPTY_IMAGE_PROMPT = "请描述这张图片，并优先回答群友最可能想知道的内容。"
+_EMPTY_QUOTED_TEXT_PROMPT = "请回应这条引用消息，并优先回答群友最可能想知道的内容。"
 
 
 def reply_result(
@@ -146,7 +148,7 @@ def normalize_turn_input(
     *,
     max_prompt_chars: int,
 ) -> NormalizedTurnInput:
-    """入口输入的规范化（strip / 语音并入 / 纯图默认问句 / 截断派生）。"""
+    """入口输入的规范化（strip / 语音并入 / 纯图与纯文字引用默认问句 / 截断派生）。"""
     prompt = request.prompt.strip()
     normalized_raw_user_text = (
         None if request.raw_user_text is None else request.raw_user_text.strip()
@@ -168,6 +170,15 @@ def normalize_turn_input(
         and not forward_image_urls
     ):
         prompt = _EMPTY_IMAGE_PROMPT
+    elif (
+        not prompt
+        and quoted_text
+        and not image_urls
+        and not quoted_image_urls
+        and not forward_text
+        and not forward_image_urls
+    ):
+        prompt = _EMPTY_QUOTED_TEXT_PROMPT
     stored_prompt = (
         normalized_raw_user_text if normalized_raw_user_text is not None else prompt
     )[:max_prompt_chars]
@@ -216,7 +227,7 @@ class TurnRequestAssembler:
         dict[str, list["LLMConversationMessage"]],
     ]]
     collect_mention_profiles: Callable[..., list[dict[str, str]]]
-    # 返回六段分解（键序即拼接序）；join 由本类统一执行，字节口径单点。
+    # 返回分段分解（键序即拼接序）；join 由本类统一执行，字节口径单点。
     build_turn_envelope: Callable[..., dict[str, str]]
     build_messages: Callable[..., list["LLMConversationMessage"]]
 
@@ -259,16 +270,26 @@ class TurnRequestAssembler:
     builtin_search_active: bool
     system_prompt: str
 
+    tools_allowed: bool = False
+    get_tool_specs: Callable[[], list["LLMToolSpec"]] | None = None
+    get_loaded_tool_names: Callable[[], Sequence[str]] | None = None
+
     # 装配产物（assemble() 每次重建）
     history: list[dict[str, object]] = field(default_factory=list)
     participants: list[dict[str, str]] = field(default_factory=list)
     scene_patch: list[dict[str, str]] | None = None
     projected_segments: dict[str, list["LLMConversationMessage"]] = field(default_factory=dict)
     envelope_parts: dict[str, str] = field(default_factory=dict)
+    sender_role: str = "unknown"
     turn_envelope: str = ""
     messages: list["LLMConversationMessage"] = field(default_factory=list)
 
     replay_budget: int | None = None
+    # #72：本请求的群历史双开关裁决结果（信封公告按它过滤延迟名单）。
+    history_enabled: bool = False
+    persona: "PersonaConfig | None" = None
+    compiled_persona: "PersonaV3Compiled | None" = None
+    dialogue_examples: tuple[Any, ...] = ()
 
     def assemble(self) -> LLMRequest:
         """首轮和预算重建复用已消费的补丁，按最新历史重新去重。"""
@@ -302,37 +323,67 @@ class TurnRequestAssembler:
             current_user_id=str(self.user_id),
             quoted_user_id=self.quoted_user_id,
         )
+        lore_scan_parts = [self.analysis_prompt or self.trimmed_prompt, self.quoted_prompt]
+        if self.scene_patch:
+            lore_scan_parts.extend(str(item.get("text", "")) for item in self.scene_patch[-2:])
+        matched_lore = (
+            match_persona_lore(
+                self.persona,
+                "\n".join(part for part in lore_scan_parts if part),
+                compiled=self.compiled_persona,
+            )
+            if self.persona is not None
+            else []
+        )
+        envelope_kwargs: dict[str, Any] = {
+            "participants": self.participants,
+            "mention_profiles": mention_profiles,
+            "provider_id": self.provider.id,
+            "history_enabled": self.history_enabled,
+        }
+        if self.get_loaded_tool_names is not None:
+            envelope_kwargs["extra_loaded_names"] = self.get_loaded_tool_names()
+        if matched_lore:
+            envelope_kwargs["persona_lore"] = matched_lore
         self.envelope_parts = self.build_turn_envelope(
             self.chat_id,
             self.chat_type,
             self.analysis_prompt or self.trimmed_prompt,
             self.memories,
-            participants=self.participants,
-            mention_profiles=mention_profiles,
+            **envelope_kwargs,
         )
+        self.envelope_parts['participants'] = (
+            self.envelope_parts.get('participants', '')
+            + f"\n当前发言者 QQ={self.user_id}，角色={self.sender_role}，"
+            f"消息 ID={self.message_id or '未知'}")
         self.turn_envelope = "\n".join(self.envelope_parts.values())
-        self.messages = self.build_messages(
-            prompt=self.trimmed_prompt,
-            image_urls=self.effective_image_urls,
-            history=self.history,
-            recent_messages=self.scene_patch,
-            recent_images_messages=self.recent_images_source,
-            chat_type=self.chat_type,
-            group_id=str(self.chat_id),
-            current_sender_name=self.sender_name,
-            current_user_id=str(self.user_id),
-            quoted_text=self.quoted_prompt,
-            quoted_sender_name=self.quoted_sender_name,
-            quoted_user_id=self.quoted_user_id,
-            quoted_image_urls=self.request_quoted_image_urls,
-            quoted_is_bot_self=self.quoted_is_bot_self,
-            forward_text=self.forward_text,
-            forward_image_urls=self.request_forward_image_urls,
-            image_descriptions=self.image_descriptions or None,
-            include_recent_images=self.include_recent_images and not self.is_non_vision,
-            turn_envelope=self.turn_envelope,
-            projected_history_segments=self.projected_segments,
-        )
+        message_kwargs: dict[str, Any] = {
+            "prompt": self.trimmed_prompt,
+            "image_urls": self.effective_image_urls,
+            "history": self.history,
+            "recent_messages": self.scene_patch,
+            "recent_images_messages": self.recent_images_source,
+            "chat_type": self.chat_type,
+            "group_id": str(self.chat_id),
+            "current_sender_name": self.sender_name,
+            "current_user_id": str(self.user_id),
+            "current_sender_role": self.sender_role,
+            "current_message_id": self.message_id or "",
+            "quoted_text": self.quoted_prompt,
+            "quoted_sender_name": self.quoted_sender_name,
+            "quoted_user_id": self.quoted_user_id,
+            "quoted_image_urls": self.request_quoted_image_urls,
+            "quoted_is_bot_self": self.quoted_is_bot_self,
+            "forward_text": self.forward_text,
+            "forward_image_urls": self.request_forward_image_urls,
+            "image_descriptions": self.image_descriptions or None,
+            "include_recent_images": self.include_recent_images and not self.is_non_vision,
+            "turn_envelope": self.turn_envelope,
+            "projected_history_segments": self.projected_segments,
+        }
+        if self.dialogue_examples:
+            message_kwargs["dialogue_examples"] = self.dialogue_examples
+        self.messages = self.build_messages(**message_kwargs)
         return LLMRequest(
             session=self.session,
             epoch_id=self.get_epoch_id(),
@@ -341,8 +392,12 @@ class TurnRequestAssembler:
             messages=self.messages,
             temperature=self.provider.temperature,
             max_output_tokens=self.provider.max_output_tokens,
-            tools=self.tool_specs,
-            allow_tool_calls=bool(self.tool_specs),
+            tools=(
+                self.get_tool_specs()
+                if self.get_tool_specs is not None
+                else self.tool_specs
+            ),
+            allow_tool_calls=self.tools_allowed,
             tool_choice="auto",
             builtin_search=self.builtin_search_active,
             reasoning_effort=self.settings.reasoning_effort or None,
@@ -353,7 +408,7 @@ class TurnRequestAssembler:
 EMPTY_REPLY_PLACEHOLDER = "模型没有返回可显示的文本。"
 
 
-def finalize_reply_text(
+def finalize_reply(
     response: "LLMResponse",
     *,
     provider_id: str,
@@ -361,17 +416,17 @@ def finalize_reply_text(
     sensitive: SensitiveFilter,
     scope_key: str,
     allow_empty: bool = False,
-) -> str:
+) -> PreparedReply:
     """输出后处理：剥推理头、折叠空行、内置搜索来源块与敏感词输出扫描。
 
     敏感命中只观察不改变重试；blocked 时正文与落库共用 fallback 文本
     （毒化下一轮上下文的内容不落 history）。``allow_empty``：响应携带
     模型产出图片而无正文时保持空文本（占位提示会跟图片一起发给用户）。
     """
-    text = strip_leading_reasoning_content(response.text)
-    text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    if not text and not allow_empty:
-        text = EMPTY_REPLY_PLACEHOLDER
+    prepared = prepare_reply(
+        response, empty_placeholder="" if allow_empty else EMPTY_REPLY_PLACEHOLDER,
+    )
+    text = prepared.text
 
     if response.web_search is not None:
         logger.info(
@@ -381,12 +436,20 @@ def finalize_reply_text(
             response.web_search.queries,
             [source.url for source in response.web_search.sources],
         )
-        text = append_web_search_source_block(text, response.web_search)
 
     if sensitive.is_loaded:
         output_scan = sensitive.scan(text)
         if output_scan.hits:
             _log_sensitive_hits("output", scope_key, output_scan)
         if output_scan.blocked:
-            text = DEFAULT_OUTPUT_FALLBACK
-    return text
+            return plain_reply(DEFAULT_OUTPUT_FALLBACK)
+    return prepared
+
+
+def finalize_reply_text(
+    response: "LLMResponse", *, provider_id: str, model: str,
+    sensitive: SensitiveFilter, scope_key: str, allow_empty: bool = False,
+) -> str:
+    """Canonical saved reply, including citations; display projection is separate."""
+    return finalize_reply(response, provider_id=provider_id, model=model, sensitive=sensitive,
+                          scope_key=scope_key, allow_empty=allow_empty).text

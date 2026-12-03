@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from quickquip.common.paths import MCP_STATUS_JSON_PATH
+from quickquip.common.paths import LLM_DB_PATH, MCP_STATUS_JSON_PATH
 from quickquip.common.sensitive_filter import get_filter as _get_sensitive_filter
 from quickquip.llm.config import (
     DISABLED_PROVIDER_REPLY,
@@ -53,7 +53,7 @@ _MCP_FAILURE_FALLBACK_LABEL = "连接失败"
 class HealthMixin:
     # MRO contract: HealthMixin calls self._get_enabled_tool_names (ToolMixin),
     # self.build_chat_scope_key / self._scope_label
-    # (ScopeMixin), and self._auto_memory_* (AutoMemoryMixin). All three must
+    # (ScopeMixin), and the bound runtime integrations. These must
     # precede HealthMixin in the LLMService base list.
     def _get_mcp_statuses(self) -> list[MCPServerStatus]:
         return self.mcp_manager.get_statuses()
@@ -234,11 +234,12 @@ class HealthMixin:
         )
 
     def format_status(self, group_id: int | str, chat_type: str = "group") -> str:
-        settings = self.get_chat_settings(group_id, chat_type=chat_type)
         lines = ["LLM 状态"]
         if self.config.load_error:
             lines.append(f"配置：{self.config.load_error}")
             return "\n".join(lines)
+
+        settings = self.get_chat_settings(group_id, chat_type=chat_type)
 
         lines.append(f"当前会话：{self._scope_label(chat_type)}")
         lines.append(f"总开关：{'ON' if settings.enabled else 'OFF'}")
@@ -282,7 +283,8 @@ class HealthMixin:
         lines.append(f"工具调用：{'ON' if self.config.runtime.tool_calling_enabled else 'OFF'}")
         lines.append(f"MCP：{self._summarize_mcp_status()}")
         enabled_tool_names = self._get_enabled_tool_names(
-            chat_type=chat_type, provider_id=settings.provider_id
+            chat_type=chat_type, provider_id=settings.provider_id,
+            history_enabled=self._effective_history_enabled(group_id, chat_type),
         )
         lines.append(f"工具列表：{', '.join(enabled_tool_names) or '无'}")
         lines.append(f"Provider：{settings.provider_id}")
@@ -323,11 +325,12 @@ class HealthMixin:
             settings=settings,
             scope_key=scope_key,
             chat_type=chat_type,
-            db_path=self.store.path,
+            db_path=self.store.path if self.store is not None else LLM_DB_PATH,
             vocab_path=self.vocab_path,
             identity_path=self.identity_path,
             tool_names=self._get_enabled_tool_names(
-                chat_type=chat_type, provider_id=settings.provider_id
+                chat_type=chat_type, provider_id=settings.provider_id,
+                history_enabled=self._effective_history_enabled(group_id, chat_type),
             ),
             mcp_status_summary=self._summarize_mcp_status(),
             mcp_enabled=self.config.mcp.enabled,
@@ -336,13 +339,6 @@ class HealthMixin:
             stats_bound=self.stats_tracker is not None,
             rule_switch_bound=self.rule_switch is not None,
             probe_provider=probe_provider,
-            auto_memory_stats={
-                # _auto_memory_* attributes are initialised by AutoMemoryMixin._init_auto_memory();
-                # AutoMemoryMixin must be in the MRO and _init_auto_memory() called in __init__.
-                "successes": self._auto_memory_successes,
-                "failures": self._auto_memory_failures,
-                "active_scopes": len(self._auto_memory_turns),
-            },
             image_preprocessor_bound=self.image_preprocessor is not None,
             sensitive_filter=_get_sensitive_filter(),
         )

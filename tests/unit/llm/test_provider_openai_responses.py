@@ -31,6 +31,8 @@ from quickquip.llm.provider.openai_responses.profiles import (
     resolve_profile,
 )
 from quickquip.llm.provider.openai_responses.request import (
+    HOSTED_TOOL_WIRE,
+    _append_hosted_tools,
     build_responses_payload,
     reasoning_control,
     serialize_input_items,
@@ -150,10 +152,65 @@ def test_payload_tools_declaration():
             "name": "get_identity",
             "description": "身份查询",
             "parameters": _tool_spec().input_schema,
+            "strict": False,
         }
     ]
     assert payload["tool_choice"] == "auto"
     assert payload["parallel_tool_calls"] is True
+
+
+_HOSTED_IMAGE_TOOL = {"type": "image_generation", "output_format": "png"}
+
+
+def test_payload_hosted_tools_declaration_appends_image_and_search_tools():
+    """hosted profile 在 function specs 后追加生图和搜索声明。"""
+    payload = _payload(
+        _request(
+            [LLMConversationMessage(role="user", content="画一只猫")],
+            tools=[_tool_spec()],
+            allow_tool_calls=True, builtin_search=True,
+        ),
+        _config(responses_profile="codex-relay-hosted-tools"),
+    )
+    assert payload["tools"] == [
+        {
+            "type": "function",
+            "name": "get_identity",
+            "description": "身份查询",
+            "parameters": _tool_spec().input_schema,
+            "strict": False,
+        },
+        _HOSTED_IMAGE_TOOL,
+        {"type": "web_search"},
+    ]
+    assert payload["tool_choice"] == "auto"
+    assert payload["parallel_tool_calls"] is True
+    assert "service_tier" not in payload  # 继承 codex-http-relay
+
+
+def test_payload_hosted_tools_declares_on_bare_request():
+    """裸请求（无 function specs）也声明 hosted 工具，形状对齐旧中转注入
+    的 no-tools 分支：只带 tools 数组，不发 tool_choice/parallel。"""
+    payload = _payload(
+        _request(
+            [LLMConversationMessage(role="user", content="画一只猫")],
+            tools=[],
+            allow_tool_calls=True, builtin_search=True,
+        ),
+        _config(responses_profile="codex-relay-hosted-tools"),
+    )
+    assert payload["tools"] == [_HOSTED_IMAGE_TOOL, {"type": "web_search"}]
+    assert "tool_choice" not in payload
+    assert "parallel_tool_calls" not in payload
+
+
+def test_payload_hosted_tools_skipped_when_tool_calls_disallowed():
+    """工具总开关关闭时不声明 hosted 工具（quick_judge 等裸链路不受影响）。"""
+    payload = _payload(
+        _request([LLMConversationMessage(role="user", content="画一只猫")]),
+        _config(responses_profile="codex-relay-hosted-tools"),
+    )
+    assert "tools" not in payload
 
 
 # ── reasoning 档位映射 ─────────────────────────────────────────────────────
@@ -412,7 +469,7 @@ def test_parse_body_requires_completion():
 @pytest.mark.parametrize(
     "output",
     [
-        [{"type": "web_search_call", "id": "ws_1", "status": "completed"}],  # 未启用工具族
+        [{"type": "web_search_call", "id": "ws_1", "status": "completed"}],  # 缺少 action
         [{"type": "message", "role": "user", "content": []}],  # 非 assistant
         [{"type": "function_call", "call_id": "", "name": "t", "arguments": "{}"}],
         [
@@ -575,7 +632,7 @@ def test_stream_unknown_event_does_not_hide_unsupported_output(profile_id, item_
     terminal["output"].append(
         {"type": item_type, "call_id": "call_new", "name": "new_tool", "input": "hello"}
     )
-    with pytest.raises(LLMProviderError, match="不支持.*output item"):
+    with pytest.raises(LLMProviderError, match="不支持.*output item|畸形 web_search_call"):
         _fold(
             [
                 {"type": "response.future_progress"},
@@ -831,6 +888,34 @@ def test_profiles_registry_matches_config_vocabulary():
     for profile in PROFILES.values():
         assert profile.wire_efforts <= set(REASONING_EFFORT_TIERS)
         assert profile.wire_efforts
+        # hosted 工具类型必须有 wire 形状（失配 = 静态编程错误）
+        assert profile.hosted_tools <= set(HOSTED_TOOL_WIRE)
+
+
+def test_codex_relay_hosted_tools_inherits_relay_bits():
+    """codex-relay-hosted-tools 完整继承 codex-http-relay 四能力位，不漂移。"""
+    relay = PROFILES["codex-http-relay"]
+    hosted = PROFILES["codex-relay-hosted-tools"]
+    assert (
+        hosted.wire_efforts,
+        hosted.service_tier,
+        hosted.recognize_relay_events,
+        hosted.reconcile_relay_items,
+    ) == (
+        relay.wire_efforts,
+        relay.service_tier,
+        relay.recognize_relay_events,
+        relay.reconcile_relay_items,
+    )
+    assert hosted.hosted_tools == frozenset({"image_generation", "web_search"})
+
+
+def test_append_hosted_tools_dedupes_existing_type():
+    """契约守卫：请求侧已含同型条目时不重复声明（防 tools 表达扩展叠加）。"""
+    tools = _append_hosted_tools(
+        [dict(_HOSTED_IMAGE_TOOL)], frozenset({"image_generation", "web_search"})
+    )
+    assert tools == [_HOSTED_IMAGE_TOOL, {"type": "web_search"}]
 
 
 def _load_config(tmp_path: Path, provider_body: str):
@@ -1669,3 +1754,460 @@ def test_reasoning_effort_request_scope_overrides_provider_config():
         _config(reasoning_effort="high"),
     )
     assert payload["reasoning"] == {"effort": "low", "summary": "auto"}
+
+
+def _search_item(action=None):
+    return {"type": "web_search_call", "id": "ws_1", "status": "completed",
+            "action": action or {"type": "search", "queries": ["天气"],
+                "sources": [{"type": "url", "url": "https://example.test/weather"}]}}
+
+
+@pytest.mark.parametrize("action", [
+    None, {"type": "open_page", "url": "https://example.test/weather"},
+    {"type": "find_in_page", "url": "https://example.test/weather", "pattern": "天气"},
+])
+def test_search_response_preserves_native_items_and_replays(action):
+    item = _search_item(action)
+    message = {"type": "message", "role": "assistant", "content": [{
+        "type": "output_text", "text": "天气晴朗。", "annotations": [{
+            "type": "url_citation", "url": "https://example.test/weather",
+            "title": "天气", "start_index": 0, "end_index": 4,
+        }],
+    }]}
+    body = _completed_body([item, message])
+    response = parse_responses_body(body, provider_id="fake", fallback_model="test")
+    assert "https://example.test/weather" in response.text
+    assert [(s.title, s.url) for s in response.web_search.sources] == [
+        ("天气", "https://example.test/weather")]
+    assert response.native_blocks == [item, message]
+    replay = LLMConversationMessage(role="assistant", content=response.text,
+                                   native_content=response.native_blocks)
+    payload = _payload(_request([replay], allow_tool_calls=True, builtin_search=True),
+                       _config(responses_profile="codex-relay-hosted-tools"))
+    assert payload["input"] == [item, message]
+    events = [
+        {"type": "response.output_text.delta", "delta": "天气晴朗。"},
+        {"type": "response.completed", "response": body},
+    ]
+    streamed = fold_stream_events(events, provider_id="fake", fallback_model="test",
+                                  profile=resolve_profile("openai-public"))
+    assert streamed.web_search == response.web_search
+
+
+def test_hosted_search_include_follows_tool_gate():
+    for enabled in (False, True):
+        payload = _payload(_request([LLMConversationMessage(role="user", content="搜索")],
+                                   allow_tool_calls=enabled, builtin_search=True),
+                           _config(responses_profile="codex-relay-hosted-tools"))
+        assert ("web_search_call.action.sources" in payload["include"]) == enabled
+        assert "reasoning.encrypted_content" in payload["include"]
+
+
+def test_hosted_profile_drops_web_search_and_rejects_replay_when_builtin_search_false():
+    cfg = _config(responses_profile="codex-relay-hosted-tools")
+    payload = _payload(
+        _request([LLMConversationMessage(role="user", content="画一只猫")],
+                 allow_tool_calls=True, builtin_search=False),
+        cfg,
+    )
+    assert payload["tools"] == [{"type": "image_generation", "output_format": "png"}]
+    assert "web_search_call.action.sources" not in payload["include"]
+
+    replay = LLMConversationMessage(role="assistant", content="", native_content=[_search_item()])
+    with pytest.raises(LLMProviderError, match="搜索未启用"):
+        _payload(_request([replay], allow_tool_calls=True, builtin_search=False), cfg)
+
+
+@pytest.mark.parametrize("action", [{"type": "unknown"}, {"type": "search", "queries": "bad"}])
+def test_search_rejects_unknown_or_malformed_actions(action):
+    with pytest.raises(LLMProviderError):
+        parse_responses_body(_completed_body([_search_item(action)]),
+                             provider_id="fake", fallback_model="test")
+
+
+def test_relay_search_and_function_call_reconcile_and_pair_replay():
+    items = [_search_item(), {"type": "function_call", "call_id": "call_1",
+                             "name": "get_identity", "arguments": "{}"}]
+    body = _completed_body(items)
+    events = [{"type": "response.output_item.done", "output_index": i, "item": item}
+              for i, item in enumerate(items)]
+    events.append({"type": "response.completed", "response": body})
+    response = fold_stream_events(events, provider_id="fake", fallback_model="test",
+                                 profile=resolve_profile("codex-relay-hosted-tools"))
+    assert [c.id for c in response.tool_calls] == ["call_1"]
+    assert response.web_search.queries == ["天气"]
+    messages = [LLMConversationMessage(role="assistant", content="",
+                                      native_content=response.native_blocks),
+                LLMConversationMessage(role="tool", content="结果", tool_call_id="call_1")]
+    assert _payload(_request(messages, allow_tool_calls=True, builtin_search=True),
+                    _config(responses_profile="codex-relay-hosted-tools"))["input"][:2] == items
+    corrupted = deepcopy(events)
+    corrupted[-1]["response"] = deepcopy(body)
+    corrupted[-1]["response"]["output"][0]["id"] = "other"
+    with pytest.raises(LLMProviderError):
+        fold_stream_events(corrupted, provider_id="fake", fallback_model="test",
+                           profile=resolve_profile("codex-relay-hosted-tools"))
+
+
+def test_search_action_sources_provide_links_without_annotations():
+    response = parse_responses_body(_completed_body([
+        _search_item(), {"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": "晴朗"}]}]),
+        provider_id="fake", fallback_model="test")
+    from quickquip.llm.rendering import append_web_search_source_block
+    delivered = append_web_search_source_block(response.text, response.web_search)
+    assert "https://example.test/weather" in delivered
+    assert delivered.count("来源：") == 1
+
+
+@pytest.mark.parametrize("field", ["status", "action_type"])
+@pytest.mark.parametrize("value", [[], {}, 1, None])
+async def test_malformed_search_enum_does_not_fall_back_to_second_request(field, value):
+    item = _search_item()
+    if field == "status":
+        item["status"] = value
+    else:
+        item["action"]["type"] = value
+    body = _completed_body([item])
+    with pytest.raises(LLMProviderError):
+        parse_responses_body(body, provider_id="fake", fallback_model="test")
+
+    class MalformedSearchClient(OpenAIResponsesProviderClient):
+        fallback_calls = 0
+
+        async def _complete_stream(self, request):
+            return fold_stream_events([{"type": "response.completed", "response": body}],
+                                      provider_id="fake", fallback_model="test",
+                                      profile=resolve_profile("codex-relay-hosted-tools"))
+
+        async def _complete_non_stream(self, request):
+            self.fallback_calls += 1
+            raise AssertionError("Malformed semantic output must not dispatch another request")
+
+    client = MalformedSearchClient(_config(stream_enabled=True))
+    with pytest.raises(LLMProviderError):
+        await client.complete(_request([LLMConversationMessage("user", "搜索")]))
+    assert client.fallback_calls == 0
+
+
+@pytest.mark.parametrize(("fragment", "title", "label"), [
+    ("\ue200cite\ue202turn0search0\ue201", "天气来源", "天气来源"),
+    ("\ue200cite\ue202turn0search0\ue201", "", "来源"),
+    ("天气晴朗", "不同的来源标题", "天气晴朗"),
+])
+def test_citation_marker_uses_title_and_plain_text_is_preserved(fragment, title, label):
+    from quickquip.llm.provider.openai_responses.web_search import cited_text
+    prefix, suffix = "开头：", "。后文保留"
+    text = prefix + fragment + suffix
+    part = {"type": "output_text", "text": text, "annotations": [{
+        "type": "url_citation", "url": "https://example.test/weather", "title": title,
+        "start_index": len(prefix), "end_index": len(prefix) + len(fragment),
+    }]}
+    assert cited_text(part) == prefix + label + " (https://example.test/weather)" + suffix
+    assert part["text"] == text
+
+
+@pytest.mark.parametrize("allowed,search", [(False, False), (False, True), (True, False)])
+def test_disabled_search_cannot_replay_native_batch(allowed, search):
+    messages = [LLMConversationMessage(role="assistant", content="回答",
+                                      native_content=[_search_item()])]
+    with pytest.raises(LLMProviderError, match="搜索未启用"):
+        _payload(_request(messages, allow_tool_calls=allowed, builtin_search=search),
+                 _config(responses_profile="codex-relay-hosted-tools"))
+
+
+def test_search_sources_render_once_with_total_supplement_budget():
+    from quickquip.llm.rendering import append_web_search_source_block
+    item = _search_item({"type": "search", "query": "single query", "sources": [
+        {"type": "url", "url": f"https://example.test/{n}"} for n in range(6)]})
+    item["encrypted_content"] = "opaque-search-token"
+    original = deepcopy(item)
+    response = parse_responses_body(_completed_body([item, {
+        "type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": "回答 https://example.test/0"}]}]),
+        provider_id="fake", fallback_model="test")
+    assert response.web_search.queries == ["single query"]
+    assert "来源：" not in response.text
+    delivered = append_web_search_source_block(response.text, response.web_search)
+    assert delivered.count("来源：") == 1
+    assert delivered.count("https://") == 4
+    payload = _payload(_request([LLMConversationMessage(
+        role="assistant", content=delivered, native_content=response.native_blocks)],
+        allow_tool_calls=True, builtin_search=True),
+        _config(responses_profile="codex-relay-hosted-tools"))
+    assert payload["input"][0] == original
+
+
+@pytest.mark.parametrize("extra", [
+    {"input": [_search_item()]}, {"tools": [{"type": "web_search"}]},
+    {"tools": [None]}, {"tools": [{"type": []}]}, {"input": "bad"},
+    {"include": ["web_search_call.action.sources"]},
+])
+async def test_final_body_overrides_cannot_enable_search(extra, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    client = OpenAIResponsesProviderClient(_config(extra_body=extra))
+    with pytest.raises(LLMProviderError):
+        await client._build_request_parts(_request([
+            LLMConversationMessage(role="user", content="hello")]))
+
+
+@pytest.mark.parametrize("alias", ["web_search_preview", "web_search_preview_2025_03_11"])
+async def test_final_body_cannot_enable_search_through_preview_alias(alias, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    client = OpenAIResponsesProviderClient(_config(extra_body={"tools": [{"type": alias}]}))
+    with pytest.raises(LLMProviderError):
+        await client._build_request_parts(_request([
+            LLMConversationMessage(role="user", content="hello")], allow_tool_calls=True))
+
+
+# ── responses-plaintext-reasoning（Issue #355）──────────────────────────────
+
+
+def _plaintext_reasoning_item(
+    text: str = "合成推理文本",
+    *,
+    summary: list[dict[str, object]] | None = None,
+    encrypted_content: str | None = None,
+) -> dict[str, object]:
+    item: dict[str, object] = {
+        "type": "reasoning",
+        "id": "rs_plain",
+        "summary": [] if summary is None else summary,
+        "content": [{"type": "reasoning_text", "text": text}],
+    }
+    if encrypted_content is not None:
+        item["encrypted_content"] = encrypted_content
+    return item
+
+
+def test_plaintext_reasoning_profile_contract_and_payload():
+    profile = resolve_profile("responses-plaintext-reasoning")
+    assert profile.allow_plaintext_reasoning is True
+    assert profile.service_tier is None
+    assert profile.wire_efforts == frozenset({"low", "medium", "high", "xhigh"})
+    assert profile.recognize_relay_events is False
+    assert profile.reconcile_relay_items is False
+    assert profile.hosted_tools == frozenset()
+    for other_id in (
+        "openai-public",
+        "codex-http-relay",
+        "codex-relay-hosted-tools",
+        "codex-relay-standalone-search",
+    ):
+        assert resolve_profile(other_id).allow_plaintext_reasoning is False
+
+    payload = _payload(
+        _request([LLMConversationMessage(role="user", content="hi")], reasoning_effort="max"),
+        _config(responses_profile="responses-plaintext-reasoning"),
+    )
+    assert "service_tier" not in payload
+    assert payload["store"] is False
+    assert payload["include"] == ["reasoning.encrypted_content"]
+    assert payload["reasoning"] == {"effort": "xhigh", "summary": "auto"}
+
+
+def test_plaintext_reasoning_parse_completed_incomplete_and_hybrid():
+    profile = resolve_profile("responses-plaintext-reasoning")
+    completed = _completed_body([
+        _plaintext_reasoning_item("先核对条件"),
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "正常回复正文"}],
+        },
+    ])
+    response = parse_responses_body(
+        completed, provider_id="cmdc", fallback_model="m", profile=profile
+    )
+    assert response.text == "正常回复正文"
+    assert response.finish_reason == "completed"
+    assert response.thinking_blocks == [
+        {"type": "reasoning", "reasoning_content": "先核对条件"}
+    ]
+
+    incomplete = _completed_body(
+        [_plaintext_reasoning_item("思考耗尽上限")],
+        status="incomplete",
+        incomplete_details={"reason": "max_output_tokens"},
+        usage={
+            "input_tokens": 100,
+            "output_tokens": 800,
+            "output_tokens_details": {"reasoning_tokens": 797},
+        },
+    )
+    truncated = parse_responses_body(
+        incomplete, provider_id="cmdc", fallback_model="m", profile=profile
+    )
+    assert truncated.finish_reason == "length"
+    assert truncated.text == ""
+    assert truncated.output_tokens == 800
+    assert truncated.thinking_tokens == 797
+
+    hybrid = _completed_body([
+        _plaintext_reasoning_item(
+            "详细明文推理",
+            summary=[{"type": "summary_text", "text": "简短摘要"}],
+        ),
+        {
+            "type": "message",
+            "id": "msg_2",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "正文"}],
+        },
+    ])
+    hybrid_resp = parse_responses_body(
+        hybrid, provider_id="cmdc", fallback_model="m", profile=profile
+    )
+    assert hybrid_resp.thinking_blocks == [
+        {"type": "reasoning", "reasoning_content": "简短摘要"},
+        {"type": "reasoning_text", "reasoning_content": "详细明文推理"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "profile_id",
+    [
+        "openai-public",
+        "codex-http-relay",
+        "codex-relay-hosted-tools",
+        "codex-relay-standalone-search",
+    ],
+)
+def test_existing_profiles_still_reject_plaintext_reasoning(profile_id):
+    body = _completed_body([
+        _plaintext_reasoning_item(),
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "正文"}],
+        },
+    ])
+    with pytest.raises(LLMProviderError, match="reasoning content"):
+        parse_responses_body(
+            body, provider_id="fake", fallback_model="m", profile=resolve_profile(profile_id)
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        "raw-string",
+        [{"type": "output_text", "text": "wrong-type"}],
+        [{"type": "reasoning_text", "text": 123}],
+        ["not-a-dict"],
+    ],
+)
+def test_plaintext_reasoning_profile_rejects_malformed_content(bad_content):
+    body = _completed_body([
+        {"type": "reasoning", "id": "rs_bad", "summary": [], "content": bad_content},
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "正文"}],
+        },
+    ])
+    with pytest.raises(LLMProviderError, match="reasoning content"):
+        parse_responses_body(
+            body,
+            provider_id="cmdc",
+            fallback_model="m",
+            profile=resolve_profile("responses-plaintext-reasoning"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("delta_event", "done_event"),
+    [
+        ("response.reasoning_text.delta", "response.reasoning_text.done"),
+        ("response.reasoning.delta", "response.reasoning.done"),
+    ],
+)
+def test_stream_plaintext_reasoning_official_and_cmd_aliases(delta_event, done_event):
+    terminal = _completed_body([
+        _plaintext_reasoning_item(
+            "第一段第二段",
+            summary=[{"type": "summary_text", "text": "摘要A"}],
+        ),
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "最终回答"}],
+        },
+    ])
+    events = [
+        {"type": "response.created", "sequence_number": 0},
+        {"type": "response.reasoning_summary_text.delta", "sequence_number": 1, "delta": "摘要A"},
+        {"type": "response.reasoning_summary_text.done", "sequence_number": 2},
+        {"type": delta_event, "sequence_number": 3, "delta": "第一段"},
+        {"type": delta_event, "sequence_number": 4, "delta": "第二段"},
+        {"type": done_event, "sequence_number": 5},
+        {"type": "response.output_text.delta", "sequence_number": 6, "delta": "最终回答"},
+        {"type": "response.completed", "sequence_number": 7, "response": terminal},
+    ]
+    response = _fold(events, profile_id="responses-plaintext-reasoning")
+    assert response.text == "最终回答"
+    assert response.thinking_blocks == [
+        {"type": "reasoning", "reasoning_content": "摘要A"},
+        {"type": "reasoning_text", "reasoning_content": "第一段第二段"},
+    ]
+
+    tampered = deepcopy(events)
+    tampered[4]["delta"] = "被篡改"
+    with pytest.raises(LLMProviderError, match="明文 reasoning"):
+        _fold(tampered, profile_id="responses-plaintext-reasoning")
+
+
+def test_plaintext_reasoning_tool_loop_replay_and_owner_isolation():
+    from quickquip.llm.provider.openai_responses.response import blocks_replay_valid
+    from quickquip.llm.provider.owner import profile_fingerprint
+
+    plain_loop_blocks = [
+        _plaintext_reasoning_item("先查资料"),
+        {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "get_identity",
+            "arguments": '{"query":"a"}',
+        },
+    ]
+    messages = [
+        LLMConversationMessage(role="user", content="查一下"),
+        LLMConversationMessage(role="assistant", native_content=plain_loop_blocks),
+        LLMConversationMessage(
+            role="tool", tool_call_id="call_1", tool_name="get_identity", content="ok"
+        ),
+    ]
+    payload = _payload(
+        _request(messages),
+        _config(responses_profile="responses-plaintext-reasoning"),
+    )
+    assert payload["input"][1] == plain_loop_blocks[0]
+    assert payload["input"][2] == plain_loop_blocks[1]
+
+    with pytest.raises(LLMProviderError, match="reasoning content"):
+        _payload(_request(messages), _config(responses_profile="openai-public"))
+
+    # 无 encrypted_content 的明文 reasoning 在已关闭历史不具备原生回放资格，退回通用投影。
+    assert blocks_replay_valid(plain_loop_blocks) is False
+    # 同时携带有效密文和合法 reasoning_text 时，允许同 Profile 归属下原生回放。
+    hybrid_blocks = [
+        _plaintext_reasoning_item("先查资料", encrypted_content="cipher_xyz"),
+        plain_loop_blocks[1],
+    ]
+    assert blocks_replay_valid(hybrid_blocks) is True
+    assert profile_fingerprint(_config(responses_profile="openai-public")) != (
+        profile_fingerprint(_config(responses_profile="responses-plaintext-reasoning"))
+    )
+
+
+def test_responses_optional_temperature_omitted_when_none():
+    messages = [LLMConversationMessage(role="user", content="hi")]
+    payload_none = _payload(_request(messages, temperature=None))
+    assert "temperature" not in payload_none
+
+    payload_zero = _payload(_request(messages, temperature=0.0))
+    assert payload_zero["temperature"] == 0.0

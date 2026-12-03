@@ -18,6 +18,7 @@ SETTINGS = {
     "quick_judge": c.QuickJudgeConfig,
     "tools": c.ToolsConfig,
     "skills": c.SkillsConfig,
+    "group_history": c.GroupHistoryConfig,
     "mcp": c.MCPConfig,
     "daily_summary": c.DailySummaryConfig,
     "daily_briefing": c.DailyBriefingConfig,
@@ -34,6 +35,7 @@ PROVIDER_FIXED = {
     "enabled",
     "client_fingerprint",
     "fingerprint_runtime",
+    "header_templates",
     "headers",
     "fallback_urls",
     "proxy",
@@ -56,6 +58,7 @@ RANGES = {
     "timeout_seconds": (0.01, None),
     "temperature": (0, 2),
     "max_output_tokens": (1, None),
+    "gemini_empty_response_recovery_max_output_tokens": (1, 1_048_576),
     "retry_max_attempts": (0, 20),
     "retry_base_delay": (0, None),
     "retry_jitter": (0, 1),
@@ -90,8 +93,12 @@ RANGES = {
     "quick_judge.timeout": (0.5, None),
     "quick_judge.max_tokens": (8, None),
     "tools.discovery_min_tools": (1, None),
+    "tools.discovery_min_schema_tokens": (0, None),
     "tools.discovery_search_limit": (1, 20),
     "tools.discovery_max_loaded_tools": (1, 64),
+    "group_history.investigation_timeout_seconds": (1, 3600),
+    "group_history.investigation_max_calls": (1, 32),
+    "group_history.investigation_tool_calls": (1, 128),
     "skills.script_timeout_ms": (1, MAX_SCRIPT_TIMEOUT_MS),
     "image_preprocessing.max_tokens": (80, c.MAX_IMAGE_PREPROCESSING_TOKENS),
     "daily_summary.summary_length_hint": (100, None),
@@ -105,6 +112,7 @@ ENUMS = {
     "reasoning_effort": ("", *c.REASONING_EFFORT_CHOICES),
     "responses_profile": tuple(sorted(c.RESPONSES_PROFILE_IDS)),
     "cache_ttl": ("", "5m", "1h"),
+    "persona_few_shot": ("auto", "on", "off"),
     "tools.enabled_mode": ("append", "replace"),
     "tools.discovery_mode": ("off", "on", "auto"),
     "mcp.transport": ("stdio", "http", "sse", "docker"),
@@ -119,7 +127,7 @@ def reject(path: str, message: str, code: str = "invalid_field", details: Any = 
 
 def _matches(value: Any, annotation: Any) -> bool:
     origin = get_origin(annotation)
-    if origin is UnionType:
+    if origin in (UnionType, Union):
         return any(_matches(value, t) for t in get_args(annotation))
     if annotation is type(None):
         return value is None

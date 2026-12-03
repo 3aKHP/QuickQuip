@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import asyncio
 import json
+import logging
+import time
 from typing import Any
 from urllib import parse
 
@@ -13,6 +16,7 @@ from quickquip.llm.provider.base import (
     BaseProviderClient,
     LLMGeneratedImage,
     LLMImageInput,
+    LLMProviderError,
     LLMRequest,
     LLMResponse,
     LLMWebSearchReport,
@@ -20,10 +24,24 @@ from quickquip.llm.provider.base import (
     _json_string,
     sanitize_gemini_schema,
 )
+from quickquip.llm.provider.gemini_compat import (
+    downgrade_thought_signatures,
+    is_empty_text_part,
+    is_thought_signature_rejection,
+    sanitize_model_parts,
+)
+from quickquip.llm.provider.gemini_recovery import (
+    empty_response_recovery_payload,
+    merge_recovery_response,
+    sum_recovery_usage,
+)
+from quickquip.llm.usage import _schedule_usage_record
 from quickquip.llm.client_fingerprints.assembly import selected_profile
 from quickquip.llm.client_fingerprints.gemini_policy import (
     GeminiBodyPolicy, validate_gemini_overrides,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _inline_image_payload(part: dict[str, Any]) -> tuple[str, str] | None:
@@ -70,6 +88,32 @@ def _extract_inline_images(
     return images, remaining
 
 
+def _merge_extra_body(payload: dict[str, Any], extra_body: dict[str, Any]) -> None:
+    """Merge extra_body overrides into payload without mutating extra_body.
+
+    When the request auto-injected ``toolConfig`` (for mixed client tools and
+    ``google_search``), a dict-valued ``toolConfig`` / ``tool_config`` override
+    merges into ``payload["toolConfig"]`` instead of shallow-replacing it.
+    """
+    for key, value in extra_body.items():
+        if (
+            key in ("toolConfig", "tool_config")
+            and isinstance(value, dict)
+            and isinstance(payload.get("toolConfig"), dict)
+        ):
+            merged = deepcopy(payload["toolConfig"])
+            user_tool_config = deepcopy(value)
+            if (
+                "include_server_side_tool_invocations" in user_tool_config
+                and "includeServerSideToolInvocations" not in user_tool_config
+            ):
+                merged.pop("includeServerSideToolInvocations", None)
+            merged.update(user_tool_config)
+            payload["toolConfig"] = merged
+            continue
+        payload[key] = deepcopy(value)
+
+
 class GeminiProviderClient(BaseProviderClient):
     def _serialize_user_parts(
         self, message: LLMConversationMessage, image_inputs: list[LLMImageInput]
@@ -87,7 +131,7 @@ class GeminiProviderClient(BaseProviderClient):
         ]
         if message.content:
             parts.append({"text": message.content})
-        return parts or [{"text": ""}]
+        return parts or [{"text": " "}]
 
     async def _serialize_messages(
         self, messages: list[LLMConversationMessage]
@@ -125,15 +169,10 @@ class GeminiProviderClient(BaseProviderClient):
             if message.role == "assistant":
                 if message.native_content is not None:
                     # 原生路径（§7.2）：历史记录的原样 parts 深拷贝回放，
-                    # 保留 functionCall 与 thoughtSignature 的原始位置。
-                    serialized.append(
-                        {
-                            "role": "model",
-                            "parts": [
-                                deepcopy(part) for part in message.native_content
-                            ],
-                        }
-                    )
+                    # 保留 functionCall 与 thoughtSignature 的原始位置，
+                    # 同时过滤空文本 part 并为缺签名的 functionCall 补齐哨兵签名。
+                    parts = sanitize_model_parts(list(message.native_content))
+                    serialized.append({"role": "model", "parts": parts or [{"text": " "}]})
                     continue
                 parts = self._replay_parts(message.thinking_blocks)
                 if not parts:
@@ -151,7 +190,8 @@ class GeminiProviderClient(BaseProviderClient):
                                 "args": args,
                             }
                         })
-                serialized.append({"role": "model", "parts": parts or [{"text": ""}]})
+                sanitized = sanitize_model_parts(parts)
+                serialized.append({"role": "model", "parts": sanitized or [{"text": " "}]})
                 continue
 
             serialized.append(
@@ -233,10 +273,11 @@ class GeminiProviderClient(BaseProviderClient):
             "systemInstruction": {"parts": [{"text": request.system_prompt}]},
             "contents": await self._serialize_messages(request.messages),
             "generationConfig": {
-                "temperature": request.temperature,
                 "maxOutputTokens": request.max_output_tokens,
             },
         }
+        if request.temperature is not None:
+            payload["generationConfig"]["temperature"] = request.temperature
         if request.thinking_budget is not None:
             # 已废弃的旧式连续预算（主链路从不赋值）：显式设置优先于档位映射。
             payload["generationConfig"]["thinkingConfig"] = {
@@ -258,7 +299,8 @@ class GeminiProviderClient(BaseProviderClient):
                 payload["generationConfig"]["thinkingConfig"] = {
                     "thinkingBudget": directive.budget_tokens,
                 }
-        if request.allow_tool_calls and request.tools:
+        has_client_tools = bool(request.allow_tool_calls and request.tools)
+        if has_client_tools:
             payload["tools"] = [
                 {
                     "functionDeclarations": [
@@ -281,9 +323,15 @@ class GeminiProviderClient(BaseProviderClient):
             # google_search 是服务端执行的工具声明，与客户端 functionDeclarations
             # 并列成独立 tools 条目；不依赖 allow_tool_calls / 客户端工具列表。
             payload.setdefault("tools", []).append({"google_search": {}})
+        if has_client_tools and request.builtin_search:
+            # Google 原生校验要求 functionDeclarations 与 google_search 混用时
+            # 显式开启 toolConfig.includeServerSideToolInvocations。
+            payload["toolConfig"] = {
+                "includeServerSideToolInvocations": True,
+            }
         headers = self._assemble_headers(request, headers)
         if self.config.extra_body:
-            payload.update(self.config.extra_body)
+            _merge_extra_body(payload, self.config.extra_body)
         return url, headers, self._project_body(request, payload)
 
     @staticmethod
@@ -303,7 +351,10 @@ class GeminiProviderClient(BaseProviderClient):
         text_parts: list[str] = []
         tool_calls: list[LLMToolCall] = []
         replay_required = any(
-            item.get("thought") is True or isinstance(item.get("thoughtSignature"), str)
+            item.get("thought") is True
+            or isinstance(item.get("thoughtSignature"), str)
+            or isinstance(item.get("toolCall"), dict)
+            or isinstance(item.get("toolResponse"), dict)
             for item in normalized_parts
         )
         thinking_blocks: list[dict[str, Any]] = []
@@ -376,7 +427,8 @@ class GeminiProviderClient(BaseProviderClient):
             )
         if not queries and not sources:
             return None
-        return LLMWebSearchReport(queries=queries, sources=sources)
+        return LLMWebSearchReport(queries=queries, sources=sources,
+                                  raw_metadata=deepcopy(grounding))
 
     @staticmethod
     def _normalize_part(part: dict[str, Any], index: int) -> dict[str, Any]:
@@ -389,16 +441,23 @@ class GeminiProviderClient(BaseProviderClient):
     @staticmethod
     def _assemble_stream_response(chunks: list[dict[str, Any]], fallback_model: str) -> LLMResponse:
         combined = GeminiProviderClient._combine_stream_trace(chunks, fallback_model)
+        return GeminiProviderClient._parse_response(combined, fallback_model)
+
+    @staticmethod
+    def _parse_response(combined: dict[str, Any], fallback_model: str) -> LLMResponse:
         candidates = combined.get("candidates", [])
         candidate = candidates[0] if isinstance(candidates, list) and candidates else {}
         response = GeminiProviderClient._parse_candidate(candidate, fallback_model)
-        usage = combined.get("usageMetadata", {})
+        GeminiProviderClient._apply_usage(response, combined.get("usageMetadata"))
+        return response
+
+    @staticmethod
+    def _apply_usage(response: LLMResponse, usage: Any) -> None:
         if isinstance(usage, dict):
             response.input_tokens = usage.get("promptTokenCount")
             response.output_tokens = usage.get("candidatesTokenCount")
             response.cache_read_tokens = usage.get("cachedContentTokenCount")
             response.thinking_tokens = usage.get("thoughtsTokenCount")
-        return response
 
     @staticmethod
     def _combine_stream_trace(
@@ -431,7 +490,7 @@ class GeminiProviderClient(BaseProviderClient):
                 if content.get("role"):
                     candidate["content"]["role"] = content["role"]
                 for part_index, raw_part in enumerate(content.get("parts") or []):
-                    if not isinstance(raw_part, dict):
+                    if not isinstance(raw_part, dict) or is_empty_text_part(raw_part):
                         continue
                     parts = candidate["content"]["parts"]
                     if "text" in raw_part:
@@ -441,6 +500,7 @@ class GeminiProviderClient(BaseProviderClient):
                             and parts
                             and "text" in parts[-1]
                             and not parts[-1].get("thoughtSignature")
+                            and not raw_part.get("thoughtSignature")
                             and bool(parts[-1].get("thought")) == thought
                         ):
                             parts[-1]["text"] = (
@@ -459,23 +519,119 @@ class GeminiProviderClient(BaseProviderClient):
             combined["modelVersion"] = fallback_model
         return combined
 
+    async def _dispatch_with_signature_fallback(
+        self,
+        request: LLMRequest,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        *,
+        stream: bool,
+    ) -> tuple[Any, str, dict[str, Any]]:
+        """Dispatch GenerateContent and downgrade model signatures once on 400 rejection."""
+        post = self._post_stream_sse_candidate if stream else self._post_json_candidate
+        try:
+            result, final_url = await post(url, headers, payload)
+            return result, final_url, payload
+        except LLMProviderError as exc:
+            if self.single_dispatch or not is_thought_signature_rejection(exc):
+                raise
+            downgraded, changed = downgrade_thought_signatures(payload)
+            if not changed:
+                raise
+            retry_payload = self._project_body(request, downgraded)
+            logger.warning(
+                "Gemini rejected thought signature (%s); downgraded %d part(s) and retrying once",
+                exc,
+                changed,
+            )
+            result, final_url = await post(url, headers, retry_payload)
+            return result, final_url, retry_payload
+
     async def _complete_non_stream(self, request: LLMRequest) -> LLMResponse:
+        started = time.monotonic()
         url, headers, payload = await self._build_request_parts(request)
-        data, final_url = await self._post_json_candidate(url, headers, payload)
-        candidates = data.get("candidates", [])
-        candidate = candidates[0] if isinstance(candidates, list) and candidates else {}
-        response = self._parse_candidate(candidate, request.model)
-        usage = data.get("usageMetadata", {})
-        response.input_tokens = usage.get("promptTokenCount")
-        response.output_tokens = usage.get("candidatesTokenCount")
-        response.cache_read_tokens = usage.get("cachedContentTokenCount")
-        response.thinking_tokens = usage.get("thoughtsTokenCount")
+        data, final_url, effective_payload = await self._dispatch_with_signature_fallback(
+            request, url, headers, payload, stream=False,
+        )
+        response = self._parse_response(data, request.model)
         response.owner = build_response_owner(self.config, final_url, request.model)
-        return response
+        return await self._recover_empty_response(
+            request, headers, effective_payload, data, response, final_url, started, stream=False,
+        )
 
     async def _complete_stream(self, request: LLMRequest) -> LLMResponse:
+        started = time.monotonic()
         url, headers, payload = await self._build_request_parts(request, stream=True)
-        chunks, final_url = await self._post_stream_sse_candidate(url, headers, payload)
-        response = self._assemble_stream_response(chunks, request.model)
+        chunks, final_url, effective_payload = await self._dispatch_with_signature_fallback(
+            request, url, headers, payload, stream=True,
+        )
+        data = self._combine_stream_trace(chunks, request.model)
+        response = self._parse_response(data, request.model)
         response.owner = build_response_owner(self.config, final_url, request.model)
-        return response
+        return await self._recover_empty_response(
+            request, headers, effective_payload, data, response, final_url, started, stream=True,
+        )
+
+    async def _recover_empty_response(
+        self,
+        request: LLMRequest,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        data: dict[str, Any],
+        initial: LLMResponse,
+        final_url: str,
+        started: float,
+        *,
+        stream: bool,
+    ) -> LLMResponse:
+        # Probes and diagnostics that request one dispatch must stay single-call.
+        if self.single_dispatch:
+            return initial
+        recovery_payload = empty_response_recovery_payload(self.config, payload, data, initial)
+        if recovery_payload is None:
+            return initial
+        known_usage = initial
+        try:
+            # The continuation belongs to the successful endpoint. Bypass URL
+            # fallback and outer retries so a failed correction cannot restart
+            # the original generation or send its token to another endpoint.
+            async with asyncio.timeout(self.config.timeout_seconds):
+                if stream:
+                    chunks = await self._post_stream_sse(final_url, headers, recovery_payload)
+                    usage = next((
+                        chunk["usageMetadata"] for chunk in reversed(chunks)
+                        if isinstance(chunk.get("usageMetadata"), dict)
+                    ), None)
+                else:
+                    recovered_data = await self._post_json(final_url, headers, recovery_payload)
+                    usage = recovered_data.get("usageMetadata")
+            # Capture reported usage before candidate/content validation, which
+            # can fail even for a completed, billed response (e.g. promptFeedback).
+            known_usage = LLMResponse(
+                text="", model=initial.model, finish_reason=initial.finish_reason,
+                owner=initial.owner,
+            )
+            self._apply_usage(known_usage, usage)
+            sum_recovery_usage(initial, known_usage)
+            if stream:
+                recovered_data = self._combine_stream_trace(chunks, request.model)
+            candidates = recovered_data.get("candidates")
+            if (
+                not isinstance(candidates, list) or len(candidates) != 1
+                or not isinstance(candidates[0], dict)
+            ):
+                raise LLMProviderError("Gemini 空回复补正响应缺少候选结果。")
+            combined = merge_recovery_response(data, recovered_data)
+            recovered = self._parse_response(combined, request.model)
+            sum_recovery_usage(initial, recovered)
+            recovered.owner = initial.owner
+            return recovered
+        except asyncio.CancelledError:
+            _schedule_usage_record(self, request, known_usage, started, stream, "ok")
+            raise
+        except Exception as exc:
+            # Completed HTTP legs have already incurred their reported usage.
+            # A non-retryable protocol error also prevents streaming fallback.
+            _schedule_usage_record(self, request, known_usage, started, stream, "ok")
+            raise LLMProviderError("Gemini 空回复补正请求失败。") from exc

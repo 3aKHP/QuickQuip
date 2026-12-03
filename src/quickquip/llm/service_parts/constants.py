@@ -10,7 +10,7 @@ from quickquip.llm.skills import (
 # ── scope / history limits ──────────────────────────────────────────
 MAX_TRIGGER_CONTEXT_MESSAGES = 20
 MAX_MEMORY_RETRIEVAL_ITEMS = 8
-MAX_STORED_MEMORY_ITEMS = 200
+MAX_STORED_MEMORY_ITEMS = 1000
 # 会话消息统一存储硬上限（群聊/私聊同值）：纪元裁剪以锚点为主键，此值仅为
 # 锚点全部缺失（进程重启后）或单 scope 行数失控时的兜底。64k token 纪元
 # ≈1.3k 行，2048 留约 1.5× 余量。
@@ -27,27 +27,43 @@ TOOL_SEARCH_NAME = "tool_search"
 TOOL_LIST_NAME = "tool_list"
 SEARCH_TOOL_FAILSAFE_MAX_ROUNDS = 64
 SEARCH_TOOL_FAILSAFE_MAX_CALLS_PER_ROUND = 64
-PRIVATE_UNAVAILABLE_TOOLS = {"get_group_stats", "get_rule_status", "manage_scheduled_messages"}
+PRIVATE_UNAVAILABLE_TOOLS = {
+    "get_group_stats",
+    "get_rule_status",
+    "manage_scheduled_messages",
+    "query_group_quotes",
+}
 DEFAULT_ALWAYS_LOADED_TOOLS = [
     TOOL_SEARCH_NAME,
     TOOL_LIST_NAME,
     "get_identity",
     "list_memories",
+    "read_memory",
+    "write_memory",
+    "delete_memory",
     SEARCH_TOOL_NAME,
     ACTIVATE_SKILL_TOOL_NAME,
 ]
+# get_group_stats / get_rule_status / get_health_status 已移出默认面（生产 0 调用），
+# 仍注册并经 config.tools.enabled opt-in；前两者在 PRIVATE_UNAVAILABLE_TOOLS 中，
+# 私聊面同样经 opt-in 后才会被过滤。
+# 群历史双工具（#72）登记进默认面（延迟池候选），但只在「全局配置 + 群开关」
+# 双开的面曝光（_get_enabled_tool_names 的 history_enabled 过滤）。
 DEFAULT_ENABLED_TOOLS = [
     TOOL_SEARCH_NAME,
     TOOL_LIST_NAME,
     "get_identity",
     "list_memories",
+    "read_memory",
+    "write_memory",
+    "delete_memory",
     SEARCH_TOOL_NAME,
-    "get_group_stats",
-    "get_rule_status",
     "search_recent_messages",
+    "query_group_quotes",
+    "search_group_history",
+    "read_group_history",
+    "investigate_group_history",
     "get_llm_status",
-    "get_current_model",
-    "get_health_status",
     ACTIVATE_SKILL_TOOL_NAME,
     READ_SKILL_RESOURCE_TOOL_NAME,
     SEARCH_SKILL_RESOURCES_TOOL_NAME,

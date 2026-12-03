@@ -119,3 +119,72 @@ def test_already_archived_loop_rebuilds_when_scrubbed_turn_changes():
     assert "PRIVATE_SENTINEL" not in str(second.frozen.segments)
     assert "[内容已过滤]" in str(second.frozen.segments)
     assert _select(cleaned, rows, second.frozen, archive_loop_ids=archived).reason is None
+
+
+def test_hosted_only_search_enters_frozen_native_history_and_can_be_disabled():
+    owner = replace(OWNER, protocol="openai_responses")
+    blocks = [{"type": "reasoning", "encrypted_content": "opaque-reasoning"},
+              {"type": "web_search_call", "id": "ws_test", "status": "completed",
+               "action": {"type": "search", "query": "weather"}},
+              {"type": "message", "role": "assistant", "content": [
+                  {"type": "output_text", "text": "grounded answer"}]}]
+    loops, rows = _sources(1)
+    loops = [replace(loops[0], turns=(_turn(
+        "turn_0", tools=(), native_state=_native_state(owner, blocks),
+        owner=_owner_dict(owner)),))]
+    first = _select(loops, rows, protocol="openai_responses", target=owner)
+    assert first.frozen.segments["loop_0"][1].native_content == blocks
+    second = _select(loops, rows, first.frozen, protocol="openai_responses", target=owner)
+    assert second.frozen.segments == first.frozen.segments
+    disabled = select_history(rows, loops, previous=second.frozen, target=owner,
+                              protocol="openai_responses", profile="search-disabled",
+                              budget=10000, target_ratio=0.5, archive_loop_ids=frozenset(),
+                              effort="", responses_search_enabled=False)
+    assert disabled.reason == "profile"
+    assert all(m.native_content is None for m in disabled.frozen.segments["loop_0"])
+    assert first.frozen.segments["loop_0"][1].native_content == blocks
+
+
+@pytest.mark.parametrize("initial_mid", [None, "", "__MISSING__"])
+def test_assistant_message_id_backfill_does_not_rebuild_history(initial_mid):
+    loops, rows = _sources(1)
+    if initial_mid != "__MISSING__":
+        rows[1]["message_id"] = initial_mid
+    first = _select(loops, rows)
+
+    updated_rows = deepcopy(rows)
+    updated_rows[1]["message_id"] = "987654"
+    second = _select(loops, updated_rows, previous=first.frozen)
+    assert second.reason is None
+    assert second.diff_summary is None
+
+
+def test_user_message_id_and_content_change_report_history_diff_summary():
+    loops, rows = _sources(1)
+    rows[0]["message_id"] = "111"
+    first = _select(loops, rows)
+
+    changed_user = deepcopy(rows)
+    changed_user[0]["message_id"] = "222"
+    rebuilt_user = _select(loops, changed_user, previous=first.frozen)
+    assert rebuilt_user.reason == "history"
+    assert rebuilt_user.diff_summary == "row=1 role=user fields=message_id"
+
+    changed_assistant = deepcopy(rows)
+    changed_assistant[1]["content"] = "edited"
+    rebuilt_assistant = _select(loops, changed_assistant, previous=first.frozen)
+    assert rebuilt_assistant.reason == "history"
+    assert rebuilt_assistant.diff_summary == "row=2 role=assistant fields=content"
+
+    changed_loop = [replace(loops[0], replay_revision=loops[0].replay_revision + 1)]
+    rebuilt_loop = _select(changed_loop, rows, previous=first.frozen)
+    assert rebuilt_loop.reason == "history"
+    assert rebuilt_loop.diff_summary == "row=1 loop=loop_0 kind=loop_or_archive"
+
+    archived = _select(loops, rows, previous=first.frozen, archive_loop_ids=frozenset({"loop_0"}))
+    assert archived.reason == "history"
+    assert archived.diff_summary == "row=1 loop=loop_0 kind=loop_or_archive"
+
+    truncated = _select(loops, rows[1:], previous=first.frozen)
+    assert truncated.reason == "history"
+    assert truncated.diff_summary == "prefix_mismatch prev_len=2 curr_len=1 first_id=1"

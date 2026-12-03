@@ -1,25 +1,27 @@
 name: quickquip
 
 services:
-  # 运维模板使用外部 SearXNG，通过 QUICKQUIP_SEARXNG_BASE_URL 配置其地址。
-  # 面向终端用户的开箱即用自带 searxng 见仓库根目录 docker-compose.example.yml。
-  llbot:
-    image: initialencounter/llonebot:v7.12.14-7.3.2-45758  # pin 说明见 docs/admin/onebot-adapters.md 的 LLBot profile
-    container_name: llbot
-    entrypoint:
-      - /bin/sh
-      - -c
-      - "(sleep 5 && echo 'nameserver 127.0.0.11' > /etc/resolv.conf && echo 'options ndots:0' >> /etc/resolv.conf) & exec /bin/llonebot-service"
-    volumes:
-      - ${QUICKQUIP_ROOT:-..}/prod/llbot-qq:/root/.config/QQ
-      - ${QUICKQUIP_ROOT:-..}/prod/llbot-data:/root/llonebot
+  env-agent:
+    image: quickquip-app:${QUICKQUIP_RELEASE:-latest}
+    command: ["python", "-m", "quickquip.environment.transport"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.connect('/run/quickquip-environment/control.sock'); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     environment:
-      - TZ=Asia/Shanghai
-      - QUICK_LOGIN_QQ=${QQ_ACCOUNT:?请设置 QQ 号}
-    ports:
-      - "127.0.0.1:3001:3001"
-      - "127.0.0.1:3080:3080"
+      QUICKQUIP_ENV_ROOT: /host/project
+      QUICKQUIP_ENV_MANAGEMENT_ENABLED: "true"
+      QUICKQUIP_ENV_SOCKET: /run/quickquip-environment/control.sock
+      QUICKQUIP_ENV_WRITE_SOCKET: /run/quickquip-environment-write/control.sock
+    volumes:
+      - environment-write:/run/quickquip-environment-write
+      - ${QUICKQUIP_ROOT:-..}:/host/project
+      - environment-control:/run/quickquip-environment
     restart: unless-stopped
+
+  # 生产模板连接外部独立的 SearXNG 服务，请在根目录 .env 中设置 QUICKQUIP_SEARXNG_BASE_URL。
+  # 如需开箱即用的内置 searxng 容器示例，请参考仓库根目录的 docker-compose.example.yml。
 
   quickquip:
     init: true
@@ -33,31 +35,36 @@ services:
         PLAYWRIGHT_BASE_IMAGE: "${PLAYWRIGHT_BASE_IMAGE:-m.daocloud.io/mcr.microsoft.com/playwright/python:v1.58.0-noble}"
     container_name: quickquip
     depends_on:
-      - llbot
+      env-agent:
+        condition: service_healthy
     env_file:
       - ${QUICKQUIP_ENV_FILE:-../.env}
     environment:
+      QUICKQUIP_ENV_MANAGEMENT_ENABLED: "true"
+      QUICKQUIP_ENV_SOCKET: /run/quickquip-environment/control.sock
       TZ: "${TZ:-Asia/Shanghai}"
       DRIVER: "${DRIVER:-~fastapi+~websockets}"
       HOST: "0.0.0.0"
       PORT: "8080"
-      ONEBOT_WS_URLS: '${ONEBOT_WS_URLS:-["ws://llbot:3001/"]}'
+      # 正向 WebSocket 填写容器可达的协议端地址。反向 WebSocket 使用空列表。
+      ONEBOT_WS_URLS: '${ONEBOT_WS_URLS:-[]}'
       ONEBOT_ACCESS_TOKEN: "${ONEBOT_ACCESS_TOKEN:-}"
       SEARXNG_BASE_URL: "${QUICKQUIP_SEARXNG_BASE_URL:?请在 ../.env 设置外部 searxng 地址}"
       PYTHONPATH: "/app/src"
       QUICKQUIP_MANAGED_CONTAINER: "1"
     shm_size: "1gb"
     volumes:
+      - environment-control:/run/quickquip-environment
       - ${QUICKQUIP_ROOT:-..}/data:/app/data
       - ../config:/app/config:ro
       - ${QUICKQUIP_ROOT:-..}/config/managed:/app/config/managed
       - ../llm_about:/app/llm_about:ro
       - ../bot.py:/app/bot.py:ro
       - ../src:/app/src:ro
-      # Skill 目录（共享）：位于部署根（与 data/ 同级），跨 release 与容器重建持久；
-      # bot 只读消费，在线安装/编辑经 web-admin 的读写挂载落盘。
+      # 共享 Skill 目录：位于部署根目录（与 data/ 同级），跨版本发布与容器重建持久保留；
+      # Bot 只读挂载，Web Admin 读写挂载以支持后台在线安装与编辑落盘。
       - ${QUICKQUIP_ROOT:-..}/skills:/app/skills:ro
-      # host-healthcheck 可选宿主机视图：取消下一行注释，将 /proc 只读挂载。
+      # 可选宿主机指标视图（供 host-healthcheck Skill 读取）：取消下一行注释以只读挂载 /proc。
       # - /proc:/host/proc:ro
     restart: unless-stopped
 
@@ -68,7 +75,13 @@ services:
     command: ["python", "-u", "web_api.py"]
     env_file:
       - ${QUICKQUIP_ENV_FILE:-../.env}
+    depends_on:
+      env-agent:
+        condition: service_healthy
     environment:
+      QUICKQUIP_ENV_MANAGEMENT_ENABLED: "true"
+      QUICKQUIP_ENV_SOCKET: /run/quickquip-environment/control.sock
+      QUICKQUIP_ENV_WRITE_SOCKET: /run/quickquip-environment-write/control.sock
       TZ: "${TZ:-Asia/Shanghai}"
       WEB_ADMIN_HOST: "0.0.0.0"
       WEB_ADMIN_PORT: "5104"
@@ -78,6 +91,8 @@ services:
     ports:
       - "127.0.0.1:5104:5104"
     volumes:
+      - environment-write:/run/quickquip-environment-write
+      - environment-control:/run/quickquip-environment
       - ${QUICKQUIP_ROOT:-..}/data:/app/data
       - ../config:/app/config
       - ${QUICKQUIP_ROOT:-..}/config/managed:/app/config/managed
@@ -88,3 +103,7 @@ services:
       # 部署根共享 Skill 目录：Skill 页在线安装/编辑/预置同步在此落盘。
       - ${QUICKQUIP_ROOT:-..}/skills:/app/skills
     restart: unless-stopped
+
+volumes:
+  environment-write:
+  environment-control:

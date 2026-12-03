@@ -1,5 +1,5 @@
 <template>
-  <div :class="classes">
+  <div :class="classes" :tabindex="clickable ? 0 : undefined" :data-glow-card="clickable ? '' : undefined">
     <div v-if="accent" class="ui-card__accent" :class="`ui-card__accent--${accent}`" />
     <slot />
   </div>
@@ -22,7 +22,7 @@ const classes = computed(() => [
   'ui-card',
   `ui-card--p-${props.padding}`,
   `ui-card--shadow-${props.shadow}`,
-  { 'ui-card--clickable': props.clickable },
+  { 'ui-card--clickable': props.clickable, 'qq-glow-card': props.clickable },
 ])
 </script>
 
@@ -52,10 +52,19 @@ const classes = computed(() => [
 }
 
 /* hover 微浮起 + 投影加深 + 描边变色 */
-.ui-card--clickable:hover {
+.ui-card--clickable:hover,
+.ui-card--clickable:focus-visible {
+  outline: none;
   border-color: var(--qq-primary-border);
   box-shadow: var(--qq-shadow-card-hover);
   transform: translateY(-1px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-card--clickable:hover,
+  .ui-card--clickable:focus-visible {
+    transform: none;
+  }
 }
 
 /* 语义色条 — 左侧 2px */
@@ -74,4 +83,11 @@ const classes = computed(() => [
 .ui-card__accent--success { background: var(--qq-success); }
 .ui-card__accent--warn    { background: var(--qq-warn); }
 .ui-card__accent--danger  { background: var(--qq-danger); }
+</style>
+
+<style>
+html[data-motion="reduced"] .ui-card--clickable:hover,
+html[data-motion="reduced"] .ui-card--clickable:focus-visible {
+  transform: none;
+}
 </style>

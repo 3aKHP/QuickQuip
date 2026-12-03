@@ -21,6 +21,7 @@ from quickquip.llm.config import (
 )
 from quickquip.llm.context_windows import resolve_context_window
 from quickquip.llm.config_document import resolve_model_provider
+from quickquip.llm.persona_compiler import render_persona_for_task
 from quickquip.llm.provider import LLMProviderError, LLMRequest, build_provider_client
 from quickquip.llm.response_acceptance import is_response_accepted
 from quickquip.llm.tools import LLMConversationMessage
@@ -29,13 +30,13 @@ from quickquip.llm.usage import configuration_pricing_entry, new_usage_run_id, s
 logger = logging.getLogger(__name__)
 
 _SUMMARY_MAX_OUTPUT_TOKENS = 16384
-_SUMMARY_TEMPERATURE = 0.7
+_SUMMARY_TEMPERATURE: float | None = None
 
 # 周报/月报篇幅更长，输出 token 上限上调。8192 token 约覆盖默认 length_hint
 # （周报 2000 / 月报 2500 字，中文约 1.5-2 字/token）；调高 length_hint 时
 # 注意可能在此截断——如需更长输出请同步上调此常量。
 _PERIOD_REPORT_MAX_OUTPUT_TOKENS = 8192
-_PERIOD_REPORT_TEMPERATURE = 0.7
+_PERIOD_REPORT_TEMPERATURE: float | None = None
 
 # 聊天记录字符预算：按级联中可解析容量的模型取最大可用输入推导
 # （窗口 − 输出预留 − 信封/系统开销），中文按 1 字 ≈ 1 token 保守换算。
@@ -84,10 +85,9 @@ def _build_system_prompt(
 ) -> str:
     parts: list[str] = []
 
-    if persona.system_prompt:
-        parts.append(persona.system_prompt)
-    if persona.style_prompt:
-        parts.append(persona.style_prompt)
+    rendered_persona = render_persona_for_task(persona, chat_type="group")
+    if rendered_persona:
+        parts.append(rendered_persona)
 
     parts.append(
         f"你现在的任务是撰写一篇群聊日报，字数目标约 {length_hint} 字。"
@@ -190,7 +190,7 @@ async def _run_summary_cascade(
     raw_log: str,
     build_user_content: Callable[[str, bool], str],
     *,
-    temperature: float,
+    temperature: float | None,
     max_output_tokens: int,
 ) -> tuple[str, str]:
     """对已解析级联逐跳生成；每跳留档 finish/token/跳序，全败抛 RuntimeError。
@@ -218,7 +218,7 @@ async def _run_summary_cascade(
             model=model,
             system_prompt=system_prompt,
             messages=[user_message],
-            temperature=temperature,
+            temperature=provider_config.temperature if temperature is None else temperature,
             max_output_tokens=output_cap,
         )
 
@@ -360,10 +360,9 @@ def _build_period_system_prompt(
 ) -> str:
     parts: list[str] = []
 
-    if persona.system_prompt:
-        parts.append(persona.system_prompt)
-    if persona.style_prompt:
-        parts.append(persona.style_prompt)
+    rendered_persona = render_persona_for_task(persona, chat_type="group")
+    if rendered_persona:
+        parts.append(rendered_persona)
 
     kind_word = "周报" if period_kind == "weekly" else "月报"
     unit = "周" if period_kind == "weekly" else "月"

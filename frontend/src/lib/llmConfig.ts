@@ -47,6 +47,11 @@ export const PROTOCOL_LABELS: Record<string, string> = {
   openai_responses: 'OpenAI Responses',
 }
 
+export const PROTOCOL_RECOMMENDED_PARAMS: Record<string, JsonObject> = {
+  claude: { prompt_caching: true },
+  gemini: { gemini_empty_response_recovery: true },
+}
+
 export const OPERATION_STATUS_LABELS: Record<string, string> = {
   queued: '排队中', running: '执行中', succeeded: '已成功', failed: '失败', cancelled: '已取消',
 }
@@ -57,21 +62,24 @@ export const PARAM_SOURCE_LABELS: Record<string, string> = {
   builtin: '内置默认', runtime: '全局设置', provider: '渠道覆盖', model: '模型覆盖', automatic: '自动识别', unknown: '无法确定',
 }
 
-/** 26 个请求参数的中文标签与说明；分组决定 ProvidersPanel 的展示结构 */
+/** 请求参数的中文标签与说明；分组决定 ProvidersPanel 的展示结构 */
 export const PARAM_LABELS: Record<string, FieldLabel> = {
-  temperature: { label: '温度', hint: '采样温度，越高越发散。0–2。' },
-  max_output_tokens: { label: '最大输出 token', hint: '单次回复允许生成的 token 上限。' },
+  temperature: { label: '温度', hint: '采样温度（0–2）。留空则不下发，采用模型默认温度；推理模型建议留空。' },
+  max_output_tokens: { label: '最大输出 token', hint: '单次回复允许生成的 token 上限（推理模型包含思考 token，默认 16384）。' },
   style_profile: { label: '风格档案', hint: '引用「回复风格」中定义的风格名。' },
   style_overrides: { label: '风格附加文本', hint: '拼接在风格档案之后的补充指令。' },
+  persona_few_shot: { label: '人格少样本示例', hint: '控制 Persona v3 的多轮语感示例注入：auto 仅对非 Gemini 协议开启，on 强制开启，off 关闭。' },
   reasoning_effort: { label: '思考档位', hint: '留空表示不发送思考参数。' },
-  timeout_seconds: { label: '请求超时', unit: '秒', hint: '单次 API 请求的超时时间。' },
+  timeout_seconds: { label: '请求超时', unit: '秒', hint: '单次 API 请求的超时时间（默认 180 秒）。' },
   stream_enabled: { label: '流式输出', hint: '开启后边生成边返回。' },
   user_agent: { label: 'User-Agent', hint: '请求头中的客户端标识，留空用默认。' },
   extra_body: { label: '附加请求体', hint: '整体合并进请求 JSON，键冲突时覆盖。' },
   prompt_caching: { label: '提示词缓存', hint: '对支持的渠道开启上下文缓存。' },
   cache_ttl: { label: '缓存时长', hint: '提示词缓存的保留时长。' },
-  builtin_search: { label: '内置搜索', hint: '仅 Gemini 协议在请求级生效。' },
-  responses_profile: { label: 'Responses 端点形态', hint: '仅 OpenAI Responses 协议使用。' },
+  builtin_search: { label: '内置搜索', hint: '仅 Gemini 与 Claude 协议在请求级生效。' },
+  gemini_empty_response_recovery: { label: 'Gemini 空回复补正', hint: '达到输出上限且无正文、工具调用或图片时，凭续接 token 最多补正一次；输出额度最多翻倍。默认关闭。' },
+  gemini_empty_response_recovery_max_output_tokens: { label: 'Gemini 补正输出额度上限', unit: 'token', hint: '补正请求中推理与回答的合计额度上限；仅开启空回复补正时生效。' },
+  responses_profile: { label: 'Responses 端点形态', hint: '仅 OpenAI Responses 协议使用；standalone-search 提供客户端执行的 web.run，要求渠道支持 alpha/search。' },
   retry_max_attempts: { label: '最大重试次数', hint: '失败后的额外尝试次数，0 表示不重试。' },
   retry_base_delay: { label: '重试基础延迟', unit: '秒' },
   retry_jitter: { label: '重试抖动', hint: '0–1，延迟随机化比例。' },
@@ -91,7 +99,7 @@ export const PARAM_GROUP_LABELS: Record<string, string> = {
 }
 
 export const PARAM_GROUPS: Record<string, string[]> = {
-  generation: ['temperature', 'max_output_tokens', 'style_profile', 'style_overrides', 'reasoning_effort', 'prompt_caching', 'cache_ttl', 'builtin_search', 'responses_profile'],
+  generation: ['temperature', 'max_output_tokens', 'style_profile', 'style_overrides', 'persona_few_shot', 'reasoning_effort', 'prompt_caching', 'cache_ttl', 'builtin_search', 'gemini_empty_response_recovery', 'gemini_empty_response_recovery_max_output_tokens', 'responses_profile'],
   connection: ['timeout_seconds', 'stream_enabled', 'user_agent', 'extra_body'],
   retry: ['retry_max_attempts', 'retry_base_delay', 'retry_jitter'],
   epoch: ['epoch_context_tokens', 'epoch_cold_idle_seconds', 'epoch_cold_target_tokens', 'epoch_cold_trigger_tokens', 'epoch_hot_target_tokens', 'epoch_cap_tokens'],
@@ -118,10 +126,10 @@ export const MODEL_FIELD_LABELS: Record<string, FieldLabel> = {
   context_window: { label: '上下文容量', hint: '留空自动识别；识别失败将无法参与长上下文任务。', unit: 'token' },
 }
 
-/** settings 十二 section 的中文名 */
+/** settings 各 section 的中文名 */
 export const SETTINGS_SECTION_LABELS: Record<string, string> = {
   runtime: '总开关与默认', triggers: '触发与回复', auto_search: '自动搜索', quick_judge: '快速判定',
-  tools: '工具', skills: 'Skill', mcp: 'MCP 服务', daily_summary: '每日总结', daily_briefing: '每日播报',
+  tools: '工具', skills: 'Skill', group_history: '群历史查询', mcp: 'MCP 服务', daily_summary: '每日总结', daily_briefing: '每日播报',
   weekly_report: '每周报告', monthly_report: '每月报告', image_preprocessing: '图片预处理',
 }
 
@@ -145,9 +153,9 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
     retry_max_attempts: PARAM_LABELS.retry_max_attempts!,
     retry_base_delay: PARAM_LABELS.retry_base_delay!,
     retry_jitter: PARAM_LABELS.retry_jitter!,
-    auto_memory_enabled: { label: '自动记忆', hint: '按提示词自动提炼对话写入记忆。' },
-    auto_memory_prompt: { label: '自动记忆提示词' },
-    auto_memory_max_tokens: { label: '自动记忆输出上限', unit: 'token' },
+    auto_memory_enabled: { label: '旧自动抽取（兼容字段）', hint: '此字段不再执行抽取；开启记忆和工具调用后，由主模型维护条目。' },
+    auto_memory_prompt: { label: '旧抽取提示词（兼容字段）' },
+    auto_memory_max_tokens: { label: '旧抽取输出上限（兼容字段）', unit: 'token' },
     epoch_context_tokens: PARAM_LABELS.epoch_context_tokens!,
     epoch_cold_idle_seconds: PARAM_LABELS.epoch_cold_idle_seconds!,
     epoch_cold_target_tokens: PARAM_LABELS.epoch_cold_target_tokens!,
@@ -188,11 +196,35 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
   tools: {
     enabled: { label: '额外启用工具', hint: '在默认白名单与 MCP 工具之上追加。' },
     enabled_mode: { label: '启用方式', hint: '追加＝在默认集合上加；替换＝严格只用列表内工具。' },
-    discovery_mode: { label: '工具发现', hint: '自动＝工具数量不足时按需检索。' },
+    discovery_mode: { label: '工具发现', hint: '自动＝工具数量或 schema 体量达到阈值时按需检索。' },
     discovery_min_tools: { label: '触发发现的工具数下限' },
+    discovery_min_schema_tokens: {
+      label: '触发发现的 schema 体量下限',
+      unit: 'token',
+      hint: '可延迟工具 schema 总量超过该值同样开启发现；0 关闭该控线。',
+    },
     discovery_search_limit: { label: '每次检索返回数' },
     discovery_max_loaded_tools: { label: '最多同时装载工具数' },
     always_loaded: { label: '常驻工具', hint: '无论发现机制如何都直接装载。' },
+  },
+  group_history: {
+    enabled: {
+      label: '启用群历史查询',
+      hint: '总默认开关（出厂关）。群可在群设置或 /llm history 单独开关；开启后模型可按需只读检索本群归档历史。',
+    },
+    investigation_provider_id: {
+      label: '调查执行器渠道',
+      hint: '留空＝跟随当前对话渠道；专用历史调查子任务使用的 provider。',
+    },
+    investigation_model: {
+      label: '调查执行器模型', hint: '留空＝跟随渠道默认模型。' },
+    investigation_timeout_seconds: { label: '调查总时限', unit: '秒' },
+    investigation_max_calls: { label: '调查模型调用数上限', unit: '次' },
+    investigation_tool_calls: {
+      label: '调查历史工具调用数上限',
+      unit: '次',
+      hint: '子任务内搜索/阅读/计数工具的总次数（每轮可并行多个）。',
+    },
   },
   skills: {
     enabled: { label: '启用 Skill' },

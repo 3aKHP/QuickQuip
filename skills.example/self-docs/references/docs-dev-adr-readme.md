@@ -23,6 +23,9 @@
 | [ADR-0010](0010-global-admin-registry.md) | 由项目注册表维护全局管理员 | Accepted | — |
 | [ADR-0011](0011-transactional-deployment-recovery.md) | 以事务部署版本并保留共享运行数据 | Accepted | — |
 | [ADR-0025](0025-tracked-operations-programs.md) | 统一分发运维程序并分离生产配置 | Accepted | — |
+| [ADR-0028](0028-write-only-environment-management.md) | 环境变量只写管理与运行时凭据快照 | Superseded | [ADR-0029](0029-opt-in-environment-compatibility.md) |
+| [ADR-0029](0029-opt-in-environment-compatibility.md) | 显式启用环境管理并保留部署兼容性 | Accepted | — |
+| [ADR-0032](0032-swappable-onebot-backend.md) | 协议端作为可替换的部署变量 | Accepted | — |
 
 ### 配置、会话与模型请求
 
@@ -45,6 +48,10 @@
 | 编号 | 决策 | 状态 | 替代记录 |
 |---|---|---|---|
 | [ADR-0004](0004-agent-execution-replay-delivery.md) | 分离执行记录、历史投影与消息交付 | Accepted | — |
+| [ADR-0031](0031-standalone-search-evidence.md) | 由客户端执行搜索并保存可回放材料 | Accepted | — |
+| [ADR-0030](0030-citation-display-projection.md) | 独立生成来源引用的显示投影 | Accepted | — |
+| [ADR-0026](0026-conversation-owned-memory.md) | 由主对话模型维护会话记忆 | Accepted | — |
+| [ADR-0027](0027-history-investigation-executor.md) | 群历史查询与专用调查执行器 | Accepted | — |
 | [ADR-0005](0005-tool-result-retention.md) | 区分临时查询结果与可保留工具事实 | Accepted | — |
 | [ADR-0015](0015-progressive-skill-loading.md) | 通过工具调用渐进加载 Skill 内容 | Accepted | — |
 | [ADR-0016](0016-trusted-skill-execution.md) | 由部署者管理受信任 Skill 并约束脚本执行 | Accepted | — |

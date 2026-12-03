@@ -2,6 +2,7 @@
 # Server-side release transaction. Drivers upload a private incoming directory.
 set -Eeuo pipefail
 umask 077
+export PYTHONDONTWRITEBYTECODE=1
 
 Root="${1:?deployment root required}"
 Id="${2:?operation id required}"
@@ -77,13 +78,14 @@ PrevPrevious=""
 Changed=0
 Activated=0
 Succeeded=0
+Confirmed=0
 SharedSudo=0
 ServicesStopped=0
 StorageBackup=""
 RecoveryReady=0
 
 record_transaction() {
-    [ -z "$SyncOperation" ] || "$Python" "$StateTool" transaction "$Root" "$Id" \
+    "$Python" "$StateTool" transaction "$Root" "$Id" \
         "$Prev" "$PrevPrevious" "$OriginalCurrent" "$Changed" "$Activated" \
         "$ServicesStopped" "$SyncOperation" "$SharedSudo"
 }
@@ -164,7 +166,7 @@ sync_rpc() {
     local release="$1"; shift
     if [ "$ConfigSyncProtocol" = 2 ]; then
         compose "$release" run --rm --no-deps -T -v "$Root:/qqsync-host" \
-            -e QUICKQUIP_SYNC_UID="$(id -u)" -e QUICKQUIP_SYNC_GID="$(id -g)" web-admin \
+            -e PYTHONDONTWRITEBYTECODE=1 -e QUICKQUIP_SYNC_UID="$(id -u)" -e QUICKQUIP_SYNC_GID="$(id -g)" web-admin \
             python -m quickquip.config_sync.deployment_worker "$@" \
             --root /qqsync-host --application-release "$release"
     else
@@ -183,8 +185,7 @@ verify_release() {
     done <<< "$images"
 }
 up() {
-    compose "$1" up -d --no-build --pull never --remove-orphans llbot || return 1
-    compose "$1" up -d --no-build --pull never --force-recreate --remove-orphans quickquip web-admin
+    compose "$1" up -d --no-build --pull never --force-recreate quickquip web-admin
 }
 # Copy configuration assets into fresh inodes; existing candidate assets have priority.
 copy_configuration_assets() {
@@ -338,16 +339,40 @@ configuration_health() {
         | "$Python" -c 'import json,sys; status=json.load(sys.stdin); sys.exit(0 if status["bot"]["heartbeat_at"] >= float(sys.argv[1]) else 1)' \
             "$started" >/dev/null 2>&1
 }
+connection_health() {
+    local release="$1" status=UNCONFIGURED check_script="" api_url=""
+    if [ -f "$Root/prod/sendkey.env" ]; then
+        api_url="$(bash -c 'source "$1" >/dev/null 2>&1; printf "%s" "${ONEBOT_STATUS_API_URL:-}"' _ "$Root/prod/sendkey.env")" || api_url=""
+    fi
+    if [ -n "$api_url" ]; then
+        if [ -n "${Incoming:-}" ] && [ -f "$Incoming/shared/scripts/ops/check_bot.sh" ]; then
+            check_script="$Incoming/shared/scripts/ops/check_bot.sh"
+        elif [ -f "$Root/scripts/ops/check_bot.sh" ] && grep -q 'ONEBOT_STATUS_API_URL' "$Root/scripts/ops/check_bot.sh"; then
+            check_script="$Root/scripts/ops/check_bot.sh"
+        fi
+        if [ -n "$check_script" ]; then
+            status="$(REMOTE_DIR="$Root" QUICKQUIP_OPS_RELEASE="$release" \
+                bash "$check_script" status)" || return 1
+        fi
+    fi
+    case "$status" in
+        ONLINE) return 0 ;;
+        UNCONFIGURED)
+            compose "$release" logs --tail 500 quickquip 2>&1 | grep -E 'Bot [0-9]+ connected' >/dev/null ;;
+        *) return 1 ;;
+    esac
+}
+
 health() {
     local release="$1" deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT:-150})) bad container service
     while [ "$SECONDS" -lt "$deadline" ]; do
         bad=0
-        for service in llbot quickquip web-admin; do
+        for service in quickquip web-admin; do
             container="$(compose "$release" ps -q "$service")" || return 1
             [ -n "$container" ] && [ "$(docker inspect -f '{{.State.Running}}' "$container")" = true ] || bad=1
         done
         if [ "$bad" = 0 ] \
-            && compose "$release" logs --tail 500 quickquip 2>&1 | grep -E 'Bot [0-9]+ connected' >/dev/null \
+            && connection_health "$release" \
             && compose "$release" exec -T web-admin python -c \
                 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:5104/ops/", timeout=5).close()' >/dev/null 2>&1; then
             if ! configuration_health "$release"; then
@@ -371,6 +396,9 @@ finish() {
         exit 2
     fi
     export QUICKQUIP_ENV_FILE="$Root/.env"
+    if [ -f "${StateTool:-}" ] && "$Python" "$StateTool" is-committed "$Root" "$Id"; then
+        Succeeded=1
+    fi
     if [ "$Succeeded" = 0 ] && [ -n "$StorageBackup" ]; then
         compose "$Id" stop quickquip web-admin || exit 2
         compose "$Id" run --rm --no-deps web-admin python -m quickquip.llm.config_cli \
@@ -436,9 +464,15 @@ finish() {
     if [ "$Succeeded" = 0 ] && [ -n "$SyncOperation" ] && [ -n "$Prev" ]; then
         sync_rpc "$Prev" recovery-verified --operation "$SyncOperation" || { step "CONFIG RECOVERY UNVERIFIED"; exit 2; }
     fi
-    # Secrets are transient; retain only logs and numeric exit status.
-    if [ "$SharedSudo" = 1 ]; then sudo -n rm -rf "$Backup" || exit 2; fi
-    rm -rf "$Incoming"
+    if [ "$Succeeded" = 1 ] && [ "$Confirmed" = 0 ]; then
+        step "release committed; configuration confirmation pending; retain $Incoming"
+        exit 1
+    fi
+    # Recovery material is retained until confirmation or verified restoration.
+    if [ "$SharedSudo" = 1 ]; then
+        sudo -n rm -rf "$Backup" || step "cleanup pending: $Backup"
+    fi
+    rm -rf "$Incoming" || step "cleanup pending: $Incoming"
     exit "$code"
 }
 trap finish EXIT
@@ -479,8 +513,8 @@ if [ "$Action" = recover ]; then
     step "recovering interrupted deployment $Id"
     exit 1
 fi
+record_transaction
 if [ -n "$SyncOperation" ]; then
-    record_transaction
     sync_rpc "$Prev" bind-deployment --operation "$SyncOperation" --release "$Id" || fail "configuration deployment binding failed"
 fi
 
@@ -522,7 +556,10 @@ if [ "$Action" = rollback ]; then
     up "$Target" || fail "rollback startup failed"
     health "$Target" || fail "rollback health failed"
     set_link previous "$Prev"
+    record_transaction
+    "$Python" "$StateTool" commit "$Root" "$Id"
     Succeeded=1
+    Confirmed=1
     step "rollback complete: $Target ($RollbackVersion) (current credentials and data retained)"
     deployment_hook rollback "$RollbackVersion" "$Target"
     exit 0
@@ -569,14 +606,16 @@ fi
 compose "$Id" config --quiet
 # Resolved values stay within the private transaction and never enter the release.
 compose "$Id" config --format json > "$Incoming/candidate-compose.json"
-llbot_image="$(compose "$Id" config --images llbot)"
-if ! docker image inspect "$llbot_image" >/dev/null 2>&1; then
-    pulled=0
-    for attempt in 1 2 3; do
-        if compose "$Id" pull llbot; then pulled=1; break; fi
-        sleep 10
-    done
-    [ "$pulled" = 1 ] || fail "LLBot pull failed before activation"
+if "$Python" -c 'import json,sys; sys.exit("llbot" not in json.load(sys.stdin)["services"])' < "$Incoming/candidate-compose.json"; then
+    llbot_image="$(compose "$Id" config --images llbot)"
+    if ! docker image inspect "$llbot_image" >/dev/null 2>&1; then
+        pulled=0
+        for attempt in 1 2 3; do
+            if compose "$Id" pull llbot; then pulled=1; break; fi
+            sleep 10
+        done
+        [ "$pulled" = 1 ] || fail "LLBot pull failed before activation"
+    fi
 fi
 compose "$Id" build quickquip
 # Version identity: deployed pyproject version + the server-side build
@@ -656,16 +695,23 @@ if [ -n "$SyncOperation" ]; then
     sync_rpc "$Id" wait --operation "$SyncOperation" || fail "configuration application failed"
 fi
 set_link previous "$Prev"
+"$Python" "$StateTool" commit "$Root" "$Id"
 Succeeded=1
+if [ -n "$SyncOperation" ] && [ "$ConfigSyncProtocol" = 2 ]; then
+    sync_rpc "$Id" confirm --operation "$SyncOperation" || fail "release committed; configuration confirmation pending"
+fi
+Confirmed=1
 step "release complete: $Id ($VersionId)"
 deployment_hook "$Action" "$VersionId" "$Id"
 # Only collect completed deployments; never remove current, previous or baselines.
-touch "$Release/.complete"
+touch "$Release/.complete" || step "cleanup pending: completion marker $Release"
 count=0
 while IFS= read -r stale; do
     count=$((count + 1))
     [ "$count" -gt "$Keep" ] || continue
     [ "$stale" != "$Id" ] && [ "$stale" != "$Prev" ] || continue
-    rm -rf "$Root/releases/$stale"
+    rm -rf "$Root/releases/$stale" \
+        || sudo -n rm -rf "$Root/releases/$stale" \
+        || { step "cleanup pending: $Root/releases/$stale"; continue; }
     docker rmi "quickquip-app:$stale" >/dev/null 2>&1 || true
 done < <(find "$Root/releases" -mindepth 2 -maxdepth 2 -name .complete -printf '%h\n' | sort -r | sed 's|.*/||')

@@ -2,11 +2,8 @@
 
 校验语义对齐移植源（prism-vesicle items.ts/response.ts）：
 
-- 未知 item 类型 fail-closed（含 web_search_call——QuickQuip 的原生搜索
-  仅 gemini 协议声明，Responses 侧未启用该工具族）。唯一例外是
-  ``image_generation_call``：codex 类后端会在服务端注入该工具，条目
-  剥除出 native_blocks 并提取为 ``generated_images``（见
-  ``_extract_generated_images``），其余条目照旧走严格校验。
+- Hosted web_search_call 条目校验后保留供原生回放；未知类型拒绝。
+- image_generation_call 提取为图片附件，不进入原生回放。
 - ``message`` 只接受 assistant 角色 + ``output_text``/``refusal`` content。
 - ``reasoning`` 的 ``summary`` 仅供展示（thinking_blocks），密文
   ``encrypted_content`` 作为不透明字段保留在原 item 内供回放。
@@ -22,6 +19,10 @@ from quickquip.llm.provider.base import (
     LLMResponse,
 )
 from quickquip.llm.tools import LLMToolCall
+from quickquip.llm.provider.openai_responses.profiles import ResponsesProfile
+from quickquip.llm.provider.openai_responses.web_search import (
+    cited_text_and_spans, search_report, validate_search_item,
+)
 
 # image_generation_call.output_format → media_type（未知格式按 image/<fmt> 透传）
 _IMAGE_OUTPUT_FORMATS = {
@@ -61,7 +62,7 @@ def _extract_generated_images(
 
 
 def validate_output_items(
-    items: Any, *, provider_id: str
+    items: Any, *, provider_id: str, allow_plaintext_reasoning: bool = False
 ) -> list[dict[str, Any]]:
     """终态/回放 output items 的逐类型结构校验；返回原列表（不拷贝）。"""
     if not isinstance(items, list):
@@ -73,9 +74,18 @@ def validate_output_items(
         item_type = item.get("type")
         if item_type == "message":
             _validate_message_item(item, provider_id)
+        elif item_type == "web_search_call":
+            validate_search_item(item, provider_id)
         elif item_type == "reasoning":
-            _validate_reasoning_item(item, provider_id)
+            _validate_reasoning_item(
+                item, provider_id, allow_plaintext_reasoning=allow_plaintext_reasoning
+            )
         elif item_type == "function_call":
+            namespace = item.get("namespace")
+            if namespace not in (None, "functions") and not (
+                namespace == "web" and item.get("name") == "run"
+            ):
+                raise _malformed("Provider 返回未支持的 namespace。", provider_id)
             call_id = item.get("call_id")
             name = item.get("name")
             if not isinstance(call_id, str) or not call_id or not name:
@@ -115,7 +125,9 @@ def blocks_replay_valid(blocks: list) -> bool:
         ).strip():
             return False
     try:
-        validate_output_items(list(blocks), provider_id="history")
+        validate_output_items(
+            list(blocks), provider_id="history", allow_plaintext_reasoning=True
+        )
     except LLMProviderError:
         return False
     return True
@@ -139,7 +151,9 @@ def _validate_message_item(item: dict[str, Any], provider_id: str) -> None:
         )
 
 
-def _validate_reasoning_item(item: dict[str, Any], provider_id: str) -> None:
+def _validate_reasoning_item(
+    item: dict[str, Any], provider_id: str, *, allow_plaintext_reasoning: bool = False
+) -> None:
     summary = item.get("summary")
     if summary is not None:
         if not isinstance(summary, list) or not all(
@@ -158,10 +172,21 @@ def _validate_reasoning_item(item: dict[str, Any], provider_id: str) -> None:
             "Provider 响应包含畸形 encrypted reasoning。", provider_id
         )
     content = item.get("content")
-    if content is not None and (not isinstance(content, list) or content):
-        raise _malformed(
-            "Provider 响应包含不支持的 reasoning content。", provider_id
-        )
+    if content is not None:
+        if not isinstance(content, list):
+            raise _malformed(
+                "Provider 响应包含不支持的 reasoning content。", provider_id
+            )
+        if content:
+            if not allow_plaintext_reasoning or not all(
+                isinstance(part, dict)
+                and part.get("type") == "reasoning_text"
+                and isinstance(part.get("text"), str)
+                for part in content
+            ):
+                raise _malformed(
+                    "Provider 响应包含不支持的 reasoning content。", provider_id
+                )
 
 
 def failure_detail(body: dict[str, Any]) -> str:
@@ -176,7 +201,11 @@ def failure_detail(body: dict[str, Any]) -> str:
 
 
 def parse_responses_body(
-    body: Any, *, provider_id: str, fallback_model: str
+    body: Any,
+    *,
+    provider_id: str,
+    fallback_model: str,
+    profile: ResponsesProfile | None = None,
 ) -> LLMResponse:
     """终态 response body → ``LLMResponse``。
 
@@ -199,12 +228,21 @@ def parse_responses_body(
         )
 
     generated_images, stripped_items = _extract_generated_images(body["output"])
-    items = validate_output_items(stripped_items, provider_id=provider_id)
-    text = _message_text(items)
+    allow_plaintext = bool(profile and profile.allow_plaintext_reasoning)
+    items = validate_output_items(
+        stripped_items,
+        provider_id=provider_id,
+        allow_plaintext_reasoning=allow_plaintext,
+    )
+    citation_spans: list[tuple[int, int]] = []
+    opaque_spans: list[tuple[int, int]] = []
+    text = _message_text(items, citation_spans=citation_spans, opaque_spans=opaque_spans)
+    web_search = search_report(items)
     tool_calls = [
         LLMToolCall(
             id=str(item["call_id"]),
-            name=str(item["name"]),
+            name=("web_run" if item.get("namespace") == "web"
+                  and item["name"] == "run" else str(item["name"])),
             arguments_json=_arguments_json(item["arguments"]),
         )
         for item in items
@@ -224,12 +262,22 @@ def parse_responses_body(
             "Provider 响应不包含正文或 function calls。", provider_id
         )
 
-    reasoning = _summary_text(items)
+    summary_text = _summary_text(items)
+    plaintext_text = _plaintext_reasoning_text(items)
     thinking_blocks: list[dict[str, Any]] = []
-    if reasoning:
+    if summary_text:
         thinking_blocks.append(
-            {"type": "reasoning", "reasoning_content": reasoning}
+            {"type": "reasoning", "reasoning_content": summary_text}
         )
+    if plaintext_text:
+        if not summary_text:
+            thinking_blocks.append(
+                {"type": "reasoning", "reasoning_content": plaintext_text}
+            )
+        elif plaintext_text != summary_text:
+            thinking_blocks.append(
+                {"type": "reasoning_text", "reasoning_content": plaintext_text}
+            )
     usage = parse_usage(body.get("usage"))
     return LLMResponse(
         text=text,
@@ -239,6 +287,9 @@ def parse_responses_body(
         native_blocks=list(items),
         thinking_blocks=thinking_blocks,
         generated_images=generated_images,
+        web_search=web_search,
+        citation_spans=citation_spans,
+        opaque_citation_spans=opaque_spans,
         **usage,
     )
 
@@ -270,8 +321,13 @@ def parse_usage(usage: Any) -> dict[str, int | None]:
     }
 
 
-def _message_text(items: list[dict[str, Any]]) -> str:
+def _message_text(
+    items: list[dict[str, Any]], *, render_citations: bool = True,
+    citation_spans: list[tuple[int, int]] | None = None,
+    opaque_spans: list[tuple[int, int]] | None = None,
+) -> str:
     parts: list[str] = []
+    length = 0
     for item in items:
         if item.get("type") != "message":
             continue
@@ -279,9 +335,18 @@ def _message_text(items: list[dict[str, Any]]) -> str:
             if not isinstance(part, dict):
                 continue
             if part.get("type") == "output_text":
-                parts.append(str(part.get("text", "")))
+                markers: list[tuple[int, int]] = []
+                text, spans = (cited_text_and_spans(part, opaque_spans=markers) if render_citations
+                               else (part["text"], []))
+                if citation_spans is not None:
+                    citation_spans.extend((length + a, length + b) for a, b in spans)
+                if opaque_spans is not None:
+                    opaque_spans.extend((length + a, length + b) for a, b in markers)
+                parts.append(text)
+                length += len(text)
             elif part.get("type") == "refusal":
                 parts.append(str(part.get("refusal") or ""))
+                length += len(parts[-1])
     return "".join(parts)
 
 
@@ -291,7 +356,18 @@ def _summary_text(items: list[dict[str, Any]]) -> str:
         if item.get("type") != "reasoning":
             continue
         for part in item.get("summary") or []:
-            if isinstance(part, dict):
+            if isinstance(part, dict) and part.get("type") == "summary_text":
+                parts.append(str(part.get("text", "")))
+    return "".join(parts)
+
+
+def _plaintext_reasoning_text(items: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for item in items:
+        if item.get("type") != "reasoning":
+            continue
+        for part in item.get("content") or []:
+            if isinstance(part, dict) and part.get("type") == "reasoning_text":
                 parts.append(str(part.get("text", "")))
     return "".join(parts)
 

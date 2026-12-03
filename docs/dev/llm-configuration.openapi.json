@@ -315,6 +315,20 @@
                               "null"
                             ]
                           },
+                          "gemini_empty_response_recovery": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "gemini_empty_response_recovery_max_output_tokens": {
+                            "maximum": 1048576,
+                            "minimum": 1,
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
                           "max_inline_media_bytes": {
                             "minimum": 0,
                             "type": [
@@ -326,6 +340,18 @@
                             "minimum": 1,
                             "type": [
                               "integer",
+                              "null"
+                            ]
+                          },
+                          "persona_few_shot": {
+                            "enum": [
+                              "auto",
+                              "on",
+                              "off",
+                              null
+                            ],
+                            "type": [
+                              "string",
                               "null"
                             ]
                           },
@@ -361,7 +387,10 @@
                           "responses_profile": {
                             "enum": [
                               "codex-http-relay",
+                              "codex-relay-hosted-tools",
+                              "codex-relay-standalone-search",
                               "openai-public",
+                              "responses-plaintext-reasoning",
                               null
                             ],
                             "type": [
@@ -522,6 +551,20 @@
                         "null"
                       ]
                     },
+                    "gemini_empty_response_recovery": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "gemini_empty_response_recovery_max_output_tokens": {
+                      "maximum": 1048576,
+                      "minimum": 1,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "max_inline_media_bytes": {
                       "minimum": 0,
                       "type": [
@@ -533,6 +576,18 @@
                       "minimum": 1,
                       "type": [
                         "integer",
+                        "null"
+                      ]
+                    },
+                    "persona_few_shot": {
+                      "enum": [
+                        "auto",
+                        "on",
+                        "off",
+                        null
+                      ],
+                      "type": [
+                        "string",
                         "null"
                       ]
                     },
@@ -568,7 +623,10 @@
                     "responses_profile": {
                       "enum": [
                         "codex-http-relay",
+                        "codex-relay-hosted-tools",
+                        "codex-relay-standalone-search",
                         "openai-public",
+                        "responses-plaintext-reasoning",
                         null
                       ],
                       "type": [
@@ -853,6 +911,36 @@
                 },
                 "type": "object"
               },
+              "group_history": {
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "investigation_max_calls": {
+                    "maximum": 32,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "investigation_model": {
+                    "type": "string"
+                  },
+                  "investigation_provider_id": {
+                    "type": "string"
+                  },
+                  "investigation_timeout_seconds": {
+                    "maximum": 3600,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "investigation_tool_calls": {
+                    "maximum": 128,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
               "image_preprocessing": {
                 "additionalProperties": false,
                 "properties": {
@@ -876,7 +964,10 @@
                   "temperature": {
                     "maximum": 2,
                     "minimum": 0,
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   }
                 },
                 "type": "object"
@@ -1156,6 +1247,10 @@
                   "discovery_max_loaded_tools": {
                     "maximum": 64,
                     "minimum": 1,
+                    "type": "integer"
+                  },
+                  "discovery_min_schema_tokens": {
+                    "minimum": 0,
                     "type": "integer"
                   },
                   "discovery_min_tools": {
@@ -1705,6 +1800,20 @@
                             "null"
                           ]
                         },
+                        "gemini_empty_response_recovery": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ]
+                        },
+                        "gemini_empty_response_recovery_max_output_tokens": {
+                          "maximum": 1048576,
+                          "minimum": 1,
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
                         "max_inline_media_bytes": {
                           "minimum": 0,
                           "type": [
@@ -1716,6 +1825,18 @@
                           "minimum": 1,
                           "type": [
                             "integer",
+                            "null"
+                          ]
+                        },
+                        "persona_few_shot": {
+                          "enum": [
+                            "auto",
+                            "on",
+                            "off",
+                            null
+                          ],
+                          "type": [
+                            "string",
                             "null"
                           ]
                         },
@@ -1751,7 +1872,10 @@
                         "responses_profile": {
                           "enum": [
                             "codex-http-relay",
+                            "codex-relay-hosted-tools",
+                            "codex-relay-standalone-search",
                             "openai-public",
+                            "responses-plaintext-reasoning",
                             null
                           ],
                           "type": [
@@ -1912,6 +2036,20 @@
                       "null"
                     ]
                   },
+                  "gemini_empty_response_recovery": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "gemini_empty_response_recovery_max_output_tokens": {
+                    "maximum": 1048576,
+                    "minimum": 1,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "max_inline_media_bytes": {
                     "minimum": 0,
                     "type": [
@@ -1923,6 +2061,18 @@
                     "minimum": 1,
                     "type": [
                       "integer",
+                      "null"
+                    ]
+                  },
+                  "persona_few_shot": {
+                    "enum": [
+                      "auto",
+                      "on",
+                      "off",
+                      null
+                    ],
+                    "type": [
+                      "string",
                       "null"
                     ]
                   },
@@ -1958,7 +2108,10 @@
                   "responses_profile": {
                     "enum": [
                       "codex-http-relay",
+                      "codex-relay-hosted-tools",
+                      "codex-relay-standalone-search",
                       "openai-public",
+                      "responses-plaintext-reasoning",
                       null
                     ],
                     "type": [
@@ -2219,6 +2372,20 @@
                               "null"
                             ]
                           },
+                          "gemini_empty_response_recovery": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "gemini_empty_response_recovery_max_output_tokens": {
+                            "maximum": 1048576,
+                            "minimum": 1,
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
                           "max_inline_media_bytes": {
                             "minimum": 0,
                             "type": [
@@ -2230,6 +2397,18 @@
                             "minimum": 1,
                             "type": [
                               "integer",
+                              "null"
+                            ]
+                          },
+                          "persona_few_shot": {
+                            "enum": [
+                              "auto",
+                              "on",
+                              "off",
+                              null
+                            ],
+                            "type": [
+                              "string",
                               "null"
                             ]
                           },
@@ -2265,7 +2444,10 @@
                           "responses_profile": {
                             "enum": [
                               "codex-http-relay",
+                              "codex-relay-hosted-tools",
+                              "codex-relay-standalone-search",
                               "openai-public",
+                              "responses-plaintext-reasoning",
                               null
                             ],
                             "type": [
@@ -2426,6 +2608,20 @@
                         "null"
                       ]
                     },
+                    "gemini_empty_response_recovery": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "gemini_empty_response_recovery_max_output_tokens": {
+                      "maximum": 1048576,
+                      "minimum": 1,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "max_inline_media_bytes": {
                       "minimum": 0,
                       "type": [
@@ -2437,6 +2633,18 @@
                       "minimum": 1,
                       "type": [
                         "integer",
+                        "null"
+                      ]
+                    },
+                    "persona_few_shot": {
+                      "enum": [
+                        "auto",
+                        "on",
+                        "off",
+                        null
+                      ],
+                      "type": [
+                        "string",
                         "null"
                       ]
                     },
@@ -2472,7 +2680,10 @@
                     "responses_profile": {
                       "enum": [
                         "codex-http-relay",
+                        "codex-relay-hosted-tools",
+                        "codex-relay-standalone-search",
                         "openai-public",
+                        "responses-plaintext-reasoning",
                         null
                       ],
                       "type": [

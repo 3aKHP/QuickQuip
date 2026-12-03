@@ -15,7 +15,29 @@ from quickquip.configuration.database import DOMAIN_SCHEMA, SCHEMA_VERSION
 
 # Snapshot-owned settings that do not require a relational lookup/index column.
 # Keep the schema-2 projection compatible with databases from existing installations.
-DOCUMENT_ONLY_SETTINGS = {"runtime": frozenset({"claude_code_device_id", "gemini_cli_install_id"})}
+DOCUMENT_ONLY_SETTINGS = {
+    "runtime": frozenset({"claude_code_device_id", "gemini_cli_install_id"}),
+    # 体量控线阈值无关系查询需求；文档式存储保持既有库 tools_settings
+    # 列集不变（对照 parameters 的 DOCUMENT_ONLY_PARAMETERS 同款策略）。
+    "tools": frozenset({"discovery_min_schema_tokens"}),
+    # #72 群聊历史查询全局面：整节无关系查询需求，全部走文档式存储，
+    # 既有库不新增 group_history_settings 表（空投影段跳过建表）。
+    "group_history": frozenset({
+        "enabled",
+        "investigation_provider_id",
+        "investigation_model",
+        "investigation_timeout_seconds",
+        "investigation_max_calls",
+        "investigation_tool_calls",
+    }),
+}
+# Adapter recovery policy is owned by the configuration document; it has no
+# relational lookup requirement. Keep the existing schema-4 parameter columns.
+DOCUMENT_ONLY_PARAMETERS = frozenset({
+    "gemini_empty_response_recovery",
+    "gemini_empty_response_recovery_max_output_tokens",
+    "persona_few_shot",
+})
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS config_meta (
@@ -69,7 +91,8 @@ def declared_schema(*, legacy=False):
     from quickquip.llm.config_fields import field_registry
 
     registry = field_registry()
-    columns = _columns(registry["parameters"])
+    columns = _columns({k: v for k, v in registry["parameters"].items()
+                        if k not in DOCUMENT_ONLY_PARAMETERS})
     statements = [
         f"CREATE TABLE IF NOT EXISTS provider_parameters ("
         f"provider_id TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE, {columns});",
@@ -85,6 +108,9 @@ def declared_schema(*, legacy=False):
             fields.pop("client_cluster", None)
         if name == "mcp":
             fields["servers"] = {"type": "array"}
+        if not fields:
+            # 全量 document-only 的 section（如 group_history）：不建关系表。
+            continue
         statements.append(
             f'CREATE TABLE IF NOT EXISTS "{name}_settings" '
             f"(singleton INTEGER PRIMARY KEY CHECK(singleton=1), {_columns(fields)});"
@@ -301,7 +327,11 @@ def project_document(conn, document):
     from quickquip.llm.config_fields import field_registry
 
     registry = field_registry()
-    for name in registry["settings"]:
+    for name, section_fields in registry["settings"].items():
+        # 全量 document-only 的 section 没有关系表（declared_schema 跳过）。
+        hidden = DOCUMENT_ONLY_SETTINGS.get(name, ())
+        if all(key in hidden for key in section_fields):
+            continue
         conn.execute(f'DELETE FROM "{name}_settings"')
     for table in (
         "model_aliases",
@@ -320,7 +350,9 @@ def project_document(conn, document):
         pid = provider["id"]
         conn.execute("INSERT INTO providers VALUES(?,?,?)", (pid, position, dumps(provider)))
         _insert_fields(
-            conn, "provider_parameters", {"provider_id": pid}, provider.get("parameters", {})
+            conn, "provider_parameters", {"provider_id": pid},
+            {k: v for k, v in provider.get("parameters", {}).items()
+             if k not in DOCUMENT_ONLY_PARAMETERS},
         )
         for order, model in enumerate(provider.get("models", [])):
             conn.execute(
@@ -331,7 +363,8 @@ def project_document(conn, document):
                 conn,
                 "model_parameters",
                 {"provider_id": pid, "model": model["model"]},
-                model.get("parameters", {}),
+                {k: v for k, v in model.get("parameters", {}).items()
+                 if k not in DOCUMENT_ONLY_PARAMETERS},
             )
         for order, alias in enumerate(provider.get("aliases", [])):
             conn.execute(
@@ -350,6 +383,8 @@ def project_document(conn, document):
         conn.execute("INSERT INTO config_settings VALUES(?,?)", (name, dumps(settings)))
         projected = {k: v for k, v in settings.items()
                      if k not in DOCUMENT_ONLY_SETTINGS.get(name, ())}
+        if not projected:
+            continue
         _insert_fields(conn, f"{name}_settings", {"singleton": 1}, projected)
 
 

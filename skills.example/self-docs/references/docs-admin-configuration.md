@@ -5,7 +5,7 @@
 本文面向部署与运维人员，按**配置文件与作用范围**完整列出 QuickQuip 的所有可配置项。
 
 > **不同配置的维护位置与生效方式总览**：
-> 1. **根目录 `.env` 环境变量**：保存端口、连接口令、API Key 等涉密凭据与基础运行参数；修改后需**重启进程或重建容器**生效。
+> 1. **根目录 `.env` 环境变量**：保存端口、连接口令、API Key 等涉密凭据与基础运行参数；默认在**重启进程或重建容器**后生效；启用[环境变量管理](environment.md)后，Provider 凭据与贴吧关键词支持热更新。
 > 2. **LLM 结构化配置数据库（`config/managed/config.db`）**：本文下方的 JSON 片段均为数据库导出 JSON 中的字段结构。通过 Web Admin **“LLM 配置”** 页面编辑或导入完整 JSON 时，保存草稿后需单独应用（完整交换格式见 [LLM 配置管理](llm-configuration.md)）。使用 [qqconf 工作副本](config-workspace.md) 时，先执行 `qqconf pack`：`local` 模式生成暂存，`cloud` 模式写入本地真实配置，再用 `qqsync push` 部署生效。
 > 3. **独立 TOML / YAML 配置文件**（如 `generation.toml`、`awakening.toml`、`chat_rules.toml` 等）：按各自章节说明支持热重载或重启生效。
 
@@ -21,11 +21,13 @@
 | 工具、Skill 与 MCP | [工具名单](#settingstools--工具调用)、[Skill](#settingsskills--skill-系统)、[MCP](#settingsmcp-与-settingsmcpservers--外部-mcp-工具服务) |
 | 定时播报与总结 | [报告设置](#定时群聊报告每日播报--每日总结--群周报--群月报) |
 | 图片、语音、音乐与 ASR | [多模态配置](#configgenerationtoml--多模态生成asr-与-svg-画图) |
-| 主动搭话、文本回复和游戏 | [唤醒](#configawakeningtoml--群聊低频主动唤醒)、[回复规则](#configchat_rulestoml--正则规则语境规则与接龙)、[游戏配置](game-config.md) |
+| 主动搭话、文本回复和游戏 | [唤醒](#configawakeningtoml--群聊低频主动唤醒)、[回复规则](#configchat_rulestoml--作息检测正则规则语境规则与接龙)、[游戏配置](game-config.md) |
 
 字段表用于查询。首次配置一个功能时，可先按对应教程完成操作，再回到这里调整参数。
 
 ## .env 环境变量
+
+根目录 `.env` 保存连接配置、访问口令、API Key 与部署方式参数。在线管理面板的启用步骤、只写保护与热更新范围见[管理环境变量](environment.md)。
 
 ### 基础运行
 
@@ -34,10 +36,25 @@
 | `DRIVER` | NoneBot2 驱动器；使用正向 WebSocket 连接 OneBot 协议端时必须包含 `~websockets` | `~fastapi+~websockets` |
 | `HOST` | QuickQuip 监听地址 | `0.0.0.0` |
 | `PORT` | QuickQuip 监听端口 | `8080` |
-| `QQ_ACCOUNT` | 机器人 QQ 号（使用项目 Compose 模板启动 LLBot 时必填） | — |
-| `ONEBOT_WS_URLS` | OneBot V11 正向 WebSocket 服务端地址列表 | — |
-| `ONEBOT_ACCESS_TOKEN` | OneBot 接入鉴权令牌 | — |
+| `QQ_ACCOUNT` | 可选的机器人 QQ 号，用于报告识别 Bot 自身发言及运维巡检核对账号 | — |
+| `ONEBOT_WS_URLS` | OneBot V11 正向 WebSocket 地址列表，使用 JSON 数组；反向 WebSocket 使用空数组 | `[]` |
+| `ONEBOT_ACCESS_TOKEN` | OneBot 接入鉴权令牌（两端须配置相同值） | — |
+| `ONEBOT_SECRET` | 可选的 OneBot 适配器签名密钥（Bot 启动时读取） | — |
+| `ONEBOT_API_ROOTS` | 可选的 OneBot HTTP API 根地址映射（Bot 启动时读取） | — |
 | `TZ` | 容器与进程时区（影响日志时间戳、定时任务展示时间等） | `Asia/Shanghai` |
+
+> **OneBot 变量别名兼容**：`ONEBOT_ACCESS_TOKEN`、`ONEBOT_WS_URLS`、`ONEBOT_SECRET` 与 `ONEBOT_API_ROOTS` 同时支持带协议前缀的同义变量名 `ONEBOT_V11_ACCESS_TOKEN`、`ONEBOT_V11_WS_URLS`、`ONEBOT_V11_SECRET` 与 `ONEBOT_V11_API_ROOTS`。
+
+### 部署与配置同步（`qqconf` / `qqsync` / `deploy-v4`）
+
+| 变量 | 说明 | 默认值 |
+|------|------|--------|
+| `QUICKQUIP_DEPLOY_LOCATION` | 部署位置模式：`local`（本地部署）或 `cloud`（云端部署），供 `qqconf pack`、`qqsync` 与部署脚本判断配置流向（云端部署时本地与服务器两端的根 `.env` 均须设为 `cloud`） | —（`.env.example` 示例为 `local`） |
+| `QUICKQUIP_DEPLOY_RUNTIME` | 应用运行方式：`source`（原生 Python 进程／Windows 懒人包）或 `docker`（Docker Compose 容器运行） | —（`.env.example` 示例为 `source`） |
+| `QUICKQUIP_DEPLOY_SSH_HOST` | `cloud` 模式下连接远端服务器使用的本地 SSH 主机别名 | `quickquip-prod` |
+| `QUICKQUIP_DEPLOY_REMOTE_DIR` | `cloud` 模式下远端服务器的部署根目录路径 | `/opt/QuickQuip` |
+
+> **编排插值内部变量**：`prod.example/docker-compose.yml` 中引用的 `QUICKQUIP_ROOT`（部署根目录，默认 `..`）、`QUICKQUIP_ENV_FILE`（Compose 读取的 `.env` 文件路径，默认 `../.env`）与 `QUICKQUIP_RELEASE`（应用镜像版本标签，默认 `latest`）仅供容器编排插值使用，由 `deploy-v4`、`qqsync` 或手动维护流程在调用 `docker compose` 时注入，无需写入根 `.env`。
 
 ### LLM API Keys 与 MCP 凭据
 
@@ -66,9 +83,9 @@
 | `SEARXNG_BIND_PORT` | Compose 暴露 SearXNG 时绑定的宿主机端口（仅 `docker-compose.example.yml` 使用） | `8888` |
 | `SEARXNG_SECRET` | SearXNG 实例密钥（用于 SearXNG 容器环境变量） | — |
 
-> **搜索路由与 Gemini 原生搜索补充说明**：
+> **搜索路由与原生搜索补充说明**：
 > - 内置工具 `search_web` 与群命令 `/search` 固定调用项目配置的 SearXNG（本地源码直跑读取 `SEARXNG_BASE_URL`；而 `docker-compose.example.yml` 和 `prod.example/docker-compose.yml` 会优先将 `QUICKQUIP_SEARXNG_BASE_URL` 映射注入为容器内的 `SEARXNG_BASE_URL`。Tavily 等外部搜索建议通过 MCP sidecar 暴露为扩展工具）。
-> - **Gemini 原生联网特例**：开启了 `builtin_search = true` 的 Gemini 渠道不依赖 SearXNG（联网检索由 Google 服务端 Grounding 直接完成；此时若未配 SearXNG，`/llm health` 中的搜索健康项仍会按内置搜索覆盖判定为 `ok`）。
+> - **原生联网特例**：开启了 `builtin_search = true` 的 Gemini 或 Claude 渠道，以及配置 `codex-relay-hosted-tools` 或 `codex-relay-standalone-search` 且开启工具调用的 `openai_responses` 渠道均不依赖 SearXNG（联网检索由原生搜索覆盖；此时若未配 SearXNG，`/llm health` 中的搜索健康项仍会判定为 `ok`）。
 
 ### LLM 调试与 Trace
 
@@ -87,7 +104,7 @@
   - 每个独立的 Trace 数据库使用自己的 `trace_blobs/` 目录，避免一个数据库清理掉另一个仍引用的媒体。
 - **关闭与版本回退说明**：
   - 将 `LLM_TRACE_MEDIA_MIN_BYTES` 改回 `0` 并重启，即可停止对新记录做媒体抽取，且当前版本依然能正常读取和还原之前已抽取的记录。
-  - 如果需要回退到不支持该去重格式的老版本程序，老程序查看已抽取的记录时只会显示占位符——如果你需要在老版本中查看完整历史报文，请先在当前版本导出原文，或恢复启用该功能前的 Trace 备份（存量历史大记录的离线批量转换另行安排）。
+  - 如果需要回退到不支持该去重格式的老版本程序，老程序查看已抽取的记录时只会显示占位符——如果你需要在老版本中查看完整历史报文，请先在当前版本导出原文，或恢复启用该功能前的 Trace 备份。
 - **管理员还原与附件下载接口**（均需携带有效的 Web Admin 登录会话）：
   - **获取还原后的完整 JSON 正文**：访问 `/ops/api/logs/trace/calls/{call_id}?restore=true`（`call_id` 填详情记录中的实际 ID）。
   - **单独下载媒体附件**：访问 `/ops/api/logs/trace/blobs/{sha256}`（使用占位符中的 SHA-256 摘要；仅允许下载当前仍被有效 Trace 记录引用的媒体载荷）。
@@ -127,6 +144,9 @@
 | `WEB_ADMIN_SESSION_TTL_HOURS` | 会话空闲滑动续期有效期（小时） | `168` |
 | `WEB_ADMIN_SESSION_MAX_AGE_HOURS` | 会话绝对寿命上限（小时），自创建起超过该时长后必须重新登录 | `168` |
 | `WEB_ADMIN_COOKIE_SECURE` | 是否为会话 Cookie 附加 `Secure` 属性：`auto` / `true` / `false` | `auto` |
+| `QUICKQUIP_ENV_MANAGEMENT_ENABLED` | 是否启用 Web Admin“环境变量”在线管理功能；在进程启动时固定读取，公开 Docker Compose 模板已在服务 `environment` 中将其显式固定为 `"true"`（详见[管理环境变量](environment.md)） | `false` |
+
+> **容器环境代理通信变量**：Docker 部署启用环境变量管理时，Compose 模板会通过服务 `environment` 自动注入 `QUICKQUIP_ENV_SOCKET`（只读快照 Unix Socket 路径）、`QUICKQUIP_ENV_WRITE_SOCKET`（管理写入 Unix Socket 路径）、`QUICKQUIP_ENV_ROOT`（`env-agent` 挂载的部署根路径）与 `QUICKQUIP_MANAGED_CONTAINER`（受管容器运行标记），这些内部通信参数无需在根 `.env` 中配置。
 
 ### Docker 镜像构建相关
 
@@ -159,10 +179,10 @@
 | `client_cluster` | 可选的部署集群标识（仅允许可打印 ASCII 字符）；在 `quickquip` Profile 下会映射为 `x-quickquip-cluster` 请求头，见[请求指纹 Profile](client-fingerprints.md) | `""` |
 | `claude_code_device_id` | 可选的 Claude Code 设备身份（64 位小写 hex 字符串）；留空时自动使用 `data/client_identity.json` 中的持久化随机身份 | `""` |
 | `gemini_cli_install_id` | 可选的 Gemini CLI 安装 UUIDv4；留空时自动使用持久化随机身份，见[请求指纹 Profile](client-fingerprints.md) | `""` |
-| `history_limit` | **历史兼容字段**（仅解析，不再参与窗口计算）。默认由下方的“会话纪元（Epoch）”自动管理；当群聊或私聊通过 `/llm context_limit <n>` 手动固定窗口行数时，保留最新 `n` 行（上限 `1024` 条） | `10` |
+| `history_limit` | **历史兼容字段**（仅保留解析兼容，不参与默认窗口计算）。默认由下方的“会话纪元（Epoch）”自动管理；当群聊或私聊通过 `/llm context_limit <n>` 手动固定窗口行数时，保留最新 `n` 行（上限 `1024` 条） | `10` |
 | `history_max_messages_per_group` | **历史兼容字段**（解析后忽略其值）。对话存储现按会话纪元锚点裁剪，单会话硬上限为 `2048` 行 | `40` |
-| `memory_limit` | 单次模型调用最多注入的长期记忆条数 | `6` |
-| `memory_max_items_per_group` | 单个群聊最多存储的长期记忆条数硬上限 | `200` |
+| `memory_limit` | 单轮自动召回正文条数，最多 5 条；同时受 2048 token 总预算限制 | `5` |
+| `memory_max_items_per_group` | 每个群或私聊最多存储的记忆条数；满额拒绝新增，保留已有条目 | `1000` |
 | `max_prompt_chars` | System Prompt 最大字符数限制 | `4000` |
 | `tool_calling_enabled` | 是否允许模型发起工具调用（Tool Calling） | `false` |
 | `tool_max_rounds` | 单次对话中工具调用循环（Tool Loop）的最大轮数 | `8` |
@@ -170,9 +190,6 @@
 | `retry_max_attempts` | LLM 请求失败时的最大尝试次数（含首次调用；仅对上游返回 429 / 5xx 或网络错误生效） | `3` |
 | `retry_base_delay` | 重试指数退避的基础等待秒数 | `1.0` |
 | `retry_jitter` | 重试退避的随机抖动比例（范围 `0`～`1`，设为 `0` 表示关闭抖动） | `0.5` |
-| `auto_memory_enabled` | 自动长期记忆抽取的全局默认开关 | `false` |
-| `auto_memory_prompt` | 自动记忆抽取的自定义判定 Prompt | `""` |
-| `auto_memory_max_tokens` | 自动记忆抽取判定的最大输出 Token 数 | `256` |
 | `epoch_context_tokens` | **会话纪元标尺（标准 CTX）**：会话懒初始化与 `/llm use` 切换新模型时的初始锚点 Token 跨度 | `8000` |
 | `epoch_cold_idle_seconds` | **冷场缩窗等待时间（T）**：距离该会话／渠道／模型最近一次调用（含工具续轮、失败或取消）开始或结束超过此秒数，且当前窗口大小超过 `epoch_cold_trigger_tokens` 时，触发冷场缩窗 | `300` |
 | `epoch_cold_target_tokens` | **冷场目标水位（`L_cold`）**：触发冷场重置后，上下文窗口收缩到的目标 Token 估算值 | `4000` |
@@ -196,7 +213,7 @@
 
 > **会话纪元（`epoch_*`）覆盖与数学约束**：
 > - 上表中的 **6 个 `epoch_*` 参数**均支持在单个渠道或模型的 `parameters` 对象中同名覆盖（例如为缓存较长但对冷场不敏感的渠道单独调大 `epoch_cold_idle_seconds`），未覆盖的字段自动继承全局 `settings.runtime` 的值；而 2 个 `recent_context_*` 参数仅限全局配置，不支持渠道覆盖。
-> - **合法性不等式约束**：所有生效的纪元水位必须严格满足 **`0 < cold_target < cold_trigger ≤ hot_target < cap`** 且 **`context_tokens > 0`**，违反该大小关系的写入会被配置校验直接拒绝。建议结合后台“用量”页的缓存命中率与“纪元”页的重建事件来微调冷场时间。
+> - **合法性不等式约束**：所有生效的纪元水位必须严格满足 **`0 < cold_target < cold_trigger ≤ hot_target < cap`** 且 **`context_tokens > 0`**，违反该大小关系的写入会被配置校验直接拒绝。建议结合后台“LLM 用量”页的缓存命中率与“纪元看板”页的重建事件来微调冷场时间。
 
 ---
 
@@ -227,11 +244,11 @@
 | `provider_id` | 快速判定专用的渠道 ID（留空则使用全局默认渠道） | `""` |
 | `model` | 快速判定专用的模型名（留空则使用对应渠道的默认模型） | `""` |
 | `timeout` | 单次判定请求超时秒数 | `2.0` |
-| `max_tokens` | 单次判定最大输出 Token 数 | `64` |
+| `max_tokens` | 单次判定最大输出 Token 数 | `256` |
 
 > **快速判定的容错与思考模型避坑指南**：
 > - **Fail-Closed 与缓存策略**：如果快速判定发生任何技术性失败（超时、API 报错、返回空正文、输出被截断、或返回了非法 JSON），系统一律按**“未触发（false）”**安全处理，且**不会**将这次失败写入 60 秒判定结果缓存中；只有成功解析出明确的业务 `true` / `false` 结果时才会写入缓存。
-> - **切勿直接用默认参数跑带 Reasoning（思考）的模型！** 如果你把快速判定指向了一个强制开启思考链的模型，思考过程消耗的 reasoning tokens 也会计入 `max_tokens` 且首字延迟更高——请务必同时调大 `max_tokens`（如设为 `256`）和 `timeout`（如设为 `6.0` 秒），否则会出现“Token 预算全被内部思考耗尽、最终可见判定输出为空”以及大面积超时。
+> - **切勿用过小超时跑带 Reasoning（思考）的模型**：思考过程消耗的 reasoning tokens 会计入 `max_tokens` 且首字延迟更高；若选用首字较慢的推理模型，请适当调大 `timeout`（如设为 `6.0` 秒）与 `max_tokens`，避免预算耗尽或超时。
 
 ---
 
@@ -245,30 +262,50 @@
 | `provider_id` | 提供视觉识别能力的渠道 ID | `""` |
 | `model` | 视觉模型 ID（留空则使用该渠道的默认模型） | `""` |
 | `max_tokens` | 单张图片转述文本的最大输出 Token 上限（允许写入范围：`80`～`2048`） | `300` |
-| `temperature` | 图片转述请求的采样温度 | `0.3` |
+| `temperature` | 图片转述请求的采样温度（`null` 表示沿用所选渠道设置或不下发） | `null` |
 | `prompt` | 自定义图片转述 System Prompt（留空则使用内置默认提示词） | `""` |
 
-- **单轮图片上限与失败处理**：单轮请求最多转述处理 **5 张**图片（按“当前消息图片 $\rightarrow$ 引用消息图片 $\rightarrow$ 合并转发图片”顺序选取；被动唤醒需要附带近期群图片时，会利用剩余名额挑选最新图片）。如果本轮中**有任何一张图片转述失败**，为避免主模型基于残缺信息胡言乱语，本轮将中止调用主模型，并向用户返回可重试提示。
+- **单轮图片上限与失败处理**：单轮请求最多转述处理 **5 张**图片（按“当前消息图片 → 引用消息图片 → 合并转发图片”顺序选取；被动唤醒需要附带近期群图片时，会利用剩余名额挑选最新图片）。如果本轮中**有任何一张图片转述失败**，为避免主模型基于残缺信息胡言乱语，本轮将中止调用主模型，并向用户返回可重试提示。
 
 ---
 
 <a id="settingstools--工具调用"></a>
 
+### `settings.group_history` — 群聊历史查询
+
+控制对话模型按需只读检索本群聊天归档库（`data/chat_archive.db`）的能力；全局默认关闭，群级三态设置（`/llm history on|off|reset` 或 Web Admin“群 LLM”页）优先于全局默认值，私聊不提供该组工具。详见[工具发现配置](tool-discovery.md)。
+
+| 键名 | 说明 | 默认值 |
+|----|------|--------|
+| `enabled` | 全局默认开关；群级显式开关优先覆盖本值 | `false` |
+| `investigation_provider_id` | 调查执行器专用渠道；留空时跟随当前对话渠道 | `""` |
+| `investigation_model` | 调查执行器专用模型；留空时，未切换渠道则跟随当前对话模型，指定其他渠道则使用该渠道的默认模型 | `""` |
+| `investigation_timeout_seconds` | 调查子任务总时限（1–3600 秒，含排队与报告） | `240` |
+| `investigation_max_calls` | 调查子任务模型调用数上限（1–32，最后一次预留给报告） | `10` |
+| `investigation_tool_calls` | 调查子任务内历史工具（搜索/阅读/计数）总次数上限（1–128；每轮可并行多个工具） | `30` |
+
 ### `settings.tools` — 工具白名单与按需发现（Tool Discovery）
 
 | 键名 | 说明 | 默认值 |
 |----|------|--------|
-| `enabled` | 自定义工具名单列表。为空数组 `[]` 时，默认暴露所有内置默认白名单工具 + 全部已启用的 MCP 工具；非空时按下方 `enabled_mode` 规则生效 | `[]` |
-| `enabled_mode` | 当 `enabled` 非空时的作用模式：<br>• **`append`（默认，追加模式）**：在内置默认白名单 + 全部 MCP 工具的基础上，额外启用列入的可选内置工具（例如开启 `draw_svg` 画图工具只需用此模式）；<br>• **`replace`（替换模式）**：严格精确白名单，仅向模型暴露 `enabled` 中明确列出的工具 | `append` |
-| `discovery_mode` | 工具按需发现模式（用于节省海量 MCP 工具占用的上下文 Token）：<br>• `off`：全量直接暴露所有工具定义；<br>• `on`：仅暴露常驻工具（`always_loaded`），其余工具通过 `tool_search` 按需动态加载；<br>• `auto`（默认）：当可延迟加载的工具数量超过 `discovery_min_tools` 阈值时自动启用按需发现 | `auto` |
-| `discovery_min_tools` | `auto` 模式下触发按需发现的“可延迟工具”数量阈值 | `10` |
+| `enabled` | 自定义工具名单列表。为空数组 `[]` 时，默认暴露所有内置默认白名单工具与全部已启用的 MCP 工具；非空时按下方 `enabled_mode` 规则生效 | `[]` |
+| `enabled_mode` | 当 `enabled` 非空时的作用模式：<br>• **`append`（默认，追加模式）**：在内置默认白名单与全部已启用 MCP 工具的基础上，额外开启列入的按需内置工具；<br>• **`replace`（替换模式）**：严格精确白名单，仅向模型暴露 `enabled` 中明确列出的工具 | `append` |
+| `discovery_mode` | 工具按需发现模式（用于节省海量 MCP 工具占用的上下文 Token）：<br>• `off`：全量直接暴露所有工具定义；<br>• `on`：仅暴露常驻工具（`always_loaded`），其余工具通过 `tool_search` 按需动态加载；<br>• `auto`（默认）：当可延迟加载的工具数量超过 `discovery_min_tools`，或其 schema 总量超过 `discovery_min_schema_tokens` 阈值时，自动启用按需发现 | `auto` |
+| `discovery_min_tools` | `auto` 模式下触发按需发现的“可延迟工具”数量阈值 | `6` |
+| `discovery_min_schema_tokens` | `auto` 模式下触发按需发现的“可延迟工具 schema 总量”阈值（token 估算，与数量阈值满足其一即触发；`0` 关闭该控线） | `2000` |
 | `discovery_search_limit` | 模型单次调用 `tool_search` 最多返回并加载的工具数量 | `5` |
 | `discovery_max_loaded_tools` | 单次会话中允许同时加载的工具总数上限（含常驻工具；达到该上限后停止新增加载，已加载的工具集合保持可用） | `12` |
-| `always_loaded` | 开启工具发现时，第一轮就直接暴露给模型的常驻工具名列表（未配置时使用右侧内置默认集合） | `["tool_search", "tool_list", "get_identity", "list_memories", "search_web", "activate_skill"]` |
+| `always_loaded` | 开启工具发现时，第一轮就直接暴露给模型的常驻工具名列表（未配置时使用右侧内置默认集合） | `["tool_search", "tool_list", "get_identity", "list_memories", "read_memory", "write_memory", "delete_memory", "search_web", "activate_skill"]` |
 
-> **本地元工具工作原理与 v1.12 升级提示**：
-> - `tool_search` 和 `tool_list` 是 QuickQuip 本地实现的元工具（不依赖 Claude 原生的服务端 tool search 特性）。当接入了庞大的 MCP 工具集时，模型会先调用 `tool_search` 按关键词搜索相关工具；若搜不到，还可调用 `tool_list` 浏览工具分组、工具名称或按精确名称加载工具，然后在下一轮 Tool Loop 中直接调用刚刚被加载进上下文的真实工具（详见专题文档 [tool-discovery.md](tool-discovery.md)）。
-> - **`enabled_mode` 历史版本升级说明（v1.11 $\rightarrow$ v1.12）**：在 v1.11 及更早版本中，只要 `enabled` 非空就会变成严格的 `replace` 替换白名单，导致没写进去的 MCP 工具被全部过滤掉。自 v1.12 起默认改为了 **`append`（追加模式）**——因此启用 `draw_svg` 等可选工具时不再会误杀 MCP 工具；如果你确实需要严格的精确白名单过滤，请显式设置 `enabled_mode = "replace"`。
+> **内置工具范围与按需发现说明**：
+> - **默认启用的内置工具**：除 `always_loaded` 中的 9 个常驻工具外，默认白名单还包含进入延迟池的 `search_recent_messages`、`get_llm_status`、只读群语录查询 `query_group_quotes`（仅群聊可用，支持按编号、关键词与发言人检索），Skill 启用时的 `read_skill_resource`、`search_skill_resources`、`run_skill_script`，以及本群开启群历史查询时的 `search_group_history`、`read_group_history`、`investigate_group_history`（仅群聊可用）。
+> - **5 个按需启用（Opt-in）的内置工具**：以下工具默认关闭，需在 `settings.tools.enabled` 中配合 `enabled_mode = "append"` 填入名称开启（`append` 模式会完整保留默认白名单与已启用的 MCP 工具；若需像 v1.11 及更早版本那样仅暴露指定工具，可显式设为 `enabled_mode = "replace"`）：
+>   - `draw_svg`：SVG 矢量画图（须同时在 `config/generation.toml` 中设置 `[svg] enabled = true`）；
+>   - `get_group_stats`：查看当前群消息统计与活跃用户排行（仅群聊可用）；
+>   - `get_rule_status`：查看当前群规则开关状态（仅群聊可用）；
+>   - `get_health_status`：执行内部配置与运行组件轻量自检（群聊与私聊均可用）；
+>   - `manage_scheduled_messages`：查看、创建、启停或删除当前群的定时消息任务（仅群聊可用）。
+> - **按名批量加载与纪元粘性保留**：`tool_search` 和 `tool_list` 是 QuickQuip 本地实现的元工具（详见 [tool-discovery.md](tool-discovery.md)）。开启按需发现时，每轮上下文信封会向模型列出当前可延迟加载的工具名，模型既可按关键词搜索，也可通过 `tool_search` 的 `select:名称1,名称2` 语法一次批量加载多个已知工具，或用 `tool_list` 浏览分组兜底。动态加载的工具在同一会话纪元（`scope × provider × model`）内跨轮次粘性保留并维持原有顺序，当轮延迟池清单会自动扣除已加载工具，同时保持 `system_prompt` 静态前缀稳定以提高缓存命中率；当纪元推进／重建、切换人格、清空会话或重启进程时自动重置。
 
 ---
 
@@ -302,21 +339,32 @@
 
 | 键名 | 说明 | 默认值 |
 |----|------|--------|
-| `timeout_seconds` | 单次 HTTP 请求超时时间（秒） | `45` |
-| `temperature` | 采样温度参数 | `0.8` |
-| `max_output_tokens` | 单次回答最大输出 Token 数 | `800` |
-| `style_overrides` | 可选的多行字符串，会直接追加到每次调用的 System Prompt 最末尾 | — |
+| `timeout_seconds` | 单次 HTTP 请求超时时间（秒） | `180` |
+| `temperature` | 采样温度参数（`null` 表示不下发，采用模型自身默认温度） | `null` |
+| `max_output_tokens` | 单次回答最大输出 Token 数 | `16384` |
+| `style_overrides` | 可选的多行字符串，会直接追加到每次调用的 System Prompt 风格段末尾 | — |
 | `style_profile` | 可选，引用 `style_profiles` 中预定义的共享风格段名称（与 `style_overrides` 拼接生效） | — |
+| `persona_few_shot` | 控制 Persona v3 `[[dialogue_examples]]` 少样本语感示例注入：`auto` 对非 `gemini` 协议启用、`gemini` 协议跳过；`on` 与 `off` 可按渠道或模型强制覆盖 | `"auto"` |
 | `stream_enabled` | 是否启用 SSE 流式响应 | `true` |
 | `user_agent` | 最高优先级的自定义 `User-Agent` 请求头 | — |
 | `extra_body` | 注入到每次请求 JSON Body 中的额外自定义键值对象（模型层覆盖时整块替换） | — |
 | `prompt_caching` | 是否启用 Anthropic Prompt Caching 断点打点（**仅 `claude` 协议生效**，需上游或中转站支持 CLI 缓存格式） | `false` |
 | `cache_ttl` | Claude Prompt Cache 的生存期：留空 `""` 默认为 5 分钟，填 `"1h"` 使用 1 小时扩展缓存（**仅 `claude` 协议生效**） | `""` |
-| `builtin_search` | 是否启用服务商原生联网搜索（**仅 `gemini` 协议生效**）：开启后请求会携带 `google_search` 声明，并在回复末尾自动附上 Grounding 来源链接；同时该渠道会话会自动移除本地 `search_web` 工具并切换提示词引导（其他协议配置此项无效并会记录 warning；检索在 Google 侧执行并计费，不计入本地轮次与 Token 看板）。<br>⚠️ **Gemini 版本兼容性警告**：将 `google_search` 与工具调用（Function Calling）放在同一次请求中混用，**仅 Gemini 3 系列模型支持**！如果你使用的是 Gemini 2.x 模型，必须关闭 `builtin_search` 或关闭全局 `tool_calling_enabled`，否则请求会被 Google API 直接拒绝 | `false` |
-| `responses_profile` | **`openai_responses` 协议专属后端能力档位**：<br>• `openai-public`（默认）：对接官方 `/v1/responses` 接口；<br>• `codex-http-relay`：对接 Codex 形态的第三方中转网关（不发送 `service_tier`、容忍 `codex.*` 扩展事件、当终态事件缺省字段时以流式完整收集的 item 作为历史回放基准） | `openai-public` |
+| `builtin_search` | 是否启用服务商原生联网搜索（**仅 `gemini` 与 `claude` 协议生效**；`openai_responses` 的原生搜索由下方 `responses_profile` 控制，不读取本开关）：<br>• `gemini`：请求携带 `google_search` 声明，保存 Grounding 来源供追溯；<br>• `claude`：请求在 `tools` 中声明 `{"type": "web_search_20250305", "name": "web_search", "max_uses": 5}`，从 `server_tool_use` / `web_search_tool_result` / `citations` 提取检索词与引用来源；<br>开启后该渠道会话自动移除本地 `search_web` 工具并切换提示词引导，QQ 显示层隐藏来源引用及自动来源尾块（其他协议配置此项无效并会记录 warning；检索在服务端执行并计费，不计入本地轮次与 Token 看板）。<br>⚠️ **Gemini 版本兼容性警告**：将 `google_search` 与工具调用（Function Calling）放在同一次请求中混用，**仅 Gemini 3 系列模型支持**！如果你使用的是 Gemini 2.x 模型，必须关闭 `builtin_search` 或关闭全局 `tool_calling_enabled`，否则请求会被 Google API 直接拒绝 | `false` |
+| `gemini_empty_response_recovery` | Gemini GenerateContent 空回复补正开关，触发条件与额度规则见[空回复补正](#gemini-空回复补正) | `false` |
+| `gemini_empty_response_recovery_max_output_tokens` | 补正请求的输出额度上限，包含推理与回答；可设为 `1`–`1048576` | `65536` |
+| `responses_profile` | **`openai_responses` 协议专属后端能力档位**：<br>• `openai-public`（默认）：对接标准官方 `/v1/responses` 接口；<br>• `responses-plaintext-reasoning`：对接返回明文 `reasoning.content`（`type="reasoning_text"`）及 `response.reasoning.{delta,done}` 别名事件的兼容 Responses 端点（不发送 `service_tier`，保留 `store: false` 与 `low`–`xhigh` 思考档位）；<br>• `codex-http-relay`：对接 Codex 形态的第三方中转网关（不发送 `service_tier`，兼容 `codex.*` 扩展事件，并在终态响应省略输出详情时自动用流式增量收集的完整条目补齐历史回放）；<br>• `codex-relay-hosted-tools`：包含 `codex-http-relay` 的全部行为，并在开启工具调用时向服务端声明托管 `image_generation` 生图与 `web_search` 搜索工具（自动移除本地 `search_web`，即使未加载其他函数工具也可搜索；关闭工具调用时不声明搜索）。由于采用 `store: false` 无状态回放，跨轮仅保留搜索动作与来源 URL，不会恢复首轮未展开的网页原文；若需要跨轮完整保留检索正文，请改用下方 `codex-relay-standalone-search`。模型自主发起的托管工具调用可能产生额外费用，若上游不支持请切回 `codex-http-relay`；<br>• `codex-relay-standalone-search`：包含 `codex-http-relay` 的事件兼容与托管 `image_generation` 生图能力，并在开启工具调用时改用原生 `web.run` 工具配合网关 `/alpha/search` 接口执行独立搜索（自动移除本地 `search_web` 且不声明托管 `web_search`），将明文检索结果写入会话历史供后续轮次完整回放；要求上游网关同时支持 `namespace` 工具定义与 `/alpha/search` 端点 | `openai-public` |
 | `reasoning_effort` | **思考档位（全协议通用）**：可选 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`，留空 `""` 表示不发送思考参数（使用模型自身默认档）。系统会根据协议和模型家族自动翻译为对应的底层参数并做超档钳制（详见下方映射表）。支持在群内用 `/llm effort <档位>` 按群覆盖（`/llm effort default` 恢复跟随；`/llm status` 可查看“配置档 / 覆盖档 / 实际生效档”三层状态），也可在 Web 后台“群 LLM”页按群设置 | `""` |
 | `max_inline_media_bytes` | **单次请求内联图片总解码字节预算**（设为 `0` 表示不限制，详见下方媒体预算说明） | `5242880` (5 MiB) |
 | `epoch_*` / 预算键 | 支持同名覆盖 `settings.runtime` 中的 6 个 `epoch_*` 水位键，以及 `request_input_token_budget` 和 `agent_replay_loop_tokens` | `null` (继承全局) |
+
+#### Gemini 空回复补正
+
+在 Web Admin 的“渠道与模型 → 生成”中开启“Gemini 空回复补正”，保存草稿并应用到 Bot。渠道和单个模型均可设置；模型选择“跟随上层”时继承渠道值。启用后可能增加一次模型调用及对应费用。
+
+补正仅在单个候选以 `MAX_TOKENS` 结束、尚无回答正文、没有客户端函数调用或多模态产出（仅含思考内容、签名或服务端原生搜索 `toolCall`／`toolResponse` 中间块但尚无回答正文时仍可触发），并携带非空 `continuationToken` 时触发。适配器在同一端点重发原始请求并附上该续接 token，将输出额度扩大为原额度的两倍，最高不超过 `gemini_empty_response_recovery_max_output_tokens`。例如原额度为 `16384`、补正上限为 `65536` 时，补正请求的输出额度为 `32768`。推理 token 同样计入该额度；若配置的补正上限未高于原额度则自动跳过补正。上游渠道须支持返回续接 token 的 GenerateContent 请求，参见 [Google 的 GenerateContent 续接说明](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-argon)。
+
+单次模型调用最多执行一次补正，流式与非流式请求均支持。补正请求受 `timeout_seconds` 超时限制：成功时合并两次请求的用量统计，失败时保留首次请求已记录的用量并结束本次调用。渠道探活与单次诊断请求不启用补正。
 
 #### 渠道与模型的 JSON 层级示例
 
@@ -345,7 +393,7 @@
 
 #### 思考档位跨协议映射
 
-QuickQuip 内部统一的 6 个思考档位（`low` $\rightarrow$ `ultra`）在发送给不同协议后端时，会自动按以下矩阵翻译并钳制（注：`ultra` 是 Codex 订阅客户端的产品层档位，所有公开 API 的词表最高均止步于 `max`，因此任何渠道选 `ultra` 都会在底层自动降为 `max`）：
+QuickQuip 内部统一的 6 个思考档位（`low` → `ultra`）在发送给不同协议后端时，会自动按以下矩阵翻译并钳制（注：`ultra` 是 Codex 订阅客户端的产品层档位，所有公开 API 的词表最高均止步于 `max`，因此任何渠道选 `ultra` 都会在底层自动降为 `max`）：
 
 | 内部档位 (`reasoning_effort`) | OpenAI Chat<br>（顶层 `reasoning_effort`） | Claude 4.7+<br>（`adaptive` + `output_config.effort`） | Claude 4.6<br>（Opus / Sonnet） | Claude ≤ 4.5<br>（旧式 `budget_tokens`） | Gemini 3.x<br>（`thinkingLevel`） | Gemini 2.5<br>（`thinkingBudget`） |
 |---|---|---|---|---|---|---|
@@ -362,7 +410,7 @@ QuickQuip 内部统一的 6 个思考档位（`low` $\rightarrow$ `ultra`）在�
   - **MiniMax**：支持 `low` 到 `max` 五档全集；
   - **xAI (Grok)**：最高钳制到 `xhigh`；
   - **其余后端**：原样透传上表列出的五档名称。
-- **OpenAI Responses 按 `responses_profile` 钳制**：`openai-public` 最高支持并钳制到 `xhigh`；`codex-http-relay` 支持到 `max`（`ultra` 自动降为 `max`，因实测中转网关校验层会拒绝 `ultra`）。
+- **OpenAI Responses 按 `responses_profile` 钳制**：`openai-public` 与 `responses-plaintext-reasoning` 最高支持并钳制到 `xhigh`；`codex-http-relay`、`codex-relay-hosted-tools` 与 `codex-relay-standalone-search` 支持到 `max`（`ultra` 自动降为 `max`，因实测中转网关校验层会拒绝 `ultra`）。
 - **Claude 旧式 `budget_tokens` 的下限保护与温度互斥**：
   - Claude ≤ 4.5 的 `budget_tokens` 必须满足 **`≥ 1024` 且 `< max_output_tokens`**。如果该渠道或模型配置的 `max_output_tokens` 太小，导致计算出的思考预算跌破 `1024`，系统会在本次请求中**自动放弃发送思考参数并记录一条 warning 日志**（这是归一化层唯一会自动省略思考参数的场景，其余所有情况一律按表照发）。
   - **Anthropic 温度契约**：当 Claude 思考档位开启生效时，Anthropic API 强制要求只能使用默认温度，因此 QuickQuip 会自动省略非默认的 `temperature` 参数并记录日志。
@@ -379,8 +427,8 @@ QuickQuip 内部统一的 6 个思考档位（`low` $\rightarrow$ `ultra`）在�
 以下为 2026-10 调研的各后端支持情况，供排障参考：
 - **Claude 官方协议**：Extended Thinking 自 **Claude 3.7** 代际引入（3.5 及更早模型无思考能力，若配置了档位下发 budget 会被上游拒绝）；而 **Claude 4.7+ / 5 系**仅接受新版 `adaptive + effort` 格式，若发送旧版 `type: "enabled"` 会直接报 `400`。
 - **Claude 兼容第三方端点（Kimi k3 / MiMo m2.5 / GLM Coding Plan 等）**：
-  - 这些面向 Claude Code 客户端设计的 Anthropic 兼容端点，对接收 `adaptive + effort` 并映射为自家思考档位有实测旁证，具体支持情况以所用端点为准。但请注意：**一旦在配置中开启了思考档位，QuickQuip 就会遵循 Anthropic 契约不再下发非默认的 `temperature`**（哪怕上游中转站实际上忽略了思考参数，你的自定义温度也不会下发）。
-  - **历史对话兼容问题**：某些兼容端点会拒绝历史 thinking 内容。若只在多轮工具对话中出错，请结合 Trace 核对返回的错误和历史内容；Claude 适配器没有自动剥离历史推理后重试的处理。历史保留与降级规则见[开发说明](../dev/llm-module.md#历史回放的协议约束)。
+  - 这类面向 Claude Code 客户端设计的 Anthropic 兼容端点通常支持接收 `adaptive + effort` 并映射为各自模型的思考档位。需注意：**只要在配置中开启了思考档位，QuickQuip 就会按 Anthropic 协议要求省略非默认的 `temperature`**（即使上游中转站实际上忽略了思考参数，自定义温度同样不会下发）。
+  - **历史对话兼容问题**：部分兼容端点会拒绝历史 thinking 内容。若仅在多轮工具对话中报错，请结合 Trace 核对上游返回的错误与历史内容；Claude 适配器不做自动剥离历史推理重试，历史保留与降级规则见[开发说明](../dev/llm-module.md#历史回放的协议约束)。
 - **Gemini 协议**：`thinkingLevel` 仅适用于 **Gemini 3.x**；**Gemini 2.5** 仅认识 `thinkingBudget`；而 **Gemini 2.0** 系列完全不支持思考参数（配置后会报错），且 `thinkingLevel` 与 `thinkingBudget` 绝不能同时发送。
 
 ---
@@ -389,11 +437,14 @@ QuickQuip 内部统一的 6 个思考档位（`low` $\rightarrow$ `ultra`）在�
 
 #### 图片预算与多轮对话排障
 
-`max_inline_media_bytes` 限制一次请求中全部内联图片解码后的总字节数，默认 5 MiB，`0` 表示不限。用户图片和工具结果共用预算。超限图片会先尝试压缩，仍放不下时跳过它和后续低优先级图片；优先保留当前提问、引用和近期消息里的图片。
+`max_inline_media_bytes` 限制单次请求中全部内联图片解码后的总字节数，默认 `5242880`（5 MiB），设为 `0` 表示不限制。用户输入图片与工具返回图片共用该预算；超限图片会先尝试压缩，仍放不下时跳过该图及后续低优先级图片，优先按“当前提问 → 引用消息 → 合并转发 → 近期群消息”的顺序保留图片（压缩与媒体组装细则见[图片输入实现](../dev/llm-module.md#43-图片输入边界)）。
 
-如果上游提示请求体过大，可以调小该值。图片经过 Base64 编码后体积约增加三分之一，另外还要计入文本与工具定义。压缩和媒体组装的具体规则见[图片输入实现](../dev/llm-module.md#43-图片输入边界)。
-
-Gemini 和 Responses 需要完整的工具调用与结果配对。工具批次超过轮次上限时会停止本轮，排障时检查 `tool_max_calls_per_round` 和模型返回的工具数。Responses 对符合条件的历史推理错误会去除历史 reasoning 后重试一次；Claude 不采用这条重试路径。完整条件见[历史回放说明](../dev/llm-module.md#历史回放的协议约束)。
+常见多轮与媒体报错处理：
+- **上游返回请求体过大（如 HTTP `413`）**：图片经 Base64 编码后体积约增加三分之一，并需与对话文本、工具定义共享网关请求体上限；遇到体积超限时，请调小该渠道或模型的 `max_inline_media_bytes`。
+- **多轮工具调用提前停止**：Gemini 与 OpenAI Responses 要求历史消息中的工具调用与工具结果严格成对；当模型单轮返回的工具调用数量超过 `tool_max_calls_per_round` 时，系统会中止本轮以防写入残缺配对。排障时请结合日志检查模型单轮调用数，按需调大 `settings.runtime.tool_max_calls_per_round`。
+- **跨渠道切换或严格上游报历史推理／签名 HTTP `400` 错误**：
+  - **Gemini `thoughtSignature` 兼容与自动降级重试**：适配器会自动剔除流式尾包的纯空文本块，并为缺少签名的历史 `functionCall` 填入官方哨兵值 `skip_thought_signature_validator`；当跨中转站切换或上游返回 HTTP `400` 明确拒绝历史 `thoughtSignature` 时，系统会自动降级历史模型轮中的签名（将工具调用签名替换为哨兵值，并剥离服务端工具中间块与普通签名）后重试一次。
+  - **OpenAI Responses 与 Claude 历史推理**：Responses 遇到符合条件的历史 reasoning 校验错误时会自动剥离历史 reasoning 重试一次；Claude 适配器不做自动剥离重试（完整条件见[历史回放说明](../dev/llm-module.md#历史回放的协议约束)）。
 
 ---
 
@@ -418,7 +469,8 @@ Gemini 和 Responses 需要完整的工具调用与结果配对。工具批次�
 }
 ```
 
-- **拼接顺序**：`style_profile` 共享段落排在前面，`style_overrides` 专属追加段落排在后面，两者合并后附加到每次调用的 System Prompt 最末尾。
+- **拼接顺序**：`style_profile` 共享段落排在前面，`style_overrides` 专属追加段落排在后面，两者合并后在 v1/v2 人格中拼于风格段后，在 v3 人格中放入 `<voice_anchor>` 段内（`skills` 目录仍保持在 System Prompt 静态末尾）。
+- **定位分工**：`style_profiles` 用于约束格式与模型共性偏好（禁用 AI 助手腔、Markdown、括号动作旁白等）；对话节奏与声腔由各人格卡自身定义。
 - **空字符串占位**：将某个 `style_profile` 的内容设为空字符串 `""` 是完全合法的（相当于声明一个空占位符，不注入任何额外文本，方便日后统一调校）。
 - **引用完整性**：引用不存在的 `style_profile` 名称，或者直接删除仍被渠道/模型引用的 `style_profile`，在保存时都会返回依赖冲突报错。`config/llm.json.example` 随附了按模型谱系命名的四个内置示例家族（`openai_family` / `gemini_family` / `claude_family` / `general`），可直接复用或修改。
 
@@ -426,7 +478,7 @@ Gemini 和 Responses 需要完整的工具调用与结果配对。工具批次�
 
 ### `pricing` — 模型定价表（成本统计来源）
 
-采用 **每百万 Token 美元单价（USD / MTok）** 计价，是 Web Admin“用量”页计算美元成本（`cost_usd`）的唯一价格来源：
+采用 **每百万 Token 美元单价（USD / MTok）** 计价，是 Web Admin“LLM 用量”页计算美元成本（`cost_usd`）的唯一价格来源：
 
 ```json
 {
@@ -457,7 +509,7 @@ Gemini 和 Responses 需要完整的工具调用与结果配对。工具批次�
 | `cache_read_per_mtok` | 缓存命中读取单价（可选；设为 `null` 或省略时，自动回退按 `input_per_mtok` 普通输入价计算） |
 | `cache_write_per_mtok` | 缓存写入单价（可选；无缓存写入溢价的模型可省略，回退按 `input_per_mtok` 计算） |
 
-- **计费匹配规则**：严格按 **`(provider_id, 本次请求发出的 model 名)`** 精确匹配，上游响应中如果改写了模型名称（如去掉前缀或返回日期快照名）不影响匹配。免费模型请显式填 `0`；未配置价格记录的模型会在用量页标记为“未定价”（成本暂计为 0）。
+- **计费匹配规则**：严格按 **`(provider_id, 本次请求发出的 model 名)`** 精确匹配，上游响应中如果改写了模型名称（如去掉前缀或返回日期快照名）不影响匹配。免费模型请显式填 `0`；未配置价格记录的模型会在“LLM 用量”页标记为“未定价”（成本暂计为 0）。
 - **JSON 格式版本（`format_version: 2`）**：当前导出 JSON 为版本 `2`。当导入旧版（`format_version: 1`）JSON 时，后端会自动把能明确归属的旧版全局兜底价转换到具体渠道下，并在导入预览报告中逐条列出归属与移除结果（详见 [LLM 配置管理](llm-configuration.md#模型参数与引用)）。
 
 ---
@@ -537,7 +589,7 @@ Gemini 和 Responses 需要完整的工具调用与结果配对。工具批次�
 | 键名 | 说明 |
 |----|------|
 | `enabled` | 全局总开关（`true` / `false`） |
-| `generate_cron` / `publish_cron` | 后台生成总结的 cron 表达式，以及发往群内的发布 cron 表达式 |
+| `generate_cron` / `publish_cron` | 后台生成总结的 cron 表达式，以及发往群内的发布 cron 表达式（发群时优先使用合并转发，若合并转发失败则自动降级渲染为单张浅色卡片长图发送；定时自动补发最多保留近 2 天内记录，单条最多尝试 3 次，同群按日期顺序串行发送） |
 | `min_messages` | 当日最小群消息数（不足时自动跳过不生成） |
 | `summary_length_hint` | 提示模型生成的目标字数 |
 | `routes.daily_summary` | 每日总结专属的有序模型级联候选列表 |
@@ -554,7 +606,7 @@ Gemini 和 Responses 需要完整的工具调用与结果配对。工具批次�
 |----|------|--------|
 | `enabled` | 全局总开关 | `false` |
 | `generate_cron` | 报告生成 cron 表达式 | 周报：`0 9 * * 1`（每周一 09:00）<br>月报：`0 9 1 * *`（每月1日 09:00） |
-| `publish_cron` | 报告发布 cron 表达式（周报与月报共用，每天检查发布新报告并补发未发布的报告） | `0 10 * * *`（每天 10:00） |
+| `publish_cron` | 报告发布 cron 表达式（周报与月报共用，发群时优先合并转发、失败自动降级为单张长图；每天检查发布新报告并在补发窗口内补发未发布记录：周报近 14 天、月报近 35 天，单条最多尝试 3 次，同群按周期顺序串行发送） | `0 10 * * *`（每天 10:00） |
 | `min_messages` | 周期内触发生成的最小消息数门槛 | 周报：`100` / 月报：`300` |
 | `length_hint` | 目标生成字数提示 | 周报：`2000` / 月报：`2500` |
 | `input_char_budget` | **月报专属**：月报终稿聊天记录字符总预算（最小值为 `8000`） | `240000` |
@@ -599,7 +651,7 @@ Gemini 和 Responses 需要完整的工具调用与结果配对。工具批次�
 | `protocol` 取值 | 协议行为与适用服务说明 |
 |---|---|
 | `minimax_t2a_http` | MiniMax 同步 HTTP TTS（响应体直接包含 hex 编码音频） |
-| `minimax_t2a_async` | MiniMax 异步 TTS（创建任务 $\rightarrow$ 轮询状态 $\rightarrow$ 下载音频文件） |
+| `minimax_t2a_async` | MiniMax 异步 TTS（创建任务 → 轮询状态 → 下载音频文件） |
 | `openai_tts` | OpenAI TTS 兼容协议（`POST /audio/speech`，响应体为音频二进制流）。广泛兼容 **edge-tts、GPT-SoVITS、piper** 等本地语音服务的 OpenAI 包装层（对接本地无鉴权服务时可省略 `api_key_env`，请求时不附带 Authorization 头） |
 | `http_tts` | 通用自定义原始 HTTP POST 协议：请求体 JSON 直接从模型配置的 `extra_body` 模板派生，支持 `{text}` 和 `{voice}` 占位符自动替换，专用于对接非 OpenAI 格式的本地自建 TTS 服务（注：`extra_body` 中以双下划线开头的 `__path` 请求路径与 `__method` HTTP 方法属于内部控制字段，不会发往请求体） |
 
@@ -608,11 +660,12 @@ Gemini 和 Responses 需要完整的工具调用与结果配对。工具批次�
 ### 3. `[asr]` — 语音消息识别（语音转文字）
 
 用于将群友或私聊发送的 OneBot V11 `record` 语音消息自动转写为文字，并注入 LLM 对话上下文：
-- **优先复用协议端转写**：如果 OneBot 协议端已经在语音消息段中直接提供了 `text` / `transcript` / `transcription` 字段，QuickQuip 会直接采用该文本；否则会调用 OneBot `get_record` 接口拉取音频文件，再发给此处配置的 ASR 渠道进行转写（转写出的文本在进入 LLM 前同样会经过统一敏感词过滤）。
+- **优先复用协议端转写**：如果 OneBot 协议端已经在语音消息段中直接提供了 `text` / `transcript` / `transcription` 字段，QuickQuip 会直接采用该文本；否则下载语音 URL 或读取本地／`get_record` 返回的文件，按字节魔数完成格式识别后再交给此处配置的 ASR 渠道（转写出的文本在进入 LLM 前同样会经过统一敏感词过滤）。
+- **原始格式转码与降级**：标准 SILK（`#!SILK_V3`）与腾讯前缀 SILK（`\x02#!SILK_V3`）由内置独立子进程自动解码为 16 kHz 单声道 16-bit WAV；原始 AMR／AMR-WB（`#!AMR\n`、`#!AMR-WB\n`）在宿主机或容器 `PATH` 中存在系统 `ffmpeg` 时转为 WAV，未安装 `ffmpeg` 时记录日志并跳过该段语音；可识别的 WAV、MP3、OGG、FLAC、M4A、WebM 直接透传，非音频内容或解码失败按段跳过。
 
 | 层级 | 键名 | 说明 |
 |---|---|---|
-| **`[asr]`** | `enabled` / `default_model` / `max_audio_bytes` | 总开关、默认 ASR 模型 ID、以及单条语音最大字节数上限（超过此大小则自动跳过转写） |
+| **`[asr]`** | `enabled` / `default_model` / `max_audio_bytes` / `max_decoded_bytes` | 总开关、默认 ASR 模型 ID、原始语音下载／读取字节上限（默认 25 MiB），以及转码后 WAV 字节上限（默认 25 MiB）；任一上限超出均跳过该段转写 |
 | **`[[asr.providers]]`** | `id` / `protocol` / `base_url` / `api_key_env` / `timeout_seconds` | 当前 `protocol` 固定支持 **`openai_transcriptions`**（即 OpenAI 兼容的 `POST /audio/transcriptions`，采用 `multipart/form-data` 上传音频） |
 | **`[[asr.providers.models]]`** | `id` / `label` / `model` / `language` / `prompt` / `response_format` | `language` 为可选语言提示（如 `zh`），`prompt` 为可选上下文提示词，`response_format` 支持 `json` 或 `text` |
 
@@ -683,14 +736,39 @@ Gemini 和 Responses 需要完整的工具调用与结果配对。工具批次�
 
 | 配置区段 | 命中后的处理行为 |
 |------|------|
-| **`[block.<category>]`** | **硬拦截级**：命中后直接阻断 LLM 输入、替换脱敏 LLM 输出，或在工具调用链路上拒绝执行 / 替换工具返回结果 |
-| **`[soft.<category>]`** | **软观察级**：命中后仅记录审计日志，不阻断正常请求或回复 |
+| **`[block.<category>]`** | **硬拦截级**：命中后阻断 LLM 与多模态生成输入、替换脱敏模型输出、拒绝工具调用或清洗工具返回结果；在全局 OneBot 文本出口守卫（普通消息与合并转发节点）及长消息发群前预扫中命中时，直接替换为单条固定提示（不执行合并转发，也不降级渲染为 PNG 长图）；词云与热词统计静默跳过命中消息，不计入词频 |
+| **`[soft.<category>]`** | **软观察级**：命中后记录审计日志，对话请求、工具调用与消息出站均照常放行（词云统计不记录 `soft` 日志） |
 
-- 每个分类下使用 `words = ["词1", "词2"]` 定义词表；为保护隐私，命中日志中**记录命中的类别名称与词条哈希，不记录命中原文**。
+- 每个分类下使用 `words = ["词1", "词2"]` 定义词表；为保护隐私，命中日志**仅记录环节、类别名称与词条 SHA-256 前 12 位，不记录命中原文**。
 
 ---
 
-## `config/chat_rules.toml` — 正则规则、语境规则与接龙
+## `config/chat_rules.toml` — 作息检测、正则规则、语境规则与接龙
+
+`config/chat_rules.toml.example` 为默认零生效规则的干净模板；可选的《新三国》梗预设位于 `config/presets/three_kingdoms.toml`，按需合入即可。保存或热重载时会对 TOML 语法、字段类型、正则表达式与重名规则做完整校验，校验失败时保留当前生效规则。
+
+### 0. `[timezone]` — 作息检测（时区猜测）
+
+```toml
+[timezone]
+enabled = false
+wake_target = "07:30"
+sleep_target = "23:30"
+max_message_length = 40
+city_selection = "weighted"
+```
+
+| 字段 | 说明 | 默认值 |
+|------|------|--------|
+| `enabled` | 全局开关；关闭时所有群均不触发作息检测 | `false` |
+| `wake_target` / `sleep_target` | 起床与睡觉的基准时刻（`HH:MM`） | `"07:30"` / `"23:30"` |
+| `max_message_length` | 参与判定的最大消息字数，超长消息直接跳过 | `40` |
+| `city_selection` | 同 UTC 偏移城市选取方式：`"weighted"`（常见城市优先并随机抽样）或 `"deterministic"`（固定按时区名排序） | `"weighted"` |
+| `wake_patterns` / `sleep_patterns` | 起床与睡觉的触发正则列表（可选，不写使用内置边界正则） | 内置 |
+| `exclude_patterns` | 排除语境正则列表（否定词、他人主语、过去时、疑问句等） | 内置 |
+| `wake_templates` / `sleep_templates` | 回复模板列表（支持多条随机），可用 `{current_time}`、`{sender_name}`、`{primary}`、`{second}`、`{third}`、`{action}` | 内置 |
+
+---
 
 ### 1. `[rate_limit_rules]` — 限流桶定义
 
@@ -798,7 +876,7 @@ chain           = ['第一', '第二', '第三']
    - **“命中”的计数时点**：防连发与保底中的“命中”指的是**掷骰子通过的那一刻**——如果掷骰通过后，因为后续语境不匹配或触及每分钟限流而被拦截，这次防连发窗口依然会被消耗掉（语境规则的连哑同样按第一层快筛正则命中时计算）。
    - **切勿给记分游戏桶调低概率**：复读、接龙和内置游戏是**先推进游戏进度与得分，最后才走限流桶决定是否发出回复文本**。如果把这些游戏桶的 `probability` 设低，会出现“后台已经扣分/加分了，但群里没发结果通知”的怪象，因此游戏桶请保持 `probability = 1`。
    - **覆写系统预定义桶（如 `timezone_wake`、`sts_card_le`、`llm_chat`）必须写全字段！**
-     由于 TOML 表采用整条替换语义，如果你在 `chat_rules.toml` 中覆写系统内置限流桶，**必须把 `global_limit` 和 `user_limit` 一并写全**！如果只写了一个 `{ probability = 0.5 }` 的残缺条目，配置加载时会打出警告并导致限流器构建失败（**服务启动即崩溃**）。此外，若调低了 `llm_chat` 桶的概率，机器人对群友直接 `@` 提问也会偶发沉默，仅建议在确实需要全局降噪时使用（仓库自带的 `config/chat_rules.toml.example` 已提供完整的内置桶覆写示例与新三国规则分层概率预设）。
+     由于 TOML 表采用整条替换语义，在 `chat_rules.toml` 中覆写系统内置限流桶时，**必须把 `global_limit` 和 `user_limit` 一并写全**，缺字段会被配置校验拦截。此外，若调低 `llm_chat` 桶的概率，机器人对群友直接 `@` 提问也会偶发沉默，仅建议在确实需要全局降噪时使用（`config/chat_rules.toml.example` 提供了内置桶覆写示例，新三国预设见 `config/presets/three_kingdoms.toml`）。
 
 ---
 
@@ -832,7 +910,14 @@ style_prompt  = '''
 scope         = ['group']  # 可选限制适用范围：'group' / 'private'，省略则群聊与私聊均可用
 ```
 
-- **支持 Structured v2 结构化扩展表**：除了上述扁平字段外，人格文件还支持自由扩展表及 `structured v2` 规范（示例见 `config/personas.example/structured.toml`），其中的 `[identity]`、`[biography]`、`[cognition]`、`[instinct]`、`[voice]` 等扩展表会被运行时自动组装渲染进最终的 System Prompt 中。
+- **作用域继承键（`_shared.toml`）**：除通用的 `shared_system_prompt` 与 `shared_style_prompt` 外，还支持 `shared_group_system_prompt`、`shared_private_system_prompt`、`shared_group_style_prompt`、`shared_private_style_prompt`，为单作用域人格（`scope = ["group"]` 或 `scope = ["private"]`）提供独立共享准则。
+- **Structured v2 结构化扩展表**：除了上述扁平字段外，人格文件还支持 `structured v2` 规范（示例见 `config/personas.example/structured.toml`），其中的 `[identity]`、`[biography]`、`[cognition]`、`[instinct]`、`[voice]`、`[boundaries]`、`[world]` 等扩展表会被运行时自动组装渲染进最终的 System Prompt 中。
+- **Persona v3 拓扑与按需百科（`schema_version = 3`）**：当人格文件声明 `schema_version = 3` 时，编译层按“`<persona_core>` → `<host_contract>` → `<voice_anchor>`”三段结构组装，支持以下字段（示例见 `config/personas.example/v3-topology.toml`）：
+  - `[portrait]`：常驻精简视觉锚点，通过 `appearance`（容貌身材）与 `attire`（穿着打扮）保持跨轮外貌与衣着一致性；详尽多再临变体的 `[appearance]` 档案表与 `[audit]` 备忘保留在文件中作参考，不进入每轮常驻 System Prompt。
+  - `[mind]` 与 `[topology]`：定义核心驱动、判断逻辑、盲点、压力反应、行为向量及情境切换（`phase_shifts`）。
+  - `[voice]`：定义声腔 `register`、节奏 `rhythm`、语气切换 `tone_shift`、低频自然词库 `lexical_palette` 与语言禁区 `anti_patterns`。
+  - `[[dialogue_examples]]`：最多 4 组中性的短对话示例；按渠道 `persona_few_shot` 策略（默认 `auto`）在支持的协议上置于 `messages` 历史头部。
+  - `[[lore]]`：带 `triggers` 的角色百科卡片；仅在当前消息、引用文本或最近 2 条现场发言命中触发词时注入当轮【轮次上下文】信封的 `lore` 段，单轮上限 3 条 / 800 字符。
 
 ### 4. SearXNG 容器配置（`docker/searxng/settings.yml`）
 项目内置的 `docker-compose.example.yml` 包含开箱即用的 `searxng` 服务，其配置文件位于 `docker/searxng/settings.yml`（默认绑定在 `http://127.0.0.1:8888`，并已开启 `json` 格式输出接口供 Bot 直接调用）：

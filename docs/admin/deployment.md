@@ -1,6 +1,6 @@
 # QuickQuip 云端 Docker 部署指南
 
-本文面向 Linux 服务器上的 Docker Compose 部署，介绍**手动安装、自动发布脚本（`deploy-v4`）、首次登录协议端与后台，以及日常维护**。
+本文面向 Linux 服务器上的 Docker Compose 部署，介绍**手动安装、自动发布脚本（`deploy-v4`）、接入协议端、登录后台，以及日常维护**。
 
 > **相关文档导航**：
 > - 部署位置（`local`/`cloud`）与运行方式（`source`/`docker`）的定义，以及本地/源码安装入口：见[安装与部署方式](installation.md)
@@ -15,10 +15,10 @@
 - **Linux 服务器**：建议从 **2 核 / 2G 内存 + 2G swap** 起步（v1.12.2 全栈验收在此规格下稳态内存占用约 0.7G RSS；后续可根据并发量与启用功能观察内存水位）。
 - **容器环境**：已安装 Docker 和 Docker Compose。
 - **Node.js + pnpm**：用于构建 Web Admin 前端（如果走手动部署，需安装在服务器上；如果使用 `deploy-v4` 自动部署脚本，只需安装在你执行脚本的本地电脑上）。
-- **QQ 账号**：用于登录 OneBot 协议端（当前部署模板默认适配器为 **LLBot**，各适配器支持状态见 [onebot-adapters.md](onebot-adapters.md)）。
+- **OneBot V11 协议端**：部署者自行安装并管理 QQ 登录。按[接入说明](onebot-adapters.md#连接-quickquip)准备容器可达的连接。
 
 ### 2. 网络与服务器连通性
-请按所需的 CPU 架构、资源容量及网络条件选择服务器（费用按服务商当前报价核对）。在正式开始完整部署前，请先确认服务器能够正常访问以下目标：
+请按所需的 CPU 架构、资源容量及网络条件选择服务器。在正式开始完整部署前，请先确认服务器能够正常访问以下目标：
 - Docker 镜像源与 Python 包镜像源
 - QQ 协议端连接
 - 所选用的 LLM 模型 API 接口
@@ -33,7 +33,7 @@
 > - **使用 `deploy-v4` 自动部署脚本**：
 >   1. 先在**本地项目**准备好下方 **第 3 步** 所列的模板、配置与资产；
 >   2. 按[部署工具的 SSH 设置](../../scripts/deploy/README.md#ssh-connection)配置好本地到服务器的 SSH 连接；
->   3. **搜索服务（SearXNG）需先在服务器上单独准备就绪**；
+>   3. 在服务器上准备独立的 OneBot 协议端和 SearXNG 服务；
 >   4. 准备完成后，直接跳到后文的[自动部署与版本回滚](#自动部署与版本回滚)章节，首次部署按场景表选择参数；日常部署使用其后的操作示例。
 
 ---
@@ -53,7 +53,7 @@ sudo usermod -aG docker $USER
 
 在项目结构中：
 - `prod.example/`：存放生产环境 Compose 编排与通知配置的公开示例。
-- `prod/`（私有目录）：存放服务器真实生效的 Compose 编排、运维通知密钥与协议端登录状态。
+- `prod/`（私有目录）：存放服务器真实生效的 Compose 编排、巡检配置和运维通知密钥。
 - `scripts/deploy/` 与 `scripts/ops/`：分别存放通用部署程序与巡检程序，随代码仓库版本更新。
 
 如果采用手动安装，推荐从本地准备好的私有工作目录将完整项目上传至服务器：
@@ -82,8 +82,8 @@ cp prod.example/docker-compose.yml prod/docker-compose.yml
 
 | 环境变量 | 填写说明 |
 |---|---|
-| `QQ_ACCOUNT` | 用于机器人登录的 QQ 号 |
-| `ONEBOT_ACCESS_TOKEN` | 自定义的 OneBot 连接口令（在第 5 步配置 LLBot 时需填入同一个值） |
+| `ONEBOT_WS_URLS` | 正向 WebSocket 填入容器可达的地址列表。反向 WebSocket 使用 `[]` |
+| `ONEBOT_ACCESS_TOKEN` | 与自备协议端配置相同的访问令牌 |
 | `DRIVER` | 使用正向 WebSocket 连接时，保持示例值 `~fastapi+~websockets` |
 | `WEB_ADMIN_PASSWORD` | 自定义的 Web Admin 后台登录密码（请替换掉示例占位值） |
 | `QUICKQUIP_SEARXNG_BASE_URL` | 从 Bot 容器内部可访问的 SearXNG 搜索服务地址（生产模板启动时**必填**，需取消注释） |
@@ -112,6 +112,10 @@ cp prod.example/docker-compose.yml prod/docker-compose.yml
 
 其他功能可以在基本部署完成后按[可选配置](#可选功能配置)添加。
 
+#### 3.4 准备协议端
+
+按服务自身的说明启动 OneBot V11 协议端并登录 QQ。将网络和鉴权配置写入双方部署文件。两套 Compose 共用外部网络时，可按[共享网络步骤](onebot-adapters.md#两个独立-compose-使用共享网络)配置。已有部署仍随 QuickQuip 启动 LLBot 时，先按[旧部署迁移步骤](onebot-adapters.md#从随-quickquip-启动的-llbot-迁移)拆分。
+
 ### 4. 启动服务
 
 #### 构建前端并启动容器
@@ -135,36 +139,15 @@ docker compose --env-file ../.env up -d
 > **关于中间那条 `init` 初始化命令**：
 > 该命令借用了 `web-admin` 容器的可写配置挂载，用于创建初始的空配置库（或将旧版 `llm.toml` 迁移入库），执行完成后容器即自动退出。全新安装完成后 LLM 功能默认保持关闭状态，稍后在第 7 步通过 Web 后台启用；如果是已有配置库的老版本升级，请务必按[初始化与升级](llm-configuration.md#初始化与升级)或[存储迁移步骤](storage-migration.md)的停服和备份要求执行。
 
-### 5. 首次登录 OneBot 协议端（LLBot）
+### 5. 确认 OneBot 已连接
 
-协议端容器首次启动后需要用手机 QQ 扫码登录。以下以当前默认适配器 **LLBot 7.3.2** 为例（完整 Profile、固定版本号 `initialencounter/llonebot:v7.12.14-7.3.2-45758` 的 pin 原因及其他适配器状态见 [onebot-adapters.md](onebot-adapters.md)）：
-
-#### 方式一：直接看容器日志扫码
+在服务器的 `prod/` 目录执行：
 
 ```bash
-cd /path/to/QuickQuip/prod
-docker compose --env-file ../.env logs -f llbot
-```
-日志中会打印出二维码或登录链接，使用手机 QQ 扫码确认即可。
-
-#### 方式二：通过 SSH 隧道访问 LLBot WebUI 扫码并配置对接（推荐）
-
-模板中 LLBot 的 WebUI 端口（`3080`）仅绑定在服务器本机 `127.0.0.1`。请在**你自己的本地电脑终端**建立一条 SSH 隧道（将 `user@server` 替换为你的服务器账号与 IP）：
-
-```bash
-ssh -N -L 3080:127.0.0.1:3080 user@server
+docker compose --env-file ../.env logs --tail 80 quickquip
 ```
 
-保持该终端窗口不关闭，在本地浏览器打开 `http://127.0.0.1:3080` 扫码登录（登录态持久化保存在 `prod/llbot-qq/`，LLBot 配置保存在 `prod/llbot-data/`）。
-
-- **必做：在 WebUI 中启用 OneBot 网络对接**：
-  新部署的 LLBot 默认将四种网络对接方式（正向 WS / 反向 WS / HTTP / HTTP 上报）**全部关闭**。请在 WebUI 中开启你需要的对接方式——若使用默认的正向 WebSocket（服务端），**Token 为必填项，且必须与根目录 `.env` 中的 `ONEBOT_ACCESS_TOKEN` 完全一致**，否则 QuickQuip 无法连上协议端。
-- **容器重启后的快速登录与异常处理**：
-  只要 `prod/llbot-qq/` 登录态目录完好，重启容器后 LLBot 通常会触发快速登录（`QUICK_LOGIN_QQ` 生效，免扫码），但快速登录有时效性，过期后仍需重新扫码。
-  - 若遇到登录异常，请先执行 `docker compose --env-file ../.env restart llbot` 重启容器（切勿随意删除 `llbot-qq/`）。
-  - 如果刚扫码成功后发现发消息无响应，且日志里出现 `getSelfNick` 等 `TypeError` 报错，只需执行一次 `restart llbot` 触发快速登录即可恢复正常。
-
----
+日志出现预期账号的 `Bot … connected` 后继续验证收发。若迟迟未连接，检查两端正在使用的 WebSocket 方向、地址及令牌。反向 WebSocket 需确认协议端能访问 Bot 的监听端口；正向 WebSocket 需确认协议端已登录且其端口从 Bot 容器可达。
 
 ### 6. 验证基础运行
 
@@ -176,7 +159,7 @@ docker compose --env-file ../.env ps
 docker compose --env-file ../.env logs -f quickquip
 ```
 
-1. **验证基础收发**：在机器人所在的 QQ 群里发送一句“**早安**”，如果收到机器人的时区猜测回复，说明群消息收发与基础规则响应已打通。
+1. **验证基础收发**：在机器人所在的 QQ 群里发送 `/roll`，如果收到机器人的掷骰回复，说明群消息收发与基础响应已打通。
 2. **验证贴吧功能（如已启用）**：在群内发送 `/tieba status` 和 `/tieba refresh` 进行验证。
 
 ---
@@ -185,7 +168,7 @@ docker compose --env-file ../.env logs -f quickquip
 
 ### 7. 登录 Web 管理后台与首次启用 LLM
 
-Compose 启动时会同时运行 `web-admin` 容器（内部运行 `python web_api.py` 监听 `0.0.0.0:5104`，宿主机侧仅绑定在 `127.0.0.1:5104`）。
+Compose 启动时会同时运行同镜像的 `env-agent`、`quickquip` 和 `web-admin` 三个容器（其中 `web-admin` 内部运行 `python web_api.py` 监听 `0.0.0.0:5104`，宿主机侧仅绑定在 `127.0.0.1:5104`）。
 
 #### 7.1 建立 SSH 隧道并登录后台
 
@@ -197,12 +180,13 @@ ssh -N -L 5104:127.0.0.1:5104 user@server
 
 保持隧道运行，在本地浏览器打开 `http://127.0.0.1:5104/ops/`，输入第 3 步在 `.env` 中设置的 `WEB_ADMIN_PASSWORD` 登录。
 
-进入后台概览页后，请按照[首次启用 LLM](llm-configuration.md#首次启用-llm)的步骤：添加一个模型渠道和模型 $\rightarrow$ 保存草稿并应用到 Bot $\rightarrow$ 等待 Bot 加载完成 $\rightarrow$ 在测试群开启 AI 并收到第一条回复。
+进入后台概览页后，请按照[首次启用 LLM](llm-configuration.md#首次启用-llm)的步骤：添加一个模型渠道和模型 → 保存草稿并应用到 Bot → 等待 Bot 加载完成 → 在测试群开启 AI 并收到第一条回复。
 
 #### 7.2 Web Admin 后台功能一览
 
 - **统计与群管**：各群消息统计、活跃用户、规则触发次数；群级规则实时 Toggle 开关；每日总结 / 每日播报群组管理。
 - **LLM 工坊与配置**：LLM 结构化配置、保存草稿／应用到 Bot、JSON 导入预览、Bot 实际加载状态监控与配置任务追踪。
+- **环境变量在线管理（只写不回显）**：在“系统安全 → 环境变量”页面维护根目录 `.env` 中的凭据与运行参数，已有变量值不回显，已绑定渠道的 API Key 与贴吧关键词支持热更新（详见[管理环境变量](environment.md)）。
 - **独立 TOML 配置在线编辑**：支持在线编辑 `config/generation.toml`、`config/chat_rules.toml`、`config/games.toml`、`config/awakening.toml`、`config/niuniu_text.toml`、`config/niuniu_text_safe.toml`（保存前会自动校验 TOML 语法）。
 - **敏感词状态查看（只读）**：后台仅提供敏感词过滤器的只读状态查看；`config/sensitive_words.toml` 词表文件只能通过服务器本地文件或部署流程维护，**不会**在 Web Admin 中回显或允许编辑。
 - **业务与监控面板**：记忆、对话、人格、群资料、低频唤醒、LLM 用量统计、MCP 状态、贴吧、词云、群语录、调度器监控、操作审计、金币经济与牛牛游戏面板。
@@ -253,15 +237,15 @@ python -m quickquip.tieba.login
 
 <a id="42-准备-cjk-中文字体文件词云与-svg-画图"></a>
 
-### 准备 CJK 中文字体文件（词云与 SVG 画图）
+### 准备 CJK 中文字体文件（词云、SVG 画图与长消息转图）
 
-词云（`/wordcloud`）与 SVG 画图（`draw_svg` 工具）共用同一个中文字体文件。该文件不随代码仓库分发，需手动下载放置：
+词云（`/wordcloud`）、SVG 画图（`draw_svg` 工具）以及长消息合并转发失败时的长图降级渲染（每日总结、周/月报与 `/profile`）共用同一个中文字体文件。该文件不随代码仓库分发，需手动下载放置：
 
 1. 从 [Google Fonts](https://fonts.google.com/noto/specimen/Noto+Sans+SC) 下载 `NotoSansSC-Regular.ttf`。
 2. 将其放入项目的 `data/fonts/NotoSansSC-Regular.ttf`（容器化部署时，`data/fonts/` 会随 `data/` 目录自动挂载进容器，上传一次即可持久生效）。
 
 > **缺少字体文件及不同平台的渲染差异**：
-> - **若缺失 `NotoSansSC-Regular.ttf`**：执行 `/wordcloud` 时 Bot 会直接回复明确的错误提示；而 `draw_svg` 会回退使用系统字体（在精简版 Linux 系统上中文可能会渲染成方框，因此强烈建议放置该字体）。
+> - **若缺失 `NotoSansSC-Regular.ttf`**：执行 `/wordcloud` 时 Bot 会直接回复明确的错误提示；`draw_svg` 会回退使用系统字体（在精简版 Linux 系统上中文可能会渲染成方框）；长消息长图降级会按常见系统路径与 `fc-match :lang=zh` 回退查找中文字体，若宿主机与容器内均无可用中文字体，则长图降级发送会失败并记为投递异常。
 > - **渲染引擎与 Emoji 字体**：SVG 渲染引擎 `resvg` 已包含在 `requirements.txt` 中，随 pip 依赖自动安装，无需额外系统构建步骤。文字优先使用上述 NotoSansSC 字体，Emoji 等字符则通过系统字体回退——官方 Playwright 基础镜像和 Windows 系统（微软雅黑 / Segoe UI Emoji）均自带彩色 Emoji 字体，无需额外处理；仅在精简 Linux 宿主机上裸机源码部署时，可能因缺少系统 Emoji 字体导致 Emoji 显示为方框。
 > - **渲染子进程资源保护**：渲染子进程的内存地址空间与 CPU 时间硬限制依赖 POSIX `rlimit`，在 Linux 等 POSIX 平台自动生效；Windows 平台则保留 8 秒墙钟超时（wall-clock timeout）兜底。
 
@@ -288,8 +272,9 @@ python -m quickquip.tieba.login
 |---|---|---|---|
 | **平铺部署老服务器，且仍在使用 `data/llm_config.db`** | `--migrate --migrate-storage` | `-Migrate -MigrateStorage` | 将平铺目录迁为 release 结构，同时保存基线、停止服务并完成存储拆分迁移（保留服务器现有配置，自动关闭本次配置同步） |
 | **平铺部署老服务器，但已完成存储迁移** | `--migrate --config-sync off` | `-Migrate -ConfigSync off` | 仅做目录结构迁移，关闭本次配置同步以保留服务器配置 |
-| **全新服务器首次部署（尚未扫码登录协议端）** | `--config-sync off --env local --skip-health` | `-ConfigSync off -EnvSource local -SkipHealth` | 使用本地 `.env` 初始化服务器，并跳过首次健康检查；部署完后按第 5、7 步扫码登录，再按[生产模板首次健康检查](../../scripts/deploy/README.md#commands)核验 |
-| **回滚到上一版本 / 指定历史版本** | `--rollback`（可加 `--release-id <id>`） | `-Rollback`（可加 `-ReleaseId <id>`） | 回滚代码版本（完整接口见 `bash scripts/deploy/deploy-v4.sh --help`） |
+| **全新服务器首次部署，OneBot 已就绪** | `--config-sync off --env local` | `-ConfigSync off -EnvSource local` | 使用本地 `.env` 初始化服务器，并验证应用服务和 OneBot 连接 |
+| **全新服务器首次部署，OneBot 将稍后连接** | `--config-sync off --env local --skip-health` | `-ConfigSync off -EnvSource local -SkipHealth` | 使用本地 `.env` 初始化服务器，并跳过首次健康检查；按协议端自己的说明完成 QQ 登录，然后按第 5、6 步核验连接和收发 |
+| **回滚到上一版本 / 指定历史版本** | `--rollback` 或 `--rollback <id>` | `-Rollback`（可加 `-ReleaseId <id>`） | 回滚代码版本（完整接口见 `bash scripts/deploy/deploy-v4.sh --help`） |
 
 > **注**：`--env local`（PowerShell：`-EnvSource local`）仅在关闭配置同步（`--config-sync off` 或 `--migrate-storage`）时用于显式指定上传本地 `.env`；普通日常部署已包含 `.env`。首次升级建议先保留线上配置，随后再明确初始同步方向。
 
@@ -336,18 +321,16 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 
 `prod/docker-compose.yml` 启动时会完成以下挂载与环境配置：
 - **搜索与环境变量**：通过 `../.env` 向 Bot 和 Web Admin 注入应用环境变量，并使用第 3 步配置的 `QUICKQUIP_SEARXNG_BASE_URL` 连接独立 SearXNG 服务。
+- **环境变量代理（`env-agent`）与双通信卷**：模板默认启用在线环境变量管理（`QUICKQUIP_ENV_MANAGEMENT_ENABLED: "true"`），运行同镜像的 `env-agent` 服务并将部署根目录单独挂载到 `/host/project`。`env-agent` 不开放网络端口、也不挂载 Docker Socket，通过两个私有 Unix Socket 命名卷隔离权限：`environment-control` 供 `env-agent`、`quickquip` 和 `web-admin` 同步只读环境快照，`environment-write` 仅挂载给 `env-agent` 与 `web-admin` 执行根 `.env` 写入。
 - **配置文件挂载**：将 `../config` 只读挂载到 Bot 容器内的 `/app/config`（注：`config/managed/` 由 Bot 和 Web 共享可写）。
-- **Skill 目录挂载**：将部署根目录共享的 `skills/`（扁平安装时即项目根 `skills/`，与 `data/` 同级）挂载到容器内 `/app/skills`——其中 `quickquip` 容器为**只读**，`web-admin` 容器为**读写**（以支持在 Web 后台 Skill 页在线管理）。
+- **Skill 目录挂载**：将部署根目录共享的 `skills/`（扁平安装时即项目根 `skills/`，与 `data/` 同级）挂载到容器内 `/app/skills`——其中 `quickquip` 容器为**只读**，`web-admin` 容器为**读写**（供 Web 后台 Skill 页在线管理）。
 - **群资料与词表挂载**：将 `../llm_about`（含全局与按群覆盖的 `vocab.yaml` / `identities.yaml`）挂载到 `/app/llm_about`。
 - **持久化数据挂载**：将 `../data` 挂载到 `/app/data`（存放统计数据、规则开关、运行期数据库等）。
 - **贴吧采集与基础镜像**：直接基于预装了浏览器与系统依赖的 Playwright Python 镜像运行贴吧采集，从 `/app/data/tieba/storage_state.json` 读取跨平台登录态；构建时通过构建参数将 pip 源切到国内镜像以减少云端拉取超时，也可通过 `PLAYWRIGHT_BASE_IMAGE` 自定义适合当前网络环境的 Playwright 基础镜像。
 
 ### OneBot 连接与配置重载
 
-- **`DRIVER` 环境变量与 OneBot 正/反向连接拓扑**：
-  - Compose 文件中的 `environment:` 插值与 `env_file:` 都会读取同一份 `.env`，因此在 `.env` 中设置 `DRIVER` 会同时穿透两层并作为**最终生效值**。
-  - **正向 WebSocket（默认模板）**：QuickQuip 作为 WS 客户端主动连接协议端（`ONEBOT_WS_URLS` 指向适配器的 WS 服务端，默认模板为 `ws://llbot:3001/`）。此时 `.env` 中的 `DRIVER` **必须填写 `~fastapi+~websockets`**（如果只写 `~fastapi` 则没有 WS 客户端能力，`ONEBOT_WS_URLS` 会被忽略并打出告警）。
-  - **反向 WebSocket（替代拓扑）**：在适配器管理界面启用反向 WS，让适配器主动连接 QuickQuip 的 `ws://<bot地址>:8080/onebot/v11/ws`（此时 QuickQuip 侧无需 WS client，详见 [onebot-adapters.md](onebot-adapters.md)）。当 `prod/llbot-data` 存在时，`deploy-v4` 脚本会自动把 `.env` 中的 `ONEBOT_ACCESS_TOKEN` 同步进 LLBot 的反向 WS 配置中，正、反向拓扑可以并存。
+- **OneBot 连接**：按照[接入说明](onebot-adapters.md#连接-quickquip)在根 `.env` 和协议端配置 WebSocket 及令牌。修改地址、驱动或令牌后，使用新环境重建 Bot 容器，并重新核对连接。
 - **配置库共享与在线热重载机制**：
   - Bot 和 Web 共享本机的 `config/managed/config.db`。自动部署脚本会保留生产环境数据库（本地配置库和旧 TOML 由各自的配置运维流程管理），并在切换发行版目录（release）后强制重建一次应用容器，确保源码和配置挂载指向最新发行目录。
   - **LLM 配置生效方式**：Bot 启动或重启时只读取**已发布快照（Published）**；在 Web Admin“LLM 配置”页修改配置后，需点击“保存草稿”并“应用”，等待配置任务完成及 Bot 确认实际加载版本。修改模型价格等无关字段时不会断开现有的 MCP 连接；若修改了 MCP 配置，其连接状态会独立回报。
@@ -355,19 +338,21 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 
 ---
 
-### Bot 与 Web 的挂载权限
+### 服务挂载权限对照
 
-| 宿主机路径 | 容器内路径 | `web-admin` 权限 | 用途说明 |
+| 宿主机路径或命名卷 | 容器内路径 | `web-admin` 权限 | 用途说明 |
 |---|---|---|---|
 | `../data` | `/app/data` | **读写** | 业务库、日志、Trace 库等运行期数据 |
-| `../config` | `/app/config` | **读写** | 支撑独立 TOML 在线编辑与首次迁移资产提取（注：即使同处该目录，`sensitive_words.toml` 也不通过 Web 编辑器读写） |
-| `../llm_about` | `/app/llm_about` | **读写** | 支撑后台“资料”页在线编辑群词表与身份 |
-| `${QUICKQUIP_ROOT:-..}/skills`（扁平安装即 `../skills`） | `/app/skills` | **读写** | 支撑后台“Skill”页在线安装、编辑与预置包同步落盘 |
+| `../config` | `/app/config` | **读写** | 在线编辑独立 TOML 配置及首次迁移提取资产（同目录下的 `sensitive_words.toml` 不开放 Web 读写） |
+| `../llm_about` | `/app/llm_about` | **读写** | 在后台“身份与词表”页在线编辑群词表与成员身份 |
+| `${QUICKQUIP_ROOT:-..}/skills`（扁平安装即 `../skills`） | `/app/skills` | **读写** | 在后台“Skill”页在线安装、编辑和同步预置技能包 |
+| `environment-control`（命名卷） | `/run/quickquip-environment` | **读写** | 连接 `env-agent` 只读通道同步环境变量快照 |
+| `environment-write`（命名卷） | `/run/quickquip-environment-write` | **读写** | 连接 `env-agent` 管理通道提交根 `.env` 修改 |
 | `../frontend/dist` | `/app/frontend/dist` | 只读 | 前端静态构建产物 |
 | `../web_api.py` | `/app/web_api.py` | 只读 | Web 后端入口脚本 |
-| `../src` | `/app/src` | 只读 | 支撑 Hybrid 模式源码热更新 |
+| `../src` | `/app/src` | 只读 | Hybrid 混合模式下热更新 Python 源码 |
 
-> **安全边界**：与 `web-admin` 不同，`quickquip`（Bot 主容器）对文本配置目录、`llm_about` 以及共享 `skills/` 均保持**只读挂载（`:ro`）**；只有 `config/managed/` 目录是由 Bot 和 Web 共享可写的。
+> **权限隔离边界**：`quickquip`（Bot 主容器）对 `../config`、`../llm_about` 和共享 `skills/` 均保持**只读挂载（`:ro`）**，配置类目录中仅 `config/managed/` 可写（运行期数据写入 `../data`），并通过只读快照通道 `environment-control` 获取环境变量（不挂载 `environment-write`）；`env-agent` 单独将部署根目录挂载到 `/host/project`（应用逻辑仅读写根目录 `.env` 与 `data/environment/`，不访问业务数据库），不挂载 Docker Socket，也不开放外部网络端口。
 
 ---
 
@@ -394,9 +379,9 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 
 | 你修改了什么内容？ | 需要执行的生效命令（在 `prod/` 目录下） | 是否需要重建镜像？ |
 |---|---|---|
-| **仅修改了 `src/quickquip/` 或 `src/plugins/` 下的现有 Python 代码** | `docker compose --env-file ../.env restart quickquip web-admin` | **不需要**（重启即生效） |
+| **仅修改了 `src/quickquip/` 或 `src/plugins/` 下的现有 Python 业务代码** | `docker compose --env-file ../.env restart quickquip web-admin` | **不需要**（重启即生效） |
 | **仅重新构建了 `frontend/dist` 前端静态文件** | `docker restart quickquip-web-admin` | **不需要** |
-| **修改了 `pyproject.toml`、`requirements.txt`、`Dockerfile`，或在 `src/` 下新增/删除了文件** | `docker compose --env-file ../.env build quickquip`<br>`docker compose --env-file ../.env up -d quickquip web-admin` | **需要重建镜像** |
+| **修改了 `pyproject.toml`、`requirements.txt`、`Dockerfile`、`environment` 模块，或在 `src/` 下新增/删除了文件** | `docker compose --env-file ../.env build quickquip`<br>`docker compose --env-file ../.env up -d` | **需要重建镜像** |
 
 ---
 
@@ -404,7 +389,7 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 
 `scripts/maintenance/` 目录下随镜像分发了两个历史数据迁移回灌脚本：
 1. `backfill_record_identities.py`：为存量的记忆、语录和留言补齐正文片段与群成员引用索引（详细说明见 [record-identities.md](record-identities.md)）。
-2. `backfill_chat_archive.py`：将 v1.15.2 之前退役的旧版每日消息 / 词云 JSONL 文件（位于 `data/daily_msgs/`、`data/wordcloud_msgs/`）导入到统一的聊天记录归档库 `data/chat_archive.db` 中（导入完成且零失败后，即可安全清理旧的 JSONL 目录；Windows 懒人包用法见 [README.md](../../README.md)）。
+2. `backfill_chat_archive.py`：将 v1.15.2 之前退役的旧版每日消息 / 词云 JSONL 文件（位于 `data/daily_msgs/`、`data/wordcloud_msgs/`）导入到统一的聊天记录归档库 `data/chat_archive.db` 中（导入完成且零失败后，即可安全清理旧的 JSONL 目录；主机与 Windows 懒人包用法见[数据与资产维护](../../scripts/maintenance/README.md)）。
 
 在服务器容器内运行聊天归档回灌的命令如下：
 
@@ -420,26 +405,26 @@ docker compose --env-file ../.env exec -T quickquip python scripts/maintenance/b
 
 ## 日常维护
 
-当你手动修改了根目录 `.env` 或 Compose 编排文件后，需要在实际 Compose 所在目录重新 `up -d` 创建服务，才能让新的环境变量或卷挂载进入容器（如果只是修改了 `WEB_ADMIN_PASSWORD` 后台口令，可以只更新 `web-admin` 容器）。
+启用环境变量在线管理（生产模板默认开启）后，通过 Web Admin“系统安全 → 环境变量”更新已绑定渠道的 API Key 与贴吧关键词会在运行中自动热更新，无需重建容器（若通过 `qqsync push` 同步 `.env` 文件变化，工具仍会先暂停服务并按新 `.env` 重新启动容器，详见[配置同步](config-sync.md)）。当你在服务器手动修改了根目录 `.env` 中的启动期参数（如 `ONEBOT_*` 连接配置、监听端口、`WEB_ADMIN_PASSWORD`）或调整了 Compose 编排与卷挂载时，需在实际 Compose 所在目录重新执行 `up -d` 创建容器使其生效（若仅修改了 `WEB_ADMIN_PASSWORD`，可单独重建 `web-admin` 容器）。
 
 > **提示**：如果是通过 `deploy-v4` 部署的版本目录（release）结构，在服务器手动执行以下命令前，请先按[手动访问步骤](../../scripts/deploy/README.md#manual-compose-access)导出环境变量，并将下方命令中的 `--env-file ../.env` 替换为 `--env-file "$QUICKQUIP_ENV_FILE"`。
 
 ### 常用维护命令速查（平铺生产部署）
 
-先进入 `prod/`，按这次要做的事情选择一项。版本目录部署使用上面的环境变量与路径。
+进入 `prod/` 目录后，按维护场景执行对应命令：
 
 | 任务 | 命令 |
 |---|---|
-| 修改 `.env` 或 Compose 后重新创建服务 | `docker compose --env-file ../.env up -d quickquip web-admin` |
+| 修改启动期 `.env` 参数或 Compose 后重新创建服务 | `docker compose --env-file ../.env up -d` |
 | 修改已挂载 Python 源码后重启 | `docker compose --env-file ../.env restart quickquip web-admin` |
 | 查看实时日志（Ctrl+C 退出查看） | `docker compose --env-file ../.env logs -f` |
 | 停止并移除容器，保留挂载的数据目录 | `docker compose --env-file ../.env down` |
 
-依赖、Dockerfile 或 pyproject 修改后，需要先构建再启动：
+依赖、Dockerfile 或 `pyproject.toml` 修改后，需先重新构建镜像再更新全部应用服务（含 `env-agent`、`quickquip` 和 `web-admin`）：
 
 ```bash
 docker compose --env-file ../.env build quickquip
-docker compose --env-file ../.env up -d quickquip web-admin
+docker compose --env-file ../.env up -d
 ```
 
 ---
@@ -450,15 +435,11 @@ docker compose --env-file ../.env up -d quickquip web-admin
 **不需要。**
 QuickQuip 直接通过模型 API 提供对话能力，并通过 MCP 协议接入外部工具服务：
 - 内置网页搜索（`search_web`）由 SearXNG 提供；
-- Tavily 等外部扩展工具通过 MCP 接入（只需在后台将 MCP 服务配置到 `settings.mcp.servers` 后保存并应用；相关 API 凭据写入根 `.env`，宿主机路径与 sidecar 容器编排在私有 `prod/` 中维护即可，详见 [MCP 集成约定](../../docs/dev/mcp-integration.md)）。
+- Tavily 等外部扩展工具通过 MCP 接入（只需在后台将 MCP 服务配置到 `settings.mcp.servers` 后保存并应用；相关 API 凭据写入根 `.env`，宿主机路径与 sidecar 容器编排在私有 `prod/` 中维护即可，详见 [MCP 接入指南](mcp-servers.md)）。
 
-### 2. LLBot 登录态过期了怎么办？
-服务器更换 IP 或账号长时间未活动后，LLBot 可能会掉线并要求重新扫码：
+### 2. 协议端掉线后怎么办？
 
-```bash
-docker compose --env-file ../.env restart llbot
-docker compose --env-file ../.env logs -f llbot  # 在日志中查看新的登录二维码
-```
+先在协议端自身的管理界面或日志中检查 QQ 在线状态，按协议端文档完成重连或重新扫码登录，再回到 QuickQuip 日志确认连接已恢复；若协议端显示 QQ 已在线但 QuickQuip 仍未连上，请核对双方配置的 WebSocket 方向、连接地址与访问令牌是否一致。
 
 ### 3. 如何降低 QQ 账号被风控/冻结的概率？
 - 避免使用刚注册的新号，建议使用有一定正常使用历史的 QQ 号。
@@ -466,16 +447,16 @@ docker compose --env-file ../.env logs -f llbot  # 在日志中查看新的登�
 - 避免在短时间内高频、大量地群发消息。
 
 ### 4. 宿主机端口冲突怎么办？
-- 如果服务器上的协议端端口（LLBot 默认使用 `3001` / `3080`）或 Web Admin 端口（`5104`）已被其他程序占用，直接修改 `prod/docker-compose.yml` 中对应端口映射的**宿主机侧端口号**即可（`8888` 端口仅在同机自建 SearXNG 时才会用到）。
-- QuickQuip 主容器的 `8080` 端口仅用于 Docker 容器内部网络通信，不需要向宿主机外暴露。
+- Web Admin 端口冲突时修改 `prod/docker-compose.yml` 的宿主机侧端口。协议端端口在其自身编排中调整，之后更新连接它的地址。
+- Bot 容器内监听 `8080`。仅在协议端需要从容器网络外反向连接时，为 Bot 添加所需的端口映射。
 
 ### 5. 为什么配好了 LLM 却不生效 / 群里没反应？
 请按以下清单逐一排查：
 1. **检查配置发布状态与心跳**：进入 Web Admin“LLM 配置”页，确认配置库 schema 受支持、修改后的**草稿已点击“应用到 Bot”**（注意：单纯重启容器不会应用未发布的草稿！），且顶部显示的 `published_revision`（已发布版本）与 Bot 的 `loaded_revision`（实际加载版本）一致、Bot 心跳处于新鲜状态。若应用任务卡住或报错，点开该任务查看具体报错阶段。
-2. **检查 `.env` 必填项**：确认 `.env` 中已正确填写当前渠道所需的 API Key 环境变量、`QQ_ACCOUNT`，以及已启用 MCP 服务所需的 API Key。
+2. **检查 `.env` 必填项**：确认 `.env` 中已正确填写当前渠道所需的 API Key 环境变量，以及已启用 MCP 服务所需的 API Key。
 3. **检查 SearXNG 连通性**：确认搜索服务正在运行，且从 `quickquip` 容器内部能够正常访问 `.env` 中配置的 `QUICKQUIP_SEARXNG_BASE_URL`。
 4. **检查群身份索引文件（`identities.yaml`）**：确认 `llm_about/identities.yaml`（或群级覆盖 `llm_about/{群号}/identities.yaml`）存在且 YAML 格式正确。你可以在 Bot 启动日志中搜索对应提示来确认加载状态：文件缺失会记录 `INFO`、文件存在但仍是空模板会记录 `WARNING`、正常加载会打印 `已加载 N 条身份`。
 5. **查看容器报错日志**：运行 `docker compose --env-file ../.env logs -f quickquip`，检查是否有配置文件缺失或 API Key 缺失的明确报错。
 6. **重载独立资产与执行模型探活**：
    - 如果你修改的是本地人格（Persona）或词表文件，需在群内发送 `/llm reload`（或通过对应重载入口）使其生效。
-   - `/llm reload` 会在重载后自动探活当前群实际生效的 `provider/model`；如果你需要对所有渠道做全量连通性巡检，可在群内发送 `/llm probe`，或在 Web Admin 诊断页点击“**探活 Provider**”（这会对所有已配置的 provider 各发送一次 `max_tokens=1` 的真实请求，可能按渠道计费）。
+   - `/llm reload` 会在重载后自动探活当前群实际生效的 `provider/model`；如果你需要对所有渠道做全量连通性巡检，可在群内发送 `/llm probe`，或在 Web Admin “运维诊断”页点击“**探活 Provider**”（这会对所有已配置的 provider 各发送一次 `max_tokens=16` 的真实请求，可能按渠道计费）。

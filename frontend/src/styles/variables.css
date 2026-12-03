@@ -25,26 +25,29 @@
   /* ── Text ── */
   --qq-text: #1c2330;
   --qq-text-muted: #5b6678;
-  --qq-text-quiet: #9099a6;
+  --qq-text-quiet: #6b7687;
 
   /* ── Primary: QQ 蓝 ── */
   --qq-primary: #12b7f5;
   --qq-primary-dark: #0d9be0;
   --qq-primary-deep: #0a82c2;
+  --qq-primary-hover: #0a82c2;
   --qq-primary-soft: rgba(18, 183, 245, 0.12);
   --qq-primary-glow: rgba(18, 183, 245, 0.40);
-  --qq-primary-ink: rgba(13, 155, 224, 0.94);
+  --qq-primary-ink: #0774b0;
   --qq-primary-border: rgba(18, 183, 245, 0.36);
   --qq-primary-shadow: rgba(18, 183, 245, 0.25);
 
   /* ── Accent: 青 (Cyan) ── */
   --qq-cyan: #06b6d4;
   --qq-cyan-deep: #0891b2;
+  --qq-cyan-ink: #0e7490;
   --qq-cyan-soft: rgba(6, 182, 212, 0.12);
   --qq-cyan-glow: rgba(6, 182, 212, 0.38);
 
   /* ── Highlight: 琥珀 (Amber) ── */
   --qq-accent: #f59e0b;
+  --qq-accent-ink: #b45309;
   --qq-accent-soft: rgba(245, 158, 11, 0.14);
 
   /* ── Brand Gradient（QQ 蓝 → 青）── */
@@ -52,28 +55,41 @@
 
   /* ── Semantics ── */
   --qq-success: #07c160;
+  --qq-success-ink: #047857;
   --qq-success-soft: rgba(7, 193, 96, 0.12);
   /* 浅色下取深琥珀（徽标文字对比度 4.5:1+，达 WCAG AA）；暗色覆盖回亮橙 */
   --qq-warn: #b45309;
   --qq-warn-soft: rgba(250, 157, 59, 0.12);
   --qq-danger: #fa5151;
+  --qq-danger-ink: #c81e1e;
   --qq-danger-deep: #e03e3e;
   --qq-danger-soft: rgba(250, 81, 81, 0.12);
   --qq-danger-border: rgba(250, 81, 81, 0.25);
   --qq-info: #12b7f5;
   --qq-info-soft: rgba(18, 183, 245, 0.12);
 
-  /* ── Domain Colors（六域锚点：蓝青主轴，游戏域蓝紫）── */
-  --qq-domain-ops: #12b7f5;
-  --qq-domain-ops-soft: rgba(18, 183, 245, 0.12);
+  /* ── Domain Colors（七域锚点：晴空蓝/青/湖青/孔雀青绿/靛紫/岩灰）── */
+  --qq-domain-ops: #0284c7;
+  --qq-domain-ops-soft: rgba(2, 132, 199, 0.12);
   --qq-domain-llm: #06b6d4;
   --qq-domain-llm-soft: rgba(6, 182, 212, 0.12);
   --qq-domain-content: #0891b2;
   --qq-domain-content-soft: rgba(8, 145, 178, 0.12);
-  --qq-domain-system: #64748b;
-  --qq-domain-system-soft: rgba(100, 116, 139, 0.12);
+  --qq-domain-observe: #0d9488;
+  --qq-domain-observe-soft: rgba(13, 148, 136, 0.12);
   --qq-domain-games: #6366f1;
   --qq-domain-games-soft: rgba(99, 102, 241, 0.12);
+  --qq-domain-system: #475569;
+  --qq-domain-system-soft: rgba(71, 85, 105, 0.12);
+
+  /* ── Active Domain Shell Tint 默认值（总览域：品牌 QQ 蓝 → 青）── */
+  --qq-active-domain: var(--qq-primary);
+  --qq-active-domain-deep: var(--qq-cyan);
+  --qq-active-domain-ink: var(--qq-primary-ink);
+  --qq-active-domain-soft: var(--qq-primary-soft);
+  --qq-active-domain-border: rgba(18, 183, 245, 0.22);
+  --qq-active-domain-sheen: rgba(18, 183, 245, 0.10);
+  --qq-active-domain-hover: rgba(18, 183, 245, 0.10);
 
   /* ── Epoch Viz（纪元看板语义色：reason 四色 + 窗口构成 + 信封六段）── */
   --qq-epoch-cold: #38bdf8;
@@ -88,6 +104,8 @@
   --qq-env-participants: #10b981;
   --qq-env-memories: #8b5cf6;
   --qq-env-vocab: #f59e0b;
+  --qq-env-lore: #d946ef;
+  --qq-env-tools: #6366f1;
   --qq-env-mentions: #06b6d4;
   --qq-epoch-stripe-a: #f0f1f5;
   --qq-epoch-stripe-b: #eceef3;
@@ -105,13 +123,14 @@
   --qq-toast-border-info: rgba(18, 183, 245, 0.50);
   --qq-toast-border-error: rgba(250, 81, 81, 0.50);
 
-  /* ── Radius（收敛：4 / 6 / 12 / 全圆）── */
+  /* ── Radius（收敛：4 / 6 / 12 / 14形变 / 全圆）── */
   --qq-radius-sm: 4px;
   --qq-radius-md: 6px;
   --qq-radius-nav: 6px;
   --qq-radius-btn: 6px;
   --qq-radius-card: 6px;
   --qq-radius-xl: 12px;
+  --qq-radius-morph: 14px;
   --qq-radius-full: 9999px;
 
   /* ── Spacing ── */
@@ -133,13 +152,16 @@
   --qq-text-2xl: 28px;
   --qq-text-3xl: 36px;
 
-  /* ── Typography ── */
-  --qq-font-base: "Inter", "Segoe UI", "Noto Sans SC", "Source Han Sans SC",
-                  "Microsoft YaHei UI", "PingFang SC", "Hiragino Sans GB",
+  /* ── Typography（英文/数字 Google Sans Flex + 中文 Noto Sans SC 自托管；等宽字体独立）── */
+  --qq-font-base: "Google Sans Flex Variable", "Google Sans",
+                  "Noto Sans SC Variable", "Noto Sans SC",
+                  "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Source Han Sans SC",
+                  "Microsoft YaHei UI", "Hiragino Sans GB",
                   system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  --qq-font-display: "Inter", "Segoe UI Semibold", "Segoe UI", "Noto Sans SC",
-                     "Source Han Sans SC", "Microsoft YaHei UI", "PingFang SC",
-                     system-ui, sans-serif;
+  --qq-font-display: "Google Sans Flex Variable", "Google Sans",
+                     "Noto Sans SC Variable", "Noto Sans SC",
+                     "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Source Han Sans SC",
+                     "Microsoft YaHei UI", system-ui, sans-serif;
   --qq-font-mono: "JetBrains Mono", "SF Mono", "Cascadia Code", Consolas,
                   "Fira Code", "Noto Sans Mono CJK SC", "Microsoft YaHei UI",
                   monospace;
@@ -149,8 +171,10 @@
   --qq-line-base: 1.6;
   --qq-line-mono: 1.55;
 
-  /* ── Transitions（一次性过渡 ease-out；循环动画 linear / ease-in-out）── */
+  /* ── Transitions（M3 Expressive 双轨：效果用单调 ease-out，空间位移用弹簧 spring；循环用 linear）── */
   --qq-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --qq-ease-spring: cubic-bezier(0.34, 1.28, 0.64, 1);
+  --qq-ease-spring-soft: cubic-bezier(0.22, 1.14, 0.36, 1);
   --qq-ease-loop: linear;
   --qq-ease-pulse: ease-in-out;
   --qq-ease-step: steps(4, end);
@@ -158,6 +182,18 @@
   --qq-transition-fast: 120ms var(--qq-ease-out);
   --qq-transition-base: 150ms var(--qq-ease-out);
   --qq-transition-slow: 240ms var(--qq-ease-out);
+  --qq-transition-spring-fast: 200ms var(--qq-ease-spring);
+  --qq-transition-spring: 260ms var(--qq-ease-spring);
+  --qq-transition-spring-soft: 320ms var(--qq-ease-spring-soft);
+
+  /* ── Tactile Ripple, Specular Glow & Border Beam（玻璃高光、镜面扫光与焦点流光束）── */
+  --qq-ripple-color: rgba(18, 183, 245, 0.26);
+  --qq-ripple-on-solid: rgba(255, 255, 255, 0.34);
+  --qq-specular-border: rgba(18, 183, 245, 0.62);
+  --qq-specular-sheen: rgba(18, 183, 245, 0.09);
+  --qq-glare-color: rgba(255, 255, 255, 0.42);
+  --qq-beam-primary: rgba(18, 183, 245, 0.85);
+  --qq-beam-secondary: rgba(6, 182, 212, 0.65);
 
   /* ── Layout ── */
   --qq-domain-rail-width: 72px;
@@ -176,11 +212,21 @@
   /* ── Table ── */
   --qq-table-stripe: rgba(0, 0, 0, 0.018);
 
+  /* ── Z-Index Scale（统一层级，避免气泡/日期弹层/Toast 互相遮挡）── */
+  --qq-z-shell: 100;
+  --qq-z-status: 150;
+  --qq-z-drawer: 300;
+  --qq-z-modal: 400;
+  --qq-z-popover: 500;
+  --qq-z-tooltip: 600;
+  --qq-z-toast: 700;
+
   /* ── Shell Glass（氛围层玻璃：侧栏/状态条/抽屉/Toast）── */
   --qq-shell-glass-bg: rgba(255, 255, 255, 0.46);
   --qq-shell-rail-bg: rgba(238, 242, 246, 0.40);
   --qq-shell-status-bg: rgba(238, 242, 246, 0.52);
-  --qq-shell-drawer-bg: rgba(255, 255, 255, 0.66);
+  --qq-shell-drawer-bg: rgba(255, 255, 255, 0.90);
+  --qq-shell-drawer-surface: #ffffff;
   --qq-shell-glass-border: rgba(18, 183, 245, 0.22);
   --qq-shell-glass-highlight: rgba(255, 255, 255, 0.72);
   --qq-shell-glass-sheen: rgba(18, 183, 245, 0.10);
@@ -188,8 +234,8 @@
   --qq-shell-control-active: rgba(255, 255, 255, 0.54);
   --qq-shell-shadow: rgba(18, 60, 95, 0.05);
 
-  /* ── Background Field（光场层，克制强度）── */
-  --qq-background-field-opacity: 0.85;
+  /* ── Background Field（光场层）── */
+  --qq-background-field-opacity: 0.92;
   --qq-background-field-blend: normal;
 
   /* ── Route Trace Sweep（换页光带）── */
@@ -232,37 +278,50 @@
   --qq-border-soft: rgba(255, 255, 255, 0.05);
 
   --qq-text: #e6ebf2;
-  --qq-text-muted: #8290a3;
-  --qq-text-quiet: #555f6e;
+  --qq-text-muted: #8b99ad;
+  --qq-text-quiet: #78869a;
 
   --qq-primary: #12b7f5;
   --qq-primary-dark: #0d9be0;
   --qq-primary-deep: #34d0f7;
+  --qq-primary-hover: #0d9be0;
   --qq-primary-soft: rgba(18, 183, 245, 0.16);
   --qq-primary-glow: rgba(18, 183, 245, 0.36);
-  --qq-primary-ink: rgba(52, 208, 247, 0.96);
+  --qq-primary-ink: #38d0f8;
   --qq-primary-border: rgba(18, 183, 245, 0.34);
   --qq-primary-shadow: rgba(18, 183, 245, 0.22);
 
   --qq-cyan: #22d3ee;
   --qq-cyan-deep: #06b6d4;
+  --qq-cyan-ink: #22d3ee;
   --qq-cyan-soft: rgba(6, 182, 212, 0.16);
   --qq-cyan-glow: rgba(34, 211, 238, 0.34);
 
   --qq-accent: #f59e0b;
+  --qq-accent-ink: #fbbf24;
   --qq-accent-soft: rgba(245, 158, 11, 0.16);
 
   /* 域色暗色微调：提高明度保持识别度 */
-  --qq-domain-ops: #34d0f7;
-  --qq-domain-ops-soft: rgba(18, 183, 245, 0.16);
+  --qq-domain-ops: #38bdf8;
+  --qq-domain-ops-soft: rgba(56, 189, 248, 0.16);
   --qq-domain-llm: #22d3ee;
   --qq-domain-llm-soft: rgba(6, 182, 212, 0.16);
   --qq-domain-content: #06b6d4;
   --qq-domain-content-soft: rgba(6, 182, 212, 0.16);
-  --qq-domain-system: #94a3b8;
-  --qq-domain-system-soft: rgba(148, 163, 184, 0.14);
+  --qq-domain-observe: #2dd4bf;
+  --qq-domain-observe-soft: rgba(45, 212, 191, 0.16);
   --qq-domain-games: #818cf8;
   --qq-domain-games-soft: rgba(129, 140, 248, 0.16);
+  --qq-domain-system: #94a3b8;
+  --qq-domain-system-soft: rgba(148, 163, 184, 0.14);
+
+  --qq-active-domain: var(--qq-primary);
+  --qq-active-domain-deep: var(--qq-cyan);
+  --qq-active-domain-ink: var(--qq-primary-ink);
+  --qq-active-domain-soft: var(--qq-primary-soft);
+  --qq-active-domain-border: rgba(18, 183, 245, 0.20);
+  --qq-active-domain-sheen: rgba(52, 208, 247, 0.10);
+  --qq-active-domain-hover: rgba(52, 208, 247, 0.10);
 
   /* Epoch Viz 暗色：提亮保识别，斜纹换深灰阶 */
   --qq-epoch-cold: #7dd3fc;
@@ -277,16 +336,20 @@
   --qq-env-participants: #34d399;
   --qq-env-memories: #a78bfa;
   --qq-env-vocab: #fbbf24;
+  --qq-env-lore: #e879f9;
+  --qq-env-tools: #818cf8;
   --qq-env-mentions: #22d3ee;
   --qq-epoch-stripe-a: #262b36;
   --qq-epoch-stripe-b: #2b313d;
   --qq-epoch-stripe-agg-a: #3a4150;
   --qq-epoch-stripe-agg-b: #464e60;
 
+  --qq-success-ink: #34d399;
   --qq-success-soft: rgba(7, 193, 96, 0.16);
   /* 暗色保持亮橙：浅底加深后的 #b45309 在暗底上对比不足 */
   --qq-warn: #fa9d3b;
   --qq-warn-soft: rgba(250, 157, 59, 0.16);
+  --qq-danger-ink: #f87171;
   --qq-danger-soft: rgba(250, 81, 81, 0.16);
   --qq-danger-deep: #e85a5a;
   --qq-danger-border: rgba(250, 81, 81, 0.30);
@@ -304,7 +367,8 @@
   --qq-shell-glass-bg: rgba(13, 17, 23, 0.62);
   --qq-shell-rail-bg: rgba(17, 24, 32, 0.58);
   --qq-shell-status-bg: rgba(29, 37, 48, 0.62);
-  --qq-shell-drawer-bg: rgba(13, 17, 23, 0.78);
+  --qq-shell-drawer-bg: rgba(16, 22, 31, 0.92);
+  --qq-shell-drawer-surface: #131922;
   --qq-shell-glass-border: rgba(18, 183, 245, 0.18);
   --qq-shell-glass-highlight: rgba(255, 255, 255, 0.07);
   --qq-shell-glass-sheen: rgba(52, 208, 247, 0.10);
@@ -312,7 +376,7 @@
   --qq-shell-control-active: rgba(17, 24, 32, 0.58);
   --qq-shell-shadow: rgba(0, 0, 0, 0.24);
 
-  --qq-background-field-opacity: 0.78;
+  --qq-background-field-opacity: 0.88;
   --qq-background-field-blend: screen;
 
   --qq-toggle-off: #3a4452;
@@ -327,4 +391,141 @@
 
   --qq-trace-request: rgba(245, 158, 11, 0.34);
   --qq-trace-response: rgba(34, 211, 238, 0.34);
+
+  --qq-ripple-color: rgba(56, 208, 248, 0.28);
+  --qq-ripple-on-solid: rgba(255, 255, 255, 0.30);
+  --qq-specular-border: rgba(56, 208, 248, 0.72);
+  --qq-specular-sheen: rgba(56, 208, 248, 0.12);
+  --qq-glare-color: rgba(255, 255, 255, 0.16);
+  --qq-beam-primary: rgba(56, 208, 248, 0.92);
+  --qq-beam-secondary: rgba(34, 211, 238, 0.68);
+}
+
+/* ── Active Domain Shell Tint（随当前工作域联动壳层玻璃、顶栏与 BrandMark）── */
+[data-domain="ops"] {
+  --qq-active-domain: #0284c7;
+  --qq-active-domain-deep: #0ea5e9;
+  --qq-active-domain-ink: #0369a1;
+  --qq-active-domain-soft: rgba(2, 132, 199, 0.12);
+  --qq-active-domain-border: rgba(2, 132, 199, 0.22);
+  --qq-active-domain-sheen: rgba(2, 132, 199, 0.10);
+  --qq-active-domain-hover: rgba(2, 132, 199, 0.10);
+}
+
+[data-domain="llm"] {
+  --qq-active-domain: #06b6d4;
+  --qq-active-domain-deep: #0891b2;
+  --qq-active-domain-ink: #0e7490;
+  --qq-active-domain-soft: rgba(6, 182, 212, 0.12);
+  --qq-active-domain-border: rgba(6, 182, 212, 0.24);
+  --qq-active-domain-sheen: rgba(6, 182, 212, 0.10);
+  --qq-active-domain-hover: rgba(6, 182, 212, 0.10);
+}
+
+[data-domain="content"] {
+  --qq-active-domain: #0891b2;
+  --qq-active-domain-deep: #0e7490;
+  --qq-active-domain-ink: #155e75;
+  --qq-active-domain-soft: rgba(8, 145, 178, 0.12);
+  --qq-active-domain-border: rgba(8, 145, 178, 0.24);
+  --qq-active-domain-sheen: rgba(8, 145, 178, 0.10);
+  --qq-active-domain-hover: rgba(8, 145, 178, 0.10);
+}
+
+[data-domain="observe"] {
+  --qq-active-domain: #0d9488;
+  --qq-active-domain-deep: #14b8a6;
+  --qq-active-domain-ink: #0f766e;
+  --qq-active-domain-soft: rgba(13, 148, 136, 0.12);
+  --qq-active-domain-border: rgba(13, 148, 136, 0.24);
+  --qq-active-domain-sheen: rgba(13, 148, 136, 0.10);
+  --qq-active-domain-hover: rgba(13, 148, 136, 0.10);
+}
+
+[data-domain="games"] {
+  --qq-active-domain: #6366f1;
+  --qq-active-domain-deep: #818cf8;
+  --qq-active-domain-ink: #4f46e5;
+  --qq-active-domain-soft: rgba(99, 102, 241, 0.12);
+  --qq-active-domain-border: rgba(99, 102, 241, 0.24);
+  --qq-active-domain-sheen: rgba(99, 102, 241, 0.10);
+  --qq-active-domain-hover: rgba(99, 102, 241, 0.10);
+}
+
+[data-domain="system"] {
+  --qq-active-domain: #475569;
+  --qq-active-domain-deep: #64748b;
+  --qq-active-domain-ink: #334155;
+  --qq-active-domain-soft: rgba(71, 85, 105, 0.12);
+  --qq-active-domain-border: rgba(71, 85, 105, 0.22);
+  --qq-active-domain-sheen: rgba(71, 85, 105, 0.09);
+  --qq-active-domain-hover: rgba(71, 85, 105, 0.09);
+}
+
+[data-theme="dark"] [data-domain="ops"] {
+  --qq-active-domain: #38bdf8;
+  --qq-active-domain-deep: #0ea5e9;
+  --qq-active-domain-ink: #38bdf8;
+  --qq-active-domain-soft: rgba(56, 189, 248, 0.16);
+  --qq-active-domain-border: rgba(56, 189, 248, 0.22);
+  --qq-active-domain-sheen: rgba(56, 189, 248, 0.10);
+  --qq-active-domain-hover: rgba(56, 189, 248, 0.10);
+}
+
+[data-theme="dark"] [data-domain="llm"] {
+  --qq-active-domain: #22d3ee;
+  --qq-active-domain-deep: #06b6d4;
+  --qq-active-domain-ink: #22d3ee;
+  --qq-active-domain-soft: rgba(34, 211, 238, 0.16);
+  --qq-active-domain-border: rgba(34, 211, 238, 0.22);
+  --qq-active-domain-sheen: rgba(34, 211, 238, 0.10);
+  --qq-active-domain-hover: rgba(34, 211, 238, 0.10);
+}
+
+[data-theme="dark"] [data-domain="content"] {
+  --qq-active-domain: #06b6d4;
+  --qq-active-domain-deep: #22d3ee;
+  --qq-active-domain-ink: #22d3ee;
+  --qq-active-domain-soft: rgba(6, 182, 212, 0.16);
+  --qq-active-domain-border: rgba(6, 182, 212, 0.22);
+  --qq-active-domain-sheen: rgba(6, 182, 212, 0.10);
+  --qq-active-domain-hover: rgba(6, 182, 212, 0.10);
+}
+
+[data-theme="dark"] [data-domain="observe"] {
+  --qq-active-domain: #2dd4bf;
+  --qq-active-domain-deep: #14b8a6;
+  --qq-active-domain-ink: #2dd4bf;
+  --qq-active-domain-soft: rgba(45, 212, 191, 0.16);
+  --qq-active-domain-border: rgba(45, 212, 191, 0.22);
+  --qq-active-domain-sheen: rgba(45, 212, 191, 0.10);
+  --qq-active-domain-hover: rgba(45, 212, 191, 0.10);
+}
+
+[data-theme="dark"] [data-domain="games"] {
+  --qq-active-domain: #818cf8;
+  --qq-active-domain-deep: #6366f1;
+  --qq-active-domain-ink: #a5b4fc;
+  --qq-active-domain-soft: rgba(129, 140, 248, 0.16);
+  --qq-active-domain-border: rgba(129, 140, 248, 0.24);
+  --qq-active-domain-sheen: rgba(129, 140, 248, 0.10);
+  --qq-active-domain-hover: rgba(129, 140, 248, 0.10);
+}
+
+[data-theme="dark"] [data-domain="system"] {
+  --qq-active-domain: #94a3b8;
+  --qq-active-domain-deep: #64748b;
+  --qq-active-domain-ink: #cbd5e1;
+  --qq-active-domain-soft: rgba(148, 163, 184, 0.15);
+  --qq-active-domain-border: rgba(148, 163, 184, 0.22);
+  --qq-active-domain-sheen: rgba(148, 163, 184, 0.09);
+  --qq-active-domain-hover: rgba(148, 163, 184, 0.09);
+}
+
+[data-domain] {
+  --qq-shell-glass-border: var(--qq-active-domain-border);
+  --qq-shell-glass-sheen: var(--qq-active-domain-sheen);
+  --qq-shell-control-hover: var(--qq-active-domain-hover);
+  --qq-route-trace-color: var(--qq-active-domain);
+  --qq-route-trace-secondary: var(--qq-active-domain-deep);
 }

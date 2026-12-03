@@ -1,0 +1,233 @@
+# QuickQuip 可选规则预设：新三国梗
+#
+# 本预设收录《新三国》电视剧的常见台词与语境规则，共 18 条正则规则 + 7 条语境规则
+# （其中 3 条使用 llm_context，会在首筛命中时调用轻量 LLM 判定语境）。
+#
+# 使用方式：
+#   1. 将 [rate_limit_rules] 下的 new_three_kingdoms 行合并到 config/chat_rules.toml
+#      的 [rate_limit_rules] 段中（注意不要重复定义 [rate_limit_rules] 表头）。
+#   2. 按需将下方 [[rules]] 与 [[context_rules]] 段复制到 config/chat_rules.toml。
+#   3. 执行 /reload_rules 或在 Web Admin 保存配置即可热重载生效。
+#
+# 桶级 probability = 0.5 为全系列基线；触发词越日常高频，规则级概率压得越低，
+# 特定台词则抬高到 0.8。不需要的规则可直接删除或通过 /disable <规则名> 按群关闭。
+
+[rate_limit_rules]
+new_three_kingdoms = {global_limit = 12, user_limit = 6, probability = 0.5}
+
+# ─── 1. rules（直接正则触发） ───────────────────────────────
+
+[[rules]]
+name           = 'ntk_nizoule'
+patterns       = ['你走了']
+reply_template = '我们吃什么'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.3
+priority       = 100
+
+[[rules]]
+name           = 'ntk_chishenme'
+patterns       = ['吃什么']
+reply_template = '是啊，吃什么'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.3
+priority       = 99
+
+[[rules]]
+name           = 'ntk_yongheng'
+patterns       = ['永恒的问题']
+reply_template = '是啊'
+rate_limit_key = 'new_three_kingdoms'
+priority       = 98
+
+[[rules]]
+name           = 'ntk_sanjun'
+patterns       = ['三军听令']
+reply_template = '战至最后一刻'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.8
+priority       = 97
+
+[[rules]]
+name           = 'ntk_zuihouyike'
+patterns       = ['(.{1,12}?)最后一刻']
+reply_template = '战至最后一刻，自刎归天！'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.4
+priority       = 96
+
+[[rules]]
+name           = 'ntk_longerduo'
+patterns       = ['扎聋我自己的耳朵', '议论孔明先生']
+reply_template = '我再听到你们议论孔明先生，我就扎聋我自己的耳朵'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.8
+priority       = 95
+
+[[rules]]
+name           = 'ntk_sibukong'
+patterns       = ['死不可怕']
+reply_template = '死是凉爽的夏夜'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.8
+priority       = 94
+
+[[rules]]
+name           = 'ntk_xiaye'
+patterns       = ['凉爽的夏夜']
+reply_template = '可供人无忧的安眠'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.8
+priority       = 93
+
+[[rules]]
+name           = 'ntk_bushi'
+patterns       = ['不是(?P<name>.+?)害了你']
+reply_template = '不是{name}害了你，是这乱世害了你啊'
+rate_limit_key = 'new_three_kingdoms'
+priority       = 92
+
+[[rules]]
+name           = 'ntk_long'
+patterns       = ['([龙聋])']
+reply_template = '$1，可是帝王之征啊'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.15
+priority       = 91
+
+[[rules]]
+name           = 'ntk_huozhe'
+patterns       = ['还活着吗']
+reply_template = '生死不明'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.4
+priority       = 90
+
+[[rules]]
+name           = 'ntk_shengsibuiming'
+patterns       = ['生死不明']
+reply_template = '那就是亖了'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.8
+priority       = 89
+
+[[rules]]
+# pattern 含“我在想”，日常口语命中率极高，整体压到 0.3
+name           = 'ntk_ququer'
+patterns       = ['蛐蛐儿', '有情有义', '我在想']
+reply_template = '我在想我的那些个蛐蛐儿，它们个个有情有义'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.3
+priority       = 88
+
+[[rules]]
+name           = 'ntk_gongxi'
+patterns       = ['恭喜(?P<person>.+?)可以(称帝|撑地)了']
+reply_template = '恭喜{person}可以$2了'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.8
+priority       = 87
+
+[[rules]]
+name           = 'ntk_dafu'
+patterns       = ['当浮一大白']
+reply_template = '当浮一大白'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.8
+priority       = 86
+
+[[rules]]
+name           = 'ntk_dehaoa'
+patterns       = ['得好啊']
+reply_template = '当浮一大白'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.3
+priority       = 85
+
+[[rules]]
+name           = 'ntk_bukeqi'
+patterns       = ['我是不会客气的']
+reply_template = '来人'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.8
+priority       = 84
+
+[[rules]]
+name           = 'ntk_lairen'
+patterns       = ['来人']
+reply_template = '换大盏'
+rate_limit_key = 'new_three_kingdoms'
+probability    = 0.3
+priority       = 83
+
+# ─── 2. context_rules（需要历史上下文或 LLM 判定） ─────────
+
+[[context_rules]]
+name             = 'ntk_haoa'
+type             = 'llm_context'
+patterns         = ['好啊']
+context_window   = 6
+llm_judge_prompt = '''群友发了“好啊”或类似赞同词。请根据最近记录判断：当前语境是否在说“他/某人做某事，我也要做同样的事”（类似“他过江我也过江”）？只输出 JSON：{"trigger": true/false}'''
+reply_template   = '好啊，他过江我也过江'
+rate_limit_key   = 'new_three_kingdoms'
+priority         = 100
+
+[[context_rules]]
+name               = 'ntk_jingranbuxu'
+type               = 'regex_context'
+patterns           = ['竟然|不许|不行|拒了|没批|不准|不给过']
+context_conditions = ['请假|休息|调休|申请|审批|报备|出去|离开|请假条|病假|年假']
+context_window     = 5
+reply_template     = '竟然不许！？'
+rate_limit_key     = 'new_three_kingdoms'
+priority           = 99
+
+[[context_rules]]
+name               = 'ntk_shengbi'
+type               = 'regex_context'
+patterns           = ['胜兵必骄|骄兵必败|败兵必哀|哀兵必胜']
+context_conditions = ['胜|败|骄|哀|兵|心态|膨胀|谦虚']
+context_window     = 5
+reply_template     = '胜兵必骄，骄兵必败，败兵必哀，哀兵必胜，胜兵必骄……'
+rate_limit_key     = 'new_three_kingdoms'
+priority           = 98
+
+[[context_rules]]
+name               = 'ntk_tianyi'
+type               = 'regex_context'
+patterns           = ['天意|命中注定|没办法|上天的安排']
+context_conditions = ['天意|命运|注定|老天|没辙|没办法']
+context_window     = 8
+reply_template     = '天意，天意啊'
+rate_limit_key     = 'new_three_kingdoms'
+priority           = 97
+
+[[context_rules]]
+name             = 'ntk_diyixiongguan'
+type             = 'llm_context'
+patterns         = ['(.{1,10}?)真乃第一(.{1,10}?)', '(.{1,10}?)实乃第一(.{1,10}?)']
+context_window   = 5
+llm_judge_prompt = '''群友可能在用夸张语气夸赞某事物是“第一xx”。请判断：当前消息是否在玩“徐州城不愧为中原第一雄关”的梗，或是否适合用该台词接话？只输出 JSON：{"trigger": true/false}'''
+reply_template   = '徐州城不愧为中原第一雄关'
+rate_limit_key   = 'new_three_kingdoms'
+priority         = 96
+
+[[context_rules]]
+name             = 'ntk_liangjian'
+type             = 'llm_context'
+patterns         = ['我有两(.{1,8}?)']
+context_window   = 5
+llm_judge_prompt = '''群友在说“我有两个xx”或持有两件某物的语境。请判断：当前消息是否适合接“一把叫仁之剑，一把叫义之剑”这个梗？只输出 JSON：{"trigger": true/false}'''
+reply_template   = '一把叫仁之剑，一把叫义之剑'
+rate_limit_key   = 'new_three_kingdoms'
+priority         = 95
+
+[[context_rules]]
+name               = 'ntk_caocaomengde'
+type               = 'regex_context'
+patterns           = ['一息尚存|还没死|活着|战无不胜']
+context_conditions = ['曹操|曹孟德|逆天|顽强|硬|死不了']
+context_window     = 6
+reply_template     = '只要曹孟德一息尚存，他就战无不胜！'
+rate_limit_key     = 'new_three_kingdoms'
+priority           = 94

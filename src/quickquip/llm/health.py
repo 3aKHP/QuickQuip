@@ -10,7 +10,8 @@ from typing import Any
 from quickquip.common.paths import CONFIG_GENERATION_TOML, CONFIG_SENSITIVE_WORDS_TOML
 from quickquip.common.sensitive_filter import SensitiveFilter
 from quickquip.generation.config import load_generation_config
-from quickquip.llm.config import LLMConfig, ProviderConfig, provider_builtin_search_active
+from quickquip.llm.config import LLMConfig, ProviderConfig
+from quickquip.llm.search_policy import BUILTIN_SEARCH_MODES, resolve_search_mode
 from quickquip.llm.config_document import resolve_model_provider
 from quickquip.llm.settings import ResolvedGroupSettings
 
@@ -101,7 +102,6 @@ async def build_health_report(
     include_generation: bool = True,
     generation_config_path: Path = CONFIG_GENERATION_TOML,
     probe_provider: bool = False,
-    auto_memory_stats: dict[str, int] | None = None,
     image_preprocessor_bound: bool = False,
     sensitive_filter: SensitiveFilter | None = None,
     sensitive_filter_path: Path = CONFIG_SENSITIVE_WORDS_TOML,
@@ -249,19 +249,23 @@ async def build_health_report(
     search_env = os.getenv("SEARXNG_BASE_URL", "").strip()
     # 与同一报告区分 enabled/disabled 的口径一致：被禁用的 provider 不能
     # 提供内置搜索覆盖，否则 SearXNG 缺失时误判 ok。
-    builtin_covered = any(
-        provider.enabled and provider_builtin_search_active(provider)
-        for provider in config.providers.values()
-    )
+    search_mode = (resolve_search_mode(
+        provider, tools_allowed=config.runtime.tool_calling_enabled,
+        local_search_enabled=config.auto_search.enabled,
+    ) if provider is not None and provider.enabled else "none")
+    builtin_covered = search_mode in BUILTIN_SEARCH_MODES
     search_needed = config.auto_search.enabled or "search_web" in tool_names
-    if search_env:
+    if search_mode == "responses_standalone":
+        search_status = "warn"
+        search_summary = "已选择独立搜索；推理探测不验证 alpha/search，请单独验收搜索端点"
+    elif search_env:
         search_status = "ok"
         search_summary = "搜索后端已配置"
     elif builtin_covered:
         # 存在开启内置搜索的 provider 时，联网检索由其服务端 grounding 覆盖，
         # SearXNG 缺失不再是该路径的阻断项。
         search_status = "ok"
-        search_summary = "SearXNG 未配置，联网检索由开启 builtin_search 的 provider 内置搜索覆盖"
+        search_summary = "SearXNG 未配置，联网检索由当前 provider 原生搜索覆盖"
     elif search_needed:
         search_status = "warn"
         search_summary = "搜索后端未配置"
@@ -274,9 +278,12 @@ async def build_health_report(
             search_status,
             search_summary,
             {
+                "mode": search_mode,
                 "needed": search_needed,
                 "base_url_configured": bool(search_env),
                 "builtin_search_covered": builtin_covered,
+                **({"endpoint_probe": "not_run", "requires_namespace": True}
+                   if search_mode == "responses_standalone" else {}),
             },
         )
     )
@@ -372,28 +379,6 @@ async def build_health_report(
                     },
                 )
             )
-
-    if auto_memory_stats is not None:
-        successes = auto_memory_stats.get("successes", 0)
-        failures = auto_memory_stats.get("failures", 0)
-        active_scopes = auto_memory_stats.get("active_scopes", 0)
-        total = successes + failures
-        fail_rate = f"{failures / total:.1%}" if total else "N/A"
-        status = "ok" if failures == 0 or (total and failures / total < 0.3) else "warn"
-        items.append(
-            HealthCheckItem(
-                "auto_memory",
-                status,
-                f"已抽取 {successes} 次 / 失败 {failures} 次 / {active_scopes} 个活跃 scope",
-                {
-                    "successes": successes,
-                    "failures": failures,
-                    "fail_rate": fail_rate,
-                    "active_scopes": active_scopes,
-                    "batch_interval_turns": 10,
-                },
-            )
-        )
 
     bindings_ok = recent_buffer_bound and (
         chat_type == "private" or (stats_bound and rule_switch_bound)

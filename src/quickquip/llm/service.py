@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import asdict, replace
 from copy import deepcopy
 import json
@@ -27,6 +28,8 @@ from quickquip.common.sensitive_filter import (
     log_hits as _log_sensitive_hits,
     reload_filter as _reload_sensitive_filter,
 )
+from quickquip.llm.search_policy import BUILTIN_SEARCH_MODES, resolve_search_mode
+
 from quickquip.llm.config import (
     DISABLED_PROVIDER_REPLY,
     LLMConfig,
@@ -60,6 +63,12 @@ from quickquip.llm.image_routing import (
     RECENT_IMAGE_CONTEXT_PREFIX,
 )
 from quickquip.llm.mcp import MCPClientManager
+from quickquip.llm.persona_compiler import (
+    PersonaV3Compiled,
+    compile_persona_v3,
+    is_persona_v3,
+    should_inject_dialogue_examples,
+)
 from quickquip.llm.prompting import (
     build_messages,
     build_system_prompt,
@@ -91,7 +100,7 @@ from quickquip.llm.reply_chain import (
     MAX_QUOTED_MESSAGE_CHARS as MAX_QUOTED_MESSAGE_CHARS,  # noqa: F401 — re-exported via plugins/llm_runtime
     TurnRequestAssembler,
     build_raw_turn_text,
-    finalize_reply_text,
+    finalize_reply,
     image_caption_blob,
     normalize_turn_input,
     reply_result,
@@ -99,8 +108,8 @@ from quickquip.llm.reply_chain import (
 from quickquip.llm.reply_types import ChatTurnRequest, ReplyResult
 from quickquip.llm.session import SessionIdentity, SessionInvalidated, SessionStoreError
 from quickquip.llm.service_parts.constants import (
+    MAX_MEMORY_RETRIEVAL_ITEMS as MAX_MEMORY_RETRIEVAL_ITEMS,
     DEFAULT_ENABLED_TOOLS as DEFAULT_ENABLED_TOOLS,  # noqa: F401 — re-exported via plugins/llm_runtime
-    MAX_MEMORY_RETRIEVAL_ITEMS,
     MAX_STORED_CONVERSATION_MESSAGES,
     MAX_STORED_MEMORY_ITEMS as MAX_STORED_MEMORY_ITEMS,  # noqa: F401 — re-exported via plugins/llm_runtime
     MAX_TRIGGER_CONTEXT_MESSAGES,
@@ -113,11 +122,11 @@ from quickquip.llm.service_parts.constants import (
     TOOL_SEARCH_NAME,
 )
 from quickquip.llm.service_parts import (
-    AutoMemoryMixin,
     DrawSvgToolMixin,
     HealthMixin,
     ImagesMixin,
     McpLifecycleMixin,
+    QuoteToolMixin,
     ScheduleMessagesToolMixin,
     SingleShotEntriesMixin,
     SkillsToolMixin,
@@ -137,6 +146,7 @@ from quickquip.llm.settings import ResolvedGroupSettings, resolve_group_settings
 from quickquip.llm.store import LLMStore
 from quickquip.llm.tool_registry import ToolRegistry
 from quickquip.llm.runtime_snapshot import RuntimeSnapshotMixin, chat_model_entry, snapshot_entry
+from quickquip.llm.history_tools import HistoryToolState
 from quickquip.llm.tool_loop import run_tool_call_loop
 from quickquip.llm.tools import (
     LLMConversationMessage,
@@ -183,13 +193,13 @@ class LLMService(
     ToolMixin,
     McpLifecycleMixin,
     DrawSvgToolMixin,
+    QuoteToolMixin,
     ScheduleMessagesToolMixin,
     SkillsToolMixin,
     SingleShotEntriesMixin,
     ImagesMixin,
     HealthMixin,
     StateMixin,
-    AutoMemoryMixin,
 ):
     def __init__(
         self,
@@ -216,6 +226,10 @@ class LLMService(
         self._delivery_sink = None
         self.rule_switch: "GroupRuleSwitch | None" = None
         self.recent_message_buffer: "RecentMessageBuffer | None" = None
+        # #72 群历史查询服务（app 层注入；None = 未绑定，工具不执行）
+        self.group_history_service = None
+        # #343 群语录存储（app 层注入；None = 未绑定，工具不执行）
+        self.group_quote_store = None
         self._init_mcp_lifecycle()
         self._session_presets: dict[str, str] = {}
         # 会话纪元锚点表（进程内）：进程重启 = 冷一次缓存，首请求按 CTX 跨度懒初始化
@@ -224,7 +238,6 @@ class LLMService(
         self._envelope_cache = EnvelopeBreakdownCache()
         # 同 scope 轮次串行闸门（设计 §5.2）：新输入在 Loop 边界取得执行权
         self._scope_gate = ScopeGate()
-        self._init_auto_memory()
         self._init_error: str | None = None
 
         self._register_builtin_tools()
@@ -377,7 +390,9 @@ class LLMService(
         if chat_type == "private":
             settings = replace(
                 settings,
-                enabled=self.store.private_chat_active(str(chat_id)),
+                enabled=self.store.private_chat_active(str(chat_id))
+                if self.store is not None
+                else False,
                 allow_at=False,
             )
         return settings
@@ -391,8 +406,10 @@ class LLMService(
         scope_key = self.build_chat_scope_key(chat_id, chat_type)
         if self.config_service is not None:
             self.config_service.update_group_override(scope_key, **fields)
-        else:
+        elif self.scope_settings is not None:
             self.scope_settings.update_group_settings(scope_key, **fields)
+        else:
+            raise RuntimeError(self.config.load_error or "LLM 配置不可用")
 
     def _build_system_prompt(
         self,
@@ -404,7 +421,9 @@ class LLMService(
         session_preset: str = "",
         provider_id: str | None = None,
         builtin_search_active: bool = False,
+        search_mode: str | None = None,
         skills_catalog_block: str = "",
+        compiled_persona: PersonaV3Compiled | None = None,
     ) -> str:
         return build_system_prompt(
             persona=persona,
@@ -412,9 +431,11 @@ class LLMService(
             tool_specs=tool_specs,
             search_tool_name=SEARCH_TOOL_NAME,
             search_mode=(
-                "builtin"
-                if builtin_search_active
-                else ("searxng" if self.config.auto_search.enabled else "none")
+                search_mode if search_mode is not None else (
+                    "builtin" if builtin_search_active else
+                    ("searxng" if self.config.auto_search.enabled
+                     and self.config.runtime.tool_calling_enabled else "none")
+                )
             ),
             tool_discovery_enabled=self._is_tool_discovery_enabled(
                 chat_type, provider_id=provider_id
@@ -428,6 +449,7 @@ class LLMService(
             provider_style_overrides=provider_style_overrides,
             session_preset=session_preset,
             skills_catalog_block=skills_catalog_block,
+            compiled_persona=compiled_persona,
         )
 
     def _build_turn_envelope(
@@ -438,8 +460,12 @@ class LLMService(
         memories: list[dict[str, object]],
         participants: list[dict[str, str]] | None = None,
         mention_profiles: list[dict[str, str]] | None = None,
+        persona_lore: list[object] | tuple[object, ...] | None = None,
+        provider_id: str | None = None,
+        history_enabled: bool = False,
+        extra_loaded_names: Sequence[str] | None = None,
     ) -> dict[str, str]:
-        # 时钟唯一注入点：信封以外的 prompt 组装全链路无时钟。返回六段分解，
+        # 时钟唯一注入点：信封以外的 prompt 组装全链路无时钟。返回分段分解，
         # join 由 TurnRequestAssembler 统一执行（字节口径单点）。
         return build_turn_envelope_segments(
             now=datetime.now(ZoneInfo(BEIJING_TIMEZONE)),
@@ -449,6 +475,13 @@ class LLMService(
             chat_type=chat_type,
             participants=participants,
             mention_profiles=mention_profiles,
+            persona_lore=persona_lore,
+            deferred_tool_names=self._get_deferred_tool_names(
+                chat_type,
+                provider_id=provider_id,
+                history_enabled=history_enabled,
+                extra_loaded_names=extra_loaded_names,
+            ),
         )
 
     def _collect_mention_profiles(
@@ -481,7 +514,7 @@ class LLMService(
     async def quick_judge(self, prompt: str, max_tokens: int | None = None) -> str:
         """
         一次性极速判定的纯文本契约（现存调用方：draw_svg 内容裁决）。
-        结构化判定（awakening、context_rules、auto_memory）走
+        结构化判定（awakening、context_rules）走
         ``quick_judge_detailed``。不走群配置、不注入记忆、不启用工具，
         只发单条 system+user；优先使用 [triggers.quick_judge] 配置的
         provider/model，max_tokens 缺省沿用其 max_tokens。
@@ -590,6 +623,8 @@ class LLMService(
         group_id: str = "",
         current_sender_name: str = "",
         current_user_id: str = "",
+        current_sender_role: str = "unknown",
+        current_message_id: str = "",
         quoted_text: str = "",
         quoted_sender_name: str = "",
         quoted_user_id: str = "",
@@ -602,6 +637,7 @@ class LLMService(
         recent_images_messages: list[dict[str, str]] | None = None,
         turn_envelope: str = "",
         projected_history_segments: dict[str, list[LLMConversationMessage]] | None = None,
+        dialogue_examples: list[object] | tuple[object, ...] | None = None,
     ) -> list[LLMConversationMessage]:
         return build_messages(
             prompt=prompt,
@@ -614,6 +650,8 @@ class LLMService(
             identities=self._resolve_identities(group_id),
             current_sender_name=current_sender_name,
             current_user_id=current_user_id,
+            current_sender_role=current_sender_role,
+            current_message_id=current_message_id,
             quoted_text=quoted_text,
             quoted_sender_name=quoted_sender_name,
             quoted_user_id=quoted_user_id,
@@ -625,6 +663,7 @@ class LLMService(
             include_recent_images=include_recent_images,
             turn_envelope=turn_envelope,
             projected_history_segments=projected_history_segments,
+            dialogue_examples=dialogue_examples,
         )
 
     def _collect_known_participants(
@@ -657,6 +696,7 @@ class LLMService(
         user_id: int | str,
         sender_name: str,
         stored_prompt: str,
+        sender_role: str = "unknown",
         message_id: str | None,
         store_user_message: bool,
         normalized_quoted_text: str,
@@ -708,6 +748,7 @@ class LLMService(
                 UserTriggerPayload(
                     user_id=str(user_id),
                     sender_name=sender_name,
+                    sender_role=sender_role,
                     canonical_name=current_identity.canonical_name,
                     content=stored_prompt,
                     raw_content=raw_turn,
@@ -753,6 +794,16 @@ class LLMService(
         request_guard=None,
     ):
         epoch_key = EpochKey(context.chat_scope, provider.id, request.model)
+        history_enabled = bool(getattr(context, "history", None))
+
+        # 结果空间探针（#72 §8.1）：按当前 request 实况推导"还能塞进多少
+        # 工具结果"，历史工具的结果预算据此在每轮刷新。
+        def _result_space_probe(current_request: LLMRequest) -> int:
+            from quickquip.llm.request_budget import check_request_budget
+
+            check = check_request_budget(self.config, provider, current_request)
+            return check.remaining_input_tokens
+
         return await run_tool_call_loop(
             provider=provider,
             request=request,
@@ -762,26 +813,41 @@ class LLMService(
             on_provider_activity=lambda: self._epochs.note_activity(
                 epoch_key, epoch_id=request.epoch_id,
             ),
+            on_tools_loaded=lambda names: self._epochs.remember_loaded_tools(
+                epoch_key,
+                names,
+                epoch_id=request.epoch_id,
+                max_tools=self.config.tools.discovery_max_loaded_tools,
+            ),
             build_provider_client=build_provider_client,
             tool_registry=self.tool_registry,
             runtime_config=self.config.runtime,
             logger=logger,
-            search_tool_name=SEARCH_TOOL_NAME,
+            search_tool_name=("web_run" if provider.responses_profile ==
+                              "codex-relay-standalone-search" else SEARCH_TOOL_NAME),
             search_failsafe_max_rounds=SEARCH_TOOL_FAILSAFE_MAX_ROUNDS,
             search_failsafe_max_calls_per_round=SEARCH_TOOL_FAILSAFE_MAX_CALLS_PER_ROUND,
             search_max_calls_per_round=self.config.auto_search.search_max_calls_per_round,
             tool_discovery_enabled=self._is_tool_discovery_enabled(
-                context.chat_type, provider_id=provider.id
+                context.chat_type,
+                provider_id=provider.id,
+                history_enabled=history_enabled,
             ),
             tool_search_name=TOOL_SEARCH_NAME,
             tool_list_name=TOOL_LIST_NAME,
             enabled_tool_names=self._get_enabled_tool_names(
-                chat_type=context.chat_type, provider_id=provider.id
+                chat_type=context.chat_type,
+                provider_id=provider.id,
+                history_enabled=history_enabled,
             ),
             initial_tool_names=[spec.name for spec in request.tools],
             tool_discovery_search_limit=self.config.tools.discovery_search_limit,
             tool_discovery_max_loaded_tools=self.config.tools.discovery_max_loaded_tools,
             image_preprocessor=self.image_preprocessor,
+            result_space_probe=(
+                _result_space_probe if (history_enabled or provider.responses_profile
+                                        == "codex-relay-standalone-search") else None
+            ),
         )
 
     def _load_scrubbed_history_and_participants(
@@ -809,7 +875,7 @@ class LLMService(
         dict[str, list[LLMConversationMessage]],
     ]:
         # 会话纪元读取：只追加锚点窗口（懒初始化/冷场/触顶/行数兜底的推进判定
-        # 全部在 EpochManager 内），纪元内前缀逐字节稳定。auto_memory 仍走
+        # 全部在 EpochManager 内），纪元内前缀逐字节稳定。相关查询仍走
         # list_recent_conversation_messages 的 DESC LIMIT 尾读——两个消费者
         # 两种读模式，勿在此"统一"。
         epoch_event = self._epochs.maybe_advance(epoch_key, store=self.store, params=epoch_params)
@@ -931,7 +997,8 @@ class LLMService(
         )
         budget = derive_replay_budget(self.config, provider, model)
         profile = json.dumps((asdict(target) if target else None, provider.protocol,
-                              budget, effort or provider.reasoning_effort), sort_keys=True)
+                              budget, effort or provider.reasoning_effort,
+                              self.config.runtime.tool_calling_enabled), sort_keys=True)
         previous = self._epochs.frozen_history(key)
         try:
             selection = select_history(
@@ -940,6 +1007,8 @@ class LLMService(
                 target_ratio=params.hot_target_tokens / params.cap_tokens,
                 archive_loop_ids=archive_loop_ids, effort=effort or provider.reasoning_effort,
                 rebuild_budget=replay_budget,
+                responses_search_enabled=(self.config.runtime.tool_calling_enabled
+                                          and provider_builtin_search_active(provider)),
             )
         except HistoryProjectionError:
             logger.exception("history projection failed scope=%s; using stored text", scope_key)
@@ -951,9 +1020,9 @@ class LLMService(
             )
             self._skill_activations.clear_scope(scope_key)
             logger.info(
-                "epoch history rebuilt scope=%s epoch=%s reason=%s replay_tokens=%d",
+                "epoch history rebuilt scope=%s epoch=%s reason=%s replay_tokens=%d diff=%s",
                 scope_key, self._epochs.current_id(key), selection.reason,
-                selection.frozen.replay_tokens,
+                selection.frozen.replay_tokens, selection.diff_summary or "-",
             )
         history[:] = selection.frozen.rows
         self._epochs.install_history(key, selection.frozen)
@@ -983,6 +1052,7 @@ class LLMService(
         image_descriptions: list[ImageDescription] | None = None,
         tool_context: ToolExecutionContext,
         recorder_rows_written: bool = False,
+        presentation: dict | None = None,
     ) -> dict[str, object]:
         current_identity = self._resolve_identities(str(chat_id)).resolve_user(user_id, sender_name)
         user_message = None
@@ -997,6 +1067,7 @@ class LLMService(
             )
             user_message = {
                 "user_id": user_id, "sender_name": sender_name,
+                "sender_role": tool_context.sender_role,
                 "canonical_name": current_identity.canonical_name,
                 "content": stored_prompt, "message_id": str(message_id) if message_id else None,
                 "raw_content": raw_turn,
@@ -1004,24 +1075,12 @@ class LLMService(
         self.store.append_session_reply(
             scope_key, session, session_generation, user_message=user_message,
             assistant_text=None if recorder_rows_written else text,
+            assistant_presentation=(
+                None if recorder_rows_written or tool_context.ephemeral_touched else presentation
+            ),
             floor_id=self._epochs.oldest_anchor(scope_key),
             keep_last=MAX_STORED_CONVERSATION_MESSAGES,
         )
-
-        if trigger_auto_memory and settings.auto_memory_enabled and settings.memory_enabled:
-            generation_at_schedule = session_generation
-            self.create_configuration_task(
-                self._extract_auto_memory(
-                    scope_key=scope_key,
-                    user_id=user_id,
-                    sender_name=sender_name,
-                    canonical_name=current_identity.canonical_name,
-                    user_text=stored_prompt,
-                    assistant_text=text,
-                    persona_id=settings.persona_id,
-                    expected_generation=generation_at_schedule,
-                )
-            )
 
         # 发送回执按群回填无记录路径的 assistant 行（无 agent_turn_row_id 时
         # record_final_receipt 依赖此键定位）；工具外发图片（base64 PNG）由
@@ -1235,12 +1294,20 @@ class LLMService(
             await self.ensure_mcp_ready()
         memories: list[dict[str, object]] = []
         if settings.memory_enabled:
-            memories = self.store.search_memories(
-                scope_key,
-                user_id=request.user_id,
-                query=turn.analysis_prompt or turn.trimmed_prompt,
-                limit=min(self.config.runtime.memory_limit, MAX_MEMORY_RETRIEVAL_ITEMS),
-            )
+            query = turn.analysis_prompt or turn.trimmed_prompt
+            neighbors = scene_patch or [item for item in history if item.get("role") == "user"]
+            query = "\n".join([query] + [
+                str(item.get("text") or item.get("content", ""))[:512]
+                for item in neighbors[-2:]
+            ])[:4096]
+            recalled = self.store.search_memories(
+                scope_key, query=query,
+                limit=min(self.config.runtime.memory_limit, 5))
+            recalled_ids = {item['id'] for item in recalled}
+            directory = self.store.list_memories(scope_key, limit=None)
+            memories = [dict(item, recalled=True, recall_query=query) for item in recalled] + [
+                dict(item, recalled=False) for item in directory
+                if item['id'] not in recalled_ids]
 
         # skills 现扫 + 惰性注册先于 tool specs 计算：新 skill 首次出现的
         # 当轮即进入 spec 广告面；catalog 块与 specs 出自同一次扫描
@@ -1248,14 +1315,30 @@ class LLMService(
         skills_catalog_block = self.prepare_skill_catalog_for_turn(
             provider=provider, model=settings.model
         )
-        builtin_search_active = provider_builtin_search_active(provider)
+        search_mode = resolve_search_mode(
+            provider, tools_allowed=self.config.runtime.tool_calling_enabled,
+            local_search_enabled=self.config.auto_search.enabled,
+        )
+        builtin_search_active = search_mode in BUILTIN_SEARCH_MODES
+        history_enabled = self._effective_history_enabled(
+            request.chat_id, request.chat_type
+        )
         tool_specs = (
-            self._get_enabled_tool_specs(chat_type=request.chat_type, provider_id=provider.id)
+            self._get_enabled_tool_specs(
+                chat_type=request.chat_type,
+                provider_id=provider.id,
+                history_enabled=history_enabled,
+            )
             if self.config.runtime.tool_calling_enabled
             else []
         )
         session_preset = (
             self.get_session_preset(scope_key) if request.chat_type == "private" else ""
+        )
+        compiled_persona = (
+            compile_persona_v3(persona, chat_type=request.chat_type)
+            if is_persona_v3(persona)
+            else None
         )
         system_prompt = self._build_system_prompt(
             persona,
@@ -1266,13 +1349,29 @@ class LLMService(
             session_preset=session_preset,
             provider_id=provider.id,
             builtin_search_active=builtin_search_active,
+            search_mode={"gemini_grounding": "builtin", "local": "searxng"}.get(
+                search_mode, search_mode),
             skills_catalog_block=skills_catalog_block,
+            compiled_persona=compiled_persona,
+        )
+        compiled_examples = (
+            compiled_persona.dialogue_examples
+            if compiled_persona is not None
+            and should_inject_dialogue_examples(
+                persona,
+                provider_protocol=provider.protocol,
+                policy=getattr(provider, "persona_few_shot", "auto"),
+                compiled=compiled_persona,
+            )
+            else ()
         )
         # 装配对象持有当轮上下文；账本 meter 消费 assemble() 后的最终值。
         assembler = TurnRequestAssembler(
             load_history=self._load_scrubbed_history_and_participants,
             collect_mention_profiles=self._collect_mention_profiles,
             build_turn_envelope=self._build_turn_envelope,
+            history_enabled=history_enabled,
+            sender_role=request.sender_role,
             build_messages=self._build_messages,
             chat_id=request.chat_id,
             chat_type=request.chat_type,
@@ -1305,8 +1404,25 @@ class LLMService(
             include_recent_images=request.include_recent_images,
             is_non_vision=is_non_vision,
             tool_specs=tool_specs,
+            tools_allowed=self.config.runtime.tool_calling_enabled,
+            get_tool_specs=(
+                (
+                    lambda: self._get_enabled_tool_specs(
+                        chat_type=request.chat_type,
+                        provider_id=provider.id,
+                        history_enabled=history_enabled,
+                        extra_loaded_names=self._epochs.loaded_tools(epoch_key),
+                    )
+                )
+                if self.config.runtime.tool_calling_enabled
+                else (lambda: [])
+            ),
+            get_loaded_tool_names=lambda: self._epochs.loaded_tools(epoch_key),
             builtin_search_active=builtin_search_active,
             system_prompt=system_prompt,
+            persona=persona,
+            compiled_persona=compiled_persona,
+            dialogue_examples=compiled_examples,
         )
 
         # §8.3 先降级再拒绝：超限时锚点强制缩到热水位（付费 miss 一次），
@@ -1322,6 +1438,14 @@ class LLMService(
                     "request budget exceeded scope=%s provider=%s model=%s: %s",
                     scope_key, provider.id, llm_request.model, exc,
                 )
+                if assembler.memories:
+                    assembler.memories = []
+                    llm_request = assembler.assemble()
+                    continue
+                if assembler.dialogue_examples:
+                    assembler.dialogue_examples = ()
+                    llm_request = assembler.assemble()
+                    continue
                 if budget_retry_used:
                     return reply_result(
                         BUDGET_EXCEEDED_REPLY,
@@ -1367,9 +1491,31 @@ class LLMService(
             model=llm_request.model,
             chat_scope=scope_key,
             chat_type=request.chat_type,
+            sender_role=request.sender_role,
+            history=(
+                HistoryToolState()
+                if history_enabled and self.group_history_service is not None
+                else None
+            ),
+            memory_sources={
+                str(item['message_id']): {
+                    'source_message_id': str(item['message_id']),
+                    'source_user_id': str(item.get('user_id') or ''),
+                    'source_role': str(item.get('sender_role') or 'unknown'),
+                }
+                for item in [*assembler.history, *(assembler.scene_patch or []), *([
+                    {'message_id': request.message_id, 'user_id': request.user_id,
+                     'sender_role': request.sender_role}
+                ] if request.store_user_message else [])]
+                if item.get('message_id') and item.get('role', 'user') == 'user'
+            },
         )
 
         recorder: TurnRecorder | None = None
+
+        if tool_context.history is not None:
+            # 调查执行器在每次子模型活动前复核父会话有效性（§7：取消传播）
+            tool_context.history.parent_cancel_check = check_session
 
         def check_error_session() -> None:
             try:
@@ -1383,13 +1529,14 @@ class LLMService(
             # 拿到群级 persona 后把聊天主链路升级为带人格归因的 scope；
             # scope 生命周期与 provider 调用同处一个函数，退出即复位。
             # group_id 用 scope_key（群聊 = str(chat_id)，私聊 = private:{id}），
-            # 与 auto_memory 等派生调用的归因口径一致。
+            # 该作用域也用于工具调用的用量归因。
             recorder = self._begin_agent_recorder(
                 scope_key=scope_key,
                 chat_type=request.chat_type,
                 user_id=request.user_id,
                 sender_name=request.sender_name,
                 stored_prompt=turn.stored_prompt,
+                sender_role=request.sender_role,
                 message_id=request.message_id,
                 store_user_message=request.store_user_message,
                 normalized_quoted_text=turn.quoted_text,
@@ -1486,7 +1633,7 @@ class LLMService(
                 images=outbound_images_payload(tool_context),
             )
 
-        text = finalize_reply_text(
+        prepared_reply = finalize_reply(
             response,
             provider_id=provider.id,
             model=llm_request.model,
@@ -1510,7 +1657,7 @@ class LLMService(
                 settings=settings,
                 provider=provider,
                 model=llm_request.model,
-                text=text,
+                text=prepared_reply.text,
                 stored_prompt=turn.stored_prompt,
                 store_user_message=request.store_user_message,
                 trigger_auto_memory=request.trigger_auto_memory,
@@ -1528,11 +1675,13 @@ class LLMService(
                 ] or None,
                 tool_context=tool_context,
                 recorder_rows_written=recorder is not None,
+                presentation=prepared_reply.presentation,
             )
         except (SessionInvalidated, SessionStoreError):
             if recorder is not None:
                 recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
             raise
+        result_payload["reply"] = prepared_reply.display.text
         if recorder is not None:
             terminal_status = (
                 LoopStatus.INTERRUPTED if recorder.terminal_reason else LoopStatus.COMPLETED
@@ -1559,6 +1708,7 @@ class LLMService(
         user_id: int | str,
         sender_name: str,
         prompt: str,
+        sender_role: str = "unknown",
         delivery_sink=None,
         trigger_kind: TriggerKind | None = None,
         image_urls: list[str] | None = None,
@@ -1585,6 +1735,7 @@ class LLMService(
                 user_id=user_id,
                 sender_name=sender_name,
                 prompt=prompt,
+                sender_role=sender_role,
                 image_urls=image_urls,
                 recent_messages=recent_messages,
                 quoted_text=quoted_text,
@@ -1611,6 +1762,7 @@ class LLMService(
         user_id: int | str,
         sender_name: str,
         prompt: str,
+        sender_role: str = "unknown",
         delivery_sink=None,
         trigger_kind: TriggerKind | None = None,
         image_urls: list[str] | None = None,
@@ -1637,6 +1789,7 @@ class LLMService(
                 user_id=user_id,
                 sender_name=sender_name,
                 prompt=prompt,
+                sender_role=sender_role,
                 image_urls=image_urls,
                 recent_messages=recent_messages,
                 quoted_text=quoted_text,
@@ -1656,6 +1809,44 @@ class LLMService(
                 trigger_kind=trigger_kind,
                 mentioned_qq_ids=mentioned_qq_ids,
             ))
+
+
+def _degraded_llm_service(error: Exception) -> LLMService:
+    service = LLMService.__new__(LLMService)
+    service._init_error = str(error)
+    service.config_path = CONFIG_PATH
+    service.config_dir = (
+        CONFIG_PATH.parent.parent
+        if CONFIG_PATH.parent.name == "managed"
+        else CONFIG_PATH.parent.parent / "config"
+    )
+    service.config = LLMConfig(load_error=str(error))
+    service.config_service = None
+    service.scope_settings = None
+    service.mcp_manager = MCPClientManager()
+    service.tool_registry = ToolRegistry()
+    service.image_preprocessor = None
+    service.stats_tracker = None
+    service._delivery_sink = None
+    service.rule_switch = None
+    service.recent_message_buffer = None
+    service.group_history_service = None
+    service.group_quote_store = None
+    service._init_mcp_lifecycle()
+    service._configuration_gate = asyncio.Lock()
+    service._session_presets = {}
+    service._epochs = EpochManager()
+    service._envelope_cache = EnvelopeBreakdownCache()
+    service._init_skills()
+    service.vocab = VocabIndex()
+    service._identity_repository = IdentityRepository()
+    service.identities = IdentityIndex()
+    service.identity_path = LLM_IDENTITIES_YAML_PATH
+    service.vocab_path = LLM_VOCAB_YAML_PATH
+    service._group_vocabs = OrderedDict()
+    service.store = None
+    service._scope_gate = ScopeGate()
+    return service
 
 
 _llm_service: LLMService | None = None
@@ -1678,17 +1869,5 @@ def get_llm_service() -> LLMService:
             _llm_service = LLMService()
         except Exception as exc:
             logger.critical("LLMService 初始化失败，创建降级实例：%s", exc)
-            _llm_service = LLMService.__new__(LLMService)
-            _llm_service._init_error = str(exc)
-            _llm_service.config = LLMConfig(load_error=str(exc))  # type: ignore[attr-defined]
-            _llm_service.vocab = VocabIndex()  # type: ignore[attr-defined]
-            _llm_service._identity_repository = IdentityRepository()
-            _llm_service.identities = IdentityIndex()  # type: ignore[attr-defined]
-            _llm_service.identity_path = LLM_IDENTITIES_YAML_PATH  # type: ignore[attr-defined]
-            _llm_service.vocab_path = LLM_VOCAB_YAML_PATH  # type: ignore[attr-defined]
-            _llm_service._group_vocabs = OrderedDict()  # type: ignore[attr-defined]
-            _llm_service.store = None  # type: ignore[attr-defined]
-            # 闸门在 generate_reply 链路上先于 load_error 优雅返回被访问，
-            # 降级实例缺这个属性会把优雅降级变成 AttributeError。
-            _llm_service._scope_gate = ScopeGate()  # type: ignore[attr-defined]
+            _llm_service = _degraded_llm_service(exc)
     return _llm_service  # type: ignore[return-value]

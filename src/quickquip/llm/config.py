@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from quickquip.llm.responses_capabilities import (
+    RESPONSES_HOSTED_TOOLS, RESPONSES_STANDALONE_SEARCH,
+)
+
 from quickquip.llm.client_fingerprints.catalog import FingerprintRuntime
 
 from dataclasses import dataclass, field
@@ -54,7 +58,7 @@ class QuickJudgeConfig:
     provider_id: str = ""
     model: str = ""
     timeout: float = 2.0
-    max_tokens: int = 64
+    max_tokens: int = 256
 
 
 @dataclass(slots=True)
@@ -65,8 +69,8 @@ class RuntimeConfig:
     default_persona: str | None = None
     history_limit: int = 10
     history_max_messages_per_group: int = 40
-    memory_limit: int = 6
-    memory_max_items_per_group: int = 200
+    memory_limit: int = 5
+    memory_max_items_per_group: int = 1000
     max_prompt_chars: int = 4000
     tool_calling_enabled: bool = False
     tool_max_rounds: int = 8
@@ -125,7 +129,13 @@ class ToolsConfig:
     # （默认，opt-in 工具的启用路径）；replace = 精确过滤，只暴露所列工具
     enabled_mode: str = "append"  # append | replace
     discovery_mode: str = "auto"  # off | on | auto
-    discovery_min_tools: int = 10
+    # 与默认面联动校准：私聊默认 14（群聊默认 15）、常驻 9，可延迟数 = 5–6 + MCP 工具数；
+    # 阈值 6 保持「≥2 个 MCP 工具即开启发现」的既有 auto 边界。
+    discovery_min_tools: int = 6
+    # 体量控线：可延迟工具的 schema 总 token 超过该值时 auto 同样开启
+    # 发现（与个数阈值 OR 关系）。个数制对 schema 体重不敏感——少量重型
+    # MCP 工具足以常驻挤占上下文时也应触发；0 关闭该控线。
+    discovery_min_schema_tokens: int = 2000
     discovery_search_limit: int = 5
     discovery_max_loaded_tools: int = 12
     always_loaded: list[str] = field(default_factory=list)
@@ -144,6 +154,24 @@ class SkillsConfig:
     search_max_output_bytes: int = 32768
     script_timeout_ms: int = 30000
     script_max_output_bytes: int = 65536
+
+
+@dataclass(slots=True)
+class GroupHistoryConfig:
+    """[group_history] 段（#72）：LLM 按需群聊历史查询的全局面。
+
+    默认关闭；群级开关存 LLM 运行库（group_history_settings 表），
+    None 继承本段 enabled。investigation_* 供专用调查执行器（C 线）。
+    整个 section 为 document-only：无关系查询需求，保持既有库列集
+    不变（对照 #340 兼容策略）。
+    """
+
+    enabled: bool = False
+    investigation_provider_id: str = ""
+    investigation_model: str = ""
+    investigation_timeout_seconds: int = 240
+    investigation_max_calls: int = 10
+    investigation_tool_calls: int = 30
 
 
 @dataclass(slots=True)
@@ -188,6 +216,8 @@ class PersonaConfig:
     style_prompt: str = ""
     scope: list[str] = field(default_factory=list)  # empty = both group and private
     extras: dict[str, Any] = field(default_factory=dict)
+    shared_host_rules: str = ""
+    shared_style_rules: str = ""
 
 
 @dataclass(slots=True)
@@ -196,7 +226,7 @@ class ImagePreprocessingConfig:
     provider_id: str = ""
     model: str = ""
     max_tokens: int = 300
-    temperature: float = 0.3
+    temperature: float | None = None
     prompt: str = ""
 
 
@@ -209,7 +239,7 @@ DISABLED_PROVIDER_REPLY = (
 # openai_responses 配置词表（单一事实来源）：profile 注册表与六档映射
 # （provider/openai_responses/）从本模块取词表——config 不能 import
 # provider 包（base.py 依赖 config，反向才不构成环），守护测试断言两侧相等。
-RESPONSES_PROFILE_IDS = frozenset({"openai-public", "codex-http-relay"})
+RESPONSES_PROFILE_IDS = frozenset(RESPONSES_HOSTED_TOOLS)
 REASONING_EFFORT_CHOICES = ("low", "medium", "high", "xhigh", "max", "ultra")
 DEFAULT_RESPONSES_PROFILE_ID = "openai-public"
 
@@ -222,13 +252,14 @@ class ProviderConfig:
     api_key_env: str
     default_model: str
     models: list[str]
+    header_templates: dict[str, str] = field(default_factory=dict, repr=False)
     enabled: bool = True  # false = 暂时禁用：不展示、不探活、cascade 跳过、拒绝切换
     client_fingerprint: str = "default"
     fingerprint_runtime: FingerprintRuntime | None = None
     non_vision_models: list[str] = field(default_factory=list)
-    timeout_seconds: float = 45.0
-    temperature: float = 0.8
-    max_output_tokens: int = 800
+    timeout_seconds: float = 180.0
+    temperature: float | None = None
+    max_output_tokens: int = 16384
     style_overrides: str = ""
     stream_enabled: bool = True
     headers: dict[str, str] = field(default_factory=dict)
@@ -240,7 +271,10 @@ class ProviderConfig:
     prompt_caching: bool = False
     cache_ttl: str = ""  # Claude prompt-cache TTL；空=默认 5min，"1h"=扩展缓存
     auth_method: str = "api_key"  # "api_key" | "bearer"
-    builtin_search: bool = False  # 声明 provider 原生搜索工具；仅 gemini 协议有请求级效果
+    builtin_search: bool = False  # 声明 provider 原生搜索工具；gemini 与 claude 协议有请求级效果
+    # Gemini MAX_TOKENS 空回复最多续接一次，输出额度翻倍并受独立上限约束。
+    gemini_empty_response_recovery: bool = False
+    gemini_empty_response_recovery_max_output_tokens: int = 65536
     # openai_responses 专属：后端能力位 profile。词表单源
     # RESPONSES_PROFILE_IDS / DEFAULT_RESPONSES_PROFILE_ID（provider/
     # openai_responses/profiles.py 反向引用）。
@@ -278,15 +312,20 @@ class ProviderConfig:
     model_enabled: dict[str, bool] = field(default_factory=dict)
     style_profile: str = ""
     style_append: str | None = None
+    persona_few_shot: str = "auto"  # "auto" | "on" | "off"
 
 
 def provider_builtin_search_active(provider: ProviderConfig) -> bool:
-    """builtin_search 的生效谓词：仅在 gemini 协议下有请求级效果。
+    """Provider 原生搜索能力：Gemini/Claude 配置开关或 Responses profile。
 
-    请求声明、search_web 工具互斥与健康检查都以本函数为单一判定来源，
-    避免各消费点自行重复协议判断。
+    本函数描述 provider 能力；应用层 search_policy 结合当次工具许可，
+    统一解析提示词、工具曝光和健康检查使用的有效搜索模式。
     """
-    return provider.builtin_search and provider.protocol == "gemini"
+    return (provider.builtin_search and provider.protocol in {"gemini", "claude"}) or (
+        provider.protocol == "openai_responses"
+        and ("web_search" in RESPONSES_HOSTED_TOOLS.get(provider.responses_profile, ())
+             or provider.responses_profile in RESPONSES_STANDALONE_SEARCH)
+    )
 
 
 @dataclass(slots=True)
@@ -370,6 +409,7 @@ class LLMConfig:
     quick_judge: QuickJudgeConfig = field(default_factory=QuickJudgeConfig)
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     skills: SkillsConfig = field(default_factory=SkillsConfig)
+    group_history: GroupHistoryConfig = field(default_factory=GroupHistoryConfig)
     mcp: MCPConfig = field(default_factory=MCPConfig)
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
     personas: dict[str, PersonaConfig] = field(default_factory=dict)

@@ -9,6 +9,10 @@ import tomllib
 
 from quickquip.common.config_utils import as_bool, as_dict, expand_env_value as _expand_env_value
 from contextvars import ContextVar
+from quickquip.llm.personas import (
+    _load_personas_from_dir,
+    _read_personas as _personas_read,
+)
 from quickquip.llm.skills import MAX_SCRIPT_TIMEOUT_MS
 from quickquip.llm.config import (
     TriggerConfig,
@@ -16,6 +20,7 @@ from quickquip.llm.config import (
     QuickJudgeConfig,
     RuntimeConfig,
     ToolsConfig,
+    GroupHistoryConfig,
     SkillsConfig,
     MCPServerConfig,
     MCPConfig,
@@ -42,32 +47,9 @@ from quickquip.llm.config import (
 
 logger = logging.getLogger(__name__)
 
-_KNOWN_PERSONA_KEYS = {"id", "display_name", "system_prompt", "style_prompt", "scope"}
-
 
 def _read_personas(raw_personas: list[dict[str, Any]]) -> dict[str, PersonaConfig]:
-    personas: dict[str, PersonaConfig] = {}
-    for entry in raw_personas:
-        entry = expand_env_value(entry)
-        persona_id = str(entry.get("id", "")).strip()
-        if not persona_id:
-            continue
-        raw_scope = entry.get("scope", [])
-        if isinstance(raw_scope, str):
-            raw_scope = [raw_scope]
-        parsed_scope = [
-            s for s in (str(s).strip().lower() for s in raw_scope) if s in {"group", "private"}
-        ]
-        extras = {k: v for k, v in entry.items() if k not in _KNOWN_PERSONA_KEYS}
-        personas[persona_id] = PersonaConfig(
-            id=persona_id,
-            display_name=str(entry.get("display_name", persona_id)).strip() or persona_id,
-            system_prompt=str(entry.get("system_prompt", "")).strip(),
-            style_prompt=str(entry.get("style_prompt", "")).strip(),
-            scope=parsed_scope,
-            extras=extras,
-        )
-    return personas
+    return _personas_read(raw_personas, expand_fn=expand_env_value)
 
 
 def _optional_float(value: object) -> float | None:
@@ -96,80 +78,6 @@ def _read_pricing(raw: dict[str, Any]) -> dict[str, PricingRates]:
             confidence=str(entry.get("confidence", "configured")).strip() or "configured",
         )
     return pricing
-
-
-def _load_personas_from_dir(personas_dir: Path) -> list[dict[str, Any]]:
-    """Load personas from a directory of TOML files.
-
-    Each file may define a persona using flat top-level keys (id, display_name,
-    system_prompt, style_prompt, plus any extras), or via a [[personas]] array
-    for compatibility.
-
-    A special file ``_shared.toml`` may define:
-    - ``shared_system_prompt``: appended to every persona's system_prompt
-    - ``shared_style_prompt``: appended to every persona's style_prompt
-
-    Files are loaded in lexicographic order. ``_shared.toml`` is processed
-    first and never treated as a persona definition itself.
-    """
-    if not personas_dir.is_dir():
-        return []
-
-    # Load shared rules first
-    shared_system = ""
-    shared_style = ""
-    shared_path = personas_dir / "_shared.toml"
-    if shared_path.exists():
-        try:
-            with shared_path.open("rb") as fh:
-                shared_data = tomllib.load(fh)
-            shared_system = str(shared_data.get("shared_system_prompt", "")).strip()
-            shared_style = str(shared_data.get("shared_style_prompt", "")).strip()
-        except tomllib.TOMLDecodeError as exc:
-            logger.warning("跳过损坏的 _shared.toml：%s", exc)
-
-    personas: list[dict[str, Any]] = []
-    for toml_file in sorted(personas_dir.glob("*.toml")):
-        if toml_file.name.startswith("_"):
-            continue  # skip _shared.toml and other reserved files
-        try:
-            with toml_file.open("rb") as fh:
-                data = tomllib.load(fh)
-        except tomllib.TOMLDecodeError as exc:
-            logger.warning("跳过损坏的人格文件 %s：%s", toml_file.name, exc)
-            continue
-
-        # Support flat top-level keys (preferred) or [[personas]] array
-        if "id" in data:
-            entry = dict(data)
-            # Inject shared content
-            if shared_system:
-                existing = str(entry.get("system_prompt", "")).rstrip()
-                entry["system_prompt"] = (
-                    (existing + "\n\n" + shared_system).lstrip() if existing else shared_system
-                )
-            if shared_style:
-                existing = str(entry.get("style_prompt", "")).rstrip()
-                entry["style_prompt"] = (
-                    (existing + "\n\n" + shared_style).lstrip() if existing else shared_style
-                )
-            personas.append(entry)
-        elif "personas" in data:
-            for entry in data["personas"]:
-                entry = dict(entry)
-                if shared_system:
-                    existing = str(entry.get("system_prompt", "")).rstrip()
-                    entry["system_prompt"] = (
-                        (existing + "\n\n" + shared_system).lstrip() if existing else shared_system
-                    )
-                if shared_style:
-                    existing = str(entry.get("style_prompt", "")).rstrip()
-                    entry["style_prompt"] = (
-                        (existing + "\n\n" + shared_style).lstrip() if existing else shared_style
-                    )
-                personas.append(entry)
-
-    return personas
 
 
 def _read_providers(
@@ -238,9 +146,11 @@ def _parse_single_provider(
         non_vision_models=[
             str(item).strip() for item in entry.get("non_vision_models", []) if str(item).strip()
         ],
-        timeout_seconds=float(entry.get("timeout_seconds", 45)),
-        temperature=float(entry.get("temperature", 0.8)),
-        max_output_tokens=int(entry.get("max_output_tokens", 800)),
+        timeout_seconds=float(entry.get("timeout_seconds", 180.0)),
+        temperature=(
+            float(entry["temperature"]) if entry.get("temperature") is not None else None
+        ),
+        max_output_tokens=int(entry.get("max_output_tokens", 16384)),
         style_overrides=style_text,
         stream_enabled=as_bool(entry.get("stream_enabled", True), default=True),
         headers={str(k): str(v) for k, v in raw_headers.items()},
@@ -253,8 +163,15 @@ def _parse_single_provider(
         proxy=str(entry.get("proxy", "")).strip(),
         prompt_caching=as_bool(entry.get("prompt_caching"), default=False),
         cache_ttl=str(entry.get("cache_ttl", "")).strip(),
+        persona_few_shot=str(entry.get("persona_few_shot", "auto")).strip().lower() or "auto",
         auth_method=str(entry.get("auth_method", "api_key")).strip().lower() or "api_key",
         builtin_search=as_bool(entry.get("builtin_search"), default=False),
+        gemini_empty_response_recovery=as_bool(
+            entry.get("gemini_empty_response_recovery"), default=False
+        ),
+        gemini_empty_response_recovery_max_output_tokens=int(
+            entry.get("gemini_empty_response_recovery_max_output_tokens", 65536)
+        ),
         responses_profile=(
             str(entry.get("responses_profile", DEFAULT_RESPONSES_PROFILE_ID)).strip().lower()
             or DEFAULT_RESPONSES_PROFILE_ID
@@ -526,6 +443,7 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
     triggers_raw = expand_env_value(as_dict(data.get("triggers")))
     tools_raw = expand_env_value(as_dict(data.get("tools")))
     skills_raw = expand_env_value(as_dict(data.get("skills")))
+    group_history_raw = expand_env_value(as_dict(data.get("group_history")))
     mcp_raw = expand_env_value(as_dict(data.get("mcp")))
     daily_summary_raw = expand_env_value(as_dict(data.get("daily_summary")))
     daily_briefing_raw = expand_env_value(as_dict(data.get("daily_briefing")))
@@ -587,8 +505,8 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
             history_max_messages_per_group=int(
                 runtime_raw.get("history_max_messages_per_group", 40)
             ),
-            memory_limit=int(runtime_raw.get("memory_limit", 6)),
-            memory_max_items_per_group=int(runtime_raw.get("memory_max_items_per_group", 200)),
+            memory_limit=int(runtime_raw.get("memory_limit", 5)),
+            memory_max_items_per_group=int(runtime_raw.get("memory_max_items_per_group", 1000)),
             max_prompt_chars=int(runtime_raw.get("max_prompt_chars", 4000)),
             tool_calling_enabled=as_bool(
                 runtime_raw.get("tool_calling_enabled", False), default=False
@@ -676,13 +594,16 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
             provider_id=str(quick_judge_raw.get("provider_id", "")).strip(),
             model=str(quick_judge_raw.get("model", "")).strip(),
             timeout=max(0.5, float(quick_judge_raw.get("timeout", 2.0))),
-            max_tokens=max(8, int(quick_judge_raw.get("max_tokens", 64))),
+            max_tokens=max(8, int(quick_judge_raw.get("max_tokens", 256))),
         ),
         tools=ToolsConfig(
             enabled=_enabled_tools,
             enabled_mode=_enabled_mode,
             discovery_mode=str(tools_raw.get("discovery_mode", "auto")).strip().lower() or "auto",
-            discovery_min_tools=max(1, int(tools_raw.get("discovery_min_tools", 10))),
+            discovery_min_tools=max(1, int(tools_raw.get("discovery_min_tools", 6))),
+            discovery_min_schema_tokens=max(
+                0, int(tools_raw.get("discovery_min_schema_tokens", 2000))
+            ),
             discovery_search_limit=max(1, min(int(tools_raw.get("discovery_search_limit", 5)), 20)),
             discovery_max_loaded_tools=max(
                 1, min(int(tools_raw.get("discovery_max_loaded_tools", 12)), 64)
@@ -692,6 +613,22 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
                 for item in tools_raw.get("always_loaded", [])
                 if str(item).strip()
             ],
+        ),
+        group_history=GroupHistoryConfig(
+            enabled=as_bool(group_history_raw.get("enabled", False), default=False),
+            investigation_provider_id=str(
+                group_history_raw.get("investigation_provider_id", "")
+            ).strip(),
+            investigation_model=str(group_history_raw.get("investigation_model", "")).strip(),
+            investigation_timeout_seconds=max(
+                1, min(int(group_history_raw.get("investigation_timeout_seconds", 240)), 3600)
+            ),
+            investigation_max_calls=max(
+                1, min(int(group_history_raw.get("investigation_max_calls", 10)), 32)
+            ),
+            investigation_tool_calls=max(
+                1, min(int(group_history_raw.get("investigation_tool_calls", 30)), 128)
+            ),
         ),
         skills=SkillsConfig(
             enabled=as_bool(skills_raw.get("enabled", True), default=True),
@@ -808,7 +745,11 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
                     MAX_IMAGE_PREPROCESSING_TOKENS,
                 ),
             ),
-            temperature=float(image_preprocessing_raw.get("temperature", 0.3)),
+            temperature=(
+                float(image_preprocessing_raw["temperature"])
+                if image_preprocessing_raw.get("temperature") is not None
+                else None
+            ),
             prompt=str(image_preprocessing_raw.get("prompt", "")).strip(),
         ),
         style_profiles=style_profiles,
@@ -904,11 +845,12 @@ def _validate_and_fix_config(config: LLMConfig) -> None:
             provider_errors.append(
                 f"非法 cache_ttl {provider.cache_ttl!r}（claude 仅支持 5m / 1h，留空=默认 5min）"
             )
-        if provider.builtin_search and provider.protocol != "gemini":
-            # 非 gemini 协议不剪除 provider：键误配只影响该键本身，记录
+        if provider.builtin_search and provider.protocol not in {"gemini", "claude"}:
+            # 不支持的协议不剪除 provider：键误配只影响该键本身，记录
             # warning 即可，请求级生效由 provider_builtin_search_active 兜底为惰性。
             logger.warning(
-                "provider %s 的 builtin_search 仅支持 gemini 协议，当前协议 %r 下该配置不生效",
+                "provider %s 的 builtin_search 仅支持 gemini / claude 协议，"
+                "当前协议 %r 下该配置不生效",
                 pid,
                 provider.protocol,
             )

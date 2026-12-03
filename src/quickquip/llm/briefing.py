@@ -9,6 +9,7 @@ from dataclasses import replace
 from quickquip.chat.daily_briefing import DailyBriefingContext
 from quickquip.llm.config import DailyBriefingConfig, LLMConfig, PersonaConfig
 from quickquip.llm.config_document import resolve_model_provider
+from quickquip.llm.persona_compiler import render_persona_for_task
 from quickquip.llm.provider import LLMProviderError, LLMRequest, build_provider_client
 from quickquip.llm.provider import strip_leading_reasoning_content
 from quickquip.llm.response_acceptance import is_response_accepted
@@ -18,7 +19,7 @@ from quickquip.llm.usage import configuration_pricing_entry, new_usage_run_id, s
 logger = logging.getLogger(__name__)
 
 _BRIEFING_MAX_OUTPUT_TOKENS = 8192
-_BRIEFING_TEMPERATURE = 0.8
+_BRIEFING_TEMPERATURE: float | None = None
 _PERIOD_INSTRUCTIONS = {
     "morning": "你现在要写一条群聊早报。重点是开场、回顾昨天的群聊氛围，并自然带出今天的开始。",
     "noon": "你现在要写一条群聊午报。重点是中场播报，概括今天到中午为止的节奏，语气轻快一些。",
@@ -32,10 +33,9 @@ def _build_system_prompt(
     briefing_config: DailyBriefingConfig,
 ) -> str:
     parts: list[str] = []
-    if persona.system_prompt:
-        parts.append(persona.system_prompt)
-    if persona.style_prompt:
-        parts.append(persona.style_prompt)
+    rendered_persona = render_persona_for_task(persona, chat_type="group")
+    if rendered_persona:
+        parts.append(rendered_persona)
 
     parts.append(
         _PERIOD_INSTRUCTIONS[context.period]
@@ -183,7 +183,11 @@ async def generate_daily_briefing(
             model=model,
             system_prompt=system_prompt,
             messages=[user_message],
-            temperature=_BRIEFING_TEMPERATURE,
+            temperature=(
+                effective_config.temperature
+                if _BRIEFING_TEMPERATURE is None
+                else _BRIEFING_TEMPERATURE
+            ),
             max_output_tokens=_BRIEFING_MAX_OUTPUT_TOKENS,
             tools=[],
             allow_tool_calls=False,

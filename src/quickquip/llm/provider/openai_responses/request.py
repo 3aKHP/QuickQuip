@@ -13,6 +13,9 @@
 - 当前循环 assistant 的原生 output items（含 reasoning 密文）按原顺序
   原样回放，同一原生批次只序列化一次；通用字段（content/tool_calls/
   thinking_blocks）此时不再二次投影。
+- profile.hosted_tools 声明的 hosted 内置工具按 ``HOSTED_TOOL_WIRE``
+  追加进 tools 数组；无 function specs 的裸请求也声明（对齐中转注入层
+  的 no-tools 分支行为）。
 """
 from __future__ import annotations
 
@@ -47,6 +50,15 @@ _EFFORT_ORDER = REASONING_EFFORT_TIERS
 
 _TOOL_IMAGE_NOTICE = TOOL_IMAGE_FLUSH_NOTICE
 
+# hosted 内置工具的 wire 声明形状（键 = 工具类型，值 = wire 条目），镜像
+# 中转 ensureImageGenerationTool 注入的 imageGenToolArrayJSON。profile 的
+# hosted_tools 必须是键集的子集（守护测试断言；失配属静态编程错误，直接
+# 索引不做运行时分支）。
+HOSTED_TOOL_WIRE: dict[str, dict[str, Any]] = {
+    "web_search": {"type": "web_search"},
+    "image_generation": {"type": "image_generation", "output_format": "png"},
+}
+
 
 def reasoning_control(
     config: ProviderConfig, profile: ResponsesProfile, *, tier: str | None = None
@@ -72,6 +84,50 @@ def reasoning_control(
     return {"effort": effort, "summary": "auto"}
 
 
+def _append_hosted_tools(
+    tools: list[dict[str, Any]], hosted_tools: frozenset[str]
+) -> list[dict[str, Any]]:
+    """按 profile.hosted_tools 追加 hosted 工具声明（客户端侧去重）。
+
+    wire 形状单源 ``HOSTED_TOOL_WIRE``，``sorted`` 保证追加顺序确定性；
+    请求侧已含同型条目时跳过——当前公共 API 的 tools 只能表达 function
+    spec，该去重是防未来表达扩展后声明层叠加重复的契约守卫。
+    """
+    existing = {tool["type"] for tool in tools}
+    appended = [
+        dict(HOSTED_TOOL_WIRE[tool_type])
+        for tool_type in sorted(hosted_tools)
+        if tool_type not in existing
+    ]
+    return [*tools, *appended]
+
+
+def _serialize_tools(
+    request: LLMRequest, profile: ResponsesProfile
+) -> list[dict[str, Any]]:
+    """function specs 序列化 + profile.hosted_tools 的 hosted 工具声明。"""
+    tools: list[dict[str, Any]] = [
+        {
+            "type": "function",
+            "name": spec.name,
+            "description": spec.description,
+            "parameters": spec.input_schema,
+            # 保留工具的可选参数，避免上游自动转为严格模式。
+            "strict": False,
+        }
+        for spec in request.tools
+    ]
+    hosted = profile.hosted_tools
+    if not request.builtin_search:
+        hosted = hosted - {"web_search"}
+    from quickquip.search.responses_web import PROFILE_ID, TOOL_NAME, namespace_spec
+
+    if profile.profile_id == PROFILE_ID:
+        tools = [namespace_spec() if spec.name == TOOL_NAME else tool
+                 for spec, tool in zip(request.tools, tools, strict=True)]
+    return _append_hosted_tools(tools, hosted)
+
+
 def build_responses_payload(
     request: LLMRequest,
     config: ProviderConfig,
@@ -80,31 +136,41 @@ def build_responses_payload(
     prepared_images: list[list[LLMImageInput]],
 ) -> dict[str, Any]:
     profile = resolve_profile(config.responses_profile)
+    search_enabled = (request.allow_tool_calls and request.builtin_search
+                      and "web_search" in profile.hosted_tools)
+    if not search_enabled and any(
+        item.get("type") == "web_search_call"
+        for message in request.messages for item in (message.native_content or [])
+    ):
+        raise LLMProviderError("搜索未启用，不能回放原生搜索状态。")
     payload: dict[str, Any] = {
         "model": request.model,
         "input": serialize_input_items(
-            request.messages, prepared_images, provider_id=config.id
+            request.messages, prepared_images, provider_id=config.id,
+            profile_id=(profile.profile_id if request.allow_tool_calls
+                        and request.builtin_search else ""),
+            allow_plaintext_reasoning=profile.allow_plaintext_reasoning,
         ),
         "store": STORE,
         "stream": stream,
         "include": list(INCLUDE_ENCRYPTED_REASONING),
-        "temperature": request.temperature,
         "max_output_tokens": request.max_output_tokens,
     }
+    if request.temperature is not None:
+        payload["temperature"] = request.temperature
+    if request.allow_tool_calls and request.builtin_search and "web_search" in profile.hosted_tools:
+        payload["include"].append("web_search_call.action.sources")
     if request.system_prompt:
         payload["instructions"] = request.system_prompt
-    if request.allow_tool_calls and request.tools:
-        payload["tools"] = [
-            {
-                "type": "function",
-                "name": spec.name,
-                "description": spec.description,
-                "parameters": spec.input_schema,
-            }
-            for spec in request.tools
-        ]
-        payload["tool_choice"] = request.tool_choice
-        payload["parallel_tool_calls"] = True
+    if request.allow_tool_calls:
+        tools = _serialize_tools(request, profile)
+        if tools:
+            payload["tools"] = tools
+            # tool_choice/parallel 仅在 function specs 存在时发送；裸请求的
+            # hosted-only 声明与旧中转注入 no-tools 分支同形（最小形状）。
+            if request.tools:
+                payload["tool_choice"] = request.tool_choice
+                payload["parallel_tool_calls"] = True
     reasoning = reasoning_control(
         config, profile, tier=request.reasoning_effort or None
     )
@@ -120,6 +186,8 @@ def serialize_input_items(
     prepared_images: list[list[LLMImageInput]],
     *,
     provider_id: str,
+    profile_id: str = "",
+    allow_plaintext_reasoning: bool = False,
 ) -> list[dict[str, Any]]:
     declared: set[str] = set()
     answered: set[str] = set()
@@ -162,7 +230,9 @@ def serialize_input_items(
             # （内存直传，同 provider/model）与历史投影的跨轮原生回放
             # （history_projection 已完成 owner 五元组校验与确定性守门）。
             items = validate_output_items(
-                message.native_content, provider_id=provider_id
+                message.native_content,
+                provider_id=provider_id,
+                allow_plaintext_reasoning=allow_plaintext_reasoning,
             )
             for item in items:
                 if item.get("type") == "function_call":
@@ -191,7 +261,9 @@ def serialize_input_items(
                     {
                         "type": "function_call",
                         "call_id": _declare(call.id),
-                        "name": call.name,
+                        **({"name": "run", "namespace": "web"}
+                           if call.name == "web_run" and profile_id ==
+                           "codex-relay-standalone-search" else {"name": call.name}),
                         "arguments": call.arguments_json or "{}",
                     }
                 )

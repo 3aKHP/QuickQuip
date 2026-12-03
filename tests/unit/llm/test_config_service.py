@@ -163,6 +163,168 @@ def test_structured_parameters_and_report_tables(service):
         assert report[0] == empty_document()["settings"]["weekly_report"]["length_hint"]
 
 
+def test_gemini_recovery_settings_work_with_pre_feature_schema_4(tmp_path, monkeypatch):
+    """Existing schema-4 databases must accept the new document-owned settings."""
+    import quickquip.llm.config_fields as config_fields
+    from quickquip.llm.config_document import compile_document, resolve_model_provider
+    from quickquip.llm.config_store import expected_schema_objects, projection_consistent
+
+    recovery_keys = {
+        "gemini_empty_response_recovery", "gemini_empty_response_recovery_max_output_tokens",
+    }
+    current_registry = config_fields.field_registry
+
+    def pre_feature_registry():
+        registry = current_registry()
+        registry["parameters"] = {
+            k: v for k, v in registry["parameters"].items() if k not in recovery_keys
+        }
+        return registry
+
+    service = ConfigService(tmp_path / "config.db")
+    with monkeypatch.context() as patch:
+        patch.setattr(config_fields, "field_registry", pre_feature_registry)
+        expected_schema_objects.cache_clear()
+        original = service.initialize()
+    expected_schema_objects.cache_clear()
+    with sqlite3.connect(service.path) as connection:
+        original_schema = connection.execute(
+            "SELECT name,sql FROM sqlite_master ORDER BY name"
+        ).fetchall()
+
+    assert service.initialize() == original
+    document = service.read()["document"]
+    document["providers"] = [{
+        "id": "p", "protocol": "gemini", "base_url": "https://example.test/v1beta",
+        "api_key_env": "SYNTHETIC_GEMINI_KEY", "default_model": "m",
+        "parameters": {
+            "gemini_empty_response_recovery": True,
+            "gemini_empty_response_recovery_max_output_tokens": 65536,
+        },
+        "models": [{"model": "m", "context_window": 65536, "parameters": {
+            "gemini_empty_response_recovery": False,
+            "gemini_empty_response_recovery_max_output_tokens": 32768,
+        }}],
+    }]
+    saved = service.replace(document, original["revision"])
+    service.store.verify()
+    with service.store.connect() as connection:
+        projection_consistent(connection)
+        assert [tuple(row) for row in connection.execute(
+            "SELECT name,sql FROM sqlite_master ORDER BY name"
+        )] == original_schema
+    assert service.read("published") == original
+    loaded = ConfigService(service.path).read()
+    assert loaded == saved
+    compiled = compile_document(loaded["document"], tmp_path)
+    assert compiled.providers["p"].gemini_empty_response_recovery is True
+    assert compiled.providers["p"].gemini_empty_response_recovery_max_output_tokens == 65536
+    effective = resolve_model_provider(compiled, "p", "m")
+    assert effective.gemini_empty_response_recovery is False
+    assert effective.gemini_empty_response_recovery_max_output_tokens == 32768
+
+
+def test_discovery_schema_tokens_works_with_pre_feature_tools_settings(tmp_path, monkeypatch):
+    """既有配置库的 tools_settings 列集不含体量控线字段,初始化不得判为
+    schema 漂移;字段经文档式存储(DOCUMENT_ONLY_SETTINGS)保存与重载。"""
+    import quickquip.llm.config_fields as config_fields
+    from quickquip.llm.config_document import compile_document
+    from quickquip.llm.config_store import expected_schema_objects, projection_consistent
+
+    current_registry = config_fields.field_registry
+
+    def pre_feature_registry():
+        registry = current_registry()
+        registry["settings"]["tools"] = {
+            k: v for k, v in registry["settings"]["tools"].items()
+            if k != "discovery_min_schema_tokens"
+        }
+        return registry
+
+    service = ConfigService(tmp_path / "config.db")
+    with monkeypatch.context() as patch:
+        patch.setattr(config_fields, "field_registry", pre_feature_registry)
+        expected_schema_objects.cache_clear()
+        original = service.initialize()
+    expected_schema_objects.cache_clear()
+    with sqlite3.connect(service.path) as connection:
+        original_schema = connection.execute(
+            "SELECT name,sql FROM sqlite_master ORDER BY name"
+        ).fetchall()
+        tools_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(tools_settings)")
+        }
+    assert "discovery_min_schema_tokens" not in tools_columns
+
+    # 现行注册表下重复初始化必须接受既有库结构(不判 unsupported_schema)
+    assert service.initialize() == original
+    document = service.read()["document"]
+    document["settings"]["tools"]["discovery_min_schema_tokens"] = 800
+    saved = service.replace(document, original["revision"])
+    service.store.verify()
+    with service.store.connect() as connection:
+        projection_consistent(connection)
+        assert [tuple(row) for row in connection.execute(
+            "SELECT name,sql FROM sqlite_master ORDER BY name"
+        )] == original_schema
+    loaded = ConfigService(service.path).read()
+    assert loaded == saved
+    compiled = compile_document(loaded["document"], tmp_path)
+    assert compiled.tools.discovery_min_schema_tokens == 800
+
+
+def test_persona_few_shot_parameter_works_with_pre_feature_db(tmp_path, monkeypatch):
+    """既有配置库不含 persona_few_shot 列时不得触发 schema 漂移，字段随文档存储并支持模型覆盖。"""
+    import quickquip.llm.config_fields as config_fields
+    from quickquip.llm.config_document import compile_document, resolve_model_provider
+    from quickquip.llm.config_store import expected_schema_objects, projection_consistent
+
+    current_registry = config_fields.field_registry
+
+    def pre_feature_registry():
+        registry = current_registry()
+        registry["parameters"] = {
+            k: v for k, v in registry["parameters"].items() if k != "persona_few_shot"
+        }
+        return registry
+
+    service = ConfigService(tmp_path / "config.db")
+    with monkeypatch.context() as patch:
+        patch.setattr(config_fields, "field_registry", pre_feature_registry)
+        expected_schema_objects.cache_clear()
+        original = service.initialize()
+    expected_schema_objects.cache_clear()
+    with sqlite3.connect(service.path) as connection:
+        original_schema = connection.execute(
+            "SELECT name,sql FROM sqlite_master ORDER BY name"
+        ).fetchall()
+
+    assert service.initialize() == original
+    document = service.read()["document"]
+    document["providers"] = [{
+        "id": "p", "protocol": "gemini", "base_url": "https://example.test/v1beta",
+        "api_key_env": "SYNTHETIC_GEMINI_KEY", "default_model": "m",
+        "parameters": {"persona_few_shot": "off"},
+        "models": [{
+            "model": "m",
+            "context_window": 65536,
+            "parameters": {"persona_few_shot": "on"},
+        }],
+    }]
+    saved = service.replace(document, original["revision"])
+    service.store.verify()
+    with service.store.connect() as connection:
+        projection_consistent(connection)
+        assert [tuple(row) for row in connection.execute(
+            "SELECT name,sql FROM sqlite_master ORDER BY name"
+        )] == original_schema
+    loaded = ConfigService(service.path).read()
+    assert loaded == saved
+    compiled = compile_document(loaded["document"], tmp_path)
+    assert compiled.providers["p"].persona_few_shot == "off"
+    assert resolve_model_provider(compiled, "p", "m").persona_few_shot == "on"
+
+
 def test_snapshot_sql_update_rejected(service):
     with service.store.connect(write=True) as conn:
         with pytest.raises(sqlite3.IntegrityError):
@@ -472,3 +634,55 @@ def test_import_preview_reports_format_1_pricing_upgrade(service):
     assert preview["warnings"][0]["code"] == "pricing_upgraded"
     assert preview["warnings"][0]["details"]["kind"] == "unmatched_dropped"
     assert preview["document"]["pricing"] == []
+
+
+def test_tool_calls_field_works_with_pre_feature_group_history_settings(tmp_path, monkeypatch):
+    """既有配置库的 group_history 段不含 investigation_tool_calls(本 PR 新增),
+    初始化不得建 group_history_settings 表或判 schema 漂移;字段经文档式存储
+    保存与重载(DOCUMENT_ONLY_SETTINGS 全段投影,对照 #340 兼容策略)。"""
+    import quickquip.llm.config_fields as config_fields
+    from quickquip.llm.config_document import compile_document
+    from quickquip.llm.config_store import expected_schema_objects, projection_consistent
+
+    current_registry = config_fields.field_registry
+
+    def pre_feature_registry():
+        registry = current_registry()
+        registry["settings"]["group_history"] = {
+            k: v for k, v in registry["settings"]["group_history"].items()
+            if k != "investigation_tool_calls"
+        }
+        return registry
+
+    service = ConfigService(tmp_path / "config.db")
+    with monkeypatch.context() as patch:
+        patch.setattr(config_fields, "field_registry", pre_feature_registry)
+        expected_schema_objects.cache_clear()
+        original = service.initialize()
+    expected_schema_objects.cache_clear()
+    with sqlite3.connect(service.path) as connection:
+        original_schema = connection.execute(
+            "SELECT name,sql FROM sqlite_master ORDER BY name"
+        ).fetchall()
+        tables = {
+            row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    assert "group_history_settings" not in tables
+
+    # 现行注册表下重复初始化必须接受既有库结构(不判 unsupported_schema)
+    assert service.initialize() == original
+    document = service.read()["document"]
+    document["settings"]["group_history"]["investigation_tool_calls"] = 24
+    saved = service.replace(document, original["revision"])
+    service.store.verify()
+    with service.store.connect() as connection:
+        projection_consistent(connection)
+        assert [tuple(row) for row in connection.execute(
+            "SELECT name,sql FROM sqlite_master ORDER BY name"
+        )] == original_schema
+    loaded = ConfigService(service.path).read()
+    assert loaded == saved
+    compiled = compile_document(loaded["document"], tmp_path)
+    assert compiled.group_history.investigation_tool_calls == 24

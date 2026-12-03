@@ -19,6 +19,7 @@ from quickquip.chat import config as chat_config
 from quickquip.chat import context_rules as context_rules_module
 from quickquip.chat import rule_switch as rule_switch_module
 from quickquip.chat import text_rules as text_rules_module
+from quickquip.chat import timezone_reply as timezone_reply_module
 from quickquip.chat.chain_game import ChainGameDef, ChainGameManager
 from quickquip.games import (
     BlackjackGame,
@@ -49,6 +50,7 @@ from quickquip.chat.config import (
     RECENT_CONTEXT_TTL_SECONDS,
 )
 from quickquip.chat.archive import ChatArchive
+from quickquip.chat.history_query import HistoryQueryService
 from quickquip.chat.daily_summary import (
     DailySummaryEnabledGroups,
     DailySummaryStore,
@@ -130,6 +132,9 @@ awakening_state = _get_awakening_state()
 # 聊天归档（1.15.2 A 线）：唯一消息归档源，日报/词云/简报/周月报共用；
 # 全群 always-on，永不删除（详见 quickquip.chat.archive 模块契约）。
 chat_archive = ChatArchive()
+# #72：归档之上的同群只读查询门面，LLM 群历史工具经此访问（默认关闭，
+# 群级开关存 llm.db group_history_flags）。
+group_history_service = HistoryQueryService(chat_archive)
 daily_store = DailySummaryStore()
 daily_enabled_groups = DailySummaryEnabledGroups()
 daily_briefing_enabled_groups = DailyBriefingEnabledGroups()
@@ -181,6 +186,8 @@ def _ensure_llm_bindings() -> None:
     svc.bind_group_stats_tracker(stats_tracker)
     svc.bind_rule_switch(rule_switch)
     svc.bind_recent_message_buffer(recent_messages)
+    svc.bind_group_history(group_history_service)
+    svc.bind_group_quote_store(group_quote_store)
     _llm_bindings_done = True
 
 
@@ -212,6 +219,15 @@ def record_chat_message(
     )
 
 
+def record_group_recall(group_id: int | str, message_id: int | str) -> None:
+    """群撤回旁表记录（#72）：历史查询按此屏蔽已撤回消息的正文。
+
+    撤回可先于归档行写入；无 message_id 的旧回灌行无法关联撤回，属
+    已知限制。失败只记日志（旁表缺失时查询侧按未撤回处理）。
+    """
+    chat_archive.record_recall(group_id, message_id)
+
+
 def save_all() -> None:
     stats_tracker.save(STATS_PATH)
     rule_switch.save(RULE_SWITCH_PATH)
@@ -226,14 +242,16 @@ async def close_persistent_stores() -> None:
 
 
 def reload_chat_rules_pipeline() -> dict[str, int]:
-    """Reload chat_rules.toml and rebuild every derived cache in-place.
+    """Reload chat_rules.toml and rebuild every derived cache atomically.
 
-    Returns a summary count dict so callers (e.g. the ``/reload_rules`` command)
-    can report how many rules landed after the refresh.
+    Validates TOML and all regexes/schemas before touching any live rule container.
+    Raises ``ChatRulesValidationError`` on invalid config while keeping previous
+    rules intact.
     """
-    chat_config.reload_chat_rules()
+    chat_config.reload_chat_rules(strict=True)
     text_rules_module.recompile_patterns()
     context_rules_module.recompile_patterns()
+    timezone_reply_module.recompile_patterns()
     rule_switch_module.rebuild_switchable_rules()
     rate_limiter.reload_rules(chat_config.RATE_LIMIT_RULES)
     custom_chain_games.replace_defs(
@@ -245,6 +263,7 @@ def reload_chat_rules_pipeline() -> dict[str, int]:
         "context_rules": len(chat_config.CONTEXT_REPLY_RULES),
         "chain_games": len(chat_config.CHAIN_GAME_CONFIGS),
         "rate_limit_rules": len(chat_config.RATE_LIMIT_RULES),
+        "timezone_enabled": 1 if chat_config.TIMEZONE_CONFIG.enabled else 0,
         "awakening_config_error": 1 if _get_awakening_config().load_error else 0,
     }
 
@@ -368,6 +387,11 @@ async def _resolve_reply_chain(
                 return game_reply
 
     now_cst = now or datetime.now(ZoneInfo(BEIJING_TIMEZONE))
+    group_enabled = (
+        (lambda rule_name: rule_switch.is_enabled(group_id, rule_name))
+        if group_id is not None
+        else None
+    )
 
     special_reply = match_text_rule(
         text=text,
@@ -375,11 +399,10 @@ async def _resolve_reply_chain(
         sender_name=sender_name,
         now=now_cst,
         group_id=group_id,
+        is_enabled=group_enabled,
     )
     if special_reply:
-        rule_name = special_reply.get("rule_name", "")
-        if group_id is None or rule_switch.is_enabled(group_id, rule_name):
-            return special_reply
+        return special_reply
 
     if recent_context and group_id is not None:
         ctx_reply = await match_context_rule(
@@ -390,11 +413,10 @@ async def _resolve_reply_chain(
             now=now_cst,
             llm_service=get_llm_service(),
             group_id=group_id,
+            is_enabled=group_enabled,
         )
         if ctx_reply:
-            rule_name = ctx_reply.get("rule_name", "")
-            if rule_switch.is_enabled(group_id, rule_name):
-                return ctx_reply
+            return ctx_reply
 
     tz_reply = build_timezone_reply(text, sender_name=sender_name, now=now_cst)
     if tz_reply:

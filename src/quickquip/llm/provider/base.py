@@ -240,6 +240,8 @@ class LLMWebSearchReport:
 
     queries: list[str] = field(default_factory=list)
     sources: list[LLMWebSearchSource] = field(default_factory=list)
+    link_urls: bool = False
+    raw_metadata: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -279,7 +281,7 @@ class LLMRequest:
     model: str
     system_prompt: str
     messages: list[LLMConversationMessage]
-    temperature: float
+    temperature: float | None
     max_output_tokens: int
     # 已废弃：旧式连续预算口径，仅 gemini 2.5 序列化端保留兼容读取（主链路
     # 从不赋值）；思考档位统一走 reasoning_effort（D9）。
@@ -308,6 +310,10 @@ class LLMResponse:
     thinking_tokens: int | None = None
     thinking_blocks: list[dict[str, Any]] = field(default_factory=list)
     web_search: LLMWebSearchReport | None = None
+    # Ranges in normalized text carrying provider-confirmed source citations.
+    citation_spans: list[tuple[int, int]] = field(default_factory=list)
+    # Opaque citation labels inserted by the parser, never original prose.
+    opaque_citation_spans: list[tuple[int, int]] = field(default_factory=list)
     # 模型产出的图片附件（见 LLMGeneratedImage）：与 web_search 同级的
     # 响应侧归一能力，由各协议适配器按自身能力提取。
     generated_images: list[LLMGeneratedImage] = field(default_factory=list)
@@ -439,6 +445,16 @@ class BaseProviderClient:
         self, config: ProviderConfig, retry_policy: RetryPolicy | None = None,
         *, single_dispatch: bool = False,
     ):
+        from dataclasses import replace
+        from quickquip.common.runtime_environment import managed, snapshot
+        from quickquip.common.config_utils import expansion_environment, expand_env_value
+
+        self._credentials = snapshot() if managed() else None
+        if self._credentials is not None:
+            with expansion_environment(self._credentials):
+                config = replace(
+                    config, headers=expand_env_value(config.header_templates or config.headers)
+                )
         self.config = config
         self.single_dispatch = single_dispatch
         self.retry_policy = retry_policy or RetryPolicy(
@@ -474,7 +490,8 @@ class BaseProviderClient:
         return kwargs
 
     def _get_api_key(self) -> str:
-        api_key = os.getenv(self.config.api_key_env, "").strip()
+        credentials = os.environ if self._credentials is None else self._credentials
+        api_key = credentials.get(self.config.api_key_env, "").strip()
         if not api_key:
             raise LLMProviderError(
                 f"环境变量 {self.config.api_key_env} 未设置，provider {self.config.id} 无法调用"
@@ -564,8 +581,9 @@ class BaseProviderClient:
         dispatch paths retry retryable failures (HTTP 429/5xx, transport
         errors) with jittered exponential backoff per ``retry_policy``.
 
-        Every complete() (success/error/cancelled) is metered once via
-        ``_record_usage``; metering failure never affects the main path.
+        This layer meters complete() (success/error/cancelled) once via
+        ``_record_usage``. An interrupted protocol recovery can additionally
+        record its completed legs; metering failure never affects the main path.
         """
         started = time.monotonic()
         stream_used = self.config.stream_enabled
