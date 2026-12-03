@@ -17,11 +17,11 @@
 
 ## Root 文档
 
-- `CHANGELOG.md` → `references/root-changelog.md` — Changelog ｜ 关键词：migration_required、.env、config/managed/config.db、data/config_runtime.db、；Windows 使用包内、，完成迁移后再运行、。云端 deploy-v4 使用、-MigrateStorage、.runtime.db、unpack
+- `CHANGELOG.md` → `references/root-changelog.md` — Changelog ｜ 关键词：.env、config/、config/managed/config.db、data/、data/llm.db、data/config_runtime.db、llbot、QQ_ACCOUNT、env-agent、memories
 - `CLAUDE.md` → `references/root-claude.md` — CLAUDE.md — AI 协作者说明 ｜ 关键词：docs/dev/documenting.md、docs/dev/、docs/admin/、docs/user/、prod.example/、scripts/deploy/、scripts/ops/、prod/、.venv、uv venv
 - `CODE_OF_CONDUCT.md` → `references/root-code_of_conduct.md` — RFC 325799 — QuickQuip Code of Conduct ｜ 关键词：∀t: Reading(t) → Reading(t)、submit(x) → (User(x) ↔ User(x))、|P| ∈ {0, 1} → ∀p ∈ P: Civil(p, air)、Comply(x) → ¬Violate(x)、Disagree(x) → (C ≡ C)、P(reply) + P(¬reply) = 1
 - `CONTRIBUTING.md` → `references/root-contributing.md` — Contributing to QuickQuip ｜ 关键词：docs/dev/README.md、docs/dev/branching.md、style.md、testing.md、documenting.md、src/、python、pre-push、.node-version、pnpm
-- `README.md` → `references/root-readme.md` — QuickQuip — QQ 群聊妙语机器人 ｜ 关键词：qqconf、qqsync、regex_context、llm_context、/turmfluch、/roll、/choose、/fortune、/vote、/quote
+- `README.md` → `references/root-readme.md` — QuickQuip — QQ 群聊妙语机器人 ｜ 关键词：qqconf、qqsync、regex_context、llm_context、config/presets/three_kingdoms.toml、/turmfluch、/roll、/choose、/fortune、/vote
 - `ROADMAP.md` → `references/root-roadmap.md` — ROADMAP ｜ 关键词：roadmap、memo、CHANGELOG.md、README.md、docs/、qqconf、/tts、src/quickquip/adapters/nonebot/
 - `SECURITY.md` → `references/root-security.md` — 安全策略 / Security Policy ｜ 关键词：dev、-dev.N、-rc.N、cccp1945@vip.qq.com、[QuickQuip security]
 

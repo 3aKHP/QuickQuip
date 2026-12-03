@@ -8,6 +8,69 @@
 
 （暂无）
 
+## [1.16.5] - 2026-12-04
+
+本版作为 **v1.16 系列收口定型版**，交付 **Markdown 长期记忆与群归档历史调查、Persona v3 人格体系、原始语音转码、Web Admin 环境变量管理与 7 域信息架构／交互动效重构**，并完成公开部署与 OneBot 协议端解耦、工具发现与四协议兼容性加固以及全局敏感词出口守卫。
+
+> **关于版本号**：v1.16.5 向 [Minecraft: Java Edition 1.16.5](https://minecraft.wiki/w/Java_Edition_1.16.5) 致敬。原版 1.16.5 是“下界更新”系列的收官之作，在系列重塑底层生态后为 1.16 画上句号并成为又一代社区长青底座。不同于原版仅作两项兼容热修，QuickQuip 1.16.5 汇集了自 1.16.0 以来最后一批底层重塑与体验升级（含部分破坏性变更，升级前请务必阅读下方说明），以此正式收束 1.16 系列。
+
+> [!IMPORTANT]
+> **1.16.4 → 1.16.5 包含破坏性变更与默认行为调整，升级前请先停服并备份。**
+>
+> 1. **停服与备份**：停止 Bot 与 Web Admin，备份根 `.env`、`config/`（含 `config/managed/config.db`）与 `data/`（含 `data/llm.db` 与 `data/config_runtime.db`）。
+> 2. **公开部署不再捆绑 OneBot 协议端**：公开 Compose 模板移除内置 `llbot` 服务，`QQ_ACCOUNT` 改为可选，巡检脚本改为探测正向 WebSocket 与 OneBot HTTP API，并新增 `env-agent` 容器（Docker 模板默认启用环境变量管理；源码与 Windows 默认关闭）。既有容器部署升级前请按[OneBot 协议端接入指南](docs/admin/onebot-adapters.md)迁出或自备协议端。
+> 3. **长期记忆共享范围变化**：启动时自动迁移 `data/llm.db` 中的 `memories` 表结构，旧版群聊中按个人保存的 `scope=user` 条目会统一转为所在群的共享记忆，同群成员触发对话时均可召回；旧后台自动抽取退役，容量满时明确拒绝新增而不再自动淘汰旧条目。请在升级前按[长期记忆升级与备份](docs/admin/memory.md#升级与备份)清理不适合全群共享的旧记录。
+> 4. **规则与作息检测变化**：
+>    - 新增 `[timezone]` 全局开关段；存量部署如未在 `config/chat_rules.toml` 配置 `[timezone]`，升级后作息检测默认关闭。
+>    - `chat_rules.toml` 改为严格校验；冷启动校验失败时仅记录 WARNING 且规则为空。
+>    - 修复已禁用的高优先级规则遮蔽低优先级规则的问题，此前被遮蔽的规则升级后可能开始命中。
+>    - 示例模板 `config/chat_rules.toml.example` 改为默认零生效规则，原《新三国》规则迁至可选预设 `config/presets/three_kingdoms.toml`。
+> 5. **LLM 默认值、工具面与出口守卫变化**：
+>    - 未显式配置渠道级参数的部署：`temperature` 默认不再下发（适配拒绝自定义温度的推理模型），`max_output_tokens` 默认由 `800` 提至 `16384`，超时由 `45s` 提至 `180s`，`quick_judge.max_tokens` 由 `64` 提至 `256`，`memory_limit` 由 `6` 调至 `5`，`memory_max_items_per_group` 由 `200` 提至 `1000`。
+>    - 默认工具面由 18 项精简至 14 项（`get_current_model` 并入 `get_llm_status`，部分状态／自检工具改为按需启用），工具发现 `auto` 个数阈值联动由 `10` 下调至 `6`。
+>    - 所有 OneBot 文本与合并转发发送均经过全局敏感词出口守卫，非 LLM 通道也可能触发拦截替换。
+>    - 语音原始音频转码新增 `pilk-nogil`（GPL-3.0）依赖；解码原始 AMR／AMR-WB 需要运行环境提供系统 `ffmpeg`。
+> 6. **运行库迁移与回退至 1.16.4 限制**：启动时自动升级业务运行库（`agent` schema `4 → 5`，补充报告发布状态、归档元数据与撤回记录等表列）。如需回退至 `1.16.4`，请停止新版后**使用升级前备份恢复 `data/llm.db`**；直接保留已迁移数据库回退时，旧版会将已转换条目按群记忆读取，且回退期间旧版新写入的 `scope=user` 条目在再次升级时不会重新触发字段迁移。
+
+### 新增
+
+- **群归档历史检索与调查执行器**：新增 `search_group_history`、`read_group_history` 与独立上下文多步调查工具 `investigate_group_history`（支持全量计数证无与实读来源证据）。默认关闭，可通过 `/llm history on` 或 Web Admin 群设置按群开启；严格限定同群只读、私聊不可用、排除撤回消息。
+- **群语录查询工具**：新增仅限群聊使用的只读工具 `query_group_quotes`，支持按编号、关键词和发言人检索并复用共享身份显示。
+- **Persona v3 人格体系**：支持 `schema_version = 3` 人格拓扑与三段式提示词装配，新增常驻视觉锚点 `[portrait]`、按需触发的角色百科 `[[lore]]`（纪元信封条新增对应分段）、按渠道／模型可配的少样本语感示例 `persona_few_shot`（`auto`／`on`／`off`），以及 `_shared.toml` 群聊／私聊共享准则；既有 v1／v2 人格完全兼容。
+- **原始语音转码（SILK／AMR）**：语音 ASR 按字节魔数识别并转码 OneBot 原始语音——独立子进程解码标准与腾讯前缀 SILK v3 为 16 kHz 单声道 WAV，存在系统 `ffmpeg` 时自动转码 AMR／AMR-WB；`[asr]` 新增 `max_decoded_bytes`（默认 25 MiB）限制解码体积。
+- **Web Admin 环境变量管理**：支持不回显已有值的新增、覆写、置空与删除；按使用领域分类展示 LLM、多模态、MCP 与部署变量的逐消费者生效方式（Provider 凭据与贴吧关键词支持热更新，启动参数标示待重启），并支持线上修改通过配置同步回流。
+- **工具发现增强与纪元粘性**：`tool_search` 支持 `select:` 与裸工具名批量按名加载并每轮公告可延迟工具名单；`auto` 模式新增 Schema 体量（token 估算）阈值；同纪元跨轮次保持已发现工具列表与加载顺序稳定而不改动系统提示词，减少前缀缓存失效。
+- **Claude 与 Responses 原生搜索扩展**：`claude` 协议（Anthropic Messages）新增 `builtin_search = true` 托管联网搜索（`web_search_20250305`，可与自定义工具及思考模式共存）；Responses `codex-relay-hosted-tools` profile 同时支持托管搜索与生图，并新增可选的 Responses 独立搜索模式与 `responses-plaintext-reasoning` 明文推理兼容 profile。
+- **Web Admin 命令面板、自托管字体与动效系统**：新增全局 `Ctrl/Cmd + K` 快捷命令面板（支持中文、拼音首字母与旧称检索）、本地自托管 `Google Sans Flex` 与按 `unicode-range` 分片的 `Noto Sans SC` 字体、机械滚轮 KPI 数字、状态条心电波形、交互式物理光场、3D 玻璃微倾与 M3 Expressive 控件动效，完整支持系统减少动画与站内低动态开关。
+
+### 变更
+
+- **长期记忆重设计**：改用 Markdown 条目结构，由主模型工具、群内指令与 Web 管理页共同维护；支持按问题或关键词主动相关性检索、节选预览与按编号读全文；群内统一共享、私聊独立保存，退役旧后台自动抽取，容量满时明确拒绝新增。
+- **公开部署解耦 OneBot 协议端**：移除公开 Compose 模板中的内置 `llbot`，提供正向／反向 WebSocket 接入指南与既有 Compose 迁出步骤。
+- **Web Admin 7 域导航重构与全站体验精校**：导航重构为 7 大工作域（总览、群聊运营、LLM 工坊、内容流、观测诊断、游戏、系统安全）并引入二级分组与壳层域色联动，首页工作域改为 3×2 网格且 KPI 卡支持直达详情页；全面重构光场与控件为 GPU 合成管线，修复明暗对比度、移动端抽屉、切页竞态、规则检索、诊断大 JSON 折叠、日志增量续传着色及一次性定时任务跨年配置等问题。
+- **规则引擎与作息检测规范化**：正则规则改为严格校验与原子热重载，修复匹配优先级与群开关过滤顺序；作息检测升级为边界正则与排除语境过滤并支持 `[timezone]` 开关；Web Admin「规则开关」页新增分类视图、元数据展示与只读「规则试跑（Dry-Run）」调试器。
+- **LLM 推理友好默认值与工具面精简**：渠道默认不发送 `temperature` 并提升默认输出上限与超时，健康探测及总结、简报、画像、快速判断等内部任务统一继承渠道温度与宽松预算；精简默认工具面并下调发现阈值；视觉模型支持读取合并转发图片，按直接、引用、转发、近期顺序共享名额；内置搜索来源引用仅在最终回复展示。
+- **群历史临时保留政策与调查预算治理**：群历史工具与 `search_recent_messages` 的查询词与结果正文不再进入业务持久层；调查子任务调用预算改为独立配置（默认 30），触顶时如实标注“部分完成”。
+- **环境变量管理兼容模式**：环境变量管理改为显式启用（源码、Windows 与既有 Docker 默认保留原 `.env` 行为），启用后保留进程注入项并持久记录删除状态。
+
+### 修复
+
+- **Gemini 协议与工具回放全链路修复**：
+  - 修复同时开启内置联网搜索与自定义工具时因缺少 `toolConfig.includeServerSideToolInvocations` 触发 HTTP 400 的问题，补齐服务端 `toolCall`／`toolResponse` 块在工具循环、原生历史回放、敏感词审查、大签名 Token 估算、空回复补正与跨上游降级链路的支持。
+  - 自动过滤流式尾包纯空文本 part，为缺签名工具调用补齐 `skip_thought_signature_validator`，遇到 400 签名拒绝时自动降级历史签名重试一次；修复流式合并文本分片时吞并 `thoughtSignature` 边界分片的问题。
+  - 修复记忆工具整数枚举导致 HTTP 400 的问题；新增可选的空回复配额补正（默认关闭，支持渠道／模型继承与保存）。
+- **Responses 与搜索策略修复**：修复工具可选参数被转为必填导致记忆写入冲突的问题；新增 `codex-relay-hosted-tools` 解决中转对话生图失效；解耦 Responses 托管搜索与本地搜索策略路由，补齐 wire 级搜索权限强制。
+- **消息、纪元与发布投递修复**：修复仅引用纯文字消息并艾特 Bot 被误作图片消息的问题；修复合并转发文本预算分配与占位账号身份误认；修复助手消息回执异步回填 `message_id` 引发的假阳性纪元历史重建；日报与周期报告在合并转发失败时降级为单张卡片长图并增加重试上限与同群串行发送。
+- **降级生命周期与部署确认修复**：LLM 配置初始化失败时 Bot 可正常启动与退出并返回配置不可用提示；修复部署成功后清理失败导致配置维护锁死的问题，中断后可继续确认并保留新改群配置。
+
+### 安全
+
+- **全局敏感词出口守卫与原生历史复扫**：为所有 OneBot 文本与合并转发发送 API 增加全局敏感词出口守卫，补齐长图降级预扫、词云敏感消息剔除以及搜索原生历史可读字段的当前策略复扫。
+
+### 预置 Skill 变动
+
+`self-docs` 同步长期记忆、群历史查询、Persona v3、环境变量管理、OneBot 接入、规则规范化及 Web Admin 7 域导航等文档副本并更新路由；`host-healthcheck` 同步巡检说明。已安装副本可通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py` 检查，再加 `--apply` 更新；操作见 [Skill 管理](docs/admin/skills.md)。
+
 ## [1.16.4] - 2026-10-29
 
 本版交付 **qqconf 配置工作副本、qqsync 配置同步与部署、配置和运行存储分离**，并改善管理后台、纪元历史回放、Trace 存储和牛牛击剑结算。
@@ -682,9 +745,6 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
 - `llm/store.py`（645 行单类）按业务域拆分到 `store_parts/` 子包：基础设施（连接/schema/守卫）→ `_StoreBase`，会话消息/记忆/归档/群设置各自独立为 mixin。对外 import 路径与 SQL 行为不变。
 - **群周报/月报发布改为每日轮询**：`publish_cron` 从“每周一/每月 1 日”改为“每天 10:00”，使 generate 成功但 publish 失败的报告能在次日自动补发，不再等到下个周期（原周报延迟一周、月报延迟一个月才补发）。
 - **周报/月报命令层错误处理改用自定义异常类**：`/summary weekly|monthly now` 的失败原因（未开启 / 冷却中 / 生成失败）改用专用异常类型向命令层传递，替代原先对 RuntimeError 消息做子串匹配的脆方案，避免无关错误被误判为这三种情况导致提示错乱。
-
-### ⚡ 优化 (Performance)
-
 - Web Admin 启动内存占用优化：10 个 route 文件的 `message_pipeline` 顶层 import 改为 handler 内懒导入，避免启动时实例化 9 个 bot 专属单例（复读检测/接龙/jieba/wordcloud/游戏等），预计 VmHWM 从 ~111MB 降至 ~40MB。
 
 ## [1.8.9] - 2026-06-18
@@ -701,9 +761,6 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
   - `llm/service.py`（1320 行）降至 1009 行：auto-memory 子域独立为 `AutoMemoryMixin`，群/私聊差异化策略独立为 `ScopeMixin`，工具发现策略下沉至 `ToolMixin`，8 个重复常量统一到 `service_parts/constants.py`。
   - `llm/prompting.py`（803 行）降至 660 行：删除 4 个 deprecated 函数（零生产引用），7 段 persona 渲染收敛为共享辅助函数。
 - **跨层违规修复**：`app/message_pipeline.py` 的 4 个纯工具函数（`is_admin` / `is_self_message` / `strip_command_name` / `get_sender_name`）迁至 `common/event_utils.py`，消除适配器层跨层 import app 装配模块的反模式。原路径通过 re-export 保持兼容。
-
-### 🔧 优化 (Performance)
-
 - `_is_tool_discovery_enabled` 在工具发现判定中重复调用 `_get_enabled_tool_names` 达 5 次以上（每次重建列表），该方法位于每条 LLM 回复的热路径。现已缓存为单次调用。
 
 ### 修复
@@ -731,16 +788,12 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
 > *在那个著名的方块游戏里，1.7.10 象征着最坚实的基础设施与最繁荣的 Mod 生态。今天，QuickQuip 也迎来了属于它的 1.7.10。*
 > *我们终于彻底清偿了从 0.x 时代积累至今的“开发与生产环境高度耦合”的技术债。它终于成为了一款真正意义上“开箱即用”的机器人框架。*
 
-### 🚀 史诗级基建重构 (Infrastructure)
+### 变更
 
-- 🐳 **Docker 镜像真正可用**：GHCR 分发镜像全面补齐了 Playwright 浏览器内核、Docker CLI、Web Admin 前端构建产物及资料示例目录。公开的 compose 示例已修正为可直接拉取的小写镜像名，并修复了容器内 SearXNG 地址注入的问题。
-- 🪟 **Windows 懒人包开箱即用**：启动入口全面升级为 `start.bat`。现已直接打包内置 Playwright Chromium，首次运行会自动生成 `.env`、常用配置、persona 及资料文件，并贴心提示补齐必要配置。告别繁琐的手动初始化！
-
-### 🔧 变更与优化 (Changed)
-
+- **Docker 镜像真正可用**：GHCR 分发镜像全面补齐了 Playwright 浏览器内核、Docker CLI、Web Admin 前端构建产物及资料示例目录。公开的 compose 示例已修正为可直接拉取的小写镜像名，并修复了容器内 SearXNG 地址注入的问题。
+- **Windows 懒人包开箱即用**：启动入口全面升级为 `start.bat`。现已直接打包内置 Playwright Chromium，首次运行会自动生成 `.env`、常用配置、persona 及资料文件，并贴心提示补齐必要配置。告别繁琐的手动初始化！
 - **生产环境与配置解耦**：生产运维模板正式迁移至 `prod.example/`，真实生产目录隔离至私有 `prod/`；QuickQuip 应用环境变量现已统一从项目根目录的 `.env` 读取，逻辑更加清晰。
 - **贴吧组件入口调整**：贴吧登录态续签入口规范化，改为 `python -m quickquip.tieba.login`。
-
 
 ## [1.7.1] - 2026-05-27
 
@@ -1078,13 +1131,10 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
 - Web 管理后台贴吧手动同步：SSE 流式进度 + `on_progress` 回调，实时日志面板
 - 合并转发消息 LLM 支持：自动拉取并格式化子消息为编号列表注入上下文
 
-### 测试与 CI
+### 变更
 
 - 测试套件整体重构：193 个独立 pytest 用例替代旧的 2840 行断言式脚本，共享 fixtures 模块化
 - CI 工作流替换为可复用 `_tests.yml` 模板，新增 concurrency + timeout + frontend job
-
-### 变更
-
 - 彻底移除 DooD 支持：删除 `mount_docker_socket` 字段与 Docker socket 挂载；`transport = "docker"` 仅用于裸机
 - 默认 MCP 清单清理：仅保留 `prts_wiki`（http），其余社区 server 注释保留
 
@@ -1186,7 +1236,8 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
 - 初始化项目骨架：NoneBot2 + OneBot V11，规则驱动回复
 - 时区猜测、复读检测、好姐姐接龙、文字 meme 回复
 
-[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.16.4...HEAD
+[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.16.5...HEAD
+[1.16.5]: https://github.com/3aKHP/QuickQuip/compare/v1.16.4...v1.16.5
 [1.16.4]: https://github.com/3aKHP/QuickQuip/compare/v1.16.3...v1.16.4
 [1.16.3]: https://github.com/3aKHP/QuickQuip/compare/v1.16.2...v1.16.3
 [1.16.2]: https://github.com/3aKHP/QuickQuip/compare/v1.16.1...v1.16.2

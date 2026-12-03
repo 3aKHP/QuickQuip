@@ -20,7 +20,7 @@ QuickQuip（双 Q 谐音 = QQ + Quip／妙语）是一套面向个人与熟人�
 
 - **时区作息猜测** — 根据“早安”“晚安”等关键词反推全球时区，幽默揭穿群友真实所在地
 - **复读检测与互动** — 检测群内复读行为，自动跟读、变体复读或刷屏警告
-- **文字彩蛋与语境回复** — 内置 25+ 条支持优先级与加权随机的正则趣味规则（开箱即用[《新三国》全套梗文](docs/user/three-kingdoms-memes.md)），并支持 `regex_context`（正则二次判定）和 `llm_context`（LLM 裁决）语境感知回复
+- **文字彩蛋与语境回复** — 支持优先级与加权随机的正则趣味规则，支持 `regex_context`（正则二次判定）和 `llm_context`（LLM 裁决）语境感知回复；默认模板为空白规则集，附带可选的[《新三国》梗文预设](docs/user/three-kingdoms-memes.md)（`config/presets/three_kingdoms.toml`）
 - **STS 公式化回复** — 《杀戮尖塔》梗能力：消息命中“xxx了”时按卡牌名公式回复，`/turmfluch` 生成诅咒文案。详见 [docs/dev/sts-formula.md](docs/dev/sts-formula.md)
 - **轻娱乐与日常工具** — `/roll` 掷骰子、`/choose` 随机选择、`/fortune` 每日运势、`/vote` 投票、`/quote` 语录收藏、`/find` 群聊搜索、`/tell` 离线留言、`/wordcloud` 四档群聊词云，以及 6 个公历／农历节日的自动语气切换与问候
 - **多贴吧随机搬运** — 维护多贴吧缓存帖子池，支持群内随机抽取与后台定时同步
