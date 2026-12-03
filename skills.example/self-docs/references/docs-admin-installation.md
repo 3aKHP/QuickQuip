@@ -92,7 +92,7 @@ docker compose -f docker-compose.example.yml logs --tail 80 quickquip web-admin
 
 模板会先启动环境代理 `env-agent` 并通过 `config-init` 初始化配置，初始化成功（退出码 `0`）后再启动 `quickquip` 和 `web-admin`。已有数据库升级按[存储迁移](storage-migration.md)执行。
 
-在 QuickQuip 日志中确认账号连上，再在测试群发送 `/help`。收到命令帮助回复后，打开 `http://127.0.0.1:5104/ops/` 登录后台，按[首次启用 LLM](llm-configuration.md#首次启用-llm)继续配置。
+在 QuickQuip 日志中确认账号连上，再在测试群发送 `/roll`。收到掷骰回复后，打开 `http://127.0.0.1:5104/ops/` 登录后台，按[首次启用 LLM](llm-configuration.md#首次启用-llm)继续配置。
 
 根模板将应用的 `config/` 和 `data/` 挂载在当前项目目录下，并默认启用环境变量在线管理（见[管理环境变量](environment.md)）；可选的群资料与 Skill 目录按模板注释取消注释启用。日常通过后台面板更新已绑定渠道的 API Key 与贴吧关键词会自动热更新，无需重建容器；若修改了端口、OneBot 连接参数、`WEB_ADMIN_PASSWORD` 或卷挂载等启动期配置，请在项目根目录重新创建服务容器：
 
