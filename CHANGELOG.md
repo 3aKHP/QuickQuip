@@ -25,10 +25,10 @@
 >    - 示例模板 `config/chat_rules.toml.example` 改为默认零生效规则，原《新三国》规则迁至可选预设 `config/presets/three_kingdoms.toml`。
 > 5. **LLM 默认值、工具面与出口守卫变化**：
 >    - 未显式配置渠道级参数的部署：`temperature` 默认不再下发（适配拒绝自定义温度的推理模型），`max_output_tokens` 默认由 `800` 提至 `16384`，超时由 `45s` 提至 `180s`，`quick_judge.max_tokens` 由 `64` 提至 `256`，`memory_limit` 由 `6` 调至 `5`，`memory_max_items_per_group` 由 `200` 提至 `1000`。
->    - 默认工具面由 18 项精简至 14 项（`get_current_model` 并入 `get_llm_status`，部分状态／自检工具改为按需启用），工具发现 `auto` 个数阈值联动由 `10` 下调至 `6`。
+>    - 默认工具面调整为群聊 15 项（开启群历史后 18 项）、私聊 14 项，常驻工具增至 9 项（`get_current_model` 并入 `get_llm_status`，部分状态／自检工具改为按需启用，并加入记忆与群语录工具），工具发现 `auto` 个数阈值由 `10` 下调至 `6`。
 >    - 所有 OneBot 文本与合并转发发送均经过全局敏感词出口守卫，非 LLM 通道也可能触发拦截替换。
 >    - 语音原始音频转码新增 `pilk-nogil`（GPL-3.0）依赖；解码原始 AMR／AMR-WB 需要运行环境提供系统 `ffmpeg`。
-> 6. **运行库迁移与回退至 1.16.4 限制**：启动时自动升级业务运行库（`agent` schema `4 → 5`，补充报告发布状态、归档元数据与撤回记录等表列）。如需回退至 `1.16.4`，请停止新版后**使用升级前备份恢复 `data/llm.db`**；直接保留已迁移数据库回退时，旧版会将已转换条目按群记忆读取，且回退期间旧版新写入的 `scope=user` 条目在再次升级时不会重新触发字段迁移。
+> 6. **运行库迁移与回退至 1.16.4 限制**：启动时自动升级多个业务数据库——`data/llm.db`（`memories` 迁移与 `agent` schema `4 → 5` 新增 `presentation_json`／`display_text`）、`data/daily_summaries.db` 与 `data/period_reports.db`（补充报告发布状态列）以及 `data/chat_archive.db`（新增 `archive_meta` 与 `recalled_messages` 表）。如需回退至 `1.16.4`，请停止新版后**使用升级前备份恢复 `data/llm.db`**；若在 `1.16.5` 中初始化、保存或应用过 LLM 配置（或使用了 Persona v3／新增 Profile），须**一并从升级前备份恢复 `config/managed/config.db` 与配套的 `data/config_runtime.db`**（新版写入的配置文档字段会被 `1.16.4` 严格校验拒绝）。若保留已迁移的 `data/llm.db` 直接回退，旧版会将已转换条目按群记忆读取，且回退期间旧版新写入的 `scope=user` 条目在再次升级时不会重新触发迁移。
 
 ### 新增
 

@@ -400,6 +400,8 @@ class StateMixin:
         return "\n".join(lines)
 
     def clear_context(self, group_id: int | str, chat_type: str = "group") -> int:
+        if self.store is None:
+            return 0
         scope_key = self.build_chat_scope_key(group_id, chat_type)
         evictions = self._epochs.capture_scope_evictions(scope_key, self.store)
         deleted = self.store.clear_chat_session(scope_key)
@@ -416,6 +418,8 @@ class StateMixin:
 
     def delete_message_from_context(self, scope_key: str, message_id: str) -> bool:
         """撤回/删除入口（§9.2/§9.3）：先按 QQ receipt 定位确切 delivery。"""
+        if self.store is None:
+            return False
         delivery = self.store.lookup_delivery(scope_key, message_id)
         if delivery is not None:
             hit = self.store.recall_delivery_chunk(scope_key, str(delivery["delivery_id"]))

@@ -129,7 +129,7 @@ class ToolsConfig:
     # （默认，opt-in 工具的启用路径）；replace = 精确过滤，只暴露所列工具
     enabled_mode: str = "append"  # append | replace
     discovery_mode: str = "auto"  # off | on | auto
-    # 与默认面联动校准：默认面 14、常驻 9，可延迟数 = 5 + MCP 工具数；
+    # 与默认面联动校准：私聊默认 14（群聊默认 15）、常驻 9，可延迟数 = 5–6 + MCP 工具数；
     # 阈值 6 保持「≥2 个 MCP 工具即开启发现」的既有 auto 边界。
     discovery_min_tools: int = 6
     # 体量控线：可延迟工具的 schema 总 token 超过该值时 auto 同样开启

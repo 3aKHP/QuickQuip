@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from quickquip.common.paths import MCP_STATUS_JSON_PATH
+from quickquip.common.paths import LLM_DB_PATH, MCP_STATUS_JSON_PATH
 from quickquip.common.sensitive_filter import get_filter as _get_sensitive_filter
 from quickquip.llm.config import (
     DISABLED_PROVIDER_REPLY,
@@ -234,11 +234,12 @@ class HealthMixin:
         )
 
     def format_status(self, group_id: int | str, chat_type: str = "group") -> str:
-        settings = self.get_chat_settings(group_id, chat_type=chat_type)
         lines = ["LLM 状态"]
         if self.config.load_error:
             lines.append(f"配置：{self.config.load_error}")
             return "\n".join(lines)
+
+        settings = self.get_chat_settings(group_id, chat_type=chat_type)
 
         lines.append(f"当前会话：{self._scope_label(chat_type)}")
         lines.append(f"总开关：{'ON' if settings.enabled else 'OFF'}")
@@ -324,7 +325,7 @@ class HealthMixin:
             settings=settings,
             scope_key=scope_key,
             chat_type=chat_type,
-            db_path=self.store.path,
+            db_path=self.store.path if self.store is not None else LLM_DB_PATH,
             vocab_path=self.vocab_path,
             identity_path=self.identity_path,
             tool_names=self._get_enabled_tool_names(

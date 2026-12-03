@@ -3,6 +3,8 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass
 
+from quickquip.llm.scope_types import GroupSettingsOverride
+
 
 class DeliveryDomain(enum.StrEnum):
     """交付开关的写入域：中间轮正文 / 最终轮分段 / 两域同写。"""
@@ -33,7 +35,7 @@ class ResolvedGroupSettings:
 
 
 def resolve_group_settings(store, config, group_id: int | str) -> ResolvedGroupSettings:
-    overrides = store.get_group_settings(group_id)
+    overrides = store.get_group_settings(group_id) if store is not None else GroupSettingsOverride()
     provider_id = overrides.provider_id or config.runtime.default_provider or ""
     provider = config.providers.get(provider_id)
     model = overrides.model or (provider.default_model if provider else "")

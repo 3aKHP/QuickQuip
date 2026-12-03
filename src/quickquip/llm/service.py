@@ -390,7 +390,9 @@ class LLMService(
         if chat_type == "private":
             settings = replace(
                 settings,
-                enabled=self.store.private_chat_active(str(chat_id)),
+                enabled=self.store.private_chat_active(str(chat_id))
+                if self.store is not None
+                else False,
                 allow_at=False,
             )
         return settings
@@ -404,8 +406,10 @@ class LLMService(
         scope_key = self.build_chat_scope_key(chat_id, chat_type)
         if self.config_service is not None:
             self.config_service.update_group_override(scope_key, **fields)
-        else:
+        elif self.scope_settings is not None:
             self.scope_settings.update_group_settings(scope_key, **fields)
+        else:
+            raise RuntimeError(self.config.load_error or "LLM 配置不可用")
 
     def _build_system_prompt(
         self,
@@ -1810,12 +1814,30 @@ class LLMService(
 def _degraded_llm_service(error: Exception) -> LLMService:
     service = LLMService.__new__(LLMService)
     service._init_error = str(error)
+    service.config_path = CONFIG_PATH
+    service.config_dir = (
+        CONFIG_PATH.parent.parent
+        if CONFIG_PATH.parent.name == "managed"
+        else CONFIG_PATH.parent.parent / "config"
+    )
     service.config = LLMConfig(load_error=str(error))
     service.config_service = None
+    service.scope_settings = None
     service.mcp_manager = MCPClientManager()
     service.tool_registry = ToolRegistry()
     service.image_preprocessor = None
+    service.stats_tracker = None
+    service._delivery_sink = None
+    service.rule_switch = None
+    service.recent_message_buffer = None
+    service.group_history_service = None
+    service.group_quote_store = None
     service._init_mcp_lifecycle()
+    service._configuration_gate = asyncio.Lock()
+    service._session_presets = {}
+    service._epochs = EpochManager()
+    service._envelope_cache = EnvelopeBreakdownCache()
+    service._init_skills()
     service.vocab = VocabIndex()
     service._identity_repository = IdentityRepository()
     service.identities = IdentityIndex()

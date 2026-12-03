@@ -46,7 +46,7 @@ networks:
     external: true
 ```
 
-同时在协议端的 Compose 文件中将协议端服务加入 `onebot-shared` 网络。假设协议端在该网络中的服务名为 `onebot`、正向 WebSocket 端口为 `3001`，则在 QuickQuip 根 `.env` 中设置 `ONEBOT_WS_URLS=["ws://onebot:3001/"]`。启动或重建 Bot 后，查看日志确认目标 QQ 号已成功连接，并在测试群发送“早安”验证收发。后续若修改了连接地址或令牌，源码运行需重启 Bot 进程，Docker 部署需基于更新后的 `.env` 重新创建 Bot 容器。
+同时在协议端的 Compose 文件中将协议端服务加入 `onebot-shared` 网络。假设协议端在该网络中的服务名为 `onebot`、正向 WebSocket 端口为 `3001`，则在 QuickQuip 根 `.env` 中设置 `ONEBOT_WS_URLS=["ws://onebot:3001/"]`。启动或重建 Bot 后，查看日志确认目标 QQ 号已成功连接，并在测试群发送 `/help` 验证收发。后续若修改了连接地址或令牌，源码运行需重启 Bot 进程，Docker 部署需基于更新后的 `.env` 重新创建 Bot 容器。
 
 <a id="quickquip-的-onebot-v11-边界"></a>
 

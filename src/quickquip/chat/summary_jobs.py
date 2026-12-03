@@ -119,6 +119,13 @@ async def run_summary_generation(
     """
     messages = collector.read_window(group_id, start_ts, end_ts)
     llm_config = svc.config
+    load_error = getattr(llm_config, "load_error", None)
+    if load_error:
+        logger.warning(
+            "daily_summary: LLM config unavailable for group %s: %s",
+            group_id, load_error,
+        )
+        return None
     daily_config = llm_config.daily_summary
 
     if len(messages) < daily_config.min_messages:
@@ -345,6 +352,14 @@ async def run_period_generation(
     # build_monthly_chat_input 按周公平预算组装（不再 sample_per_day）。
     # 溢出由级联每跳字符预算兜底截断。
     sampled = messages
+
+    load_error = getattr(llm_config, "load_error", None)
+    if load_error:
+        logger.warning(
+            "period_report[%s]: LLM config unavailable for group %s: %s",
+            period_type, group_id, load_error,
+        )
+        return None
 
     settings = svc.get_group_settings(group_id)
     persona = llm_config.personas.get(settings.persona_id) or next(

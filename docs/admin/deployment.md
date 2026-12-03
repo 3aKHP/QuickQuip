@@ -159,7 +159,7 @@ docker compose --env-file ../.env ps
 docker compose --env-file ../.env logs -f quickquip
 ```
 
-1. **验证基础收发**：在机器人所在的 QQ 群里发送一句“**早安**”，如果收到机器人的时区猜测回复，说明群消息收发与基础规则响应已打通。
+1. **验证基础收发**：在机器人所在的 QQ 群里发送 `/help`，如果收到机器人的命令帮助回复，说明群消息收发与基础响应已打通。
 2. **验证贴吧功能（如已启用）**：在群内发送 `/tieba status` 和 `/tieba refresh` 进行验证。
 
 ---
