@@ -228,6 +228,7 @@ class TurnResponseRecord:
     native_omission_reason: NativeOmissionReason | None = None
     owner: ResponseOwner | None = None
     presentation: dict[str, Any] | None = None
+    search_summary: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

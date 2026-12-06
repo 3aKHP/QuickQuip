@@ -59,7 +59,7 @@ from quickquip.llm.store_parts._base import _utc_now
 
 logger = logging.getLogger(__name__)
 
-_AGENT_SCHEMA_VERSION = 5
+_AGENT_SCHEMA_VERSION = 6
 
 _SESSION_MODEL_DDL = """
     CREATE TABLE IF NOT EXISTS session_client_models (
@@ -408,6 +408,7 @@ class LoadedTurn:
     tools: tuple[LoadedToolExecution, ...]
     deliveries: tuple[LoadedDelivery, ...]
     presentation: dict[str, Any] | None = None
+    search_summary: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -508,6 +509,30 @@ class AgentRecordsStoreMixin:
                 conn.execute(
                     "INSERT INTO agent_schema_migrations (version, applied_at) VALUES (?, ?)",
                     (5, _utc_now()),
+                )
+            if 6 not in applied_versions:
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(agent_turns)")}
+                if "search_summary_json" not in columns:
+                    conn.execute("ALTER TABLE agent_turns ADD COLUMN search_summary_json TEXT")
+                conn.execute(
+                    "UPDATE agent_turns SET search_summary_json = NULL "
+                    "WHERE (native_omission_reason = 'recall_cleanup' "
+                    "OR text_policy = 'redacted') AND search_summary_json IS NOT NULL"
+                )
+                conn.execute("""
+                    CREATE TRIGGER IF NOT EXISTS clear_search_summary_on_recall_cleanup
+                    AFTER UPDATE OF native_omission_reason, text_policy ON agent_turns
+                    WHEN (NEW.native_omission_reason = 'recall_cleanup'
+                          OR NEW.text_policy = 'redacted')
+                         AND NEW.search_summary_json IS NOT NULL
+                    BEGIN
+                        UPDATE agent_turns SET search_summary_json = NULL
+                        WHERE turn_id = NEW.turn_id;
+                    END
+                """)
+                conn.execute(
+                    "INSERT INTO agent_schema_migrations (version, applied_at) VALUES (?, ?)",
+                    (6, _utc_now()),
                 )
             if not {1, 2, 3, _AGENT_SCHEMA_VERSION}.issubset(applied_versions):
                 self._verify_agent_schema(conn)
@@ -922,6 +947,13 @@ class AgentRecordsStoreMixin:
                 validate_presentation(response.presentation, text)
                 presentation_json = _dumps(response.presentation)
 
+            search_summary_json = None
+            if response.search_summary is not None:
+                from quickquip.llm.search_summary import validate_search_summary
+
+                validated_summary = validate_search_summary(response.search_summary)
+                search_summary_json = _dumps(validated_summary)
+
             index_row = conn.execute(
                 "SELECT COALESCE(MAX(turn_index), -1) + 1 AS next "
                 "FROM agent_turns WHERE loop_id = ?",
@@ -944,8 +976,8 @@ class AgentRecordsStoreMixin:
                                          parts_json, native_state_json, native_omission_reason,
                                          owner_json, finish_reason, committed_at,
                                          delivery_policy, text_policy, output_status,
-                                         presentation_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                         presentation_json, search_summary_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     turn_id, handle.loop_id, turn_index, message_row_id,
@@ -956,7 +988,7 @@ class AgentRecordsStoreMixin:
                     _dumps(response.owner) if response.owner is not None else None,
                     response.finish_reason, _utc_now(),
                     delivery_policy, response.text_policy, response.output_status,
-                    presentation_json,
+                    presentation_json, search_summary_json,
                 ),
             )
             for declaration in tool_declarations:
@@ -968,7 +1000,7 @@ class AgentRecordsStoreMixin:
 
             added_bytes = (
                 _utf8_bytes(text) + _utf8_bytes(parts_payload) + _utf8_bytes(native_json)
-                + _utf8_bytes(presentation_json)
+                + _utf8_bytes(presentation_json) + _utf8_bytes(search_summary_json)
                 + sum(
                     _utf8_bytes(d.arguments_json) + _utf8_bytes(d.tool_name)
                     for d in tool_declarations
@@ -1683,6 +1715,15 @@ class AgentRecordsStoreMixin:
                     deliveries=loaded_deliveries,
                     presentation=(json.loads(turn["presentation_json"])
                                   if turn["presentation_json"] else None),
+                    search_summary=(
+                        json.loads(turn["search_summary_json"])
+                        if (
+                            turn["search_summary_json"]
+                            and turn["native_omission_reason"] != "recall_cleanup"
+                            and turn["text_policy"] != "redacted"
+                        )
+                        else None
+                    ),
                 )
             )
         return LoadedLoop(
@@ -2069,7 +2110,7 @@ class AgentRecordsStoreMixin:
                 UPDATE agent_turns
                 SET native_state_json = NULL, native_omission_reason = 'recall_cleanup',
                     owner_json = NULL, parts_json = ?, text_policy = 'redacted',
-                    presentation_json = NULL
+                    presentation_json = NULL, search_summary_json = NULL
                 WHERE turn_id = ?
                 """,
                 (
@@ -2154,7 +2195,7 @@ class AgentRecordsStoreMixin:
                 """
                 UPDATE agent_turns
                 SET native_state_json = NULL, native_omission_reason = 'recall_cleanup',
-                    owner_json = NULL, presentation_json = NULL
+                    owner_json = NULL, presentation_json = NULL, search_summary_json = NULL
                 WHERE loop_id = ?
                 """,
                 (delivery["loop_id"],),

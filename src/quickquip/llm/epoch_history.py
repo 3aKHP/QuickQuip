@@ -17,6 +17,7 @@ from quickquip.llm.history_projection import (
     project_loops_with_budget,
 )
 from quickquip.llm.provider.openai_responses import replay_guard_violations
+from quickquip.llm.search_summary import has_search_summary
 from quickquip.llm.store_parts.agent_records import LoadedLoop
 from quickquip.llm.tools import LLMConversationMessage
 
@@ -125,7 +126,7 @@ def select_history(
     loop_sources = {
         loop.loop_id: _digest((
             loop.replay_revision, loop.user_row,
-            [(turn.text, turn.text_policy,
+            [(turn.text, turn.text_policy, turn.search_summary,
               [(tool.tool_name, tool.status, tool.result_omission_reason) for tool in turn.tools])
              for turn in loop.turns],
         )) for loop in loops
@@ -154,14 +155,16 @@ def select_history(
         previous = None
     segments = deepcopy(previous.segments) if previous else {}
     new_loops = [loop for loop in loops if loop.loop_id not in segments
-                 and (any(turn.tools for turn in loop.turns) or (
-                     protocol == "openai_responses" and any(
-                         block.get("type") == "web_search_call"
-                         for turn in loop.turns
-                         for block in ((turn.native_state or {}).get("blocks") or [])
-                         if isinstance(block, dict)
-                     )
-                 ))]
+                 and (any(turn.tools or has_search_summary(turn.search_summary)
+                          for turn in loop.turns)
+                      or (
+                          protocol == "openai_responses" and any(
+                              block.get("type") == "web_search_call"
+                              for turn in loop.turns
+                              for block in ((turn.native_state or {}).get("blocks") or [])
+                              if isinstance(block, dict)
+                          )
+                      ))]
     projected = project_loops(
         new_loops, target=target, protocol=protocol, archive_loop_ids=archive_loop_ids,
         responses_search_enabled=responses_search_enabled,

@@ -83,15 +83,22 @@ def search_report(items: list[dict]) -> LLMWebSearchReport | None:
             source_items = action.get("sources", []) if action["type"] == "search" else []
             for source in source_items:
                 if isinstance(source, dict) and (url := _url(source.get("url"))):
-                    sources.setdefault(url, LLMWebSearchSource(title="", url=url))
+                    title = str(source.get("title") or "").strip()
+                    existing = sources.get(url)
+                    if existing is None or (not existing.title and title):
+                        sources[url] = LLMWebSearchSource(title=title, url=url)
         if item.get("type") == "message":
             for part in item.get("content", []):
                 for annotation in citations(part):
                     found = True
                     url = annotation["url"]
-                    sources[url] = LLMWebSearchSource(
-                        title=str(annotation.get("title") or ""), url=url,
-                    )
+                    title = str(annotation.get("title") or "").strip()
+                    existing = sources.get(url)
+                    if existing is None or title:
+                        sources[url] = LLMWebSearchSource(
+                            title=title or (existing.title if existing else ""),
+                            url=url,
+                        )
     metadata = {
         # Native state (including opaque ciphers) has its own retention/size policy.
         # Keep source/action metadata here without creating a second native copy.
