@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -11,7 +12,7 @@ from quickquip.tieba.formatting import build_thread_preview, format_sources, for
 
 @pytest.fixture
 def seeded_store(tmp_path: Path) -> TiebaStore:
-    store = TiebaStore(tmp_path / "pool.json", max_threads=3, recent_sent_limit=3)
+    store = TiebaStore(tmp_path / "pool.db", max_threads=3, recent_sent_limit=3)
     store.record_sync_success(
         "测试",
         [
@@ -41,7 +42,6 @@ def seeded_store(tmp_path: Path) -> TiebaStore:
         completed_at=12,
     )
     store.record_sync_failure("第二", "需要登录", login_required=True, failed_at=20)
-    store.save()
     return store
 
 
@@ -60,7 +60,7 @@ def tieba_config(tmp_path: Path, seeded_store: TiebaStore) -> TiebaConfig:
         profile_dir=tmp_path / "profile",
         crawler_profile_dir=tmp_path / "crawler_profile",
         state_path=tmp_path / "storage_state.json",
-        store_path=tmp_path / "pool.json",
+        store_path=tmp_path / "pool.db",
         forum_keyword="测试",
         forum_keywords=("测试", "第二"),
     )
@@ -70,12 +70,33 @@ def _forum_states(store: TiebaStore, forums: tuple[str, ...]):
     return [(forum, store.get_forum_state(forum)) for forum in forums]
 
 
-def test_service_construction_does_not_load_store(tieba_config: TiebaConfig):
+def test_service_reads_existing_pool_before_explicit_load(tieba_config: TiebaConfig):
     service = TiebaService(config=tieba_config)
-    assert service.count_threads(("测试", "第二")) == 0
-    service.load()
+    assert service.store.forums == {}
     assert service.count_threads(("测试",)) == 3
     assert service.count_threads(("第二",)) == 1
+
+
+async def test_interactive_login_preserves_other_store_updates(
+    tieba_config: TiebaConfig, seeded_store: TiebaStore, monkeypatch: pytest.MonkeyPatch
+):
+    service = TiebaService(config=tieba_config)
+    service.load()
+
+    async def finish_login(forum: str) -> None:
+        seeded_store.mark_sent("100", forum)
+        seeded_store.record_sync_success("第三", [TiebaThread("300", "新帖", "https://example.com")])
+
+    monkeypatch.setattr(service.crawler, "interactive_login", AsyncMock(side_effect=finish_login))
+    await service.interactive_login()
+
+    state = seeded_store.get_forum_state("第二")
+    assert state is not None
+    assert state.login_required is False
+    assert state.last_error == ""
+    assert state.last_sync_status == "login_required"
+    assert list(seeded_store.get_forum_state("测试").recent_sent_ids) == ["100"]
+    assert seeded_store.count(("第三",)) == 1
 
 
 def test_build_thread_preview_contains_expected_fields():

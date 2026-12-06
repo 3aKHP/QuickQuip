@@ -28,7 +28,7 @@ def crawler(tmp_path: Path) -> TiebaCrawler:
         profile_dir=tmp_path / "profile",
         crawler_profile_dir=tmp_path / "crawler_profile",
         state_path=tmp_path / "storage_state.json",
-        store_path=tmp_path / "pool.json",
+        store_path=tmp_path / "pool.db",
         forum_keyword="测试",
         forum_keywords=("测试",),
     )
