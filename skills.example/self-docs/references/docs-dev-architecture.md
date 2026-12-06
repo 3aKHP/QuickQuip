@@ -240,7 +240,7 @@ data/
 ├── logs/                           # loguru 文件日志（保留 14 天）
 ├── fonts/                          # 中文字体文件（手动放置，词云 / SVG 渲染 / 长消息转长图共用）
 ├── tieba/
-│   ├── pool.json                   # 贴吧帖子池
+│   ├── pool.db                     # 贴吧帖子池（SQLite WAL）
 │   └── storage_state.json          # 贴吧登录态（Playwright 导出）
 └── searxng/                        # SearXNG 运行缓存
 ```

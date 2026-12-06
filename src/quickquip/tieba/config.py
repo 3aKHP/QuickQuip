@@ -16,7 +16,7 @@ from quickquip.common.paths import TIEBA_DATA_DIR
 
 TIEBA_RULE_NAME = "tieba_random_post"
 DATA_DIR = TIEBA_DATA_DIR
-STORE_PATH = DATA_DIR / "pool.json"
+STORE_PATH = DATA_DIR / "pool.db"
 PROFILE_DIR = DATA_DIR / "profile"
 CRAWLER_PROFILE_DIR = DATA_DIR / "crawler_profile"
 STATE_PATH = DATA_DIR / "storage_state.json"

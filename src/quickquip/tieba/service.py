@@ -17,7 +17,7 @@ from quickquip.tieba.errors import TiebaLoginRequiredError, TiebaServiceError
 class TiebaService:
     """贴吧同步编排与后台循环生命周期。
 
-    构造不做磁盘 IO：帖子池由 load()/startup() 显式加载。共享实例由组合根
+    帖子池由 load()/startup() 初始化，构造时不访问帖子池。共享实例由组合根
     quickquip.app.message_pipeline 持有；独立入口（web admin、login CLI）
     自行构造或从组合根获取后显式 load()。
     """
@@ -35,7 +35,7 @@ class TiebaService:
         self._background_task: asyncio.Task[None] | None = None
 
     def load(self) -> None:
-        """从磁盘加载帖子池。启动流程显式调用，import/构造时不触发。"""
+        """初始化帖子池数据库并加载当前状态。"""
         self.store.load()
 
     def reload_config(self) -> TiebaConfig:
@@ -282,13 +282,6 @@ class TiebaService:
             )
         login_forum = selected_forums[0]
         await self.crawler.interactive_login(login_forum)
-        for selected_forum in selected_forums:
-            state = self.store.get_forum_state(selected_forum)
-            if state is None:
-                continue
-            state.login_required = False
-            if state.last_sync_status == "login_required":
-                state.last_error = ""
-        self.store.save()
+        self.store.clear_login_required(selected_forums)
         print("登录态验证通过，浏览器资料目录已保存。")
         print(f"已导出跨平台登录态：{self.config.state_path}")
