@@ -23,7 +23,7 @@
 - `CONTRIBUTING.md` → `references/root-contributing.md` — Contributing to QuickQuip ｜ 关键词：docs/dev/README.md、docs/dev/branching.md、style.md、testing.md、documenting.md、src/、python、pre-push、.node-version、pnpm
 - `README.md` → `references/root-readme.md` — QuickQuip — QQ 群聊妙语机器人 ｜ 关键词：qqconf、qqsync、regex_context、llm_context、config/presets/three_kingdoms.toml、/turmfluch、/roll、/choose、/fortune、/vote
 - `ROADMAP.md` → `references/root-roadmap.md` — ROADMAP ｜ 关键词：roadmap、memo、CHANGELOG.md、README.md、docs/、qqconf、/tts、src/quickquip/adapters/nonebot/
-- `SECURITY.md` → `references/root-security.md` — 安全策略 / Security Policy ｜ 关键词：dev、-dev.N、-rc.N、cccp1945@vip.qq.com、[QuickQuip security]
+- `SECURITY.md` → `references/root-security.md` — 安全策略 / Security Policy ｜ 关键词：dev、-dev.N、-rc.N、issue-seal、cccp1945@vip.qq.com、[QuickQuip security]
 
 ## 文档导航
 
