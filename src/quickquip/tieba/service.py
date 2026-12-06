@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import random
 from collections.abc import Callable, Iterable
+from pathlib import Path
 
 from quickquip.tieba.store import TiebaForumState, TiebaStore, TiebaThread
 from quickquip.tieba.config import (
@@ -23,7 +24,7 @@ class TiebaService:
     """
 
     def __init__(self, config: TiebaConfig | None = None):
-        self._use_env_config = config is None
+        self._use_project_config = config is None
         self.config = config or load_tieba_config()
         self.store = TiebaStore(
             self.config.store_path,
@@ -38,9 +39,9 @@ class TiebaService:
         """初始化帖子池数据库并加载当前状态。"""
         self.store.load()
 
-    def reload_config(self) -> TiebaConfig:
-        if self._use_env_config:
-            self.config = load_tieba_config()
+    def reload_config(self, config_path: Path | None = None) -> TiebaConfig:
+        if self._use_project_config or config_path is not None:
+            self.config = load_tieba_config(config_path)
         self.store.max_threads = self.config.max_pool_size
         self.store.set_recent_sent_limit(self.config.recent_sent_limit)
         self.crawler.config = self.config
@@ -71,12 +72,12 @@ class TiebaService:
     ) -> tuple[str, ...]:
         self.reload_config()
         if require_enabled and not self.config.enabled:
-            raise TiebaServiceError("贴吧功能未启用，请先设置 TIEBA_ENABLED=true")
+            raise TiebaServiceError("贴吧功能未启用，请在 config/tieba.toml 中设置 enabled = true")
         if not self.config.forum_keywords:
             if not require_enabled:
                 return ()
             raise TiebaServiceError(
-                "未配置 TIEBA_FORUM_KEYWORD 或 TIEBA_FORUM_KEYWORDS，无法同步贴吧"
+                "请在 config/tieba.toml 中设置 forum_keywords 后同步贴吧"
             )
 
         if forum_keyword is None:
@@ -278,7 +279,7 @@ class TiebaService:
         selected_forums = self.resolve_forum_keywords(forum_keyword, require_enabled=False)
         if not selected_forums:
             raise TiebaServiceError(
-                "请先在 .env 中设置 TIEBA_FORUM_KEYWORD 或 TIEBA_FORUM_KEYWORDS"
+                "请先在 config/tieba.toml 中设置 forum_keywords"
             )
         login_forum = selected_forums[0]
         await self.crawler.interactive_login(login_forum)

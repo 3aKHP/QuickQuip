@@ -180,6 +180,8 @@ Web Admin 前端是独立的 pnpm 工程（`quickquip-admin-v2`），技术栈�
 | `generation.toml` | 自用层（gitignore） | 真实图片／TTS／ASR／音乐／SVG 配置 |
 | `awakening.toml.example` | 分发层（追踪） | 群聊唤醒模块配置模板 |
 | `awakening.toml` | 自用层（gitignore） | 真实唤醒阈值、兴趣话题和按群覆盖 |
+| `tieba.toml.example` | 分发层（追踪） | 贴吧来源、同步、抽帖与浏览器配置模板 |
+| `tieba.toml` | 自用层（gitignore） | 部署者的贴吧配置 |
 | `sensitive_words.toml.example` | 分发层（追踪） | 敏感词过滤器配置模板 |
 | `sensitive_words.toml` | 自用层（gitignore） | 部署者填充的敏感词词表 |
 | `chat_rules.toml.example` | 分发层（追踪） | 文字回复规则格式示例 |
@@ -321,6 +323,7 @@ Compose 挂载与部署脚本共用上述统一路径。
 | `config/llm.*.local.toml` | 旧部署的本地覆盖资产 |
 | `config/generation.toml` | 含真实多模态 provider 配置 |
 | `config/awakening.toml` | 含真实唤醒阈值、兴趣话题和群覆盖 |
+| `config/tieba.toml` | 含部署者的贴吧配置 |
 | `config/sensitive_words.toml` | 含部署者填充的敏感词词表 |
 | `config/chat_rules.toml` | 含私有群梗规则 |
 | `config/games.toml` | 含游戏参数配置 |

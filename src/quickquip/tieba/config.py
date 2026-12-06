@@ -5,13 +5,17 @@ from datetime import datetime
 import os
 from pathlib import Path
 import re
-from typing import Iterable
+import tempfile
+import tomllib
+from typing import Iterable, Literal
 from urllib import parse
 from zoneinfo import ZoneInfo
 
+import tomlkit
+
 from quickquip.chat.config import BEIJING_TIMEZONE
 from quickquip.common.env import load_project_env_files as load_shared_project_env_files
-from quickquip.common.paths import TIEBA_DATA_DIR
+from quickquip.common.paths import CONFIG_TIEBA_TOML, TIEBA_DATA_DIR
 
 
 TIEBA_RULE_NAME = "tieba_random_post"
@@ -25,6 +29,15 @@ DEFAULT_MAX_POOL_SIZE = 240
 DEFAULT_RECENT_SENT_LIMIT = 30
 DEFAULT_DETAIL_FETCH_LIMIT = 18
 DEFAULT_RANDOM_AVOID_RECENT = 30
+
+_BOOL_SETTINGS = {"enabled": False, "prefer_image_threads": True}
+_INT_SETTINGS = {
+    "sync_interval_seconds": (DEFAULT_SYNC_INTERVAL_SECONDS, 60),
+    "max_pool_size": (DEFAULT_MAX_POOL_SIZE, 20),
+    "detail_fetch_limit": (DEFAULT_DETAIL_FETCH_LIMIT, 1),
+    "recent_sent_limit": (DEFAULT_RECENT_SENT_LIMIT, 1),
+    "random_avoid_recent": (DEFAULT_RANDOM_AVOID_RECENT, 0),
+}
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -127,55 +140,127 @@ class TiebaConfig:
         return normalize_forum_keyword(forum_keyword) in set(self.forum_keywords)
 
 
-def load_tieba_config() -> TiebaConfig:
-    load_project_env_files()
+def load_tieba_config_from_toml(path: Path) -> TiebaConfig:
+    with path.open("rb") as stream:
+        raw = tomllib.load(stream)
+
+    known = _BOOL_SETTINGS.keys() | _INT_SETTINGS.keys() | {"forum_keywords", "browser"}
+    unknown = raw.keys() - known
+    if unknown:
+        raise ValueError(f"Unknown Tieba settings: {', '.join(sorted(unknown))}")
+
+    flags = {key: raw.get(key, default) for key, default in _BOOL_SETTINGS.items()}
+    for key, value in flags.items():
+        if type(value) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+
+    limits = {key: raw.get(key, default) for key, (default, _) in _INT_SETTINGS.items()}
+    for key, (_, minimum) in _INT_SETTINGS.items():
+        value = limits[key]
+        if type(value) is not int or value < minimum:
+            raise ValueError(f"{key} must be an integer >= {minimum}")
+
+    keywords = raw.get("forum_keywords", [])
+    if not isinstance(keywords, list) or any(not isinstance(word, str) for word in keywords):
+        raise ValueError("forum_keywords must be a list of strings")
+
+    browser = raw.get("browser", {})
+    if not isinstance(browser, dict):
+        raise ValueError("browser must be a table")
+    unknown = browser.keys() - {"headless", "channel"}
+    if unknown:
+        raise ValueError(f"Unknown browser settings: {', '.join(sorted(unknown))}")
+    headless = browser.get("headless", True)
+    channel = browser.get("channel", "")
+    if type(headless) is not bool:
+        raise ValueError("browser.headless must be a boolean")
+    if not isinstance(channel, str):
+        raise ValueError("browser.channel must be a string")
+
+    return TiebaConfig(
+        **flags,
+        **limits,
+        forum_keywords=tuple(keywords),
+        browser_headless=headless,
+        browser_channel=channel,
+        profile_dir=PROFILE_DIR,
+        crawler_profile_dir=CRAWLER_PROFILE_DIR,
+        state_path=STATE_PATH,
+        store_path=STORE_PATH,
+    )
+
+
+def tieba_config_source(config_path: Path | None = None) -> Literal["toml", "env_fallback"]:
+    return "toml" if (config_path or CONFIG_TIEBA_TOML).exists() else "env_fallback"
+
+
+def load_tieba_config(config_path: Path | None = None) -> TiebaConfig:
+    path = config_path or CONFIG_TIEBA_TOML
+    try:
+        config = load_tieba_config_from_toml(path)
+    except FileNotFoundError:
+        config = _load_tieba_config_from_env()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     CRAWLER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    return config
+
+
+def serialize_tieba_config_toml(config: TiebaConfig) -> str:
+    # 保留名称自身的“吧”字，加载时会剥去一个后缀。
+    keywords = [
+        word + "吧" if len(word) > 1 and word.endswith("吧") else word
+        for word in config.forum_keywords
+    ]
+    return tomlkit.dumps({
+        "enabled": config.enabled,
+        "forum_keywords": keywords,
+        **{key: getattr(config, key) for key in _INT_SETTINGS},
+        "prefer_image_threads": config.prefer_image_threads,
+        "browser": {"headless": config.browser_headless, "channel": config.browser_channel},
+    })
+
+
+def save_tieba_config_toml(config: TiebaConfig, path: Path | None = None) -> Path:
+    target = path or CONFIG_TIEBA_TOML
+    content = serialize_tieba_config_toml(config)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=target.parent,
+            prefix=f".{target.name}.", suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return target
+
+
+def _load_tieba_config_from_env() -> TiebaConfig:
+    load_project_env_files()
     forum_keywords = normalize_forum_keywords(
         os.getenv("TIEBA_FORUM_KEYWORDS", "")
         or os.getenv("TIEBA_FORUM_KEYWORD", "")
     )
+    flags = {
+        key: env_bool(f"TIEBA_{key.upper()}", default)
+        for key, default in _BOOL_SETTINGS.items()
+    }
+    limits = {
+        key: max(minimum, int(os.getenv(f"TIEBA_{key.upper()}", "") or default))
+        for key, (default, minimum) in _INT_SETTINGS.items()
+    }
     return TiebaConfig(
-        enabled=env_bool("TIEBA_ENABLED", False),
+        **flags,
+        **limits,
         forum_keyword=forum_keywords[0] if forum_keywords else "",
         forum_keywords=forum_keywords,
-        sync_interval_seconds=max(
-            60,
-            int(
-                os.getenv(
-                    "TIEBA_SYNC_INTERVAL_SECONDS",
-                    DEFAULT_SYNC_INTERVAL_SECONDS,
-                )
-                or DEFAULT_SYNC_INTERVAL_SECONDS
-            ),
-        ),
-        max_pool_size=max(
-            20,
-            int(os.getenv("TIEBA_MAX_POOL_SIZE", DEFAULT_MAX_POOL_SIZE) or DEFAULT_MAX_POOL_SIZE),
-        ),
-        recent_sent_limit=max(
-            1,
-            int(
-                os.getenv("TIEBA_RECENT_SENT_LIMIT", DEFAULT_RECENT_SENT_LIMIT)
-                or DEFAULT_RECENT_SENT_LIMIT
-            ),
-        ),
-        detail_fetch_limit=max(
-            1,
-            int(
-                os.getenv("TIEBA_DETAIL_FETCH_LIMIT", DEFAULT_DETAIL_FETCH_LIMIT)
-                or DEFAULT_DETAIL_FETCH_LIMIT
-            ),
-        ),
-        random_avoid_recent=max(
-            0,
-            int(
-                os.getenv("TIEBA_RANDOM_AVOID_RECENT", DEFAULT_RANDOM_AVOID_RECENT)
-                or DEFAULT_RANDOM_AVOID_RECENT
-            ),
-        ),
-        prefer_image_threads=env_bool("TIEBA_PREFER_IMAGE_THREADS", True),
         browser_headless=env_bool("TIEBA_BROWSER_HEADLESS", True),
         browser_channel=os.getenv("TIEBA_BROWSER_CHANNEL", "").strip(),
         profile_dir=PROFILE_DIR,
