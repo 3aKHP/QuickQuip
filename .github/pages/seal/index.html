@@ -37,7 +37,7 @@
   <main>
     <div class="card">
       <h1 id="repo-title">QuickQuip (3aKHP/QuickQuip)</h1>
-      <p class="sub">纯前端后量子本地加密（age <code>mlkem768x25519</code> · <code>connect-src 'none'</code> 零出网）</p>
+      <p class="sub">纯前端后量子本地加密（age <code>mlkem768x25519</code> · 页面脚本 <code>connect-src 'none'</code> 零出网）</p>
       <div class="meta">
         <div><strong>当前密钥：</strong><span id="key-id"></span></div>
         <div><strong>公钥 SHA-256：</strong><span id="fingerprint"></span></div>
@@ -52,7 +52,7 @@
 
     <div class="card">
       <label for="plaintext">待加密诊断文本（仅在本地浏览器内存中加密）</label>
-      <textarea id="plaintext" placeholder="粘贴需要仅维护者可见的配置片段、报错上下文或复现文本…"></textarea>
+      <textarea id="plaintext" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="粘贴需要仅维护者可见的配置片段、报错上下文或复现文本…"></textarea>
       <div class="row">
         <span id="byte-counter" class="counter">0 / 24,576 字节</span>
         <div class="actions">
@@ -65,7 +65,7 @@
 
     <div id="output-wrap" class="card" hidden>
       <label for="output">已生成密文块（复制到 GitHub Issue 对应字段）</label>
-      <textarea id="output" readonly></textarea>
+      <textarea id="output" readonly spellcheck="false"></textarea>
       <div class="row">
         <span id="output-meta" class="counter"></span>
         <div class="actions">
@@ -75,7 +75,7 @@
     </div>
 
     <footer>
-      在线页依赖托管站点与浏览器完整性；如需脱离网页环境，可将本页保存至本地离线打开，或使用仓库公钥通过 <code>age -a -R .github/private-context.pub</code> / <code>issue-seal encrypt</code> 加密。
+      在线页依赖托管站点与浏览器完整性；如需脱离在线环境，可将本页与同目录 <code>seal.js</code> 一并保存至本地打开，或使用仓库清单/公钥执行 <code>issue-seal encrypt --manifest .github/issue-seal.json</code> / <code>age -a -R .github/private-context.pub</code>（需 <code>age &gt;= 1.3.0</code>，产出裸密文）。
     </footer>
   </main>
   <script src="./seal.js"></script>

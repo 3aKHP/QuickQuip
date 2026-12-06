@@ -38,4 +38,4 @@ labels: [memo]
 
 ## 已加密诊断块（选填） / Encrypted Context
 
-<!-- 仅粘贴 issue-seal encrypt 生成的折叠密文块；勿包含明文隐私或凭据。不需要时删除本节。 -->
+<!-- 仅粘贴 QuickQuip 加密页或 `issue-seal encrypt --manifest .github/issue-seal.json` 生成的折叠密文块；勿包含明文隐私或凭据。不需要时删除本节。 -->
