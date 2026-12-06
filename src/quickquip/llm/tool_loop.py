@@ -52,6 +52,8 @@ async def run_tool_call_loop(
     context.web_search = prepare_web_run(provider, request, client)
     current_request = request
     counted_rounds = 0
+    # Claude 同循环延后执行的 server_tool_use ID 集合（跨步配对 web_search_tool_result）。
+    pending_claude_server_tool_ids: set[str] = set()
     # ephemeral 工具触达标记（§8.2）：单调置位，此后本 Loop 的 Turn 原生
     # 副本不再入业务持久层（工具参数与引用其内容的 reasoning 都可能携带
     # 临时载荷）；内存协议状态不受影响。
@@ -178,9 +180,68 @@ async def run_tool_call_loop(
             *other_calls[:max_calls],
         ]
 
-        if provider.protocol in ("gemini", "openai_responses"):
+        if (
+            provider.protocol == "claude"
+            and len({call.id for call in response.tool_calls}) != len(response.tool_calls)
+        ):
+            logger.warning(
+                "Claude tool batch rejected (duplicate call id): "
+                "provider=%s model=%s requested=%d",
+                provider.id,
+                response.model,
+                len(response.tool_calls),
+            )
+            notice = "模型返回了重复的工具调用 ID，已拒绝执行该 Claude 工具批次。"
+            response.text = "\n".join(part for part in (response.text, notice) if part)
+            if turn_recorder is not None:
+                execution_ids = turn_recorder.on_turn(
+                    response,
+                    declared_calls=[
+                        tool_registry.redacted_declaration(call)
+                        for call in response.tool_calls
+                    ],
+                    executable_calls=[],
+                    has_more_rounds=False,
+                    native_state_omission=(
+                        NativeOmissionReason.EPHEMERAL_POLICY
+                        if context.ephemeral_touched else None
+                    ),
+                )
+                await turn_recorder.deliver_turn()
+                for execution_id in execution_ids.values():
+                    turn_recorder.on_tool_skipped(execution_id, ToolSkipReason.BLOCKED)
+            response.tool_calls = []
+            return response
+
+        claude_native_continuation = False
+        claude_local_stu_ids: set[str] = set()
+        claude_local_res_ids: set[str] = set()
+        if provider.protocol == "claude" and response.continuation_blocks:
+            claude_local_stu_ids = {
+                block["id"]
+                for block in response.continuation_blocks
+                if block.get("type") == "server_tool_use"
+            }
+            claude_local_res_ids = {
+                block["tool_use_id"]
+                for block in response.continuation_blocks
+                if block.get("type") == "web_search_tool_result"
+            }
+            # 本步所有 web_search_tool_result 必须配对本步或前步延后待执行的 server_tool_use，
+            # 且新声明的 server_tool_use ID 不得与尚未闭环的前步 ID 冲突。
+            if (
+                claude_local_stu_ids.isdisjoint(pending_claude_server_tool_ids)
+                and claude_local_res_ids <= (claude_local_stu_ids | pending_claude_server_tool_ids)
+            ):
+                claude_native_continuation = True
+
+        if provider.protocol in ("gemini", "openai_responses") or claude_native_continuation:
             protocol_label = (
-                "Gemini" if provider.protocol == "gemini" else "OpenAI Responses"
+                "Gemini"
+                if provider.protocol == "gemini"
+                else "Claude"
+                if provider.protocol == "claude"
+                else "OpenAI Responses"
             )
             if len(limited_calls) != len(response.tool_calls):
                 logger.warning(
@@ -301,8 +362,7 @@ async def run_tool_call_loop(
         if provider.protocol == "openai_responses" and response.native_blocks:
             # Responses 循环内原生回传契约（PR-A）：已校验的有序 output items
             # （reasoning 密文 + function_call + message）整批交给下一轮原样
-            # 序列化，通用字段不再二次投影。claude/gemini 的循环内续接继续走
-            # thinking_blocks 通用重建，其 native_content 仍仅由重放投影写入。
+            # 序列化，通用字段不再二次投影。
             # recorder 对 native_blocks 的持久化随执行记录落库（含密文，
             # 字节超限自动省略）；跨轮原生回放由 history_projection 经 owner
             # 校验后写入 native_content（PR-B）。
@@ -310,6 +370,14 @@ async def run_tool_call_loop(
             source_effort = response.owner.extra.get("effort") if response.owner else None
             if isinstance(source_effort, str):
                 assistant_message.native_effort = source_effort
+        elif claude_native_continuation:
+            # Claude 同循环内置搜索续接：按原序回传含 server_tool_use /
+            # web_search_tool_result 的完整块；仅限本次工具循环内生效，
+            # 持久层仍只存不含搜索块的 native_blocks。
+            assistant_message.native_content = list(response.continuation_blocks or [])
+            pending_claude_server_tool_ids = (
+                pending_claude_server_tool_ids | claude_local_stu_ids
+            ) - claude_local_res_ids
 
         logger.info(
             "LLM tool calls requested: provider=%s model=%s names=%s",

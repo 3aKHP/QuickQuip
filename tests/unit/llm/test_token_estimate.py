@@ -6,8 +6,10 @@ from quickquip.llm.token_estimate import (
     CJK_TOKEN_RATIO,
     NATIVE_ENCRYPTED_TOKENS_BY_EFFORT,
     NATIVE_MEDIA_FLAT_TOKENS,
+    NATIVE_SEARCH_RESULT_ENCRYPTED_FLOOR_TOKENS,
     NATIVE_THOUGHT_SIGNATURE_MAX_TOKENS,
     encrypted_payload_flat_tokens,
+    encrypted_search_result_tokens,
     estimate_native_block_tokens,
     estimate_native_blocks_tokens,
     estimate_tokens,
@@ -161,3 +163,35 @@ def test_thought_signature_tokens_bounded_for_large_search_signatures():
         {"text": "", "thoughtSignature": "G" * 1_400},
     ]
     assert estimate_native_blocks_tokens(eleven_parts) < 3000
+
+
+def test_claude_web_search_result_encrypted_content_uses_search_floor():
+    """Claude 多条 web_search_result 的 encrypted_content 不应逐条承担 reasoning effort 档位。"""
+    assert encrypted_search_result_tokens(40) == NATIVE_SEARCH_RESULT_ENCRYPTED_FLOOR_TOKENS
+    assert encrypted_search_result_tokens(4_000) == 1_000
+
+    search_result_block = {
+        "type": "web_search_tool_result",
+        "tool_use_id": "srvtoolu_1",
+        "content": [
+            {
+                "type": "web_search_result",
+                "title": f"Result {i}",
+                "url": f"https://example.com/{i}",
+                "encrypted_content": "A" * 400,
+            }
+            for i in range(5)
+        ],
+    }
+    est_max = estimate_native_block_tokens(search_result_block, effort="max")
+    est_low = estimate_native_block_tokens(search_result_block, effort="low")
+    assert est_max == est_low
+    # 5 条小密文总估算远低于单条 max reasoning 档位 (8192)
+    assert est_max < NATIVE_ENCRYPTED_TOKENS_BY_EFFORT["max"]
+
+    # OpenAI Responses reasoning 密文仍按 effort 档位估算
+    reasoning_block = {"type": "reasoning", "encrypted_content": "A" * 400}
+    assert (
+        estimate_native_block_tokens(reasoning_block, effort="max")
+        >= NATIVE_ENCRYPTED_TOKENS_BY_EFFORT["max"]
+    )

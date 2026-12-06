@@ -324,6 +324,11 @@ class LLMResponse:
     # reasoning 密文），白名单深拷贝。Chat Completions 无此结构（reasoning
     # 单块已由 thinking_blocks 承载）。供执行记录的 native_state 持久化。
     native_blocks: list[dict[str, Any]] | None = None
+    # 仅供当前工具循环内续接的协议原生块（不入持久层、不参与跨用户回合重放）。
+    # Claude 启用内置 web_search 时在此保留原序 server_tool_use /
+    # web_search_tool_result（含加密结果）及带 citations 的 text，避免同循环
+    # 下一步推理重复触发搜索；持久层仍只读 native_blocks。
+    continuation_blocks: list[dict[str, Any]] | None = None
 
 
 def _text_from_block_list(content: Any) -> str:
