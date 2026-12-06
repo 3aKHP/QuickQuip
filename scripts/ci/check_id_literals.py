@@ -26,10 +26,11 @@ ALLOWLIST = {"1000000000", "1000000001", "123456789", "987654321"}
 PROTOCOL_LITERALS = {
     "tests/unit/adapters/test_forward.py": {"1094950020"},
     ".github/issue-seal.json": {"1182929512"},
+    ".github/pages/seal/seal.js": {"1182929512"},
 }
 
 # Minified third-party crypto bundles contain decimal SHA-256/ChaCha20 constants.
-SKIP_FILES = {".github/pages/seal/seal.js"}
+SKIP_FILES = {".github/pages/seal/vendor-crypto.js"}
 
 SCAN_PATHS = (
     "tests",

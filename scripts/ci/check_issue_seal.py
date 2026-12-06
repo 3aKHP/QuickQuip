@@ -13,12 +13,21 @@ MANIFEST_PATH = ROOT / ".github/issue-seal.json"
 PUBKEY_PATH = ROOT / ".github/private-context.pub"
 PAGE_HTML_PATH = ROOT / ".github/pages/seal/index.html"
 PAGE_JS_PATH = ROOT / ".github/pages/seal/seal.js"
+VENDOR_JS_PATH = ROOT / ".github/pages/seal/vendor-crypto.js"
+LICENSES_PATH = ROOT / ".github/pages/seal/THIRD-PARTY-LICENSES.txt"
 
 
 def main() -> int:
     errors: list[str] = []
 
-    for path in (MANIFEST_PATH, PUBKEY_PATH, PAGE_HTML_PATH, PAGE_JS_PATH):
+    for path in (
+        MANIFEST_PATH,
+        PUBKEY_PATH,
+        PAGE_HTML_PATH,
+        PAGE_JS_PATH,
+        VENDOR_JS_PATH,
+        LICENSES_PATH,
+    ):
         if not path.is_file():
             errors.append(f"Missing required file: {path.relative_to(ROOT).as_posix()}")
     if errors:
