@@ -16,7 +16,7 @@
     "@lucide/vue": "^1.59.0",
     "@vuepic/vue-datepicker": "^14.0.0",
     "date-fns": "^4.4.0",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.1",
     "echarts": "^6.1.0",
     "marked": "^18.1.1",
     "vue": "^3.5.44",
