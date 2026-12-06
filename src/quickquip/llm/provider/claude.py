@@ -12,6 +12,7 @@ from typing import Any
 from quickquip.llm.client_fingerprints.assembly import (
     detect_stainless_os as _detect_stainless_os,  # noqa: F401 - compatibility export
 )
+from quickquip.llm.client_fingerprints.claude_policy import is_claude_cacheable_block
 
 from quickquip.llm.tools import LLMConversationMessage, LLMToolCall
 from quickquip.llm.provider.owner import build_response_owner
@@ -24,6 +25,7 @@ from quickquip.llm.provider.base import (
     _json_string,
 )
 from quickquip.llm.provider.claude_web_search import (
+    CLAUDE_WEB_SEARCH_TOOL_NAME,
     build_claude_web_search_tool,
     extract_claude_web_search_report,
 )
@@ -39,6 +41,60 @@ def _cache_creation_tokens(usage: dict[str, Any]) -> int | None:
             detail.get("ephemeral_1h_input_tokens") or 0
         )
     return None
+
+
+def _is_exact_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def _valid_claude_web_search_result_content(content: Any) -> bool:
+    if isinstance(content, list):
+        for entry in content:
+            if not isinstance(entry, dict) or entry.get("type") != "web_search_result":
+                return False
+            url = entry.get("url")
+            title = entry.get("title")
+            encrypted = entry.get("encrypted_content")
+            if (
+                not isinstance(url, str)
+                or not url.strip()
+                or not isinstance(title, str)
+                or not isinstance(encrypted, str)
+                or not encrypted
+            ):
+                return False
+        return True
+    if isinstance(content, dict):
+        error_code = content.get("error_code")
+        return (
+            content.get("type") == "web_search_tool_result_error"
+            and isinstance(error_code, str)
+            and bool(error_code.strip())
+        )
+    return False
+
+
+def _valid_claude_citations(citations: Any) -> bool:
+    if not isinstance(citations, list):
+        return False
+    for citation in citations:
+        if not isinstance(citation, dict):
+            return False
+        if citation.get("type") == "web_search_result_location":
+            url = citation.get("url")
+            title = citation.get("title")
+            cited_text = citation.get("cited_text")
+            encrypted_index = citation.get("encrypted_index")
+            if (
+                not isinstance(url, str)
+                or not url.strip()
+                or not isinstance(title, str)
+                or not isinstance(cited_text, str)
+                or not isinstance(encrypted_index, str)
+                or not encrypted_index
+            ):
+                return False
+    return True
 
 
 class ClaudeProviderClient(BaseProviderClient):
@@ -195,9 +251,10 @@ class ClaudeProviderClient(BaseProviderClient):
             last_msg = messages[-1]
             content = last_msg.get("content")
             if isinstance(content, list) and content:
-                last_block = content[-1]
-                if last_block.get("type") not in ("thinking", "redacted_thinking"):
-                    last_block["cache_control"] = dict(cache_control)
+                for block in reversed(content):
+                    if is_claude_cacheable_block(block):
+                        block["cache_control"] = dict(cache_control)
+                        break
             elif isinstance(content, str) and content:
                 last_msg["content"] = [
                     {
@@ -268,214 +325,157 @@ class ClaudeProviderClient(BaseProviderClient):
         return url, headers, self._project_body(request, payload)
 
     @staticmethod
-    def _parse_response(data: dict[str, Any], fallback_model: str) -> LLMResponse:
+    def _parse_response(
+        data: dict[str, Any],
+        fallback_model: str,
+        *,
+        raw_tool_inputs: dict[int, str] | None = None,
+    ) -> LLMResponse:
         content = data.get("content", [])
         text_parts: list[str] = []
         tool_calls: list[LLMToolCall] = []
         thinking_blocks: list[dict[str, Any]] = []
         native_blocks: list[dict[str, Any]] = []
+        continuation_candidates: list[dict[str, Any]] = []
+        seen_server_search = False
+        continuation_valid = True
+        server_tool_use_ids: set[str] = set()
+        seen_server_result_ids: set[str] = set()
+        client_tool_use_ids: set[str] = set()
+
         for index, item in enumerate(content if isinstance(content, list) else [], 1):
             if not isinstance(item, dict):
+                continuation_valid = False
                 continue
             t = item.get("type")
             if t == "thinking":
                 block = {
                     "type": "thinking",
-                    "thinking": item.get("thinking", ""),
-                    "signature": item.get("signature", ""),
+                    "thinking": str(item.get("thinking") or ""),
+                    "signature": str(item.get("signature") or ""),
                 }
                 thinking_blocks.append(block)
                 native_blocks.append(dict(block))
+                continuation_candidates.append(dict(block))
             elif t == "redacted_thinking":
-                block = {"type": "redacted_thinking", "data": item.get("data", "")}
+                block = {"type": "redacted_thinking", "data": str(item.get("data") or "")}
                 thinking_blocks.append(block)
                 native_blocks.append(dict(block))
+                continuation_candidates.append(dict(block))
             elif t == "text":
-                text_parts.append(str(item.get("text", "")))
-                native_blocks.append({"type": "text", "text": str(item.get("text", ""))})
+                text_value = str(item.get("text") or "")
+                text_parts.append(text_value)
+                native_blocks.append({"type": "text", "text": text_value})
+                cont_text: dict[str, Any] = {"type": "text", "text": text_value}
+                if "citations" in item and item["citations"] is not None:
+                    if _valid_claude_citations(item["citations"]):
+                        if item["citations"]:
+                            cont_text["citations"] = deepcopy(item["citations"])
+                    else:
+                        continuation_valid = False
+                continuation_candidates.append(cont_text)
             elif t == "tool_use":
-                call_id = str(item.get("id", "")).strip() or f"tool_{index}"
-                call_name = str(item.get("name", "")).strip()
+                raw_id = item.get("id")
+                call_id = (
+                    raw_id
+                    if _is_exact_id(raw_id)
+                    else str(raw_id or "").strip() or f"tool_{index}"
+                )
+                call_name = str(item.get("name") or "").strip()
+                raw_input = item.get("input", {})
+                raw_args = raw_tool_inputs.get(index - 1) if raw_tool_inputs else None
                 tool_calls.append(
                     LLMToolCall(
                         id=call_id,
                         name=call_name,
-                        arguments_json=_json_string(item.get("input", {})),
+                        arguments_json=_json_string(raw_args if raw_args else raw_input),
                     )
                 )
-                native_blocks.append(
-                    {
-                        "type": "tool_use",
-                        "id": call_id,
-                        "name": call_name,
-                        "input": deepcopy(item.get("input", {})),
-                    }
-                )
+                tool_input = deepcopy(raw_input) if isinstance(raw_input, dict) else {}
+                tool_block = {
+                    "type": "tool_use",
+                    "id": call_id,
+                    "name": call_name,
+                    "input": tool_input,
+                }
+                native_blocks.append(tool_block)
+                if (
+                    not _is_exact_id(raw_id)
+                    or not call_name
+                    or not isinstance(raw_input, dict)
+                    or call_id in client_tool_use_ids
+                    or call_id in server_tool_use_ids
+                    or call_id in seen_server_result_ids
+                ):
+                    continuation_valid = False
+                else:
+                    client_tool_use_ids.add(call_id)
+                    continuation_candidates.append(deepcopy(tool_block))
+            elif t == "server_tool_use":
+                stu_id = item.get("id")
+                stu_name = item.get("name")
+                raw_input = item.get("input")
+                if (
+                    stu_name == CLAUDE_WEB_SEARCH_TOOL_NAME
+                    and _is_exact_id(stu_id)
+                    and stu_id not in server_tool_use_ids
+                    and stu_id not in seen_server_result_ids
+                    and stu_id not in client_tool_use_ids
+                    and isinstance(raw_input, dict)
+                ):
+                    seen_server_search = True
+                    server_tool_use_ids.add(stu_id)
+                    cont_block = deepcopy(item)
+                    cont_block.pop("cache_control", None)
+                    continuation_candidates.append(cont_block)
+                else:
+                    continuation_valid = False
+            elif t == "web_search_tool_result":
+                seen_server_search = True
+                result_id = item.get("tool_use_id")
+                result_content = item.get("content")
+                if (
+                    _is_exact_id(result_id)
+                    and result_id not in seen_server_result_ids
+                    and result_id not in client_tool_use_ids
+                    and _valid_claude_web_search_result_content(result_content)
+                ):
+                    seen_server_result_ids.add(result_id)
+                    cont_block = deepcopy(item)
+                    cont_block.pop("cache_control", None)
+                    continuation_candidates.append(cont_block)
+                else:
+                    continuation_valid = False
+            else:
+                continuation_valid = False
 
-        usage = data.get("usage", {})
+        continuation_blocks: list[dict[str, Any]] | None = None
+        if seen_server_search and continuation_valid and continuation_candidates:
+            continuation_blocks = continuation_candidates
+
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         return LLMResponse(
             text="".join(text_parts).strip(),
-            model=str(data.get("model", fallback_model)),
+            model=str(data.get("model") or fallback_model),
             tool_calls=tool_calls,
-            finish_reason=str(data.get("stop_reason", "")).strip() or None,
+            finish_reason=str(data.get("stop_reason") or "").strip() or None,
             input_tokens=usage.get("input_tokens"),
             output_tokens=usage.get("output_tokens"),
             cache_creation_tokens=_cache_creation_tokens(usage),
             cache_read_tokens=usage.get("cache_read_input_tokens"),
             thinking_blocks=thinking_blocks,
             native_blocks=native_blocks or None,
+            continuation_blocks=continuation_blocks,
             web_search=extract_claude_web_search_report(content, usage),
         )
 
     @staticmethod
     def _assemble_stream_response(chunks: list[dict[str, Any]], fallback_model: str) -> LLMResponse:
-        text_acc: dict[int, str] = {}  # block_index -> 累积文本（保序表示需要）
-        tool_calls_acc: dict[int, dict[str, str]] = {}  # block_index -> {id, name, input_json}
-        # block_index -> {type, thinking, signature} 或 redacted {type, data}
-        thinking_acc: dict[int, dict[str, str]] = {}
-        finish_reason: str | None = None
-        model = fallback_model
-        input_tokens: int | None = None
-        output_tokens: int | None = None
-        cache_creation_tokens: int | None = None
-        cache_read_tokens: int | None = None
-        current_block_index = -1
-
-        for chunk in chunks:
-            event = chunk.get("_sse_event", "")
-
-            if event == "message_start":
-                msg = chunk.get("message", {})
-                model = str(msg.get("model", model))
-                usage = msg.get("usage", {})
-                if usage.get("input_tokens") is not None:
-                    input_tokens = usage["input_tokens"]
-                cc = _cache_creation_tokens(usage)
-                if cc is not None:
-                    cache_creation_tokens = cc
-                if usage.get("cache_read_input_tokens") is not None:
-                    cache_read_tokens = usage["cache_read_input_tokens"]
-
-            elif event == "content_block_start":
-                current_block_index = chunk.get("index", current_block_index + 1)
-                block = chunk.get("content_block", {})
-                if block.get("type") == "tool_use":
-                    tool_calls_acc[current_block_index] = {
-                        "id": str(block.get("id", "")),
-                        "name": str(block.get("name", "")),
-                        "input_json": "",
-                    }
-                elif block.get("type") == "thinking":
-                    thinking_acc[current_block_index] = {
-                        "type": "thinking",
-                        "thinking": "",
-                        "signature": "",
-                    }
-                elif block.get("type") == "redacted_thinking":
-                    # redacted_thinking 的完整 data 载荷只出现在 start 事件，无后续 delta
-                    thinking_acc[current_block_index] = {
-                        "type": "redacted_thinking",
-                        "data": str(block.get("data", "")),
-                    }
-                elif block.get("type") == "text":
-                    text_acc.setdefault(current_block_index, "")
-
-            elif event == "content_block_delta":
-                delta = chunk.get("delta", {})
-                idx = chunk.get("index", current_block_index)
-                if delta.get("type") == "text_delta":
-                    text_acc.setdefault(idx, "")
-                    text_acc[idx] += str(delta.get("text", ""))
-                elif delta.get("type") == "input_json_delta":
-                    if idx in tool_calls_acc:
-                        tool_calls_acc[idx]["input_json"] += str(delta.get("partial_json", ""))
-                elif delta.get("type") == "thinking_delta":
-                    if thinking_acc.get(idx, {}).get("type") == "thinking":
-                        thinking_acc[idx]["thinking"] += str(delta.get("thinking", ""))
-                elif delta.get("type") == "signature_delta":
-                    if thinking_acc.get(idx, {}).get("type") == "thinking":
-                        thinking_acc[idx]["signature"] = str(delta.get("signature", ""))
-
-            elif event == "message_delta":
-                delta = chunk.get("delta", {})
-                if delta.get("stop_reason"):
-                    finish_reason = str(delta["stop_reason"])
-                usage = chunk.get("usage", {})
-                if usage.get("output_tokens") is not None:
-                    output_tokens = usage["output_tokens"]
-
-        tool_calls = [
-            LLMToolCall(
-                id=acc["id"] or f"tool_{idx + 1}",
-                name=acc["name"],
-                arguments_json=_json_string(acc["input_json"] or "{}"),
-            )
-            for idx, acc in sorted(tool_calls_acc.items())
-        ]
-        thinking_blocks = [
-            (
-                {"type": "redacted_thinking", "data": acc["data"]}
-                if acc.get("type") == "redacted_thinking"
-                else
-                {
-                    "type": "thinking",
-                    "thinking": acc["thinking"],
-                    "signature": acc["signature"],
-                }
-            )
-            for _, acc in sorted(thinking_acc.items())
-        ]
-        # 保序原生块（§4.4）：与 _parse_response 的非流式形态等价，
-        # thinking/text/tool_use 按 block index 还原原始交错顺序。
-        indexed_blocks: list[tuple[int, dict[str, Any]]] = []
-        for idx, acc in thinking_acc.items():
-            if acc.get("type") == "redacted_thinking":
-                indexed_blocks.append((idx, {"type": "redacted_thinking", "data": acc["data"]}))
-            else:
-                indexed_blocks.append(
-                    (
-                        idx,
-                        {
-                            "type": "thinking",
-                            "thinking": acc["thinking"],
-                            "signature": acc["signature"],
-                        },
-                    )
-                )
-        for idx, text in text_acc.items():
-            indexed_blocks.append((idx, {"type": "text", "text": text}))
-        for idx, acc in tool_calls_acc.items():
-            try:
-                tool_input = json.loads(acc["input_json"] or "{}")
-            except json.JSONDecodeError:
-                tool_input = {}
-            indexed_blocks.append(
-                (
-                    idx,
-                    {
-                        "type": "tool_use",
-                        "id": acc["id"] or f"tool_{idx + 1}",
-                        "name": acc["name"],
-                        "input": tool_input,
-                    },
-                )
-            )
-        native_blocks = [block for _, block in sorted(indexed_blocks, key=lambda pair: pair[0])]
-        combined = ClaudeProviderClient._combine_stream_trace(chunks, fallback_model)
-        return LLMResponse(
-            text="".join(text for _, text in sorted(text_acc.items())).strip(),
-            model=model,
-            tool_calls=tool_calls,
-            thinking_blocks=thinking_blocks,
-            native_blocks=native_blocks or None,
-            finish_reason=finish_reason,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_creation_tokens=cache_creation_tokens,
-            cache_read_tokens=cache_read_tokens,
-            web_search=extract_claude_web_search_report(
-                combined.get("content"), combined.get("usage")
-            ),
+        combined, raw_tool_inputs = ClaudeProviderClient._combine_stream_with_raw_inputs(
+            chunks, fallback_model
+        )
+        return ClaudeProviderClient._parse_response(
+            combined, fallback_model, raw_tool_inputs=raw_tool_inputs
         )
 
     @staticmethod
@@ -483,6 +483,16 @@ class ClaudeProviderClient(BaseProviderClient):
         chunks: list[dict[str, Any]],
         fallback_model: str,
     ) -> dict[str, Any]:
+        combined, _ = ClaudeProviderClient._combine_stream_with_raw_inputs(
+            chunks, fallback_model
+        )
+        return combined
+
+    @staticmethod
+    def _combine_stream_with_raw_inputs(
+        chunks: list[dict[str, Any]],
+        fallback_model: str,
+    ) -> tuple[dict[str, Any], dict[int, str]]:
         message: dict[str, Any] = {
             "type": "message",
             "role": "assistant",
@@ -494,6 +504,7 @@ class ClaudeProviderClient(BaseProviderClient):
         }
         blocks: dict[int, dict[str, Any]] = {}
         tool_json: dict[int, str] = {}
+        current_index = -1
 
         for chunk in chunks:
             event = chunk.get("_sse_event", "")
@@ -501,19 +512,24 @@ class ClaudeProviderClient(BaseProviderClient):
                 started = chunk.get("message") or {}
                 if isinstance(started, dict):
                     for key, value in started.items():
-                        if key not in {"content", "usage"}:
+                        if key not in {"content", "usage"} and value is not None:
                             message[key] = value
                     if isinstance(started.get("usage"), dict):
-                        message["usage"].update(started["usage"])
+                        for uk, uv in started["usage"].items():
+                            if uv is not None or uk not in message["usage"]:
+                                message["usage"][uk] = uv
             elif event == "content_block_start":
-                index = int(chunk.get("index", len(blocks)) or 0)
+                raw_idx = chunk.get("index")
+                index = int(raw_idx) if raw_idx is not None else (current_index + 1)
+                current_index = index
                 block = chunk.get("content_block") or {}
                 if isinstance(block, dict):
                     blocks[index] = deepcopy(block)
                     if block.get("type") in {"tool_use", "server_tool_use"}:
                         tool_json[index] = ""
             elif event == "content_block_delta":
-                index = int(chunk.get("index", 0) or 0)
+                raw_idx = chunk.get("index")
+                index = int(raw_idx) if raw_idx is not None else max(current_index, 0)
                 delta = chunk.get("delta") or {}
                 block = blocks.setdefault(index, {})
                 if not isinstance(delta, dict):
@@ -543,20 +559,31 @@ class ClaudeProviderClient(BaseProviderClient):
             elif event == "message_delta":
                 delta = chunk.get("delta") or {}
                 if isinstance(delta, dict):
-                    message.update(delta)
+                    for dk, dv in delta.items():
+                        if dv is not None or dk not in message:
+                            message[dk] = dv
                 if isinstance(chunk.get("usage"), dict):
-                    message["usage"].update(chunk["usage"])
+                    for uk, uv in chunk["usage"].items():
+                        if uv is not None or uk not in message["usage"]:
+                            message["usage"][uk] = uv
 
         for index, raw_json in tool_json.items():
-            existing_input = blocks[index].get("input")
-            if not raw_json and isinstance(existing_input, dict) and existing_input:
+            if not raw_json:
+                if "input" not in blocks[index]:
+                    blocks[index]["input"] = {}
                 continue
             try:
-                blocks[index]["input"] = json.loads(raw_json or "{}")
+                blocks[index]["input"] = json.loads(raw_json)
             except json.JSONDecodeError:
                 blocks[index]["input"] = raw_json
-        message["content"] = [block for _, block in sorted(blocks.items())]
-        return message
+        ordered_indices = sorted(blocks.items())
+        raw_tool_inputs: dict[int, str] = {}
+        for pos, (index, _) in enumerate(ordered_indices):
+            raw_json = tool_json.get(index, "")
+            if raw_json:
+                raw_tool_inputs[pos] = raw_json
+        message["content"] = [block for _, block in ordered_indices]
+        return message, raw_tool_inputs
 
     async def _complete_non_stream(self, request: LLMRequest) -> LLMResponse:
         url, headers, payload = await self._build_request_parts(request)
