@@ -16,7 +16,7 @@ QuickQuip 以滚动方式维护，安全修复落在最新稳定发行线上。
 
 ### 如何报告漏洞
 
-请勿通过公开的 GitHub issue 报告安全漏洞。
+请勿通过公开的 GitHub issue 报告安全漏洞。Issue 模板提供的 `issue-seal` 加密诊断块仅用于普通故障排查时的非凭据隐私文本，不用于漏洞上报或传输 API 密钥、Token 与密码。
 
 请使用以下私密渠道：
 
@@ -78,7 +78,7 @@ QuickQuip is maintained as a rolling project; security fixes land on the latest 
 
 ### Reporting a Vulnerability
 
-Please do not report security vulnerabilities through public GitHub issues.
+Please do not report security vulnerabilities through public GitHub issues. The `issue-seal` encrypted context field in issue templates is intended only for non-credential private diagnostic text in regular bug reports, not for vulnerability disclosures or API keys, tokens, or passwords.
 
 Use one of these private channels:
 

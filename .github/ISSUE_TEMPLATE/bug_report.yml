@@ -8,6 +8,7 @@ body:
       value: |
         提交前先搜索既有 issue；对已有 issue 点 👍 即可，不必重复开单。
         文字优于截图 / Prefer text over screenshots.
+        本表单为公开页面，拖入图片会立即生成公开链接。需要仅向维护者提供未脱敏文本片段时，请先用 [QuickQuip 加密页](https://3akhp.github.io/QuickQuip/seal/) 或 `issue-seal` 加密后粘贴到末尾字段；截图与大体积日志请走私密渠道。
   - type: textarea
     id: phenomenon
     attributes:
@@ -62,3 +63,10 @@ body:
     attributes:
       label: 附注 / Notes
       description: 相关日志（Web Admin 日志浏览或容器日志）与配置片段；请脱敏 API 密钥、token、群号与 QQ 号。
+  - type: textarea
+    id: encrypted-context
+    attributes:
+      label: 已加密诊断块（选填，只粘贴加密器输出） / Encrypted Context (Optional)
+      description: |
+        只粘贴由 [QuickQuip 加密页](https://3akhp.github.io/QuickQuip/seal/)、`issue-seal encrypt` 或 `age -a -R .github/private-context.pub` 生成的密文块（纯文本，上限 24 KiB）。
+        切勿在此粘贴明文或拖入截图，也切勿包含 API 密钥、Token、密码等凭据。维护者可能在受控环境下借助 AI 辅助排查解密后的诊断文本。
