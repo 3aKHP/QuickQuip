@@ -39,6 +39,7 @@ from quickquip.llm.agent_records import (
 from quickquip.llm.delivery import SplitLimitError, SplitParams, plan_text_chunks
 from quickquip.llm.provider import LLMResponse
 from quickquip.llm.reply_presentation import PreparedReply, plain_reply, prepare_reply
+from quickquip.llm.search_summary import build_search_summary
 from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK
 from quickquip.llm.store_parts.agent_records import (
     LoopHandle,
@@ -148,6 +149,30 @@ class TurnRecorder:
             if scan.blocked:
                 return plain_reply(DEFAULT_OUTPUT_FALLBACK), TextPolicy.REPLACED_BY_FILTER
         return prepared, TextPolicy.ALLOWED
+
+    def _safe_search_summary(
+        self,
+        response: LLMResponse,
+        *,
+        text_policy: TextPolicy,
+        native_state_omission: NativeOmissionReason | None,
+    ) -> dict[str, Any] | None:
+        if text_policy == TextPolicy.REPLACED_BY_FILTER or native_state_omission is not None:
+            return None
+        summary = build_search_summary(response.web_search)
+        if summary is None:
+            return None
+        if self._sensitive_scan is not None:
+            for query in summary["queries"]:
+                if self._sensitive_scan(query).blocked:
+                    return None
+            for source in summary["sources"]:
+                if (
+                    (source["title"] and self._sensitive_scan(source["title"]).blocked)
+                    or self._sensitive_scan(source["url"]).blocked
+                ):
+                    return None
+        return summary
 
     def _plan_deliveries(
         self, turn_id: str, prepared: PreparedReply, *, is_final: bool
@@ -279,6 +304,11 @@ class TurnRecorder:
                 )
             else:
                 native_state = candidate
+        search_summary = self._safe_search_summary(
+            response,
+            text_policy=text_policy,
+            native_state_omission=native_state_omission,
+        )
         plan, suppressed_ids = self._plan_deliveries(turn_id, prepared, is_final=is_final)
         record = self._store.commit_turn(
             self._handle,
@@ -292,6 +322,7 @@ class TurnRecorder:
                 native_omission_reason=native_omission,
                 owner=_owner_payload(response.owner),
                 presentation=(prepared.presentation if native_state_omission is None else None),
+                search_summary=search_summary,
             ),
             declarations,
             plan,

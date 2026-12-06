@@ -32,6 +32,12 @@ from quickquip.llm.provider.openai_responses import (
     replay_guard_violations,
 )
 from quickquip.llm.provider.owner import owner_matches
+from quickquip.llm.search_summary import (
+    extract_readable_from_native_blocks,
+    format_search_summary_line,
+    has_search_summary,
+    missing_search_items,
+)
 from quickquip.llm.store_parts.agent_records import (
     LoadedLoop,
     LoadedToolExecution,
@@ -291,7 +297,9 @@ def _project_loop_native(
     *,
     protocol: str,
 ) -> list[LLMConversationMessage]:
-    messages = [_user_trigger_message(loop)]
+    trigger = _user_trigger_message(loop)
+    messages = [trigger]
+    native_search_notes: list[str] = []
     for turn in loop.turns:
         blocks = _turn_native_blocks(turn)
         if blocks is None:
@@ -303,6 +311,19 @@ def _project_loop_native(
                 )
             )
             continue
+        if has_search_summary(turn.search_summary):
+            readable_q, readable_u, visible_text = extract_readable_from_native_blocks(blocks)
+            missing_q, missing_s = missing_search_items(
+                turn.search_summary,
+                visible_text=visible_text,
+                readable_queries=readable_q,
+                readable_urls=readable_u,
+            )
+            note = format_search_summary_line(
+                missing_q, missing_s, turn_index=turn.turn_index,
+            )
+            if note:
+                native_search_notes.append(note)
         messages.append(
             LLMConversationMessage(
                 role="assistant",
@@ -324,6 +345,11 @@ def _project_loop_native(
                     is_tool_error=execution.status == "failed",
                 )
             )
+    if native_search_notes:
+        messages[0] = LLMConversationMessage(
+            role=trigger.role,
+            content=f"{trigger.content}\n" + "\n".join(native_search_notes),
+        )
     return messages
 
 
@@ -349,10 +375,18 @@ def _project_turn_structured(
         if blocks is not None:
             allowed = _STRUCTURED_THINKING_TYPES.get(protocol, frozenset())
             thinking_blocks = [block for block in blocks if block.get("type") in allowed]
+    assistant_content = turn.text
+    if has_search_summary(turn.search_summary):
+        missing_q, missing_s = missing_search_items(
+            turn.search_summary, visible_text=turn.text,
+        )
+        note = format_search_summary_line(missing_q, missing_s)
+        if note:
+            assistant_content = f"{assistant_content}\n{note}" if assistant_content else note
     messages = [
         LLMConversationMessage(
             role="assistant",
-            content=turn.text,
+            content=assistant_content,
             tool_calls=tool_calls,
             thinking_blocks=thinking_blocks,
         )
@@ -395,6 +429,15 @@ def _project_loop_archive(loop: LoadedLoop) -> list[LLMConversationMessage]:
         body = turn.text.strip()
         summary = f"Turn {turn.turn_index}：" + (body if body else "（无普通正文）")
         lines.append(summary)
+        if has_search_summary(turn.search_summary):
+            missing_q, missing_s = missing_search_items(
+                turn.search_summary, visible_text=body,
+            )
+            search_line = format_search_summary_line(
+                missing_q, missing_s, turn_index=turn.turn_index,
+            )
+            if search_line:
+                lines.append(search_line)
         status_counts: dict[str, int] = {}
         for execution in turn.tools:
             status_counts[execution.status] = status_counts.get(execution.status, 0) + 1
@@ -585,16 +628,48 @@ def _project_loop_archive_bounded(
         if len(text) <= budget:
             return text
         half = max(1, budget // 2)
-        omitted = len(text) - 2 * half
-        return text[:half] + f"…[省略 {omitted} 字符]…" + text[-half:]
+        prefix_end = half
+        suffix_start = len(text) - half
+        # 若切点落在完整 http/https URL 内部，整条跳过该 URL，避免产生半截坏链接。
+        from quickquip.llm.search_summary import _URL_TOKEN_RE
+
+        for match in _URL_TOKEN_RE.finditer(text):
+            start, end = match.span()
+            if start < prefix_end < end:
+                prefix_end = start
+            if start < suffix_start < end:
+                suffix_start = end
+        if prefix_end >= suffix_start:
+            return text
+        omitted = suffix_start - prefix_end
+        return text[:prefix_end] + f"…[省略 {omitted} 字符]…" + text[suffix_start:]
 
     trigger = _user_trigger_message(loop).content
     per_turn = max(64, char_budget // (len(loop.turns) + 1))
     lines = [f"{_ARCHIVE_TAG} 以下为归档的历史会话记录（字符额度 {char_budget}）。"]
     lines.append(f"用户：{_excerpt(trigger, per_turn)}")
     for turn in loop.turns:
-        body = _excerpt(turn.text.strip(), per_turn) if turn.text.strip() else "（无普通正文）"
+        raw_body = turn.text.strip()
+        search_line = ""
+        body_budget = per_turn
+        if has_search_summary(turn.search_summary):
+            # 正文与来源摘要共享同一份 per_turn 额度：先为摘要分配至多一半额度（整条省略 URL），
+            # 剩余额度留给正文摘录，避免双倍配额或把正文中的 URL 截成前缀。
+            search_budget = max(0, per_turn // 2)
+            tentative_body = (
+                _excerpt(raw_body, max(32, per_turn - search_budget)) if raw_body else ""
+            )
+            missing_q, missing_s = missing_search_items(
+                turn.search_summary, visible_text=tentative_body,
+            )
+            search_line = format_search_summary_line(
+                missing_q, missing_s, turn_index=turn.turn_index, char_budget=search_budget,
+            )
+            body_budget = max(32, per_turn - len(search_line))
+        body = _excerpt(raw_body, body_budget) if raw_body else "（无普通正文）"
         lines.append(f"Turn {turn.turn_index}：{body}")
+        if search_line:
+            lines.append(search_line)
         if turn.tools:
             counts: dict[str, int] = {}
             for execution in turn.tools:
