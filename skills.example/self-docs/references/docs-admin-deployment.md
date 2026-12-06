@@ -188,7 +188,7 @@ ssh -N -L 5104:127.0.0.1:5104 user@server
 
 - **统计与群管**：各群消息统计、活跃用户、规则触发次数；群级规则实时 Toggle 开关；每日总结 / 每日播报群组管理。
 - **LLM 工坊与配置**：LLM 结构化配置、保存草稿／应用到 Bot、JSON 导入预览、Bot 实际加载状态监控与配置任务追踪。
-- **环境变量在线管理（只写不回显）**：在“系统安全 → 环境变量”页面维护根目录 `.env` 中的凭据与运行参数，已有变量值不回显，已绑定渠道的 API Key 与贴吧关键词支持热更新（详见[管理环境变量](environment.md)）。
+- **环境变量在线管理（只写不回显）**支持在“系统安全 → 环境变量”页面维护根目录 `.env` 中的凭据与运行参数。热更新范围见[管理环境变量](environment.md#生效方式)。
 - **独立 TOML 配置在线编辑**：支持在线编辑 `config/generation.toml`、`config/chat_rules.toml`、`config/games.toml`、`config/awakening.toml`、`config/niuniu_text.toml`、`config/niuniu_text_safe.toml`（保存前会自动校验 TOML 语法）。
 - **敏感词状态查看（只读）**：后台仅提供敏感词过滤器的只读状态查看；`config/sensitive_words.toml` 词表文件只能通过服务器本地文件或部署流程维护，**不会**在 Web Admin 中回显或允许编辑。
 - **业务与监控面板**：记忆、对话、人格、群资料、低频唤醒、LLM 用量统计、MCP 状态、贴吧、词云、群语录、调度器监控、操作审计、金币经济与牛牛游戏面板。
@@ -225,7 +225,7 @@ WEB_ADMIN_COOKIE_SECURE=auto
 
 ### 首次准备贴吧登录态
 
-如果需要使用贴吧相关功能，建议先在有图形界面的**本地电脑**上运行登录命令生成登录态，再通过部署脚本同步到云端：
+先按[贴吧配置](configuration.md#configtiebatoml--贴吧采集)填写采集来源，再在有图形界面的**本地电脑**上运行登录命令生成登录态。
 
 ```bash
 python -m quickquip.tieba.login
@@ -407,7 +407,7 @@ docker compose --env-file ../.env exec -T quickquip python scripts/maintenance/b
 
 ## 日常维护
 
-启用环境变量在线管理（生产模板默认开启）后，通过 Web Admin“系统安全 → 环境变量”更新已绑定渠道的 API Key 与贴吧关键词会在运行中自动热更新，无需重建容器（若通过 `qqsync push` 同步 `.env` 文件变化，工具仍会先暂停服务并按新 `.env` 重新启动容器，详见[配置同步](config-sync.md)）。当你在服务器手动修改了根目录 `.env` 中的启动期参数（如 `ONEBOT_*` 连接配置、监听端口、`WEB_ADMIN_PASSWORD`）或调整了 Compose 编排与卷挂载时，需在实际 Compose 所在目录重新执行 `up -d` 创建容器使其生效（若仅修改了 `WEB_ADMIN_PASSWORD`，可单独重建 `web-admin` 容器）。
+通过 Web Admin 在线管理环境变量时，已绑定渠道的 API Key 等参数会按[各自的生效方式](environment.md#生效方式)加载。通过 `qqsync push` 同步 `.env` 文件时，工具会暂停服务并按新 `.env` 启动容器，详见[配置同步](config-sync.md)。在服务器手动修改根目录 `.env` 中的启动期参数（如 `ONEBOT_*` 连接配置、监听端口、`WEB_ADMIN_PASSWORD`）或调整 Compose 编排与卷挂载后，在实际 Compose 所在目录重新执行 `up -d` 创建容器。单独修改 `WEB_ADMIN_PASSWORD` 时，可单独重建 `web-admin` 容器。
 
 > **提示**：如果是通过 `deploy-v4` 部署的版本目录（release）结构，在服务器手动执行以下命令前，请先按[手动访问步骤](../../scripts/deploy/README.md#manual-compose-access)导出环境变量，并将下方命令中的 `--env-file ../.env` 替换为 `--env-file "$QUICKQUIP_ENV_FILE"`。
 

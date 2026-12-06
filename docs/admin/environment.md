@@ -45,7 +45,7 @@
 | 修改内容 | 生效方式 |
 |---|---|
 | 已配置渠道（Provider）的 API Key 与自定义认证 Header 引用 | 运行进程每 5 秒检查同步一次，后续新发起的任务自动使用新凭据 |
-| `TIEBA_FORUM_KEYWORD`、`TIEBA_FORUM_KEYWORDS` | 下一次贴吧采集任务读取配置时使用新关键词 |
+| `TIEBA_FORUM_KEYWORD`、`TIEBA_FORUM_KEYWORDS` | 缺少 `config/tieba.toml` 时，下一次贴吧采集任务读取新关键词。来源和其他采集参数见[贴吧配置](configuration.md#configtiebatoml--贴吧采集) |
 | 启动期读取的参数（如 `PORT`、`WEB_ADMIN_PASSWORD` 和环境管理开关） | 页面显示“重启生效”；保存后需重启对应服务，Docker 部署需重新创建容器 |
 | 尚未绑定已知消费者的变量 | 页面显示“按用途生效”；用于 Provider 密钥时，绑定渠道后支持热更新，其他用途按读取该变量的服务规则生效 |
 

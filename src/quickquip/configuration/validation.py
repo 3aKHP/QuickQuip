@@ -58,6 +58,7 @@ def validate_asset_tree(root: Path):
     from quickquip.llm.vocab import VocabIndex
     from quickquip.llm.identity import IdentityIndex
     from quickquip.chat.config import validate_chat_rules_toml
+    from quickquip.tieba.config import load_tieba_config_from_toml
 
     def rules(path):
         validate_chat_rules_toml(path.read_text(encoding="utf-8"))
@@ -67,6 +68,7 @@ def validate_asset_tree(root: Path):
         "generation.toml": load_generation_config,
         "games.toml": load_games_config,
         "awakening.toml": load_awakening_config,
+        "tieba.toml": load_tieba_config_from_toml,
         "niuniu_text.toml": load_niuniu_text,
         "niuniu_text_safe.toml": load_niuniu_text,
         "admins.toml": lambda path: AdminRegistry(path)._parse(),

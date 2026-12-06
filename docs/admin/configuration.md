@@ -3,7 +3,7 @@
 本文面向部署与运维人员，按**配置文件与作用范围**完整列出 QuickQuip 的所有可配置项。
 
 > **不同配置的维护位置与生效方式总览**：
-> 1. **根目录 `.env` 环境变量**：保存端口、连接口令、API Key 等涉密凭据与基础运行参数；默认在**重启进程或重建容器**后生效；启用[环境变量管理](environment.md)后，Provider 凭据与贴吧关键词支持热更新。
+> 1. **根目录 `.env` 环境变量**保存端口、连接口令、API Key 等涉密凭据与基础运行参数，默认在**重启进程或重建容器**后生效。热更新范围见[环境变量管理](environment.md#生效方式)。
 > 2. **LLM 结构化配置数据库（`config/managed/config.db`）**：本文下方的 JSON 片段均为数据库导出 JSON 中的字段结构。通过 Web Admin **“LLM 配置”** 页面编辑或导入完整 JSON 时，保存草稿后需单独应用（完整交换格式见 [LLM 配置管理](llm-configuration.md)）。使用 [qqconf 工作副本](config-workspace.md) 时，先执行 `qqconf pack`：`local` 模式生成暂存，`cloud` 模式写入本地真实配置，再用 `qqsync push` 部署生效。
 > 3. **独立 TOML / YAML 配置文件**（如 `generation.toml`、`awakening.toml`、`chat_rules.toml` 等）：按各自章节说明支持热重载或重启生效。
 
@@ -20,6 +20,7 @@
 | 定时播报与总结 | [报告设置](#定时群聊报告每日播报--每日总结--群周报--群月报) |
 | 图片、语音、音乐与 ASR | [多模态配置](#configgenerationtoml--多模态生成asr-与-svg-画图) |
 | 主动搭话、文本回复和游戏 | [唤醒](#configawakeningtoml--群聊低频主动唤醒)、[回复规则](#configchat_rulestoml--作息检测正则规则语境规则与接龙)、[游戏配置](game-config.md) |
+| 贴吧来源、同步与随机抽帖 | [贴吧采集](#configtiebatoml--贴吧采集) |
 
 字段表用于查询。首次配置一个功能时，可先按对应教程完成操作，再回到这里调整参数。
 
@@ -110,19 +111,7 @@
 
 ### 贴吧采集
 
-| 变量 | 说明 | 默认值 |
-|------|------|--------|
-| `TIEBA_ENABLED` | 是否启用贴吧功能 | `false` |
-| `TIEBA_FORUM_KEYWORDS` | 监听的多个贴吧名称，支持用逗号、分号、竖线或换行分隔 | — |
-| `TIEBA_FORUM_KEYWORD` | 单个贴吧名称（旧版兼容字段，配置多贴吧时优先使用 `TIEBA_FORUM_KEYWORDS`） | — |
-| `TIEBA_SYNC_INTERVAL_SECONDS` | 后台自动同步间隔（秒） | `900` |
-| `TIEBA_MAX_POOL_SIZE` | 每个贴吧来源在本地池中最多保留的帖子数（最小值为 `20`） | `240` |
-| `TIEBA_RECENT_SENT_LIMIT` | 最近已发送帖子记录的保留数量（最小值为 `1`） | `30` |
-| `TIEBA_DETAIL_FETCH_LIMIT` | 单次同步抓取帖子详情的数量上限（最小值为 `1`） | `18` |
-| `TIEBA_RANDOM_AVOID_RECENT` | 随机抽帖时自动避开最近发送过的 N 条帖子 | `30` |
-| `TIEBA_PREFER_IMAGE_THREADS` | 随机抽帖时是否优先选择带图的帖子 | `true` |
-| `TIEBA_BROWSER_HEADLESS` | Playwright 浏览器是否以无头模式（Headless）运行 | `true` |
-| `TIEBA_BROWSER_CHANNEL` | 指定 Playwright 浏览器 Channel（留空则使用内置默认 Chromium） | — |
+缺少 `config/tieba.toml` 时，贴吧读取根 `.env` 或进程环境中的 `TIEBA_*`。变量名采用[贴吧配置](#configtiebatoml--贴吧采集)字段的大写形式并加上 `TIEBA_` 前缀，`[browser]` 下的字段使用 `TIEBA_BROWSER_` 前缀。`TIEBA_FORUM_KEYWORDS` 支持用逗号、分号、竖线或换行分隔名称，留空时读取 `TIEBA_FORUM_KEYWORD`。
 
 ### MCP 挂载与环境变量引用
 
@@ -693,6 +682,27 @@ QuickQuip 内部统一的 6 个思考档位（`low` → `ultra`）在发送给�
 
 ---
 
+## `config/tieba.toml` — 贴吧采集
+
+在 Web Admin“内容流 → 贴吧帖子”页面点击“贴吧配置”，设置贴吧名称、同步和抽帖参数后保存。也可以在项目根目录将 [`config/tieba.toml.example`](../../config/tieba.toml.example) 复制为 `config/tieba.toml` 后编辑。`qqconf` 工作副本和 `qqsync` 配置同步均包含该文件。
+
+文件存在时，贴吧从该文件读取配置，省略的字段取下表默认值。文件缺失时使用 [`.env` 兼容配置](#贴吧采集)。页面显示当前来源，保存会将表单内容写入 `config/tieba.toml`。
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `false` | 启用贴吧同步与随机抽帖 |
+| `forum_keywords` | `[]` | 采集来源，填写贴吧名称的字符串数组 |
+| `sync_interval_seconds` | `900` | 后台同步间隔，单位为秒，最小为 `60` |
+| `max_pool_size` | `240` | 每个贴吧在本地帖子池保留的最大帖子数，最小为 `20` |
+| `detail_fetch_limit` | `18` | 单次同步每个贴吧时抓取的帖子详情数上限，最小为 `1` |
+| `recent_sent_limit` | `30` | 每个贴吧保留的近期已发送记录数，最小为 `1` |
+| `random_avoid_recent` | `30` | 随机抽帖回避的近期已发条数，设为 `0` 关闭回避 |
+| `prefer_image_threads` | `true` | 随机抽帖时优先选择带图帖 |
+| `browser.headless` | `true` | 采集浏览器以无头模式运行 |
+| `browser.channel` | `""` | Playwright 浏览器通道，留空时使用内置 Chromium |
+
+Web Admin 保存后立即重新加载配置。Bot 在下一次同步或随机抽帖时读取文件。如果 Bot 启动时贴吧功能关闭或来源为空，配置来源并启用后请重启 Bot 以启动后台定时同步。首次启用前请按[贴吧登录步骤](deployment.md#41-首次准备贴吧登录态)准备登录态。
+
 ## `config/awakening.toml` — 群聊低频主动唤醒
 
 唤醒模块默认关闭。首次使用请将 `config/awakening.toml.example` 复制为 `config/awakening.toml`，支持配置全局默认值（`[awakening.defaults]`）与按群覆盖（`[[awakening.group_overrides]]`）。
@@ -933,4 +943,4 @@ server:
 > 若遇到搜索结果为空或相关性较差，请先检查该 SearXNG 实例内部各上游搜索引擎的可用状态、服务器网络出口及语言查询设置，再用相同关键词复测。
 
 ### 5. 贴吧登录态文件（`data/tieba/storage_state.json`）
-除 `.env` 中的 `TIEBA_*` 变量外，贴吧采集所需的浏览器登录态 Cookie 保存在 `data/tieba/storage_state.json` 中。首次启用贴吧功能前，请按[贴吧登录步骤](deployment.md#41-首次准备贴吧登录态)在本地完成扫码登录导出并同步至服务器。
+贴吧采集从 `data/tieba/storage_state.json` 读取浏览器登录态。请按[贴吧登录步骤](deployment.md#41-首次准备贴吧登录态)在本地扫码导出并同步至服务器。

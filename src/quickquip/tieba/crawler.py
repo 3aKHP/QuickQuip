@@ -375,7 +375,7 @@ class TiebaCrawler:
     async def interactive_login(self, forum_keyword: str) -> None:
         if not forum_keyword:
             raise TiebaServiceError(
-                "请先在 .env 中设置 TIEBA_FORUM_KEYWORD 或 TIEBA_FORUM_KEYWORDS"
+                "请先在 config/tieba.toml 中设置 forum_keywords"
             )
         if not self.playwright_ready():
             raise TiebaServiceError("未安装 Playwright，请先执行 pip install -r requirements.txt")

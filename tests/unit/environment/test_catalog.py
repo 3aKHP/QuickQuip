@@ -46,6 +46,14 @@ def test_onebot_aliases_map_to_canonical_fields():
         assert CATALOG[alias]['alias_of'] == canonical
 
 
+def test_tieba_catalog_describes_toml_fallback_and_integer_limits():
+    fallback = [entry for name, entry in CATALOG.items() if name.startswith('TIEBA_')]
+    assert fallback
+    assert all('缺少 config/tieba.toml 时使用' in row['description'] for row in fallback)
+    assert '帖子池容量上限' in CATALOG['TIEBA_MAX_POOL_SIZE']['description']
+    assert CATALOG['TIEBA_RANDOM_AVOID_RECENT']['value_type'] == 'int'
+
+
 def test_framework_fields_match_installed_nonebot_and_onebot():
     from nonebot.adapters.onebot.v11.config import Config as OneBotConfig
     from nonebot.config import Config, Env
