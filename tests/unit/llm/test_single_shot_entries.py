@@ -142,6 +142,29 @@ async def test_defectify_provider_error_still_marks_llm_used(llm_service, patch_
     assert result["model"] == "gpt-test"
 
 
+@pytest.mark.parametrize("patterns", [None, []])
+async def test_command_provider_error_masks_http_details(
+    llm_service, patch_provider_builder, caplog, patterns,
+):
+    provider = llm_service.config.providers["openai-main"]
+    provider.model_parameters["gpt-test"] = {"moderation_rejection_patterns": patterns}
+    error = LLMProviderError(
+        'HTTP 403 {"error":{"code":"request_rejected","request_id":"synthetic-command-id"}}',
+        status_code=403, http_reject=True,
+    )
+    stub = StubBehaviorProviderClient(error)
+    patch_provider_builder(lambda _: stub)
+
+    result = await llm_service.generate_defectify_reply(**_CHAT, prompt="测试内容")
+
+    assert result["llm_used"] is True
+    assert ("上游内容审核拦截" if patterns is None else "HTTP 403") in result["reply"]
+    assert "synthetic-command-id" not in result["reply"]
+    assert "request_rejected" not in result["reply"]
+    assert "synthetic-command-id" in caplog.text
+    assert len(stub.requests) == 1
+
+
 async def test_defectify_unexpected_exception(llm_service, patch_provider_builder):
     stub = StubBehaviorProviderClient(RuntimeError("weird"))
     patch_provider_builder(lambda provider: stub)

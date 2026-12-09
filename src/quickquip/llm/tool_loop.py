@@ -38,6 +38,7 @@ async def run_tool_call_loop(
     request_guard=None,
     on_provider_activity=None,
     on_tools_loaded: Callable[[list[str]], None] | None = None,
+    on_round_complete: Callable[[int], None] | None = None,
     result_space_probe: Callable[[LLMRequest], int] | None = None,
 ):
 
@@ -97,6 +98,8 @@ async def run_tool_call_loop(
                 on_provider_activity()
         if request_guard is not None:
             request_guard(current_request)
+        if on_round_complete is not None:
+            on_round_complete(round_index)
         # 模型产出图片（Responses 内置生图 / Gemini inlineData）收进外发
         # 通道：与工具路径同上限同语义，后续调用失败不丢弃已产出图片。
         collect_generated_images(response, context)

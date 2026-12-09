@@ -46,6 +46,15 @@
               :value="jsonText(name)"
               @change="onJsonChange(name, $event)"
             />
+            <textarea
+              v-else-if="metaFor(name)?.type === 'array'"
+              rows="2"
+              spellcheck="false"
+              :aria-label="labelFor(name).label"
+              :value="arrayText(name)"
+              placeholder="每行一条匹配特征；留空表示关闭"
+              @change="onArrayChange(name, $event)"
+            />
             <input
               v-else-if="isNumeric(name)"
               type="number"
@@ -158,6 +167,7 @@ function initialValue(name: string): JsonValue {
   if (meta?.type === 'boolean') return true
   if (isNumeric(name)) return meta?.minimum ?? 0
   if (meta?.type === 'object') return {}
+  if (meta?.type === 'array') return []
   return ''
 }
 
@@ -202,6 +212,14 @@ function onNumberCommit(name: string, event: Event) {
 function jsonText(name: string) {
   const value = props.modelValue[name]
   return value === null || value === undefined ? '' : JSON.stringify(value, null, 2)
+}
+function arrayText(name: string) {
+  const value = valueFor(name)
+  return Array.isArray(value) ? value.join('\n') : ''
+}
+function onArrayChange(name: string, event: Event) {
+  const text = (event.target as HTMLTextAreaElement).value
+  setParam(name, text.split('\n').map(line => line.trim()).filter(Boolean))
 }
 function onJsonChange(name: string, event: Event) {
   const text = (event.target as HTMLTextAreaElement).value.trim()

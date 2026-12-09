@@ -31,11 +31,12 @@ DOCUMENT_ONLY_SETTINGS = {
         "investigation_tool_calls",
     }),
 }
-# Adapter recovery policy is owned by the configuration document; it has no
-# relational lookup requirement. Keep the existing schema-4 parameter columns.
+# These parameters are read from the configuration document. Keep the
+# existing schema-4 parameter columns for relational lookups.
 DOCUMENT_ONLY_PARAMETERS = frozenset({
     "gemini_empty_response_recovery",
     "gemini_empty_response_recovery_max_output_tokens",
+    "moderation_rejection_patterns",
     "persona_few_shot",
 })
 

@@ -289,6 +289,7 @@ class ProviderConfig:
     retry_max_attempts: int = DEFAULT_RETRY_MAX_ATTEMPTS
     retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY
     retry_jitter: float = DEFAULT_RETRY_JITTER
+    moderation_rejection_patterns: list[str] | None = None
     # 会话纪元参数的 provider 级覆盖；None = 继承 [runtime] 全局缺省。
     # 解析合并见 LLMConfig.resolve_epoch_params（不走 retry 的就地盖章范式）。
     epoch_context_tokens: int | None = None

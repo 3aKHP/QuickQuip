@@ -343,6 +343,13 @@
                               "null"
                             ]
                           },
+                          "moderation_rejection_patterns": {
+                            "items": {},
+                            "type": [
+                              "array",
+                              "null"
+                            ]
+                          },
                           "persona_few_shot": {
                             "enum": [
                               "auto",
@@ -576,6 +583,13 @@
                       "minimum": 1,
                       "type": [
                         "integer",
+                        "null"
+                      ]
+                    },
+                    "moderation_rejection_patterns": {
+                      "items": {},
+                      "type": [
+                        "array",
                         "null"
                       ]
                     },
@@ -1828,6 +1842,13 @@
                             "null"
                           ]
                         },
+                        "moderation_rejection_patterns": {
+                          "items": {},
+                          "type": [
+                            "array",
+                            "null"
+                          ]
+                        },
                         "persona_few_shot": {
                           "enum": [
                             "auto",
@@ -2061,6 +2082,13 @@
                     "minimum": 1,
                     "type": [
                       "integer",
+                      "null"
+                    ]
+                  },
+                  "moderation_rejection_patterns": {
+                    "items": {},
+                    "type": [
+                      "array",
                       "null"
                     ]
                   },
@@ -2400,6 +2428,13 @@
                               "null"
                             ]
                           },
+                          "moderation_rejection_patterns": {
+                            "items": {},
+                            "type": [
+                              "array",
+                              "null"
+                            ]
+                          },
                           "persona_few_shot": {
                             "enum": [
                               "auto",
@@ -2633,6 +2668,13 @@
                       "minimum": 1,
                       "type": [
                         "integer",
+                        "null"
+                      ]
+                    },
+                    "moderation_rejection_patterns": {
+                      "items": {},
+                      "type": [
+                        "array",
                         "null"
                       ]
                     },

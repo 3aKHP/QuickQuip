@@ -223,6 +223,43 @@ def test_gemini_empty_response_recovery_defaults_and_model_overrides(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("provider_patterns", "model_patterns", "expected", "source"),
+    [
+        (None, None, None, "builtin"),
+        (["provider rule"], None, ["provider rule"], "provider"),
+        (["provider rule"], ["model rule"], ["model rule"], "model"),
+        (["provider rule"], [], [], "model"),
+    ],
+)
+def test_effective_moderation_patterns(
+    tmp_path, provider_patterns, model_patterns, expected, source,
+):
+    key = "moderation_rejection_patterns"
+    doc = document()
+    doc["providers"][0]["parameters"][key] = provider_patterns
+    doc["providers"][0]["models"][0]["parameters"][key] = model_patterns
+    compiled = compile_document(validate_document(doc), tmp_path)
+    assert resolve_model_provider(compiled, "p", "short").moderation_rejection_patterns == expected
+    effective = effective_parameters(doc, "p", "org/model")[key]
+    assert (effective["value"], effective["source"]) == (expected, source)
+
+
+@pytest.mark.parametrize(("toml_value", "expected"), [
+    ('[" custom rule ", "", "  ", 42]', ["custom rule", "42"]),
+    ("[]", []),
+])
+def test_migrate_legacy_moderation_patterns(tmp_path, toml_value, expected):
+    path = tmp_path / "llm.toml"
+    path.write_text(
+        f"{MIN_LLM_CONFIG_TOML}\nmoderation_rejection_patterns = {toml_value}\n",
+        encoding="utf-8",
+    )
+    migrated, _ = migrate_legacy(path)
+    config = compile_document(migrated, tmp_path)
+    assert config.providers["openai-main"].moderation_rejection_patterns == expected
+
+
+@pytest.mark.parametrize(
     "key,value",
     [
         ("temperature", -0.1),
@@ -231,6 +268,8 @@ def test_gemini_empty_response_recovery_defaults_and_model_overrides(tmp_path):
         ("gemini_empty_response_recovery", "true"),
         ("gemini_empty_response_recovery_max_output_tokens", 0),
         ("gemini_empty_response_recovery_max_output_tokens", 1_048_577),
+        ("moderation_rejection_patterns", "single string"),
+        ("moderation_rejection_patterns", ["pattern", 1]),
         ("retry_jitter", 2),
         ("agent_replay_loop_tokens", 511),
         ("timeout_seconds", 0),

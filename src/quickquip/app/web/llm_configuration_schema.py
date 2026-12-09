@@ -22,7 +22,7 @@ def _field(spec):
         result["type"] = [result["type"], "null"]
         if "enum" in result:
             result["enum"] = [*result["enum"], None]
-    if result.get("type") == "array":
+    if spec.get("type") == "array":
         result["items"] = {}
     return result
 

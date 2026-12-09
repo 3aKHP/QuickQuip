@@ -83,6 +83,7 @@ export const PARAM_LABELS: Record<string, FieldLabel> = {
   retry_max_attempts: { label: '最大重试次数', hint: '失败后的额外尝试次数，0 表示不重试。' },
   retry_base_delay: { label: '重试基础延迟', unit: '秒' },
   retry_jitter: { label: '重试抖动', hint: '0–1，延迟随机化比例。' },
+  moderation_rejection_patterns: { label: '上游审核拦截特征', hint: '每行一条不区分大小写的错误体子串，用于覆写默认审核识别规则；留空继承内置默认，覆盖并置空可关闭该渠道／模型的审核识别。' },
   epoch_context_tokens: { label: '纪元上下文容量', unit: 'token' },
   epoch_cold_idle_seconds: { label: '冷纪元空闲判定时长', unit: '秒' },
   epoch_cold_target_tokens: { label: '冷态压缩目标', unit: 'token' },
@@ -101,7 +102,7 @@ export const PARAM_GROUP_LABELS: Record<string, string> = {
 export const PARAM_GROUPS: Record<string, string[]> = {
   generation: ['temperature', 'max_output_tokens', 'style_profile', 'style_overrides', 'persona_few_shot', 'reasoning_effort', 'prompt_caching', 'cache_ttl', 'builtin_search', 'gemini_empty_response_recovery', 'gemini_empty_response_recovery_max_output_tokens', 'responses_profile'],
   connection: ['timeout_seconds', 'stream_enabled', 'user_agent', 'extra_body'],
-  retry: ['retry_max_attempts', 'retry_base_delay', 'retry_jitter'],
+  retry: ['retry_max_attempts', 'retry_base_delay', 'retry_jitter', 'moderation_rejection_patterns'],
   epoch: ['epoch_context_tokens', 'epoch_cold_idle_seconds', 'epoch_cold_target_tokens', 'epoch_cold_trigger_tokens', 'epoch_hot_target_tokens', 'epoch_cap_tokens'],
   budget: ['request_input_token_budget', 'max_inline_media_bytes', 'agent_replay_loop_tokens'],
 }
