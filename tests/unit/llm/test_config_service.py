@@ -363,6 +363,28 @@ def configured_provider(service):
     return service.read()
 
 
+def test_moderation_patterns_round_trip_without_schema_4_columns(service):
+    key = "moderation_rejection_patterns"
+    draft = configured_provider(service)
+    provider = draft["document"]["providers"][0]
+    provider["parameters"] = {key: ["custom rule"]}
+    provider["models"][0]["parameters"] = {key: []}
+
+    saved = service.replace(draft["document"], draft["revision"])
+    reopened = ConfigService(service.path)
+    reopened.store.verify()
+    assert reopened.read() == saved
+    persisted = reopened.read()["document"]["providers"][0]
+    assert persisted["parameters"][key] == ["custom rule"]
+    assert persisted["models"][0]["parameters"][key] == []
+    with reopened.store.connect() as connection:
+        assert connection.execute("SELECT schema_version FROM config_meta").fetchone()[0] == 4
+        for table in ("provider_parameters", "model_parameters"):
+            fields = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+            assert "temperature" in fields
+            assert key not in fields
+
+
 def test_interrupted_probe_is_failed_without_replay(service):
     configured_provider(service)
     submitted = service.probe("draft", "p", "m", "once")

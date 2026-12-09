@@ -150,7 +150,13 @@ def test_public_openapi_matches_runtime_registry():
     expected = json.loads(artifact.read_text(encoding="utf-8"))
     generated = json.loads(json.dumps(configuration_openapi()))
     assert generated == expected
-    assert generated["components"]["schemas"]["ConfigDocument"]["properties"]["providers"]
+    providers = generated["components"]["schemas"]["ConfigDocument"]["properties"]["providers"]
+    fields = providers["items"]["properties"]
+    for parameters in (fields["parameters"], fields["models"]["items"]["properties"]["parameters"]):
+        assert parameters["properties"]["moderation_rejection_patterns"] == {
+            "type": ["array", "null"],
+            "items": {},
+        }
     for path, verbs in generated["paths"].items():
         for method, operation in verbs.items():
             if method in ("get", "post", "put", "patch", "delete"):
@@ -187,6 +193,25 @@ def test_parameter_patch_keeps_omitted_values_and_replaces_extra_body(client, co
     detail = client.get(f"{BASE}/providers/p").json()
     assert detail["pricing"][0]["provider_id"] == "p"
     assert detail["effective_parameters"]["owner/model"]["stream_enabled"]["source"] == "provider"
+
+
+def test_moderation_patterns_metadata_and_empty_model_override(client, config_service):
+    login(client)
+    key = "moderation_rejection_patterns"
+    metadata = client.get(f"{BASE}/metadata").json()["parameters"][key]
+    assert metadata["type"] == "array"
+    assert metadata["nullable"] and metadata["provider_override"] and metadata["model_override"]
+    doc = config_service.read()["document"]
+    entry = provider()
+    entry["parameters"] = {key: ["provider rule"]}
+    entry["models"][0]["parameters"][key] = []
+    doc["providers"] = [entry]
+    response = client.put(BASE, json={"document": doc, "expected_draft_revision": 1})
+    assert response.status_code == 200
+    effective = client.get(f"{BASE}/providers/p/effective", params={"model": "owner/model"})
+    parameter = effective.json()["parameters"][key]
+    assert parameter["value"] == []
+    assert parameter["source"] == "model"
 
 
 def test_note_endpoint_labels_draft_and_snapshots(client, config_service):

@@ -33,6 +33,7 @@ class RecentMessageBuffer:
         self.messages: OrderedDict[str, deque[RecentMessage]] = OrderedDict()
         # group_key -> 上次补丁服役时刻（created_at 水位）；读即服役语义见 list_patch
         self._patch_cursors: dict[str, float] = {}
+        self._moderation_cutoffs: dict[tuple[str, str], float] = {}
 
     def _now(self, now_ts: float | None = None) -> float:
         return time() if now_ts is None else now_ts
@@ -120,6 +121,8 @@ class RecentMessageBuffer:
         *,
         limit: int | None = None,
         now_ts: float | None = None,
+        min_created_at_exclusive: float | None = None,
+        include_created_at: bool = False,
     ) -> list[dict[str, Any]]:
         current_ts = self._now(now_ts)
         group_key = str(group_id)
@@ -129,10 +132,13 @@ class RecentMessageBuffer:
             return []
 
         self._touch_group(group_key)
-        items = list(queue)
+        items = [
+            item for item in queue
+            if min_created_at_exclusive is None or item.created_at > min_created_at_exclusive
+        ]
         if limit is not None:
             items = items[-int(limit):]
-        return [self._item_to_dict(item) for item in items]
+        return [self._item_to_dict(item, include_created_at=include_created_at) for item in items]
 
     def list_patch(
         self,
@@ -143,6 +149,7 @@ class RecentMessageBuffer:
         floor_seconds: float,
         token_estimator: Callable[[str], int],
         now_ts: float | None = None,
+        min_created_at_exclusive: float | None = None,
     ) -> list[dict[str, Any]]:
         """LLM 请求路径专用的增量补丁读取（区别于 list_recent 的全量快照）。
 
@@ -168,6 +175,7 @@ class RecentMessageBuffer:
             item
             for item in queue
             if (item.created_at > served_until or item.created_at >= floor_from)
+            and (min_created_at_exclusive is None or item.created_at > min_created_at_exclusive)
             and (not item.message_id or item.message_id not in exclude_message_ids)
         ]
 
@@ -196,7 +204,26 @@ class RecentMessageBuffer:
     def clear_scope(self, group_id: int | str) -> bool:
         group_key = str(group_id)
         self._patch_cursors.pop(group_key, None)
+        for key in list(self._moderation_cutoffs):
+            if key[0] == group_key:
+                del self._moderation_cutoffs[key]
         return self.messages.pop(group_key, None) is not None
+
+    def get_moderation_cutoff(self, group_id: int | str, provider_id: str) -> float | None:
+        return self._moderation_cutoffs.get((str(group_id), provider_id))
+
+    def note_moderation_cutoff(
+        self, group_id: int | str, provider_id: str, cutoff_ts: float
+    ) -> None:
+        """Remember the newest stripped context confirmed by a successful retry."""
+        key = (str(group_id), provider_id)
+        self._moderation_cutoffs[key] = max(
+            self._moderation_cutoffs.get(key, float("-inf")), float(cutoff_ts)
+        )
+        if len(self._moderation_cutoffs) > self.max_groups * 4:
+            for stale_key in list(self._moderation_cutoffs):
+                if stale_key[0] not in self.messages:
+                    del self._moderation_cutoffs[stale_key]
 
     def remove_by_message_id(self, group_id: int | str, message_id: str) -> bool:
         group_key = str(group_id)

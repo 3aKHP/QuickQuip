@@ -112,10 +112,11 @@
 | `0` | 显式零值 | 序列化保留整数 `0`（例如内联媒体预算 `0` 代表不限制总字节数） |
 | `""` | 显式空字符串 | 序列化保留 `""`（例如清空思考档位以使用模型默认档，或清空 `style_profile`／`style_overrides`） |
 | `{}` | 显式空对象 | 序列化保留 `{}`（用于清空下层 `extra_body` 覆盖） |
+| `[]` | 显式空数组 | 序列化保留 `[]`（用于显式关闭该渠道或模型的 `moderation_rejection_patterns` 审核识别） |
 
-静态配置层级的参数解析优先级为：`模型覆盖 (model) → 渠道默认 (provider) → 同职责全局运行设置 (runtime) → 内置默认 (builtin)`（排查具体请求时，之上还可能叠加群／私聊会话覆盖或单次任务专用参数）。`style_profile`（选择共享风格名）与 `style_overrides`（附加文本）分别独立继承，最终生效风格由两者拼接而成；`extra_body` 则在覆盖时整块替换。
+静态配置层级的参数解析优先级为：`模型覆盖 (model) → 渠道默认 (provider) → 同职责全局运行设置 (runtime) → 内置默认 (builtin)`（排查具体请求时，之上还可能叠加群／私聊会话覆盖或单次任务专用参数）。`style_profile`（选择共享风格名）与 `style_overrides`（附加文本）分别独立继承，最终生效风格由两者拼接而成；`extra_body` 与 `moderation_rejection_patterns` 在覆盖时整块替换。
 
-生成与高级分组涵盖的可覆盖参数包括：采样温度（`temperature`）、最大输出上限（`max_output_tokens`）、共享风格与附加文本（`style_profile` / `style_overrides`）、Persona v3 少样本对话示例开关（`persona_few_shot`，`auto | on | off`）、思考档位（`reasoning_effort`）、提示词缓存与有效期（`prompt_caching` / `cache_ttl`）、Gemini／Claude 原生联网搜索开关（`builtin_search`）、Gemini 空回复补正开关与额度上限（`gemini_empty_response_recovery` / `gemini_empty_response_recovery_max_output_tokens`）、OpenAI Responses 协议档位（`responses_profile`），以及超时、流式开关、User-Agent、指数退避重试、上下文纪元水位、输入与内联媒体字节预算、历史工具回放预算和 `extra_body`。协议专属参数应在说明文字中注明适用协议。
+生成与高级分组涵盖的可覆盖参数包括：采样温度（`temperature`）、最大输出上限（`max_output_tokens`）、共享风格与附加文本（`style_profile` / `style_overrides`）、Persona v3 少样本对话示例开关（`persona_few_shot`，`auto | on | off`）、思考档位（`reasoning_effort`）、提示词缓存与有效期（`prompt_caching` / `cache_ttl`）、Gemini／Claude 原生联网搜索开关（`builtin_search`）、Gemini 空回复补正开关与额度上限（`gemini_empty_response_recovery` / `gemini_empty_response_recovery_max_output_tokens`）、OpenAI Responses 协议档位（`responses_profile`），以及超时、流式开关、User-Agent、指数退避重试、上游审核拦截特征（`moderation_rejection_patterns`）、上下文纪元水位、输入与内联媒体字节预算、历史工具回放预算和 `extra_body`。协议专属参数应在说明文字中注明适用协议。
 
 ### 有效值与字段约束
 

@@ -38,6 +38,7 @@ from quickquip.llm.provider import (
     LLMRequest,
     strip_leading_reasoning_content,
 )
+from quickquip.llm.provider.moderation import format_provider_error_reply, provider_error_log_detail
 from quickquip.llm.settings import ResolvedGroupSettings
 from quickquip.llm.tools import LLMConversationMessage
 from quickquip.llm.usage import usage_scope
@@ -63,8 +64,7 @@ class CommandSingleShotSpec:
 
     ``response_parser`` 接收 strip 后的模型原始文本，返回最终回复文本；
     返回 None 表示解析失败，走 ``invalid_reply`` 降级。
-    ``log_label`` 非 None 时在 provider 调用异常路径记日志
-    （turmfluch 记 warning/exception，defectify 不记）。
+    ``log_label`` 可覆盖 provider 失败日志中的规则名，并启用意外异常日志。
     """
 
     rate_limit_key: str
@@ -220,10 +220,18 @@ async def run_command_single_shot(
                 replace(provider, stream_enabled=False)
             ).complete(request)
     except LLMProviderError as exc:
-        if spec.log_label is not None:
-            logger.warning("%s LLM call failed: %s", spec.log_label, exc)
+        logger.warning(
+            "%s LLM call failed provider=%s model=%s status=%s: %s",
+            spec.log_label or spec.rule_name, provider.id, request.model, exc.status_code,
+            provider_error_log_detail(exc),
+        )
         return _llm_result(
-            spec, f"LLM 调用失败：{exc}", provider_id=provider.id, model=request.model
+            spec,
+            format_provider_error_reply(
+                exc, moderation_patterns=provider.moderation_rejection_patterns,
+            ),
+            provider_id=provider.id,
+            model=request.model,
         )
     except Exception as exc:
         if spec.log_label is not None:

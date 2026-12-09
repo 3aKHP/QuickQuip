@@ -122,6 +122,35 @@ def test_list_patch_sliding_floor_union():
     assert [m["text"] for m in patch] == ["窗内", "新增"]
 
 
+def test_moderation_cutoff_is_monotonic_and_scoped():
+    buf = RecentMessageBuffer(ttl_seconds=60)
+    for timestamp, text in [(7, "before"), (8, "at cutoff"), (9, "new")]:
+        buf.add_message(1, "u", "Test", "", text, now_ts=timestamp)
+    buf.note_patch_served(1, now_ts=8)
+    buf.note_moderation_cutoff(1, "p", 8)
+    buf.note_moderation_cutoff("1", "p", 7)
+    cutoff = buf.get_moderation_cutoff("1", "p")
+    assert cutoff == 8
+    patch = buf.list_patch(
+        1, budget_tokens=100, floor_seconds=10, token_estimator=len, now_ts=10,
+        min_created_at_exclusive=cutoff,
+    )
+    recent = buf.list_recent(
+        1, now_ts=10, limit=2, min_created_at_exclusive=cutoff, include_created_at=True,
+    )
+    assert [(row["text"], row["created_at"]) for row in patch] == [("new", 9)]
+    assert recent == patch
+    assert buf.get_moderation_cutoff(1, "other") is None
+    assert buf.get_moderation_cutoff(2, "p") is None
+    assert [row["text"] for row in buf.list_recent(1, now_ts=10)] == ["before", "at cutoff", "new"]
+    assert "created_at" not in buf.list_recent(1, now_ts=10)[0]
+
+    buf.note_moderation_cutoff(2, "p", 6)
+    buf.clear_scope(1)
+    assert buf.get_moderation_cutoff(1, "p") is None
+    assert buf.get_moderation_cutoff(2, "p") == 6
+
+
 def test_list_patch_excludes_message_ids():
     buf = RecentMessageBuffer(max_messages_per_group=20, ttl_seconds=600)
     buf.add_message(1, "u1", "a", "A", "已进history", message_id="m-1", now_ts=0)

@@ -172,6 +172,14 @@ def _parse_single_provider(
         gemini_empty_response_recovery_max_output_tokens=int(
             entry.get("gemini_empty_response_recovery_max_output_tokens", 65536)
         ),
+        moderation_rejection_patterns=(
+            [
+                str(item).strip()
+                for item in entry["moderation_rejection_patterns"] if str(item).strip()
+            ]
+            if isinstance(entry.get("moderation_rejection_patterns"), list)
+            else None
+        ),
         responses_profile=(
             str(entry.get("responses_profile", DEFAULT_RESPONSES_PROFILE_ID)).strip().lower()
             or DEFAULT_RESPONSES_PROFILE_ID

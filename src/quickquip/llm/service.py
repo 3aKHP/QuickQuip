@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from copy import deepcopy
 import json
@@ -87,6 +87,11 @@ from quickquip.llm.provider import (
     LLMProviderError,
     LLMRequest,
     build_provider_client,
+)
+from quickquip.llm.provider.moderation import (
+    format_provider_error_reply,
+    is_moderation_rejection,
+    provider_error_log_detail,
 )
 from quickquip.llm.provider.owner import build_response_owner, primary_endpoint_url
 from quickquip.llm.quick_judge import (
@@ -792,6 +797,7 @@ class LLMService(
         context: ToolExecutionContext,
         turn_recorder: TurnRecorder | None = None,
         request_guard=None,
+        on_round_complete: Callable[[int], None] | None = None,
     ):
         epoch_key = EpochKey(context.chat_scope, provider.id, request.model)
         history_enabled = bool(getattr(context, "history", None))
@@ -810,6 +816,7 @@ class LLMService(
             context=context,
             turn_recorder=turn_recorder,
             request_guard=request_guard,
+            on_round_complete=on_round_complete,
             on_provider_activity=lambda: self._epochs.note_activity(
                 epoch_key, epoch_id=request.epoch_id,
             ),
@@ -957,6 +964,10 @@ class LLMService(
                 budget_tokens=self.config.runtime.recent_context_token_budget,
                 floor_seconds=self.config.runtime.recent_context_floor_seconds,
                 token_estimator=estimate_tokens,
+                min_created_at_exclusive=(
+                    self.recent_message_buffer.get_moderation_cutoff(scope_key, provider.id)
+                    if provider is not None else None
+                ),
             )
             self.recent_message_buffer.note_patch_served(scope_key)
         if recent_messages is not None:
@@ -1237,7 +1248,13 @@ class LLMService(
             and self.recent_message_buffer is not None
         ):
             recent_images_source: list[dict[str, str]] | None = (
-                self.recent_message_buffer.list_recent(scope_key)
+                self.recent_message_buffer.list_recent(
+                    scope_key,
+                    min_created_at_exclusive=self.recent_message_buffer.get_moderation_cutoff(
+                        scope_key, provider.id,
+                    ),
+                    include_created_at=True,
+                )
             )
         else:
             recent_images_source = scene_patch
@@ -1483,6 +1500,24 @@ class LLMService(
             check_session()
             budget_guard(current_request)
 
+        def memory_sources() -> dict[str, dict[str, str]]:
+            messages = [*assembler.history, *(assembler.scene_patch or [])]
+            if request.store_user_message:
+                messages.append({
+                    "message_id": request.message_id,
+                    "user_id": request.user_id,
+                    "sender_role": request.sender_role,
+                })
+            return {
+                str(item["message_id"]): {
+                    "source_message_id": str(item["message_id"]),
+                    "source_user_id": str(item.get("user_id") or ""),
+                    "source_role": str(item.get("sender_role") or "unknown"),
+                }
+                for item in messages
+                if item.get("message_id") and item.get("role", "user") == "user"
+            }
+
         tool_context = ToolExecutionContext(
             group_id=request.chat_id,
             user_id=request.user_id,
@@ -1497,21 +1532,17 @@ class LLMService(
                 if history_enabled and self.group_history_service is not None
                 else None
             ),
-            memory_sources={
-                str(item['message_id']): {
-                    'source_message_id': str(item['message_id']),
-                    'source_user_id': str(item.get('user_id') or ''),
-                    'source_role': str(item.get('sender_role') or 'unknown'),
-                }
-                for item in [*assembler.history, *(assembler.scene_patch or []), *([
-                    {'message_id': request.message_id, 'user_id': request.user_id,
-                     'sender_role': request.sender_role}
-                ] if request.store_user_message else [])]
-                if item.get('message_id') and item.get('role', 'user') == 'user'
-            },
+            memory_sources=memory_sources(),
         )
 
         recorder: TurnRecorder | None = None
+        completed_rounds = 0
+        scene_patch_retry_used = False
+        stripped_cutoff_ts: float | None = None
+
+        def on_round_complete(round_index: int) -> None:
+            nonlocal completed_rounds
+            completed_rounds = round_index + 1
 
         if tool_context.history is not None:
             # 调查执行器在每次子模型活动前复核父会话有效性（§7：取消传播）
@@ -1554,37 +1585,106 @@ class LLMService(
                 agent_delivery_final_enabled=settings.agent_delivery_final_enabled,
                 expected_generation=session_generation,
             )
-            # 信封构成缓存：装配最终态已知（预算降级重建后的 assembler），
-            # 记最近一次六段分解供纪元看板实时态导出。
-            self._envelope_cache.record(epoch_key, assembler.envelope_parts)
-            with (
-                usage_scope("chat", group_id=scope_key, persona_id=settings.persona_id or None),
-                envelope_meter(estimate_tokens(assembler.turn_envelope)),
-                epoch_meter(estimate_rows_budget(assembler.history)),
-                # 保留条数锯齿的计量源：窗口行数与 token 同口径同生命周期
-                epoch_rows_meter(len(assembler.history)),
-                # 媒体账本：当轮实际随请求附带的图片数（只有末条 user 消息携带
-                # image_urls；非 VLM 剥离后恒 0，0 也是有效信号）
-                media_meter(len(assembler.messages[-1].image_urls)),
-                # 补丁账本：【现场】块 token 估算，与预算同单位（AVG=预算利用率）。
-                # 三态：None=未自取（私聊/buffer 未绑定）；0=自取但补丁为空（有效
-                # 信号，与 media 的 0 同理）；正值=自取有货。空补丁轮计入 coverage
-                # 分子，否则 patch_coverage 测的是「非空补丁轮占比」而非自取覆盖率
-                patch_meter(
-                    sum(
-                        estimate_tokens(str(item.get("text", "")))
-                        for item in assembler.scene_patch
+            while True:
+                try:
+                    # 信封构成缓存：装配最终态已知（预算降级重建后的 assembler），
+                    # 记最近一次六段分解供纪元看板实时态导出。
+                    self._envelope_cache.record(epoch_key, assembler.envelope_parts)
+                    with (
+                        usage_scope(
+                            "chat", group_id=scope_key, persona_id=settings.persona_id or None,
+                        ),
+                        envelope_meter(estimate_tokens(assembler.turn_envelope)),
+                        epoch_meter(estimate_rows_budget(assembler.history)),
+                        # 保留条数锯齿的计量源：窗口行数与 token 同口径同生命周期
+                        epoch_rows_meter(len(assembler.history)),
+                        # 媒体账本：当轮实际随请求附带的图片数（只有末条 user 消息携带
+                        # image_urls；非 VLM 剥离后恒 0，0 也是有效信号）
+                        media_meter(len(assembler.messages[-1].image_urls)),
+                        # 补丁账本：【现场】块 token 估算，与预算同单位（AVG=预算利用率）。
+                        # 三态：None=未自取（私聊/buffer 未绑定）；0=自取但补丁为空（有效
+                        # 信号，与 media 的 0 同理）；正值=自取有货。空补丁轮计入 coverage
+                        # 分子，否则 patch_coverage 测的是「非空补丁轮占比」而非自取覆盖率
+                        patch_meter(
+                            sum(
+                                estimate_tokens(str(item.get("text", "")))
+                                for item in assembler.scene_patch
+                            )
+                            if assembler.scene_patch is not None
+                            else None
+                        ),
+                    ):
+                        response = await self._run_tool_call_loop(
+                            provider=provider,
+                            request=llm_request,
+                            context=tool_context,
+                            turn_recorder=recorder,
+                            request_guard=request_guard,
+                            on_round_complete=on_round_complete,
+                        )
+                    break
+                except LLMProviderError as exc:
+                    if (
+                        completed_rounds
+                        or scene_patch_retry_used
+                        or not is_moderation_rejection(
+                            exc, patterns=provider.moderation_rejection_patterns,
+                        )
+                    ):
+                        raise
+
+                    # The snapshot can contain text-only rows or images already in the prompt.
+                    current_image_urls = {
+                        *assembler.effective_image_urls,
+                        *assembler.request_quoted_image_urls,
+                        *assembler.request_forward_image_urls,
+                    }
+                    has_recent_images = (
+                        assembler.include_recent_images
+                        and not assembler.is_non_vision
+                        and any(
+                            url not in current_image_urls
+                            for url in llm_request.messages[-1].image_urls
+                        )
                     )
-                    if assembler.scene_patch is not None
-                    else None
-                ),
-            ):
-                response = await self._run_tool_call_loop(
-                    provider=provider,
-                    request=llm_request,
-                    context=tool_context,
-                    turn_recorder=recorder,
-                    request_guard=request_guard,
+                    kept_descriptions = [
+                        description for description in assembler.image_descriptions
+                        if not description.context_label.startswith(RECENT_IMAGE_CONTEXT_PREFIX)
+                    ]
+                    has_recent_descriptions = (
+                        len(kept_descriptions) < len(assembler.image_descriptions)
+                    )
+                    if not (assembler.scene_patch or has_recent_images or has_recent_descriptions):
+                        raise
+
+                    if request.recent_messages is None:
+                        stripped_items = list(assembler.scene_patch or [])
+                        if has_recent_images or has_recent_descriptions:
+                            stripped_items.extend(assembler.recent_images_source or [])
+                        stripped_cutoff_ts = max(
+                            (
+                                float(created_at) for item in stripped_items
+                                if isinstance(created_at := item.get("created_at"), (int, float))
+                            ),
+                            default=None,
+                        )
+
+                    logger.warning(
+                        "Upstream moderation rejected request; stripping 【现场】 context and "
+                        "retrying once scope=%s provider=%s model=%s status=%s detail=%s",
+                        scope_key, provider.id, llm_request.model, exc.status_code,
+                        provider_error_log_detail(exc),
+                    )
+                    scene_patch_retry_used = True
+                    assembler.scene_patch_snapshot = []
+                    assembler.recent_images_source = []
+                    assembler.image_descriptions = kept_descriptions
+                    llm_request = assembler.assemble()
+                    tool_context.memory_sources = memory_sources()
+                    check_session()
+            if stripped_cutoff_ts is not None and self.recent_message_buffer is not None:
+                self.recent_message_buffer.note_moderation_cutoff(
+                    scope_key, provider.id, stripped_cutoff_ts,
                 )
         except (SessionInvalidated, SessionStoreError):
             if recorder is not None:
@@ -1610,11 +1710,20 @@ class LLMService(
                 model=llm_request.model,
             )
         except LLMProviderError as exc:
+            logger.warning(
+                "LLM provider call failed scope=%s provider=%s model=%s "
+                "status=%s moderation=%s: %s",
+                scope_key, provider.id, llm_request.model, exc.status_code,
+                is_moderation_rejection(exc, patterns=provider.moderation_rejection_patterns),
+                provider_error_log_detail(exc),
+            )
             check_error_session()
             if recorder is not None:
                 recorder.close(LoopStatus.FAILED, "provider_error")
             return reply_result(
-                f"LLM 调用失败：{exc}",
+                format_provider_error_reply(
+                    exc, moderation_patterns=provider.moderation_rejection_patterns,
+                ),
                 llm_used=True,
                 provider_id=provider.id,
                 model=llm_request.model,
@@ -1622,6 +1731,10 @@ class LLMService(
                 images=outbound_images_payload(tool_context),
             )
         except Exception as exc:
+            logger.exception(
+                "LLM call raised unexpectedly scope=%s provider=%s model=%s",
+                scope_key, provider.id, llm_request.model,
+            )
             check_error_session()
             if recorder is not None:
                 recorder.close(LoopStatus.FAILED, "exception")

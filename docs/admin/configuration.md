@@ -343,7 +343,17 @@
 | `responses_profile` | **`openai_responses` 协议专属后端能力档位**：<br>• `openai-public`（默认）：对接标准官方 `/v1/responses` 接口；<br>• `responses-plaintext-reasoning`：对接返回明文 `reasoning.content`（`type="reasoning_text"`）及 `response.reasoning.{delta,done}` 别名事件的兼容 Responses 端点（不发送 `service_tier`，保留 `store: false` 与 `low`–`xhigh` 思考档位）；<br>• `codex-http-relay`：对接 Codex 形态的第三方中转网关（不发送 `service_tier`，兼容 `codex.*` 扩展事件，并在终态响应省略输出详情时自动用流式增量收集的完整条目补齐历史回放）；<br>• `codex-relay-hosted-tools`：包含 `codex-http-relay` 的全部行为，并在开启工具调用时向服务端声明托管 `image_generation` 生图与 `web_search` 搜索工具（自动移除本地 `search_web`，即使未加载其他函数工具也可搜索；关闭工具调用时不声明搜索）。由于采用 `store: false` 无状态回放，跨轮仅保留搜索动作与来源 URL，不会恢复首轮未展开的网页原文；若需要跨轮完整保留检索正文，请改用下方 `codex-relay-standalone-search`。模型自主发起的托管工具调用可能产生额外费用，若上游不支持请切回 `codex-http-relay`；<br>• `codex-relay-standalone-search`：包含 `codex-http-relay` 的事件兼容与托管 `image_generation` 生图能力，并在开启工具调用时改用原生 `web.run` 工具配合网关 `/alpha/search` 接口执行独立搜索（自动移除本地 `search_web` 且不声明托管 `web_search`），将明文检索结果写入会话历史供后续轮次完整回放；要求上游网关同时支持 `namespace` 工具定义与 `/alpha/search` 端点 | `openai-public` |
 | `reasoning_effort` | **思考档位（全协议通用）**：可选 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`，留空 `""` 表示不发送思考参数（使用模型自身默认档）。系统会根据协议和模型家族自动翻译为对应的底层参数并做超档钳制（详见下方映射表）。支持在群内用 `/llm effort <档位>` 按群覆盖（`/llm effort default` 恢复跟随；`/llm status` 可查看“配置档 / 覆盖档 / 实际生效档”三层状态），也可在 Web 后台“群 LLM”页按群设置 | `""` |
 | `max_inline_media_bytes` | **单次请求内联图片总解码字节预算**（设为 `0` 表示不限制，详见下方媒体预算说明） | `5242880` (5 MiB) |
+| `moderation_rejection_patterns` | 上游内容审核拦截识别特征列表（字符串数组，不区分大小写子串匹配）：`null` 使用内置默认规则，非空数组覆写默认规则，空数组 `[]` 关闭该渠道或模型的审核识别（详见[上游内容审核拦截容错](#上游内容审核拦截容错)） | `null`（内置默认） |
 | `epoch_*` / 预算键 | 支持同名覆盖 `settings.runtime` 中的 6 个 `epoch_*` 水位键，以及 `request_input_token_budget` 和 `agent_replay_loop_tokens` | `null` (继承全局) |
+
+#### 上游内容审核拦截容错
+
+部分第三方中转渠道在请求进入模型推理前会执行前置内容审核，命中后直接返回 HTTP `400` 或 `403` 拒收整包请求。QuickQuip 仅在收到此类上游拒绝后执行被动容错，默认内置以下不区分大小写的错误体子串特征：`request_rejected`、`content moderation`、`content_policy_violation`、`request_filtered`、`.flagged`、`内容审计命中风险规则`、`the request contains sensitive words`。
+
+- **自动剥离“现场”上下文重试一次**：当群聊首轮请求（尚未执行任何工具或输出中间轮消息）命中审核拒绝且请求携带了“现场”文本、近期缓冲图片或其图片转述时，Bot 自动移除这些近期缓冲内容并保留会话历史与当前提问重发一次。工具循环第 2 轮及之后命中审核时不再重试，避免重复执行工具。
+- **污染水位推进**：仅当移除“现场”内容后的重试成功返回时，Bot 记录这批被剥离消息的最新时间戳作为该群在该渠道上的屏蔽水位。后续请求在保底时间窗内不再重复带入这批旧消息，新产生的群聊消息立即恢复进入“现场”；切换渠道或执行清空上下文后不受该水位限制。若重试依然被拒，水位保持不变。
+- **群聊错误文案收敛**：重试仍失败或未触发重试时，群内只返回简洁提示（审核拦截返回固定提示，其他上游 HTTP 拒绝只显示状态码，传输异常提示网络超时），上游原始错误体与请求 ID 仅写入服务端日志（经 URL 遮蔽并截断）和 HTTP Trace。
+- **按渠道或模型覆写特征**：在 Web Admin 的“渠道与模型 → 重试”中展开“上游审核拦截特征”，可按每行一条的方式覆写匹配特征；显式覆盖并留空（JSON 中为 `[]`）会关闭该渠道或模型的审核识别，点击重置恢复跟随上层或内置默认。
 
 #### Gemini 空回复补正
 
