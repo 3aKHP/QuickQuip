@@ -44,6 +44,7 @@ from quickquip.adapters.nonebot._scheduling import (
 from quickquip.adapters.nonebot.long_messages import send_long_group_message
 from quickquip.common.bot_action_trace import bot_action_trace
 from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 
 logger = logging.getLogger(__name__)
 
@@ -138,10 +139,11 @@ async def send_daily_summary_now(
     min_messages = svc.config.daily_summary.min_messages
     if len(messages) < min_messages:
         raise DailySummaryInsufficientMessagesError(len(messages), min_messages)
-    result = await summary_jobs.run_summary_generation(
-        group_key, start_dt.timestamp(), now.timestamp(), date_label,
-        svc=svc, collector=chat_archive, stats_tracker=stats_tracker,
-    )
+    with provider_call_priority(CallPriority.EXPLICIT):
+        result = await summary_jobs.run_summary_generation(
+            group_key, start_dt.timestamp(), now.timestamp(), date_label,
+            svc=svc, collector=chat_archive, stats_tracker=stats_tracker,
+        )
     if result is None:
         raise DailySummaryGenerationFailedError("summary generation skipped or failed")
 
@@ -527,10 +529,11 @@ async def send_period_report_now(
     now = datetime.now(tz=_LOCAL_TZ)
     start_ts, end_ts, _, period_label = compute_period_window(period_type, now)
     _ensure_llm_bindings()
-    result = await summary_jobs.run_period_generation(
-        group_key, period_type, start_ts, end_ts, period_label,
-        svc=get_llm_service(), collector=chat_archive, stats_tracker=stats_tracker,
-    )
+    with provider_call_priority(CallPriority.EXPLICIT):
+        result = await summary_jobs.run_period_generation(
+            group_key, period_type, start_ts, end_ts, period_label,
+            svc=get_llm_service(), collector=chat_archive, stats_tracker=stats_tracker,
+        )
     if result is None:
         raise PeriodReportGenerationFailedError("period report generation skipped or failed")
 

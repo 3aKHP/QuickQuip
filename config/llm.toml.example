@@ -399,6 +399,7 @@ default_model = "gpt-5.4"
 models = ["gpt-5.4", "gpt-5.2", "gpt-5.1"]
 style_profile = "openai_family"
 timeout_seconds = 180
+# max_concurrency = 4  # 渠道同时在途的 HTTP POST 上限（1–128，省略表示不限）
 # temperature = 0.8       # 采样温度（0-2）；留空表示不下发，采用模型自身默认值
 max_output_tokens = 16384
 # persona_few_shot = "auto"  # Persona v3 语感示例注入策略："auto"（默认，非 Gemini 协议自动注入）| "on" | "off"
@@ -406,7 +407,7 @@ max_output_tokens = 16384
 #                   # /llm use 拒绝；配置保留，改回 true 即恢复。
 # stream_enabled = true  # 是否启用 SSE 流式响应（默认开启）。
 # aliases = { gpt4 = "gpt-5.4", mini = "gpt-5.2" }  # 短别名 → 完整模型 ID，用于 /llm use
-# fallback_urls = ["https://backup-relay.example/v1"]  # 主地址失败（5xx/网络）时自动切换
+# fallback_urls = ["https://backup-relay.example/v1"]  # 主地址遇到 429、5xx 或网络错误时切换
 # moderation_rejection_patterns = ["request_rejected", "content moderation"]  # 覆写上游审核拦截特征；留空数组 [] 关闭识别
 # proxy = "http://127.0.0.1:7890"  # HTTP(S) 代理地址，Docker 容器内可用宿主机网桥 IP；代理宕机时 fallback_urls 同样不可达
 # user_agent = ""  # 注入 User-Agent 头；留空则不注入

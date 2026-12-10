@@ -76,6 +76,47 @@ def test_zero_false_empty_object_and_style_replace_provider_defaults(tmp_path):
     assert resolved.temperature == 0
 
 
+@pytest.mark.parametrize("limit", [None, 1, 128])
+def test_provider_concurrency_serializes_as_provider_wide_setting(tmp_path, limit):
+    doc = document()
+    doc["providers"][0]["max_concurrency"] = limit
+    serialized = json.loads(json.dumps(validate_document(doc)))
+    config = compile_document(serialized, tmp_path)
+    assert serialized["providers"][0]["max_concurrency"] == limit
+    assert resolve_model_provider(config, "p", "short").max_concurrency == limit
+    assert "max_concurrency" not in effective_parameters(doc, "p", "org/model")
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, 129, 2.0, "2"])
+def test_provider_concurrency_rejects_invalid_values_in_document_and_legacy(tmp_path, value):
+    doc = document()
+    doc["providers"][0]["max_concurrency"] = value
+    with pytest.raises(ConfigError) as error:
+        validate_document(doc)
+    assert error.value.field_path == "providers[0].max_concurrency"
+
+    path = tmp_path / "llm.toml"
+    path.write_text(f"{MIN_LLM_CONFIG_TOML}\nmax_concurrency = {json.dumps(value)}\n",
+                    encoding="utf-8")
+    assert "openai-main" not in load_llm_config(path).providers
+    with pytest.raises(ConfigError) as migration_error:
+        migrate_legacy(path)
+    assert migration_error.value.code == "invalid_legacy_provider"
+
+
+def test_provider_concurrency_migrates_from_legacy_without_model_override(tmp_path):
+    path = tmp_path / "llm.toml"
+    path.write_text(f"{MIN_LLM_CONFIG_TOML}\nmax_concurrency = 4\n", encoding="utf-8")
+    assert load_llm_config(path).providers["openai-main"].max_concurrency == 4
+    migrated, _ = migrate_legacy(path)
+    provider = migrated["providers"][0]
+    assert provider["max_concurrency"] == 4
+    provider["models"][0]["parameters"]["max_concurrency"] = 2
+    with pytest.raises(ConfigError) as error:
+        validate_document(migrated)
+    assert error.value.field_path == "providers[0].models[0].parameters.max_concurrency"
+
+
 def test_null_inherits_and_sources_remain_unexpanded(tmp_path, monkeypatch):
     doc = document()
     doc["providers"][0]["parameters"]["user_agent"] = "${QQ_AGENT}"

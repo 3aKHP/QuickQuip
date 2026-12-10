@@ -17,6 +17,7 @@ from quickquip.llm.config_document import (
     compile_document, environment_references, resolve_model_provider,
 )
 from quickquip.llm.config_errors import ConfigError
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 from quickquip.llm.provider_health import probe_provider
 from quickquip.llm.usage import configuration_pricing
 
@@ -170,7 +171,11 @@ class ConfigRuntimeWorker:
 
                 started = time.monotonic()
                 probe_timeout = max(30.0, min(provider.timeout_seconds, 120.0))
-                with usage_scope("diagnostics"), collect_trace_calls(force=True) as trace_call_ids:
+                with (
+                    provider_call_priority(CallPriority.BACKGROUND),
+                    usage_scope("diagnostics"),
+                    collect_trace_calls(force=True) as trace_call_ids,
+                ):
                     response = await asyncio.wait_for(
                         client.complete(request), timeout=probe_timeout
                     )
@@ -231,6 +236,7 @@ class ConfigRuntimeWorker:
         if self._tick_lock.locked():
             return
         async with self._tick_lock:
+            self.runtime._runtime_snapshot.apply_provider_limits()
             self.report()
             operation = self.service.tasks.claim(self.boot_id, boot_id=self.boot_id)
             if operation is None:

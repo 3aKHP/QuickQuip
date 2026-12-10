@@ -314,6 +314,7 @@ class ProviderConfig:
     style_profile: str = ""
     style_append: str | None = None
     persona_few_shot: str = "auto"  # "auto" | "on" | "off"
+    max_concurrency: int | None = None
 
 
 def provider_builtin_search_active(provider: ProviderConfig) -> bool:

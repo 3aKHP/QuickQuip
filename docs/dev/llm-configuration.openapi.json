@@ -220,6 +220,15 @@
                   "pattern": "^[A-Za-z0-9_.-]+$",
                   "type": "string"
                 },
+                "max_concurrency": {
+                  "default": null,
+                  "maximum": 128,
+                  "minimum": 1,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "models": {
                   "items": {
                     "additionalProperties": false,
@@ -1532,6 +1541,9 @@
             },
             "type": "array"
           },
+          "provider_fields": {
+            "type": "object"
+          },
           "route_names": {
             "items": {
               "type": "string"
@@ -1718,6 +1730,15 @@
               "id": {
                 "pattern": "^[A-Za-z0-9_.-]+$",
                 "type": "string"
+              },
+              "max_concurrency": {
+                "default": null,
+                "maximum": 128,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "models": {
                 "items": {
@@ -2304,6 +2325,15 @@
                 "id": {
                   "pattern": "^[A-Za-z0-9_.-]+$",
                   "type": "string"
+                },
+                "max_concurrency": {
+                  "default": null,
+                  "maximum": 128,
+                  "minimum": 1,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
                 },
                 "models": {
                   "items": {

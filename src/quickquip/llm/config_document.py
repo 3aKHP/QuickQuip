@@ -31,6 +31,7 @@ from quickquip.llm.config_fields import (
     SETTINGS,
     PARAMETER_TYPES,
     check_fields,
+    check_provider_concurrency,
     check_value,
     parameters,
     reject,
@@ -349,6 +350,7 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
                 "client_fingerprint",
                 "headers",
                 "fallback_urls",
+                "max_concurrency",
                 "proxy",
                 "auth_method",
                 "parameters",
@@ -373,6 +375,7 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
             "client_fingerprint": "default",
             "headers": {},
             "fallback_urls": [],
+            "max_concurrency": None,
             "proxy": "",
             "auth_method": "api_key",
             "aliases": [],
@@ -387,6 +390,7 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
         validate_provider_headers(base["headers"], path + ".headers", profile=profile,
                                   protocol=base["protocol"])
         check_value(base["fallback_urls"], list[str], path + ".fallback_urls", "fallback_urls")
+        check_provider_concurrency(base["max_concurrency"], path + ".max_concurrency")
         _text(base["proxy"], path + ".proxy")
         parameters(base["parameters"], path + ".parameters")
         validate_body_binding_overrides(
@@ -648,6 +652,7 @@ def compile_document(
                 "client_fingerprint",
                 "headers",
                 "fallback_urls",
+                "max_concurrency",
                 "proxy",
                 "auth_method",
             )

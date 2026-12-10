@@ -8,6 +8,7 @@ from time import monotonic
 from typing import Protocol, TYPE_CHECKING
 
 from quickquip.common.json_utils import extract_json_object
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 from quickquip.llm.usage import usage_scope
 
 from quickquip.chat.awakening.state import AwakeningState
@@ -179,7 +180,7 @@ async def llm_judge(
     started = monotonic()
     target = _judge_target(svc.config)
     try:
-        with usage_scope("awakening_judge"):
+        with provider_call_priority(CallPriority.PASSIVE), usage_scope("awakening_judge"):
             result = await asyncio.wait_for(
                 svc.quick_judge_detailed(full_prompt, max_tokens=max_tokens),
                 timeout=timeout,

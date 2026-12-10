@@ -56,6 +56,34 @@ def test_roundtrip_keeps_values_text_and_runtime_and_is_idempotent(workspace, pr
     assert files(workspace.storage.directory) == unpacked
 
 
+def test_unpacked_default_provider_concurrency_has_no_workspace_changes(workspace, project):
+    _, service = project
+    assert service.read()["document"]["providers"][0]["max_concurrency"] is None
+    path = provider(workspace)
+    assert "max_concurrency" not in decode(parse(path.read_bytes(), path.name))
+    assert workspace.refresh()["workspace_changes"] == []
+
+
+@pytest.mark.parametrize("action", ["pack", "unpack"])
+def test_reconcile_provider_concurrency_changed_only_in_source(workspace, project, action):
+    _, service = project
+    draft = service.read()
+    draft["document"]["providers"][0]["max_concurrency"] = 4
+    saved = service.replace(draft["document"], draft["revision"])
+
+    preview = workspace.refresh()
+    getattr(workspace, action)()
+    assert preview["conflicts"] == []
+    assert preview["workspace_changes"] == []
+
+    path = provider(workspace)
+    assert decode(parse(path.read_bytes(), path.name))["max_concurrency"] == 4
+    current = service.read()
+    assert current["document"]["providers"][0]["max_concurrency"] == 4
+    assert current["revision"] == saved["revision"]
+    assert workspace.refresh()["source_changes"] == []
+
+
 def test_field_merge_retains_independent_changes_and_refresh_is_readonly(workspace, project):
     root, service = project
     path = provider(workspace)

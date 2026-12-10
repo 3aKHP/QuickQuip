@@ -52,7 +52,7 @@ LLM 相关核心模块与职责如下：
 | `src/quickquip/llm/prompting.py` | 组装静态 `system_prompt`、当轮 `【轮次上下文】` 信封、场景块消息与发言者标签 |
 | `src/quickquip/llm/persona_compiler.py` | Persona v3 三段式系统提示词编译、少样本对话示例（`dialogue_examples`）装配与 `[[lore]]` 角色百科触发匹配 |
 | `src/quickquip/llm/config.py`、`config_document.py` | 运行时业务配置对象、配置文档 schema 校验、版本迁移、依赖检查与渠道／模型有效参数解析 |
-| `src/quickquip/llm/provider/` | 四类模型协议客户端、HTTP 重试、内联媒体预算收口与 HTTP Trace 采集 |
+| `src/quickquip/llm/provider/` | 四类模型协议客户端、HTTP 调度与重试、内联媒体预算收口与 HTTP Trace 采集 |
 | `src/quickquip/llm/provider/gemini_compat.py`、`gemini_recovery.py` | Gemini 空文本块过滤、无签名 `functionCall` 哨兵补齐、HTTP 400 签名拒绝单次降级重试，以及 `MAX_TOKENS` 空回复续接补正 |
 | `src/quickquip/llm/provider/claude_web_search.py`、`openai_responses/web_search.py` | Anthropic `web_search_20250305` 与 OpenAI Responses 托管 `web_search` 的工具声明构造、流式事件采集与来源报告提取 |
 | `src/quickquip/llm/search_policy.py` | 按渠道协议、Responses Profile 与工具总开关统一裁决模型联网搜索路由模式 |
@@ -85,6 +85,12 @@ LLM 相关核心模块与职责如下：
 周期报告输入先经 `chat/period_serializer.py` 压缩：按自然日分节、按分钟聚合时间块，同一成员的连续发言用斜杠合并，重复刷屏折叠为 `×N`，长链接仅保留域名，机器人自身消息标注 `(bot)`。日报与周报直接序列化完整时间窗；月报先由 `build_monthly_chat_input` 按自然周切分 `input_char_budget`，完整保留低消息量的平静日，再将剩余字符预算分配给高活跃日并按需等距抽稀，最终输出带周次小节标题的压缩文本。
 
 协议客户端的 `complete()` 对 HTTP `429`、`5xx` 与瞬态网络异常执行指数退避重试（策略见 `provider/retry.py`）；渠道探活与后台诊断调用统一传入 `RetryPolicy.disabled()` 禁用自动重试。
+
+`provider/scheduler.py` 按 asyncio 事件循环与渠道 ID 共享并发池。每次物理 POST 从发送到读完 JSON 响应体或关闭 SSE 流期间占用一个名额。工具执行、退避与端点冷却在池外等待。队列优先服务显式命令和直接对话，其次是被动唤醒及其快速判定，最后是定时对话、定时报表和探活。同一优先级按入队时间排序，每等 30 秒提升一级。嵌套工具、历史调查与图片转述继承调用方优先级。
+
+429 冷却以渠道与 `scheme://host[:port]` 为键。主地址冷却时优先选可用的备用地址。候选地址全部处于冷却时，等待最早到期的地址。被动 Loop 的剩余时限不足以等待时，直接结束该 Loop。运行时应用 `max_concurrency` 后会调整现有池容量，旧快照中的在途调用继续使用已发布的并发上限。`get_provider_scheduler_stats()` 返回当前事件循环中各渠道的上限、在途数、排队数和端点剩余冷却秒数。
+
+INFO 日志 `provider scheduler waited` 记录每次调度的排队和冷却耗时。`LLM request timing` 汇总作用域闸门等待 `scope_wait_ms`、渠道排队与冷却 `provider_queue_wait_ms`、实际 HTTP 耗时 `upstream_http_ms`、物理请求数 `physical_attempts` 和请求体字节数 `request_bytes`。汇总包含重试、回退及同轮的嵌套模型调用。
 
 Gemini GenerateContent 适配器包含空回复续接补正与严格签名兼容两套协议保障：
 

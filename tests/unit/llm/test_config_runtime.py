@@ -173,6 +173,30 @@ async def test_apply_pins_target_and_old_task_prices(llm_service, monkeypatch):
     await runtime.shutdown()
 
 
+async def test_publishing_provider_limit_updates_pool_with_old_snapshot(llm_service, monkeypatch):
+    from quickquip.llm.provider.scheduler import get_provider_scheduler_stats, provider_slot_pool
+
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
+    provider_id = "openai-main"
+    runtime = llm_service
+    service = runtime.config_service
+    worker = ConfigRuntimeWorker(service, runtime)
+    async with runtime.configuration_lease() as old_config:
+        operation = enqueue(runtime, lambda doc: doc["providers"][0].update(max_concurrency=2))
+        assert get_provider_scheduler_stats()[provider_id].limit is None
+        await worker.tick()
+        assert service.tasks.get(operation["id"])["status"] == "succeeded"
+        assert service.read("published")["document"]["providers"][0]["max_concurrency"] == 2
+
+        old_limit = old_config.providers[provider_id].max_concurrency
+        assert old_limit is None
+        async with provider_slot_pool(provider_id, old_limit).post_slot("https://example.test/v1"):
+            assert get_provider_scheduler_stats()[provider_id].limit == 2
+
+    assert runtime.config.providers[provider_id].max_concurrency == 2
+    await runtime.shutdown()
+
+
 async def test_mcp_change_releases_old_generation_after_last_lease(llm_service, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
     runtime = llm_service

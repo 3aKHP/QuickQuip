@@ -42,6 +42,7 @@ from quickquip.llm.provider.moderation import format_provider_error_reply, provi
 from quickquip.llm.settings import ResolvedGroupSettings
 from quickquip.llm.tools import LLMConversationMessage
 from quickquip.llm.usage import usage_scope
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 from quickquip.sts.formulas.card_le.parsing import extract_card_le_name
 from quickquip.sts.formulas.card_le.prompting import build_nearest_prompt
 
@@ -215,7 +216,10 @@ async def run_command_single_shot(
     )
 
     try:
-        with usage_scope(spec.usage_scope_name, group_id=str(chat_id)):
+        with (
+            provider_call_priority(CallPriority.EXPLICIT),
+            usage_scope(spec.usage_scope_name, group_id=str(chat_id)),
+        ):
             response = await client_builder(
                 replace(provider, stream_enabled=False)
             ).complete(request)
@@ -298,7 +302,10 @@ async def run_card_le_nearest(
         temperature=None,
     )
     try:
-        with usage_scope("card_le_nearest", group_id=str(chat_id)):
+        with (
+            provider_call_priority(CallPriority.EXPLICIT),
+            usage_scope("card_le_nearest", group_id=str(chat_id)),
+        ):
             response = await client_builder(
                 replace(provider, stream_enabled=False)
             ).complete(request)

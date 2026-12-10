@@ -66,6 +66,8 @@ def document_schema():
             "headers": {"type": "object", "additionalProperties": {"type": "string"}},
             "client_fingerprint": {"type": "string", "default": "default"},
             "fallback_urls": {"type": "array", "items": {"type": "string"}},
+            "max_concurrency": {**_field(registry["provider_fields"]["max_concurrency"]),
+                                "default": None},
             "proxy": {"type": "string"},
             "auth_method": {"enum": ["api_key", "bearer"]},
             "parameters": parameters,
@@ -267,6 +269,7 @@ def enrich_openapi(schema):
             "protocols": array(string),
             "route_names": array(string),
             "parameters": {"type": "object"},
+            "provider_fields": {"type": "object"},
             "settings": {"type": "object"},
             "client_fingerprints": array(object_schema({
                 "id": string, "label": string, "protocols": array(string),

@@ -93,6 +93,14 @@
             </div>
             <SettingField label="默认模型" :model-value="String(current.default_model ?? '')" :options="defaultModelOptions" :hint="L.default_model.hint" @update:model-value="patch({ default_model: String($event) })" />
             <SettingField label="代理" :model-value="String(current.proxy ?? '')" :placeholder="L.proxy.placeholder" @update:model-value="patch({ proxy: String($event) })" />
+            <SettingField
+              :label="PROVIDER_FIELD_LABELS.max_concurrency.label"
+              :hint="PROVIDER_FIELD_LABELS.max_concurrency.hint"
+              :meta="store.metadata.value.provider_fields?.max_concurrency"
+              :model-value="current.max_concurrency ?? null"
+              placeholder="不限"
+              @update:model-value="patch({ max_concurrency: $event })"
+            />
             <div class="form-grid__wide">
               <p class="sub-label">备用地址 <UiInfoTip :text="L.fallback_urls.hint" /></p>
               <StringListEditor :model-value="stringList(current.fallback_urls)" @update:model-value="patch({ fallback_urls: $event })" />
@@ -237,7 +245,7 @@ import ParamsEditor from './ParamsEditor.vue'
 import * as api from '../../api/llmConfiguration'
 import { injectLlmConfigStore } from '../../composables/useLlmConfigStore'
 import { toast } from '../../toast'
-import { PARAM_LABELS, PARAM_SOURCE_LABELS, PROTOCOL_LABELS, PROTOCOL_RECOMMENDED_PARAMS, fieldTemplate, isObject, providerEnvVars, type JsonObject, type JsonValue } from '../../lib/llmConfig'
+import { PARAM_LABELS, PARAM_SOURCE_LABELS, PROTOCOL_LABELS, PROTOCOL_RECOMMENDED_PARAMS, PROVIDER_FIELD_LABELS, fieldTemplate, isObject, providerEnvVars, type JsonObject, type JsonValue } from '../../lib/llmConfig'
 
 const store = injectLlmConfigStore()
 const L = { id: { hint: '全局唯一，创建后不可修改。只允许字母、数字、_ . -' }, base_url: { hint: '禁止在 URL 里直接写账号密码。', placeholder: 'https://api.example.com/v1' }, api_key_env: { hint: '只填写根目录 .env 里的变量名，不是密钥本身。', placeholder: 'EXAMPLE_API_KEY' }, default_model: { hint: '未指定模型时的兜底选择，必须在模型列表中。' }, proxy: { placeholder: 'http://127.0.0.1:7890' }, fallback_urls: { hint: '主地址失败时依次尝试。' }, headers: { hint: '涉及密钥的值必须写成 ${变量名} 引用。' } }
