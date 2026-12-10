@@ -3,19 +3,30 @@
 from __future__ import annotations
 
 import json
+import logging
 
+from quickquip.llm.config import ProviderConfig, RuntimeConfig
+from quickquip.llm.provider.base import LLMRequest, LLMResponse
 from quickquip.llm.tool_discovery import (
     ToolDiscovery,
     parse_tool_select_query,
     resolve_explicit_tool_names,
 )
+from quickquip.llm.tool_loop import run_tool_call_loop
 from quickquip.llm.tool_registry import ToolRegistry
-from quickquip.llm.tools import LLMToolSpec
+from quickquip.llm.tools import LLMToolCall, LLMToolSpec, ToolExecutionContext
 
 
 def _call(query: str):
     class _Call:
         arguments_json = json.dumps({"query": query})
+
+    return _Call()
+
+
+def _list_load_call(names: list[str], mode: str = "load"):
+    class _Call:
+        arguments_json = json.dumps({"mode": mode, "names": names})
 
     return _Call()
 
@@ -129,3 +140,95 @@ def test_load_from_search_call_keyword_path_unchanged():
     # 关键词路径不受影响:按描述命中
     loaded, skipped = discovery.load_from_search_call(_call("draw_svg 工具"))
     assert loaded == ["draw_svg"] and skipped == []
+
+
+def test_load_from_list_call_reports_cap_skipped_names():
+    discovery = _discovery(
+        ["tool_search", "tool_list", "a", "b", "c"],
+        initial=["tool_search", "tool_list"],
+        max_loaded=3,
+    )
+    loaded, skipped = discovery.load_from_list_call(_list_load_call(["a", "b", "c"]))
+    assert loaded == ["a"]
+    assert skipped == ["b", "c"]
+    assert discovery.is_loaded("a")
+    assert not discovery.is_loaded("b")
+
+
+def test_load_from_list_call_ignores_already_loaded_and_missing():
+    discovery = _discovery(
+        ["tool_search", "tool_list", "a", "b"],
+        initial=["tool_search", "tool_list", "a"],
+        max_loaded=3,
+    )
+    loaded, skipped = discovery.load_from_list_call(
+        _list_load_call(["a", "nonexistent", "b", "b"])
+    )
+    assert loaded == []
+    assert skipped == ["b"]
+
+
+async def test_tool_loop_appends_cap_notice_for_tool_list_load():
+    registry = _registry("tool_search", "tool_list", "a", "b")
+    requests = []
+
+    class Client:
+        async def complete(self, request):
+            requests.append(request)
+            if len(requests) == 1:
+                return LLMResponse(
+                    text="",
+                    model="model",
+                    tool_calls=[
+                        LLMToolCall(
+                            id="call-list-load",
+                            name="tool_list",
+                            arguments_json=json.dumps({"mode": "load", "names": ["a", "b"]}),
+                        )
+                    ],
+                )
+            return LLMResponse(text="done", model="model")
+
+    await run_tool_call_loop(
+        provider=ProviderConfig(
+            id="test",
+            protocol="openai",
+            base_url="https://example.test/v1",
+            api_key_env="TEST_KEY",
+            default_model="model",
+            models=["model"],
+        ),
+        request=LLMRequest(
+            model="model",
+            system_prompt="",
+            messages=[],
+            temperature=0.2,
+            max_output_tokens=100,
+            tools=registry.get_specs(["tool_search", "tool_list"]),
+            allow_tool_calls=True,
+        ),
+        context=ToolExecutionContext(
+            group_id="scope",
+            user_id="user",
+            sender_name="测试",
+            provider_id="test",
+            model="model",
+        ),
+        build_provider_client=lambda config: Client(),
+        tool_registry=registry,
+        runtime_config=RuntimeConfig(tool_max_rounds=2),
+        logger=logging.getLogger(__name__),
+        search_tool_name="search_web",
+        search_failsafe_max_rounds=4,
+        search_failsafe_max_calls_per_round=3,
+        tool_discovery_enabled=True,
+        enabled_tool_names=["tool_search", "tool_list", "a", "b"],
+        initial_tool_names=["tool_search", "tool_list"],
+        tool_discovery_max_loaded_tools=3,
+    )
+
+    assert len(requests) == 2
+    assert {spec.name for spec in requests[1].tools} == {"tool_search", "tool_list", "a"}
+    tool_msg = requests[1].messages[-1]
+    assert tool_msg.tool_name == "tool_list"
+    assert "未加载（已达加载上限或不可用）：b" in tool_msg.content

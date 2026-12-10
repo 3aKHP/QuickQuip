@@ -479,7 +479,12 @@ async def run_tool_call_loop(
                         newly_loaded,
                     )
             if tool_discovery_enabled and call.name == tool_list_name and not result.is_error:
-                newly_loaded = discovery.load_from_list_call(call)
+                newly_loaded, not_loaded = discovery.load_from_list_call(call)
+                if not_loaded:
+                    result.content += (
+                        f"\n注意：以下工具未加载（已达加载上限或不可用）："
+                        f"{'、'.join(not_loaded)}。请先使用已加载的工具。"
+                    )
                 if newly_loaded:
                     if on_tools_loaded is not None:
                         on_tools_loaded(newly_loaded)

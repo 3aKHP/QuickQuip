@@ -60,7 +60,7 @@ QuickQuip 在服务层维护统一的工具目录，OpenAI Chat、Claude、Gemin
 - `mode="names"`：分页列出工具名称
 - `mode="summaries"`：分页列出工具名称、参数名与简短说明
 - `mode="group"`：列出指定分组下的工具摘要
-- `mode="load"`：按 `names` 数组精确加载指定工具
+- `mode="load"`：按 `names` 数组精确加载指定工具；若触及 `discovery_max_loaded_tools` 上限，工具返回文本会追加纠正提示，明确列出未能装载的名称
 
 ---
 
@@ -89,6 +89,7 @@ QuickQuip 在服务层维护统一的工具目录，OpenAI Chat、Claude、Gemin
 
 核心回归测试入口：
 
+- `tests/unit/llm/test_tool_discovery.py`：验证 `select:` 与裸名显式点名解析，以及 `tool_search` 和 `tool_list(mode="load")` 的装载上限截断与纠正提示。
 - `tests/unit/llm/test_tool_registry.py`：验证工具目录打分排序，以及 `enabled` / `excluded` / `category` / `limit` 过滤与 Schema 体积估算。
 - `tests/unit/llm/test_epoch.py` 与 `tests/integration/test_llm_service.py`：验证同一会话纪元内的动态工具跨轮粘性保留、延迟池公告扣除以及切换人格／清空会话／纪元推进时的清理行为。
 - `tests/integration/test_llm_mcp.py`：验证外部 MCP 工具经 `tool_search`（含 `select:` 批量加载）或 `tool_list`（`groups` / `group` / `load`）动态装载并在下一轮成功调用。

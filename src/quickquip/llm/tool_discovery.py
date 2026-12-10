@@ -157,24 +157,37 @@ class ToolDiscovery:
                 skipped.append(entry.name)
         return loaded, skipped
 
-    def load_from_list_call(self, call) -> list[str]:
+    def load_from_list_call(self, call) -> tuple[list[str], list[str]]:
+        """装载 tool_list(mode="load") 点名的工具，返回 ``(已新装载, 未装载)``。
+
+        仅把因装载上限等原因未能入集的合法启用工具计入 ``未装载``；
+        不存在或未启用的名字已由 handler 侧回报，已加载工具的重复点名
+        为无害 no-op，两者均不重复计入 ``未装载``。
+        """
         try:
             arguments = json.loads(call.arguments_json or "{}")
         except json.JSONDecodeError:
-            return []
+            return [], []
         mode = str(arguments.get("mode", "")).strip().lower()
         if mode != "load":
-            return []
+            return [], []
         raw_names = arguments.get("names", [])
         if not isinstance(raw_names, list):
-            return []
+            return [], []
+        requested = [str(raw_name).strip() for raw_name in raw_names if str(raw_name).strip()]
         loaded: list[str] = []
-        for raw_name in raw_names[:self._search_limit]:
-            name = str(raw_name).strip()
-            if not name or name == self._tool_list_name or name == self._tool_search_name:
+        skipped: list[str] = []
+        for name in requested[:self._search_limit]:
+            if name == self._tool_list_name or name == self._tool_search_name:
                 continue
             if not self._tool_registry.has_tool(name):
                 continue
+            if self._enabled_names and name not in self._enabled_names:
+                continue
+            if name in self._loaded_names:
+                continue
             if self._append_loaded_tool(name):
                 loaded.append(name)
-        return loaded
+            elif name not in skipped:
+                skipped.append(name)
+        return loaded, skipped
