@@ -14,6 +14,7 @@ from quickquip.llm.personas import (
     _read_personas as _personas_read,
 )
 from quickquip.llm.skills import MAX_SCRIPT_TIMEOUT_MS
+from quickquip.llm.config_fields import check_provider_concurrency
 from quickquip.llm.config import (
     TriggerConfig,
     AutoSearchConfig,
@@ -135,6 +136,8 @@ def _parse_single_provider(
             continue
         aliases[k] = v
 
+    max_concurrency = entry.get("max_concurrency")
+    check_provider_concurrency(max_concurrency, f"providers.{provider_id}.max_concurrency")
     return ProviderConfig(
         id=provider_id,
         protocol=str(entry.get("protocol", "")).strip().lower(),
@@ -142,6 +145,7 @@ def _parse_single_provider(
         api_key_env=str(entry.get("api_key_env", "")).strip(),
         default_model=str(entry.get("default_model", "")).strip(),
         models=models,
+        max_concurrency=max_concurrency,
         enabled=as_bool(entry.get("enabled", True), default=True),
         non_vision_models=[
             str(item).strip() for item in entry.get("non_vision_models", []) if str(item).strip()

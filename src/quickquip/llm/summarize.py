@@ -32,6 +32,8 @@ from quickquip.llm.provider import LLMProviderError, LLMRequest, build_provider_
 from quickquip.llm.response_acceptance import is_response_accepted
 from quickquip.llm.tools import LLMConversationMessage
 from quickquip.llm.usage import configuration_pricing_entry, new_usage_run_id, set_usage_scope
+from quickquip.llm.provider.metrics import measure_provider_request
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 
 logger = logging.getLogger(__name__)
 
@@ -194,6 +196,7 @@ def _hop_limits(
     return available, output_cap
 
 
+@measure_provider_request
 async def _run_summary_cascade(
     feature_label: str,
     group_id: int | str,
@@ -236,7 +239,8 @@ async def _run_summary_cascade(
 
         try:
             client = build_provider_client(effective_config)
-            response = await client.complete(req)
+            with provider_call_priority(CallPriority.BACKGROUND, default=True):
+                response = await client.complete(req)
             text = response.text.strip()
             finish = (response.finish_reason or "").strip()
             usage_note = (

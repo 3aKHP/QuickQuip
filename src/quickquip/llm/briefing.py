@@ -11,6 +11,8 @@ from quickquip.llm.config import DailyBriefingConfig, LLMConfig, PersonaConfig
 from quickquip.llm.config_document import resolve_model_provider
 from quickquip.llm.persona_compiler import render_persona_for_task
 from quickquip.llm.provider import LLMProviderError, LLMRequest, build_provider_client
+from quickquip.llm.provider.metrics import measure_provider_request
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 from quickquip.llm.provider import strip_leading_reasoning_content
 from quickquip.llm.response_acceptance import is_response_accepted
 from quickquip.llm.tools import LLMConversationMessage
@@ -129,6 +131,7 @@ def _trim_output(text: str, max_chars: int) -> str:
 
 
 @configuration_pricing_entry
+@measure_provider_request
 async def generate_daily_briefing(
     *,
     context: DailyBriefingContext,
@@ -196,7 +199,8 @@ async def generate_daily_briefing(
 
         try:
             client = build_provider_client(effective_config)
-            response = await client.complete(req)
+            with provider_call_priority(CallPriority.BACKGROUND, default=True):
+                response = await client.complete(req)
             text = _trim_output(response.text, briefing_config.max_output_chars)
             finish = (response.finish_reason or "").strip()
             if is_response_accepted(response, feature="briefing"):

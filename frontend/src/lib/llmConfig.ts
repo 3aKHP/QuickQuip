@@ -4,7 +4,7 @@ export interface FieldMetadata { type?: string; minimum?: number; maximum?: numb
 export function isObject(value: unknown): value is JsonObject { return typeof value === 'object' && value !== null && !Array.isArray(value) }
 export function fieldTemplate(key: string): JsonObject {
   const templates: Record<string, JsonObject> = {
-    providers: { id: '', protocol: 'openai', client_fingerprint: 'default', base_url: '', api_key_env: '', auth_method: 'api_key', enabled: true, default_model: '', headers: {}, fallback_urls: [], proxy: '', parameters: {}, models: [], aliases: [] },
+    providers: { id: '', protocol: 'openai', client_fingerprint: 'default', base_url: '', api_key_env: '', auth_method: 'api_key', enabled: true, default_model: '', headers: {}, fallback_urls: [], max_concurrency: null, proxy: '', parameters: {}, models: [], aliases: [] },
     models: { model: '', enabled: true, vision: true, context_window: null, parameters: {} },
     aliases: { alias: '', model: '' },
     entries: { provider_id: '', model: '' },
@@ -117,6 +117,7 @@ export const PROVIDER_FIELD_LABELS: Record<string, FieldLabel> = {
   default_model: { label: '默认模型', hint: '未指定模型时的兜底选择，必须在模型列表中。' },
   proxy: { label: '代理', placeholder: 'http://127.0.0.1:7890' },
   fallback_urls: { label: '备用地址', hint: '主地址失败时依次尝试。' },
+  max_concurrency: { label: '并发请求上限', hint: '留空表示不限。该渠道的所有模型和地址共享此上限。' },
   headers: { label: '附加请求头', hint: '涉及密钥的值必须写成 ${变量名} 引用。' },
 }
 

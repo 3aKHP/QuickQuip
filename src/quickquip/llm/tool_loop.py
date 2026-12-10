@@ -7,6 +7,7 @@ from quickquip.llm.agent_records import NativeOmissionReason, ToolSkipReason
 from quickquip.llm.generated_images import collect_generated_images
 from quickquip.llm.loop_budget import LoopBudgetExceeded, current_loop_budget, limit_loop_time
 from quickquip.llm.provider import LLMRequest
+from quickquip.llm.provider.metrics import measure_provider_request
 from quickquip.llm.provider.trace import trace_agent_loop
 from quickquip.llm.tool_discovery import ToolDiscovery
 from quickquip.llm.tool_result_pipeline import ToolResultPipeline
@@ -14,6 +15,7 @@ from quickquip.llm.tools import LLMConversationMessage, LLMToolResult
 
 
 @trace_agent_loop
+@measure_provider_request
 async def run_tool_call_loop(
     *,
     provider,

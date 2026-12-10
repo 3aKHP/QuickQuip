@@ -6,9 +6,11 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
+from weakref import WeakSet
 
 from quickquip.llm.config import LLMConfig
 from quickquip.llm.mcp import MCPClientManager
+from quickquip.llm.provider.scheduler import apply_provider_limits
 from quickquip.llm.tool_registry import ToolRegistry
 
 
@@ -34,6 +36,19 @@ class RuntimeSnapshot:
     config: LLMConfig
     resources: RuntimeResources
     image_preprocessor: object = None
+    _scheduler_loops: WeakSet[asyncio.AbstractEventLoop] = field(
+        default_factory=WeakSet, init=False, repr=False,
+    )
+
+    def apply_provider_limits(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Startup can build the configuration before the bot loop exists.
+            return
+        if loop not in self._scheduler_loops:
+            apply_provider_limits({p.id: p.max_concurrency for p in self.config.providers.values()})
+            self._scheduler_loops.add(loop)
 
 
 @dataclass
@@ -150,6 +165,7 @@ class RuntimeSnapshotMixin:
             self._runtime_snapshot = RuntimeSnapshot(
                 value, snapshot.resources, snapshot.image_preprocessor
             )
+            self._runtime_snapshot.apply_provider_limits()
 
     @property
     def mcp_manager(self):
@@ -228,6 +244,7 @@ class RuntimeSnapshotMixin:
                 except Exception:
                     self.fence_configuration_runtime()
                     raise
+            self._runtime_snapshot.apply_provider_limits()
             snapshot = current_snapshot(self) or self._runtime_snapshot
             snapshot.resources.leases += 1
             snapshot.resources.drained.clear()
@@ -310,6 +327,7 @@ class RuntimeSnapshotMixin:
         old = self._runtime_snapshot
         self._runtime_snapshot = snapshot
         self._config = snapshot.config
+        snapshot.apply_provider_limits()
         if old.resources is not snapshot.resources:
             old.resources.retired = True
             self._retired_resources.add(old.resources)

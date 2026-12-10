@@ -38,6 +38,7 @@ PROVIDER_FIXED = {
     "header_templates",
     "headers",
     "fallback_urls",
+    "max_concurrency",
     "proxy",
     "auth_method",
     "models",
@@ -55,6 +56,7 @@ PARAMETER_TYPES = {
 PARAMETER_TYPES["style_profile"] = str
 # Numeric minima from request guard and legacy parser; values are rejected on new writes.
 RANGES = {
+    "max_concurrency": (1, 128),
     "timeout_seconds": (0.01, None),
     "temperature": (0, 2),
     "max_output_tokens": (1, None),
@@ -108,6 +110,8 @@ RANGES = {
     "monthly_report.length_hint": (200, None),
     "monthly_report.input_char_budget": (8_000, None),
 }
+
+PROVIDER_CONCURRENCY_TYPE = get_type_hints(c.ProviderConfig)["max_concurrency"]
 ENUMS = {
     "reasoning_effort": ("", *c.REASONING_EFFORT_CHOICES),
     "responses_profile": tuple(sorted(c.RESPONSES_PROFILE_IDS)),
@@ -186,6 +190,10 @@ def check_fields(raw: Any, cls: type, path: str, *, exclude=()) -> dict:
     return raw
 
 
+def check_provider_concurrency(value: Any, path: str) -> None:
+    check_value(value, PROVIDER_CONCURRENCY_TYPE, path, "max_concurrency")
+
+
 def parameters(raw: Any, path: str) -> dict:
     if not isinstance(raw, dict):
         reject(path, "参数需要对象")
@@ -242,6 +250,9 @@ def field_registry() -> dict:
             parameter_defaults[f.name] = f.default_factory()
     return {
         "format_version": 2,
+        "provider_fields": {
+            "max_concurrency": field_metadata(PROVIDER_CONCURRENCY_TYPE, "max_concurrency"),
+        },
         "settings": settings,
         "parameters": {
             k: {

@@ -317,10 +317,15 @@
 | `aliases` | 有序的模型别名数组，例如 `[{"alias": "gpt4", "model": "gpt-5.4"}]` | `[]` |
 | `headers` | 注入到每次 HTTP 请求中的额外自定义请求头 | — |
 | `client_fingerprint` | 选择该渠道使用的请求指纹 Profile（详见[请求指纹 Profile](client-fingerprints.md)） | `default` |
-| `fallback_urls` | 备用 Base URL 列表；当主地址返回 5xx 或发生网络错误时自动按序切换重试 | `[]` |
+| `fallback_urls` | 备用 Base URL 列表。遇到 429、5xx 或网络错误时按配置顺序尝试可用地址，优先跳过处于 429 冷却中的地址 | `[]` |
+| `max_concurrency` | 每个 Bot 进程中该渠道同时在途的 HTTP POST 上限，接受 1–128 的整数。该渠道的所有模型、主地址与备用地址共享上限 | `null`（不限） |
 | `proxy` | HTTP(S) 代理服务器地址（如 `http://127.0.0.1:7890`），该渠道的所有请求（含 Fallback 重试）均走此代理 | — |
 | `auth_method` | 鉴权传输方式：`api_key` 或 `bearer`。<br>• **Claude**：分别对应 `x-api-key` 头与 `Authorization: Bearer` 头；<br>• **Gemini**：选 `api_key` 时由 Profile 决定（新版默认 `gemini-cli` 使用 `x-goog-api-key` 头，`legacy-gemini` 使用 URL `?key=`），显式选 `bearer` 时使用 `Authorization: Bearer` 头；<br>• **OpenAI / Responses**：统一使用 Bearer 头 | `api_key` |
 | `parameters` | 渠道级默认请求参数对象（见下表；模型内的同名 `parameters` 可覆盖） | `{}` |
+
+在 Web 后台的“渠道与模型 → 连接与认证”填写“并发请求上限”，保存草稿并应用后生效。清空输入框可取消上限。降低上限时，在途请求继续执行，排队请求等到有空位后再发出。旧版 TOML 在 `[[providers]]` 内填写同名字段，初始化时迁入受管配置。
+
+并发额度按单次 HTTP 请求占用，流式请求持续占用到流结束。429 冷却按渠道与地址来源分别计算，来源由协议、主机及端口确定。上游的 `Retry-After` 会被限制在 0.5–60 秒内，缺失或无法解析时冷却 2 秒。独立的备用地址可以继续处理请求。
 
 #### 2. 渠道与模型共享的请求参数（`parameters` 对象）
 

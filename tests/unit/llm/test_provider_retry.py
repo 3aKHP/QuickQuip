@@ -347,7 +347,7 @@ async def test_physical_cap_shared_across_completions_retries_and_fallback(
             return httpx.Response(
                 200, json={"model": "m", "content": [{"type": "text", "text": "success"}]},
             )
-        return httpx.Response(429, json={"error": {"message": "rate limited"}})
+        return httpx.Response(503, json={"error": {"message": "service unavailable"}})
 
     mock_http(handle)
     client = ClaudeProviderClient(_config(

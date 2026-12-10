@@ -68,6 +68,7 @@ async def probe_provider(
     """
     set_usage_scope("health")
     from quickquip.llm.provider import LLMRequest, RetryPolicy, build_provider_client
+    from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
     from quickquip.llm.tools import LLMConversationMessage
 
     probe_model = _resolve_probe_model(provider, model)
@@ -91,7 +92,8 @@ async def probe_provider(
     )
     started = time.monotonic()
     try:
-        await asyncio.wait_for(client.complete(request), timeout=timeout)
+        with provider_call_priority(CallPriority.BACKGROUND):
+            await asyncio.wait_for(client.complete(request), timeout=timeout)
         latency_ms = round((time.monotonic() - started) * 1000, 1)
         return ProviderHealth(provider.id, probe_model, "ok", latency_ms=latency_ms)
     except asyncio.TimeoutError:

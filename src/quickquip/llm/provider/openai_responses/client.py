@@ -26,6 +26,7 @@ from quickquip.llm.provider.base import (
     LLMResponse,
 )
 from quickquip.llm.provider.owner import build_response_owner
+from quickquip.llm.provider.metrics import measure_provider_request
 from quickquip.llm.provider.openai_responses.profiles import (
     DEFAULT_PROFILE_ID,
     resolve_profile,
@@ -52,6 +53,7 @@ def _payload_wire_effort(payload: dict[str, Any]) -> str | None:
 
 
 class OpenAIResponsesProviderClient(BaseProviderClient):
+    @measure_provider_request
     async def search_web(
         self, payload: dict[str, Any], request: LLMRequest,
     ) -> dict[str, Any]:

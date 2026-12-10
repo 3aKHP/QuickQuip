@@ -30,6 +30,8 @@ from quickquip.common.sensitive_filter import (
     reload_filter as _reload_sensitive_filter,
 )
 from quickquip.llm.search_policy import BUILTIN_SEARCH_MODES, resolve_search_mode
+from quickquip.llm.provider.metrics import provider_request_metrics
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 
 from quickquip.llm.config import (
     DISABLED_PROVIDER_REPLY,
@@ -1132,18 +1134,27 @@ class LLMService(
         多补发一条主动触发），被动类已被耐心预算兜住。
         """
         budget = None
+        priority = CallPriority.EXPLICIT
         if request.trigger_kind in _PASSIVE_TRIGGER_KINDS:
+            priority = CallPriority.PASSIVE
             budget = LoopBudget(
                 max_tool_rounds=PASSIVE_LOOP_MAX_TOOL_ROUNDS,
                 max_model_calls=PASSIVE_LOOP_MAX_MODEL_CALLS,
                 max_physical_attempts=PASSIVE_LOOP_MAX_PHYSICAL_ATTEMPTS,
                 deadline_monotonic=monotonic() + PASSIVE_LOOP_WALL_CLOCK_BUDGET_S,
             )
+        elif request.trigger_kind == TriggerKind.SCHEDULED_LLM:
+            priority = CallPriority.BACKGROUND
         scope_key = self.build_chat_scope_key(request.chat_id, request.chat_type)
         try:
-            with loop_budget_scope(budget):
+            with (
+                provider_call_priority(priority),
+                provider_request_metrics() as metrics,
+                loop_budget_scope(budget),
+            ):
                 async with limit_loop_time(budget) as scope_timeout:
                     async with self._scope_gate.guarded(scope_key) as hold:
+                        metrics.scope_wait_ms = hold.waited_s * 1000
                         if budget is not None:
                             budget.check_deadline()
                             if hold.waited_s > PASSIVE_TRIGGER_QUEUE_PATIENCE_S:
