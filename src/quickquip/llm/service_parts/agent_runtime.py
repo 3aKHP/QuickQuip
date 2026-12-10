@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -38,9 +39,9 @@ from quickquip.llm.agent_records import (
 )
 from quickquip.llm.delivery import SplitLimitError, SplitParams, plan_text_chunks
 from quickquip.llm.provider import LLMResponse
-from quickquip.llm.reply_presentation import PreparedReply, plain_reply, prepare_reply
+from quickquip.llm.reply_presentation import PreparedReply, prepare_reply
 from quickquip.llm.search_summary import build_search_summary
-from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK
+from quickquip.common.sensitive_filter import ScanResult
 from quickquip.llm.store_parts.agent_records import (
     LoopHandle,
     LoopRecordBudgetExceeded,
@@ -102,7 +103,7 @@ class TurnRecorder:
         handle: LoopHandle,
         config: RecorderConfig,
         sink: DeliverySink | None,
-        sensitive_scan=None,
+        sensitive_scan: Callable[[str], ScanResult] | None = None,
     ):
         self._store = store
         self._handle = handle
@@ -119,6 +120,7 @@ class TurnRecorder:
         self._delivery_count = 0
         self._delivery_stats = {"sent": 0, "failed": 0, "unknown": 0, "skipped": 0, "suppressed": 0}
         self._final_turn_record: TurnRecord | None = None
+        self._final_preparation: tuple[LLMResponse, PreparedReply] | None = None
         self._terminal_reason: str | None = None
         # 待发状态显式声明：on_turn 写入、deliver_turn 消费后清空。
         self._pending_record: TurnRecord | None = None
@@ -142,35 +144,30 @@ class TurnRecorder:
         """记录未完成 Loop 的领域终止原因，由 service 在收尾时关闭。"""
         self._terminal_reason = reason
 
-    def _scrubbed_reply(self, response: LLMResponse) -> tuple[PreparedReply, TextPolicy]:
-        prepared = prepare_reply(response)
-        if self._sensitive_scan is not None:
-            scan = self._sensitive_scan(prepared.text)
-            if scan.blocked:
-                return plain_reply(DEFAULT_OUTPUT_FALLBACK), TextPolicy.REPLACED_BY_FILTER
-        return prepared, TextPolicy.ALLOWED
+    def prepared_for(self, response: LLMResponse) -> PreparedReply | None:
+        if self._final_preparation is not None and self._final_preparation[0] is response:
+            return self._final_preparation[1]
+        return None
+
+    def _scrubbed_reply(self, response: LLMResponse) -> PreparedReply:
+        return prepare_reply(
+            response, sensitive_scan=self._sensitive_scan, scope_key=self._handle.scope_key,
+        )
 
     def _safe_search_summary(
         self,
-        response: LLMResponse,
+        prepared: PreparedReply,
         *,
-        text_policy: TextPolicy,
         native_state_omission: NativeOmissionReason | None,
     ) -> dict[str, Any] | None:
-        if text_policy == TextPolicy.REPLACED_BY_FILTER or native_state_omission is not None:
+        if prepared.search_query_blocked or native_state_omission is not None:
             return None
-        summary = build_search_summary(response.web_search)
+        summary = build_search_summary(prepared.web_search)
         if summary is None:
             return None
         if self._sensitive_scan is not None:
             for query in summary["queries"]:
                 if self._sensitive_scan(query).blocked:
-                    return None
-            for source in summary["sources"]:
-                if (
-                    (source["title"] and self._sensitive_scan(source["title"]).blocked)
-                    or self._sensitive_scan(source["url"]).blocked
-                ):
                     return None
         return summary
 
@@ -256,7 +253,7 @@ class TurnRecorder:
         ``native_state_omission`` 由调用方强制省略原生副本（ephemeral
         工具触达后的 Loop：原生块可能携带临时载荷，§8.2）。
         """
-        prepared, text_policy = self._scrubbed_reply(response)
+        prepared = self._scrubbed_reply(response)
         text = prepared.text
         is_final = not executable_calls or not has_more_rounds
         turn_id = new_agent_id("turn")
@@ -287,6 +284,10 @@ class TurnRecorder:
             # 强制省略（ephemeral 触达后的 Loop）：优先于尺寸判定，
             # 原生副本整体不入业务持久层。
             native_omission = native_state_omission
+        elif response.native_blocks and (
+            prepared.search_filtered or prepared.text_policy == TextPolicy.REPLACED_BY_FILTER
+        ):
+            native_omission = NativeOmissionReason.SENSITIVE_BLOCK
         elif response.native_blocks:
             candidate = {
                 "version": AGENT_RECORD_VERSION,
@@ -305,8 +306,7 @@ class TurnRecorder:
             else:
                 native_state = candidate
         search_summary = self._safe_search_summary(
-            response,
-            text_policy=text_policy,
+            prepared,
             native_state_omission=native_state_omission,
         )
         plan, suppressed_ids = self._plan_deliveries(turn_id, prepared, is_final=is_final)
@@ -314,7 +314,7 @@ class TurnRecorder:
             self._handle,
             TurnResponseRecord(
                 text=text,
-                text_policy=text_policy,
+                text_policy=prepared.text_policy,
                 output_status=output_status,
                 finish_reason=response.finish_reason,
                 parts=tuple(parts),
@@ -330,6 +330,7 @@ class TurnRecorder:
         )
         if is_final or not has_more_rounds:
             self._final_turn_record = record
+            self._final_preparation = (response, prepared)
         # 抑制项落 planned 即收敛为 suppressed；抑制清单由 _plan_deliveries
         # 单一产出，deliver_turn 不得经 sink 发出抑制正文。
         for delivery_id in suppressed_ids:

@@ -1,6 +1,6 @@
 """Sensitive content filter for LLM-bound traffic.
 
-Two-tier word matching backed by an Aho-Corasick automaton:
+Two-tier word matching backed by two Aho-Corasick automatons:
 
 - **block**: any hit short-circuits the LLM call (input side) or substitutes a
   canned fallback (output side). Use for content where letting the message
@@ -46,8 +46,8 @@ class ScanHit:
     category: str
     severity: str  # "block" | "soft"
     word_hash: str  # short SHA-256 prefix of the matched word
-    start: int
-    end: int
+    start: int  # inclusive character offset in the original text
+    end: int  # exclusive character offset in the original text
 
 
 @dataclass(slots=True)
@@ -137,42 +137,46 @@ class _AhoCorasick:
                 yield (i - len(word) + 1, i + 1, word, payload)
 
 
-def _normalize(text: str) -> str:
-    """Light normalization to make trivial obfuscation harder.
+_FORMAT_CHARS = frozenset("\u200b\u200c\u200d\ufeff\u00ad")
 
-    - lowercase ASCII
-    - drop a small set of zero-width / formatting chars commonly used to
-      split keywords (e.g. inserting spaces or invisible chars between
-      characters of a sensitive term)
-    - collapse Unicode width via casefold
 
-    We deliberately do NOT do full pinyin / homoglyph normalization here —
-    that's a deeper rabbit hole and false positives explode. This layer is
-    a tripwire, not a determined-adversary defense.
-    """
-    if not text:
-        return ""
+def _normalize(text: str, *, ascii_track: bool) -> tuple[str, list[int]]:
+    """Casefold while retaining the original index of each normalized character."""
     cleaned: list[str] = []
-    for ch in text.casefold():
-        cp = ord(ch)
-        # zero-width joiners / non-joiners / BOM / soft hyphen
-        if cp in (0x200B, 0x200C, 0x200D, 0xFEFF, 0x00AD):
+    origin: list[int] = []
+    for index, char in enumerate(text):
+        if char in _FORMAT_CHARS:
             continue
-        # ASCII whitespace squeezed out so "六 四" still hits "六四"
-        if ch in (" ", "\t"):
-            continue
-        cleaned.append(ch)
-    return "".join(cleaned)
+        if char in (" ", "\t"):
+            if not ascii_track or (cleaned and cleaned[-1] == " "):
+                continue
+            char = " "
+        folded = char.casefold()
+        cleaned.extend(folded)
+        origin.extend([index] * len(folded))
+    return "".join(cleaned), origin
+
+
+def _ascii_alnum(char: str) -> bool:
+    return char.isascii() and char.isalnum()
 
 
 def _word_hash(word: str) -> str:
     return sha256(word.encode("utf-8")).hexdigest()[:12]
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, frozen=True)
 class _Payload:
     category: str
     severity: str
+    word_hash: str
+
+
+@dataclass(slots=True, frozen=True)
+class _FilterState:
+    tracks: tuple[tuple[bool, _AhoCorasick], ...] = ()
+    block_count: int = 0
+    soft_count: int = 0
 
 
 class SensitiveFilter:
@@ -180,18 +184,14 @@ class SensitiveFilter:
 
     Construct via :meth:`from_toml` (loads ``config/sensitive_words.toml``)
     or :meth:`empty` for tests / disabled deployments. Reload by calling
-    :meth:`load_toml` — the previous automaton is replaced atomically so
+    :meth:`load_toml` — both matching tracks are replaced atomically so
     in-flight scans always see a consistent state.
     """
 
-    __slots__ = ("_automaton", "_word_count", "_block_count", "_soft_count")
+    __slots__ = ("_state",)
 
     def __init__(self) -> None:
-        self._automaton = _AhoCorasick()
-        self._automaton.build()
-        self._word_count = 0
-        self._block_count = 0
-        self._soft_count = 0
+        self._state = _FilterState()
 
     @classmethod
     def empty(cls) -> "SensitiveFilter":
@@ -204,7 +204,7 @@ class SensitiveFilter:
         return instance
 
     def load_toml(self, path: str | Path) -> None:
-        """Replace the in-memory automaton with words from ``path``.
+        """Replace the in-memory matching tracks with words from ``path``.
 
         Missing file is treated as "no filtering configured" — the bot still
         runs, only without a sensitive-word tripwire. We log a warning so
@@ -216,7 +216,7 @@ class SensitiveFilter:
                 "sensitive_filter: %s not found; running without word list",
                 config_path,
             )
-            self._replace(_AhoCorasick(), 0, 0, 0)
+            self._state = _FilterState()
             return
 
         try:
@@ -226,10 +226,9 @@ class SensitiveFilter:
             logger.error("sensitive_filter: failed to load %s: %s", config_path, exc)
             return
 
-        new_auto = _AhoCorasick()
-        block = 0
-        soft = 0
-        seen: set[str] = set()
+        tracks: dict[bool, _AhoCorasick] = {}
+        counts = {"block": 0, "soft": 0}
+        seen: set[tuple[bool, str]] = set()
 
         def _extract_words(raw: object) -> list[str]:
             # Each category section in the TOML is `[block.fraud] words = [...]`
@@ -244,103 +243,71 @@ class SensitiveFilter:
                     return [str(item) for item in inner]
             return []
 
-        block_section = as_dict(data.get("block"))
-        for category, raw in block_section.items():
-            for word_str in _extract_words(raw):
-                word = _normalize(word_str)
-                if not word or word in seen:
-                    continue
-                seen.add(word)
-                new_auto.add(word, _Payload(category=str(category), severity="block"))
-                block += 1
+        for severity in counts:
+            for category, raw in as_dict(data.get(severity)).items():
+                for word_str in _extract_words(raw):
+                    ascii_track = word_str.isascii()
+                    word, _ = _normalize(word_str, ascii_track=ascii_track)
+                    key = (ascii_track, word)
+                    if not word.strip(" ") or key in seen:
+                        continue
+                    seen.add(key)
+                    if ascii_track not in tracks:
+                        tracks[ascii_track] = _AhoCorasick()
+                    payload = _Payload(str(category), severity, _word_hash(word))
+                    tracks[ascii_track].add(word, payload)
+                    counts[severity] += 1
 
-        soft_section = as_dict(data.get("soft"))
-        for category, raw in soft_section.items():
-            for word_str in _extract_words(raw):
-                word = _normalize(word_str)
-                if not word or word in seen:
-                    continue
-                seen.add(word)
-                new_auto.add(word, _Payload(category=str(category), severity="soft"))
-                soft += 1
-
-        new_auto.build()
-        self._replace(new_auto, block + soft, block, soft)
+        for automaton in tracks.values():
+            automaton.build()
+        self._state = _FilterState(tuple(tracks.items()), counts["block"], counts["soft"])
         logger.info(
             "sensitive_filter: loaded %d block, %d soft from %s",
-            block, soft, config_path,
+            counts["block"], counts["soft"], config_path,
         )
-
-    def _replace(
-        self,
-        new_auto: _AhoCorasick,
-        word_count: int,
-        block_count: int,
-        soft_count: int,
-    ) -> None:
-        self._automaton = new_auto
-        self._word_count = word_count
-        self._block_count = block_count
-        self._soft_count = soft_count
 
     @property
     def is_loaded(self) -> bool:
-        return self._word_count > 0
+        return bool(self._state.tracks)
 
     @property
     def stats(self) -> dict[str, int]:
+        state = self._state
         return {
-            "total": self._word_count,
-            "block": self._block_count,
-            "soft": self._soft_count,
+            "total": state.block_count + state.soft_count,
+            "block": state.block_count,
+            "soft": state.soft_count,
         }
 
     def scan(self, text: str) -> ScanResult:
-        result = ScanResult()
-        if not text or not self._word_count:
-            return result
-        normalized = _normalize(text)
-        if not normalized:
-            return result
-        seen_keys: set[tuple[int, int, str]] = set()
-        for start, end, word, payload in self._automaton.search(normalized):
-            assert isinstance(payload, _Payload)
-            key = (start, end, word)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            result.hits.append(
-                ScanHit(
-                    category=payload.category,
-                    severity=payload.severity,
-                    word_hash=_word_hash(word),
-                    start=start,
-                    end=end,
-                )
-            )
-        return result
+        if not text:
+            return ScanResult()
+        hits: dict[tuple[int, int, str], ScanHit] = {}
+        for ascii_track, automaton in self._state.tracks:
+            normalized, origin = _normalize(text, ascii_track=ascii_track)
+            for start, end, word, payload in automaton.search(normalized):
+                if ascii_track and (
+                    (start > 0 and _ascii_alnum(normalized[start - 1]))
+                    or (end < len(normalized) and _ascii_alnum(normalized[end]))
+                ):
+                    continue
+                assert isinstance(payload, _Payload)
+                orig_start, orig_end = origin[start], origin[end - 1] + 1
+                key = (orig_start, orig_end, word)
+                previous = hits.get(key)
+                if previous is None or (
+                    previous.severity == "soft" and payload.severity == "block"
+                ):
+                    hits[key] = ScanHit(
+                        payload.category, payload.severity, payload.word_hash, orig_start, orig_end,
+                    )
+        return ScanResult(sorted(hits.values(), key=lambda hit: (hit.end, hit.start)))
 
     def scrub(self, text: str, placeholder: str = SCRUB_PLACEHOLDER) -> str:
-        """Replace block-level matches in ``text`` with ``placeholder``.
-
-        Used by history-side cleanup so a previously-stored message that the
-        current word list now considers blocked won't pollute the next LLM
-        request. Indices come from the normalized form, so we re-run scan
-        on the normalized text and rebuild from there. Soft hits are not
-        scrubbed — that tier is for monitoring only.
-        """
-        if not text or not self._word_count:
+        """Replace block-level matches while preserving surrounding text verbatim."""
+        if not self._state.block_count:
             return text
-        normalized = _normalize(text)
         result = self.scan(text)
-        if not result.blocked:
-            return text
-        # Sort hits by start, merge overlaps, then rebuild from the
-        # normalized string. We accept that the output uses normalized
-        # casing/whitespace for the surviving fragments — the alternative
-        # is mapping normalized indices back to original indices, which
-        # gets fiddly when zero-widths were stripped. For LLM-history use
-        # the normalized form is fine.
         block_spans = sorted(
             ((h.start, h.end) for h in result.hits if h.severity == "block"),
             key=lambda s: s[0],
@@ -360,10 +327,10 @@ class SensitiveFilter:
         out: list[str] = []
         cursor = 0
         for s, e in merged:
-            out.append(normalized[cursor:s])
+            out.append(text[cursor:s])
             out.append(placeholder)
             cursor = e
-        out.append(normalized[cursor:])
+        out.append(text[cursor:])
         return "".join(out)
 
 

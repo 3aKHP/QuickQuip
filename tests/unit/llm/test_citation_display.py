@@ -153,3 +153,46 @@ def test_known_source_url_used_as_action_link_is_not_deleted():
         sources=[LLMWebSearchSource(title="控制台", url="https://console.example/")],
     ))
     assert prepare_reply(response).display.text == text
+
+
+@pytest.mark.parametrize("fragment", [
+    "核实后的事实",
+    "核实后的事实 (https://docs.example/foob)",
+    "citereference",
+])
+def test_dropped_responses_citation_preserves_factual_prose(fragment, tmp_path):
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    response = response_with_citation(
+        f"结论。{fragment}。后续说明。",
+        fragment,
+        url="https://docs.example/foob",
+        title="FoOb",
+    )
+    sensitive = make_sensitive_filter(tmp_path, "block", "foob")
+    prepared = prepare_reply(response, sensitive_scan=sensitive.scan)
+
+    expected = {
+        "核实后的事实": "结论。核实后的事实。后续说明。",
+        "核实后的事实 (https://docs.example/foob)": "结论。核实后的事实 。后续说明。",
+        "\ue200cite\ue202reference\ue201": "结论。。后续说明。",
+    }[fragment]
+    assert prepared.text == prepared.display.text == expected
+    assert prepared.presentation["search"]["sources"] == []
+    assert prepared.presentation["search"]["raw_metadata"] is None
+    assert "https://docs.example/foob" in response.text
+
+
+def test_dropped_source_url_in_unannotated_body_still_filters_reply(tmp_path):
+    from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK
+    from quickquip.llm.agent_records import TextPolicy
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    url = "https://docs.example/foob"
+    response = response_with_citation(f"请访问 {url}。依据", "依据", url=url)
+    sensitive = make_sensitive_filter(tmp_path, "block", "foob")
+    prepared = prepare_reply(response, sensitive_scan=sensitive.scan)
+
+    assert prepared.text == DEFAULT_OUTPUT_FALLBACK
+    assert prepared.text_policy == TextPolicy.REPLACED_BY_FILTER
+    assert prepared.presentation is None

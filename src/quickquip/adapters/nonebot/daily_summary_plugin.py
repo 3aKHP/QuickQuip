@@ -43,6 +43,7 @@ from quickquip.adapters.nonebot._scheduling import (
 )
 from quickquip.adapters.nonebot.long_messages import send_long_group_message
 from quickquip.common.bot_action_trace import bot_action_trace
+from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +53,8 @@ _RULE_NAME = "daily_summary"
 # Per-group manual trigger cooldown: group_id -> last trigger timestamp.
 _last_manual_trigger: dict[str, float] = {}
 
-async def _send_long_message(bot, group_id: int, content: str) -> None:
-    await send_long_group_message(
+async def _send_long_message(bot, group_id: int, content: str) -> bool:
+    return await send_long_group_message(
         bot,
         group_id,
         content,
@@ -156,12 +157,13 @@ async def send_daily_summary_now(
         rule_name=_RULE_NAME,
         chat_type="group",
         group_id=group_key,
-        reply_preview=content,
         llm_used=model_used != "fallback",
         model=model_used,
         source="daily_summary.manual",
     ):
-        await _send_long_message(bot, int(group_key), content)
+        delivered = await _send_long_message(bot, int(group_key), content)
+    if delivered is False:
+        content = DEFAULT_OUTPUT_FALLBACK
     return {"model_used": model_used, "char_count": len(content)}
 
 
@@ -187,7 +189,7 @@ async def _job_publish_summaries() -> None:
         logger.warning("daily_summary: bot not available at publish time")
         return
 
-    async def _send(row: dict) -> None:
+    async def _send(row: dict) -> bool:
         group_id = row["group_id"]
         with bot_action_trace(
             trigger_kind="scheduled",
@@ -196,12 +198,11 @@ async def _job_publish_summaries() -> None:
             rule_name=_RULE_NAME,
             chat_type="group",
             group_id=group_id,
-            reply_preview=row["content"],
             llm_used=str(row.get("model_used", "")) != "fallback",
             model=str(row.get("model_used", "")),
             source="daily_summary.scheduled_publish",
         ):
-            await _send_long_message(bot, int(group_id), row["content"])
+            return await _send_long_message(bot, int(group_id), row["content"])
 
     await summary_jobs.publish_summaries_job(
         store=daily_store,
@@ -413,7 +414,7 @@ async def _job_publish_period_reports(period_type: str) -> None:
 
     node_name = "群周报" if period_type == PERIOD_WEEKLY else "群月报"
 
-    async def _send(row: dict) -> None:
+    async def _send(row: dict) -> bool:
         group_id = row["group_id"]
         with bot_action_trace(
             trigger_kind="scheduled",
@@ -422,12 +423,11 @@ async def _job_publish_period_reports(period_type: str) -> None:
             rule_name=_PERIOD_RULE_NAMES[period_type],
             chat_type="group",
             group_id=group_id,
-            reply_preview=row["content"],
             llm_used=str(row.get("model_used", "")) != "fallback",
             model=str(row.get("model_used", "")),
             source=f"period_report.scheduled_publish.{period_type}",
         ):
-            await send_long_group_message(
+            return await send_long_group_message(
                 bot, int(group_id), row["content"],
                 node_name=node_name,
                 log_name=f"period_report_{period_type}",
@@ -547,16 +547,17 @@ async def send_period_report_now(
         rule_name=_PERIOD_RULE_NAMES[period_type],
         chat_type="group",
         group_id=group_key,
-        reply_preview=content,
         llm_used=model_used != "fallback",
         model=model_used,
         source=f"period_report.manual.{period_type}",
     ):
-        await send_long_group_message(
+        delivered = await send_long_group_message(
             bot, int(group_key), content,
             node_name=node_name,
             log_name=f"period_report_{period_type}",
         )
+    if delivered is False:
+        content = DEFAULT_OUTPUT_FALLBACK
     return {"model_used": model_used, "char_count": len(content)}
 
 

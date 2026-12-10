@@ -779,3 +779,66 @@ async def test_publish_summaries_job_skips_expired_before_max_attempts_warning(c
     assert sent == []
     assert any("skipping expired summary" in rec.message for rec in caplog.records)
     assert not any(rec.levelname == "WARNING" for rec in caplog.records)
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly"])
+async def test_scheduled_publish_stores_the_delivered_filter_fallback(tmp_path, monkeypatch, kind):
+    from quickquip.chat.daily_summary import DailySummaryStore
+    from quickquip.chat.period_report import PeriodReportStore
+    from quickquip.common.bot_action_trace import current_bot_action_trace
+    from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    original = "Previously generated FoOb summary"
+    sensitive = make_sensitive_filter(tmp_path, "block", "foob")
+    monkeypatch.setattr("quickquip.common.sensitive_filter.get_filter", lambda: sensitive)
+    sent = []
+
+    async def send_group_msg(*, group_id, message):
+        sent.append((group_id, str(message), current_bot_action_trace().reply_preview))
+
+    bot = types.SimpleNamespace(send_group_msg=send_group_msg)
+    enabled_groups = types.SimpleNamespace(all_groups=lambda: ["10001"])
+    monkeypatch.setattr(daily_summary_plugin, "nonebot", types.SimpleNamespace(get_bot=lambda: bot))
+    if kind == "daily":
+        store = DailySummaryStore(tmp_path / "daily.db")
+        key = ("10001", _FixedDateTime.now().date().isoformat())
+        store.upsert(*key, original, "model", "run-id")
+        monkeypatch.setattr(summary_jobs, "datetime", _FixedDateTime)
+        monkeypatch.setattr(daily_summary_plugin, "daily_store", store)
+        monkeypatch.setattr(daily_summary_plugin, "daily_enabled_groups", enabled_groups)
+        await daily_summary_plugin._job_publish_summaries()
+    else:
+        store = PeriodReportStore(tmp_path / "period.db")
+        key = ("10001", kind, "2026-W18")
+        store.upsert(*key, original, "model", "run-id")
+        monkeypatch.setattr(daily_summary_plugin, "period_store", store)
+        monkeypatch.setattr(daily_summary_plugin, "weekly_enabled_groups", enabled_groups)
+        await daily_summary_plugin._job_publish_period_reports(kind)
+
+    assert sent == [(10001, DEFAULT_OUTPUT_FALLBACK, DEFAULT_OUTPUT_FALLBACK)]
+    stored = store.get(*key)
+    assert stored["published_at"] is not None
+    assert stored["content"] == DEFAULT_OUTPUT_FALLBACK
+    assert stored["char_count"] == len(DEFAULT_OUTPUT_FALLBACK)
+    assert stored["model_used"] == "model"
+    assert stored["run_id"] == "run-id"
+
+
+async def test_filtered_delivery_does_not_overwrite_a_regenerated_summary(tmp_path):
+    from quickquip.chat.daily_summary import DailySummaryStore
+
+    store = DailySummaryStore(tmp_path / "daily.db")
+    key = ("10001", "2026-05-03")
+    store.upsert(*key, "Original FoOb text", "old-model")
+    old_row = store.get(*key)
+
+    async def send(row):
+        store.upsert(*key, "Regenerated clean text", "new-model")
+        return False
+
+    await summary_jobs.publish_summary_one(old_row, store=store, send=send)
+
+    current = store.get(*key)
+    assert current["content"] == "Regenerated clean text"
+    assert current["published_at"] is None

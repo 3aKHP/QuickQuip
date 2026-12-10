@@ -124,18 +124,32 @@ class DailySummaryStore:
         finally:
             conn.close()
 
-    def mark_published(self, group_id: int | str, summary_date: str) -> None:
+    def mark_published(
+        self,
+        group_id: int | str, summary_date: str,
+        *,
+        replacement_content: str | None = None,
+        expected_content: str | None = None,
+    ) -> bool:
+        """Record delivery and any replacement together, guarding against a stale row."""
         if self._unavailable:
             raise RuntimeError("每日总结 数据库不可用")
         published_at = datetime.now(tz=timezone.utc).isoformat()
         conn = self._connect()
         try:
-            conn.execute(
-                "UPDATE summaries SET published_at = ?, last_publish_error = NULL "
-                "WHERE group_id = ? AND summary_date = ?",
-                (published_at, str(group_id), summary_date),
+            cursor = conn.execute(
+                "UPDATE summaries SET published_at = ?, last_publish_error = NULL, "
+                "content = COALESCE(?, content), char_count = COALESCE(?, char_count) "
+                "WHERE group_id = ? AND summary_date = ?"
+                " AND (? IS NULL OR content = ?)",
+                (
+                    published_at, replacement_content,
+                    None if replacement_content is None else len(replacement_content),
+                    str(group_id), summary_date, expected_content, expected_content,
+                ),
             )
             conn.commit()
+            return cursor.rowcount > 0
         finally:
             conn.close()
 
