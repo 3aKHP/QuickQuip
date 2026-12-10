@@ -120,6 +120,7 @@ def read_tree(directory):
             "client_fingerprint": "default",
             "headers": {},
             "fallback_urls": [],
+            "max_concurrency": None,
             "proxy": "",
             "auth_method": "api_key",
             "aliases": [],
