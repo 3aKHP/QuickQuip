@@ -26,6 +26,8 @@ export interface EpochEvent {
   old_anchor_id: number
   /** clear 事件为 null（锚点已抹除） */
   new_anchor_id: number | null
+  old_floor_seq?: number | null
+  new_floor_seq?: number | null
   epoch_tokens: number | null
   evicted_rows: number | null
   evicted_tokens: number | null
@@ -45,6 +47,7 @@ export interface EpochWindowMessage {
 
 export interface EpochWindow {
   anchor_id: number
+  floor_seq?: number | null
   window: EpochWindowMessage[]
   out: EpochWindowMessage[]
   out_total_rows: number
@@ -66,6 +69,7 @@ export interface EpochKeySnapshot {
   provider_id: string
   model: string
   anchor_id: number
+  floor_seq?: number | null
   epoch_id: string
   frozen_segments: number
   replay_tokens: number
@@ -136,11 +140,12 @@ export async function fetchEpochTimeline(
 export async function fetchEpochWindow(
   groupKey: string,
   anchorId: number,
-  options: { beforeTs?: string; before?: number; limit?: number } = {},
+  options: { floorSeq?: number | null; beforeTs?: string; before?: number; limit?: number } = {},
 ): Promise<EpochWindow> {
   return request(withQuery('/api/epochs/window', {
     group_key: groupKey,
     anchor_id: anchorId,
+    floor_seq: options.floorSeq,
     before_ts: options.beforeTs,
     before: options.before,
     limit: options.limit,

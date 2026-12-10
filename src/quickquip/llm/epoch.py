@@ -282,6 +282,7 @@ class EpochManager:
                 "provider_id": key.provider_id,
                 "model": key.model,
                 "anchor_id": state.anchor_id,
+                "floor_seq": state.floor_seq,
                 "last_activity_at": state.last_activity_at,
                 "epoch_id": state.id,
                 "frozen_segments": state.history.segment_count if state.history else 0,
@@ -317,7 +318,9 @@ class EpochManager:
         for key, state in list(self._states.items()):
             if key.scope_key == scope_key:
                 try:
-                    counts[key] = store.conversation_range_stats(scope_key, state.anchor_id, None)
+                    counts[key] = store.conversation_range_stats(
+                        scope_key, state.anchor_id, floor_seq=state.floor_seq,
+                    )
                 except Exception:
                     logger.warning(
                         "epoch eviction snapshot failed scope=%s", scope_key, exc_info=True,
@@ -336,8 +339,10 @@ class EpochManager:
         doomed = [key for key in self._states if key.scope_key == scope_key]
         for key in doomed:
             if store is not None:
+                state = self._states[key]
                 self._record_event(
-                    store, key, "clear", self._states[key].anchor_id, None,
+                    store, key, "clear", state.anchor_id, None,
+                    old_floor_seq=state.floor_seq,
                     evicted_stats=evictions.get(key, (0, 0)) if evictions is not None else None,
                 )
             del self._states[key]
@@ -405,7 +410,7 @@ class EpochManager:
         candidate = self._pick_anchor_by_tokens(rows, params.context_tokens)
         anchor = int(candidate["id"]) if candidate else 0
         floor = int(candidate["publication_seq"]) if candidate else 0
-        self._record_event(store, key, "init", 0, anchor)
+        self._record_event(store, key, "init", 0, anchor, old_floor_seq=0, new_floor_seq=floor)
         return EpochState(anchor_id=anchor, floor_seq=floor, last_activity_at=self._clock())
 
     def _advance_to_row(self, key, state, store, candidate, reason, total=-1):
@@ -428,6 +433,7 @@ class EpochManager:
         floor_seq: int | None = None,
     ) -> EpochResetEvent:
         old_anchor = state.anchor_id
+        old_floor = state.floor_seq
         if floor_seq is None:
             floor_seq = store.history_seq_at_row(key.scope_key, candidate_anchor)
         if floor_seq >= state.floor_seq:
@@ -446,7 +452,10 @@ class EpochManager:
             state.anchor_id,
             epoch_tokens,
         )
-        self._record_event(store, key, reason, old_anchor, state.anchor_id, epoch_tokens)
+        self._record_event(
+            store, key, reason, old_anchor, state.anchor_id, epoch_tokens,
+            old_floor_seq=old_floor, new_floor_seq=state.floor_seq,
+        )
         return EpochResetEvent(
             reason=reason,
             old_anchor_id=old_anchor,
@@ -462,12 +471,16 @@ class EpochManager:
         old_anchor_id: int,
         new_anchor_id: int | None,
         epoch_tokens: int = -1,
+        *,
+        old_floor_seq: int,
+        new_floor_seq: int | None = None,
         evicted_stats: tuple[int, int] | None = None,
     ) -> None:
         """锚点推进的旁路落库（epoch_events 表）：失败只告警，绝不阻断主链路。"""
         try:
             evicted_rows, evicted_tokens = evicted_stats or store.conversation_range_stats(
-                key.scope_key, old_anchor_id, new_anchor_id
+                key.scope_key, old_anchor_id, new_anchor_id,
+                floor_seq=old_floor_seq, end_seq=new_floor_seq,
             )
             store.record_epoch_event(
                 scope_key=key.scope_key,
@@ -476,6 +489,8 @@ class EpochManager:
                 reason=reason,
                 old_anchor_id=old_anchor_id,
                 new_anchor_id=new_anchor_id,
+                old_floor_seq=old_floor_seq,
+                new_floor_seq=new_floor_seq,
                 epoch_tokens=epoch_tokens,
                 evicted_rows=evicted_rows,
                 evicted_tokens=evicted_tokens,

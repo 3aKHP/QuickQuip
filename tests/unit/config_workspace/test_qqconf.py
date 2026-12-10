@@ -328,6 +328,8 @@ def test_group_concurrency_round_trip_and_old_workspace_default(workspace, proje
     state["base"]["document"]["settings"]["runtime"].pop("group_max_concurrency")
     state_path.write_text(json.dumps(state))
     with sqlite3.connect(root / "config/managed/config.db") as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(runtime_settings)")}
+        assert "group_max_concurrency" not in columns
         document = json.loads(conn.execute("SELECT document FROM config_meta").fetchone()[0])
         document["settings"]["runtime"].pop("group_max_concurrency")
         conn.execute("UPDATE config_meta SET document = ?", (dumps(document),))

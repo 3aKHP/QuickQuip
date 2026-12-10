@@ -4,6 +4,79 @@ import json
 import sqlite3
 
 
+# Shared by replay and diagnostics so the same units are visible to both.
+_PUBLISHED_CONVERSATION = """
+    SELECT m.id, m.user_id, m.sender_name, m.canonical_name, m.sender_role,
+           m.role, m.content, m.raw_content, m.created_at, m.message_id, m.agent_loop_id,
+           COALESCE(l.commit_seq, m.history_seq) AS history_position,
+           COALESCE(t.turn_index, -1) AS turn_order, l.closed_at AS loop_closed_at
+    FROM conversation_messages m
+    LEFT JOIN agent_loops l ON l.loop_id = m.agent_loop_id
+    LEFT JOIN agent_turns t ON t.message_row_id = m.id
+    WHERE m.group_id = ?
+      AND (m.agent_loop_id IS NULL OR l.closed_at IS NOT NULL)
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_loops active
+          WHERE active.scope_key = m.group_id AND active.closed_at IS NULL
+            AND active.anchor_row_id = m.id
+      )
+      AND (l.loop_id IS NULL OR l.status NOT IN ('failed', 'interrupted')
+           OR EXISTS (
+               SELECT 1 FROM conversation_messages a
+               WHERE a.agent_loop_id = l.loop_id AND a.role = 'assistant'
+           ))
+"""
+
+
+def history_range_query(
+    scope: str, start: int, end: int | None, *, by_publication: bool,
+    before_ts: str | None = None,
+) -> tuple[str, list[object]]:
+    """Build a half-open history range with a physical-ID fallback for old anchors."""
+    if by_publication:
+        source = _PUBLISHED_CONVERSATION
+        if before_ts is not None:
+            # A recorded Loop is visible at close. A legacy unit sharing a sequence
+            # becomes visible after its last row is written.
+            source = f"""
+                SELECT *, COALESCE(loop_closed_at, MAX(created_at) OVER (
+                    PARTITION BY history_position
+                )) AS published_at FROM ({source})
+            """
+        timestamp = "published_at"
+    else:
+        source = """
+            SELECT id, role, created_at, raw_content, content, id AS history_position,
+                   0 AS turn_order
+            FROM conversation_messages WHERE group_id = ?
+        """
+        timestamp = "created_at"
+
+    clauses = ["history_position >= ?"]
+    params: list[object] = [scope, start]
+    if end is not None:
+        clauses.append("history_position < ?")
+        params.append(end)
+    if before_ts is not None:
+        clauses.append(f"{timestamp} <= ?")
+        params.append(before_ts)
+    return f"SELECT * FROM ({source}) WHERE {' AND '.join(clauses)}", params
+
+
+def read_history_range(
+    conn: sqlite3.Connection, query: str, params: list[object], *,
+    limit: int | None = None, newest_first: bool = False,
+) -> list[sqlite3.Row]:
+    direction = "DESC" if newest_first else "ASC"
+    return conn.execute(
+        f"""
+        {query}
+        ORDER BY history_position {direction}, turn_order {direction}, id {direction}
+        LIMIT ?
+        """, [*params, -1 if limit is None else limit],
+    ).fetchall()
+
+
 def migrate_publication_order(conn: sqlite3.Connection) -> None:
     conn.execute("DROP INDEX IF EXISTS idx_agent_loops_one_open")
     conn.execute(

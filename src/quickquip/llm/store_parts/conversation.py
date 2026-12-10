@@ -7,7 +7,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from quickquip.llm.store_parts._base import _utc_now
-from quickquip.llm.store_parts.publication import publication_seq_at_row, trim_published_rows
+from quickquip.llm.store_parts.publication import (
+    history_range_query, publication_seq_at_row, read_history_range, trim_published_rows,
+)
 
 
 MAX_STORED_CONVERSATION_MESSAGES = 2048
@@ -158,35 +160,18 @@ class ConversationStoreMixin:
         Failed or interrupted Loops with no assistant row stay in execution records.
         Legacy standalone rows and completed user-only Loops remain visible.
         """
+        query, params = history_range_query(
+            scope, floor_seq, None if watermark is None else watermark + 1, by_publication=True,
+        )
         with self._connect() as conn:
-            rows = conn.execute("""
-                SELECT m.*, COALESCE(l.commit_seq, m.history_seq) AS publication_seq
-                FROM conversation_messages m
-                LEFT JOIN agent_loops l ON l.loop_id = m.agent_loop_id
-                LEFT JOIN agent_turns t ON t.message_row_id = m.id
-                WHERE m.group_id = ?
-                  AND (m.agent_loop_id IS NULL OR l.closed_at IS NOT NULL)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM agent_loops active
-                      WHERE active.scope_key = m.group_id AND active.closed_at IS NULL
-                        AND active.anchor_row_id = m.id
-                  )
-                  AND publication_seq >= ?
-                  AND (? IS NULL OR publication_seq <= ?)
-                  AND (l.loop_id IS NULL OR l.status NOT IN ('failed', 'interrupted')
-                       OR EXISTS (
-                           SELECT 1 FROM conversation_messages a
-                           WHERE a.agent_loop_id = l.loop_id AND a.role = 'assistant'
-                       ))
-                ORDER BY publication_seq, COALESCE(t.turn_index, -1), m.id
-            """, (scope, floor_seq, watermark, watermark)).fetchall()
+            rows = read_history_range(conn, query, params)
         return [
             {
                 **_normalize_conversation_row(row),
                 "id": int(row["id"]),
                 "message_id": "" if row["message_id"] is None else str(row["message_id"]),
                 "agent_loop_id": row["agent_loop_id"],
-                "publication_seq": int(row["publication_seq"]),
+                "publication_seq": int(row["history_position"]),
             }
             for row in rows
         ]

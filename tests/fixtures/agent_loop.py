@@ -253,3 +253,28 @@ class CollectingSink:
         )
         self.receipts.append(receipt)
         return receipt
+
+
+def seed_out_of_order_loops(store, scope):
+    """Publish B before A and leave another Loop with an assistant row open."""
+    from quickquip.llm.agent_records import (
+        LoopStatus, TextPolicy, TriggerKind, TurnOutputStatus, TurnResponseRecord,
+    )
+    from quickquip.llm.store_parts.agent_records import UserTriggerPayload
+
+    handles = {
+        name: store.begin_loop(scope, 0, TriggerKind.GROUP_DIRECT, UserTriggerPayload(
+            user_id=name, content=f"Question {name}",
+        ))
+        for name in ("A", "B", "active")
+    }
+    for name in ("B", "A", "active"):
+        handle = handles[name]
+        store.commit_turn(handle, TurnResponseRecord(
+            text=f"Answer {name}", text_policy=TextPolicy.ALLOWED,
+            output_status=TurnOutputStatus.VISIBLE, finish_reason="stop",
+        ), [], [])
+        if name != "active":
+            store.close_loop(handle, LoopStatus.COMPLETED, None)
+    loops = {loop.loop_id: loop for loop in store.load_closed_loops(scope)}
+    return loops[handles["B"].loop_id], loops[handles["A"].loop_id]

@@ -227,6 +227,13 @@ class _StoreBase:
             if "raw_content" not in conversation_columns:
                 conn.execute("ALTER TABLE conversation_messages ADD COLUMN raw_content TEXT")
 
+            epoch_event_columns = {row["name"] for row in conn.execute(
+                "PRAGMA table_info(epoch_events)"
+            )}
+            for column in ("old_floor_seq", "new_floor_seq"):
+                if column not in epoch_event_columns:
+                    conn.execute(f"ALTER TABLE epoch_events ADD COLUMN {column} INTEGER")
+
     # ── 群历史开关（#72）：群级启用状态存运行库，None 继承全局配置 ──
 
     def get_group_history_flag(self, group_id: int | str) -> bool | None:
