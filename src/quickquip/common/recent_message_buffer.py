@@ -17,6 +17,7 @@ class RecentMessage:
     message_id: str = ""
     image_urls: list[str] = field(default_factory=list)
     sender_role: str = "unknown"
+    mentioned_qq_ids: tuple[str, ...] = ()
 
 
 class RecentMessageBuffer:
@@ -53,6 +54,8 @@ class RecentMessageBuffer:
         }
         if include_created_at:
             row["created_at"] = item.created_at
+        if item.mentioned_qq_ids:
+            row["mentioned_qq_ids"] = list(item.mentioned_qq_ids)
         return row
 
     def _touch_group(self, group_key: str) -> None:
@@ -84,6 +87,7 @@ class RecentMessageBuffer:
         sender_role: str = "unknown",
         message_id: str = "",
         image_urls: list[str] | None = None,
+        mentioned_qq_ids: tuple[str, ...] = (),
         now_ts: float | None = None,
     ) -> None:
         normalized = text.strip()
@@ -110,6 +114,7 @@ class RecentMessageBuffer:
                 created_at=current_ts,
                 message_id=str(message_id) if message_id else "",
                 image_urls=normalized_image_urls,
+                mentioned_qq_ids=mentioned_qq_ids,
             )
         )
         self._touch_group(group_key)

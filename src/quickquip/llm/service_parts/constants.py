@@ -77,3 +77,9 @@ DEFAULT_ENABLED_TOOLS = [
 # 取消——彼时再插话已是过期噪音。主动 @/前缀、私聊与定时触发不受
 # 限制：用户明确要答案或计划任务按点发话，晚到也要发。
 PASSIVE_TRIGGER_QUEUE_PATIENCE_S = 60.0
+
+# One budget covers queueing, preprocessing, provider work and delegated tools.
+PASSIVE_LOOP_MAX_TOOL_ROUNDS = 4
+PASSIVE_LOOP_MAX_MODEL_CALLS = 6
+PASSIVE_LOOP_MAX_PHYSICAL_ATTEMPTS = 10
+PASSIVE_LOOP_WALL_CLOCK_BUDGET_S = 75.0

@@ -285,6 +285,33 @@ def test_plain_rule_reply_cq_literal_stays_text():
     assert _segment_snapshot(outbound) == [("text", {"text": "[CQ:at,qq=10001]"})]
 
 
+async def test_qa_judge_receives_prior_human_mention(harness_factory, monkeypatch):
+    h = harness_factory()
+    monkeypatch.setattr(
+        awakening_config_module, "_config",
+        AwakeningConfig(defaults=AwakeningDefaults(qa_threshold=0.5)),
+    )
+    monkeypatch.setattr(gm, "fetch_mention_names", AsyncMock(return_value={"42": "小周"}))
+    h.svc.quick_judge_detailed.return_value = QuickJudgeResult(
+        text='{"score": 0.1}', outcome="ok", provider_id="prov", model="test-model",
+    )
+
+    await h.handle(DummyGroupEvent(DummyMessage([
+        at_seg("42"), text_seg(" 然后我上传了文件"),
+    ]), message_id="previous"))
+    await h.handle(DummyGroupEvent(
+        DummyMessage([text_seg("怎么识别")]), message_id="current",
+    ))
+
+    h.svc.quick_judge_detailed.assert_awaited_once()
+    prompt = h.svc.quick_judge_detailed.await_args.args[0]
+    assert "然后我上传了文件" in prompt
+    assert "QQ42" in prompt and "当前发言人" in prompt and "距当前秒数" in prompt
+    assert prompt.count("怎么识别") == 1
+    h.svc.generate_reply.assert_not_awaited()
+    assert h.recorder.sent == []
+
+
 async def test_passive_trigger_excludes_current_message_from_context(harness_factory):
     h = harness_factory()
     h.awakening_state.bot_messages.add(

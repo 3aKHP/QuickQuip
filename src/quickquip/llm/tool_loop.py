@@ -5,6 +5,7 @@ from typing import Callable
 
 from quickquip.llm.agent_records import NativeOmissionReason, ToolSkipReason
 from quickquip.llm.generated_images import collect_generated_images
+from quickquip.llm.loop_budget import LoopBudgetExceeded, current_loop_budget, limit_loop_time
 from quickquip.llm.provider import LLMRequest
 from quickquip.llm.provider.trace import trace_agent_loop
 from quickquip.llm.tool_discovery import ToolDiscovery
@@ -42,6 +43,9 @@ async def run_tool_call_loop(
     result_space_probe: Callable[[LLMRequest], int] | None = None,
 ):
 
+    budget = current_loop_budget()
+    if budget is not None:
+        budget.check_model_available()
     client = build_provider_client(provider)
     max_rounds = max(0, min(runtime_config.tool_max_rounds, 16))
     max_calls = max(1, min(runtime_config.tool_max_calls_per_round, 32))
@@ -84,6 +88,8 @@ async def run_tool_call_loop(
 
     hosted_search_count = 0
     for round_index in range(search_failsafe_max_rounds + 1):
+        if budget is not None:
+            budget.check_model_available()
         if request_guard is not None:
             # §8.3：每次 provider HTTP 尝试前对最终 payload 复检预算；
             # 超限按契约终止 Loop（request_budget_exceeded），不放行 HTTP。
@@ -92,10 +98,15 @@ async def run_tool_call_loop(
         if on_provider_activity is not None:
             on_provider_activity()
         try:
-            response = await client.complete(current_request)
+            if budget is not None:
+                budget.start_model_call()
+            async with limit_loop_time(budget):
+                response = await client.complete(current_request)
         finally:
             if on_provider_activity is not None:
                 on_provider_activity()
+        if budget is not None:
+            budget.check_deadline()
         if request_guard is not None:
             request_guard(current_request)
         if on_round_complete is not None:
@@ -155,7 +166,13 @@ async def run_tool_call_loop(
         counted_calls = [call for call in other_calls if call.name not in meta_tool_names]
         has_counted_calls = bool(counted_calls)
 
+        if budget is not None:
+            # A tool batch needs a subsequent model completion even if it only
+            # contains search or discovery calls.
+            budget.check_model_available()
         if has_counted_calls and counted_rounds >= max_rounds:
+            if budget is not None:
+                raise LoopBudgetExceeded("tool_round_limit")
             response.text = response.text or "工具调用轮次已达上限，未能完成最终回答。"
             if turn_recorder is not None:
                 execution_ids = turn_recorder.on_turn(
@@ -307,6 +324,8 @@ async def run_tool_call_loop(
             return response
 
         if has_counted_calls:
+            if budget is not None:
+                budget.start_tool_round()
             counted_rounds += 1
 
         if round_index >= search_failsafe_max_rounds:
@@ -402,6 +421,8 @@ async def run_tool_call_loop(
         )
         declared_names = {spec.name for spec in current_request.tools}
         for call in selected_calls:
+            if budget is not None:
+                budget.check_model_available()
             if request_guard is not None:
                 request_guard(current_request)
             execution_id = execution_ids.get(call.id)
@@ -429,10 +450,11 @@ async def run_tool_call_loop(
                 if blocked_result is not None:
                     result = blocked_result
                 else:
-                    result = await tool_registry.execute(call, context)
-                    if request_guard is not None:
-                        request_guard(current_request)
-                    result = await result_pipeline.process_result(call, result)
+                    async with limit_loop_time(budget):
+                        result = await tool_registry.execute(call, context)
+                        if request_guard is not None:
+                            request_guard(current_request)
+                        result = await result_pipeline.process_result(call, result)
             if request_guard is not None:
                 request_guard(current_request)
             if tool_discovery_enabled and call.name == tool_search_name and not result.is_error:

@@ -1,6 +1,7 @@
 """ChatArchive：忠实归档、去重与窗口读取（1.15.2 A 线）。"""
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,6 +34,20 @@ def test_dedupe_by_message_id(tmp_path: Path):
     assert archive.record("10001", "n", "内容", ts=_ts(0), message_id="m1") is True
     assert archive.record("10001", "n", "内容", ts=_ts(0), message_id="m1") is False
     assert len(archive.read_all("10001")) == 1
+
+
+def test_startup_adds_speaker_index_to_existing_archive(tmp_path: Path):
+    path = tmp_path / "a.db"
+    archive = ChatArchive(path)
+    archive.record("10001", "张三", "已存档", ts=_ts(0), user_id="1")
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_archive_group_user_ts")
+
+    reopened = ChatArchive(path)
+    with sqlite3.connect(path) as conn:
+        columns = conn.execute("PRAGMA index_info(idx_archive_group_user_ts)").fetchall()
+    assert [column[2] for column in columns] == ["group_id", "user_id", "ts"]
+    assert [row["text"] for row in reopened.read_all("10001")] == ["已存档"]
 
 
 def test_dedupe_by_content_hash_without_message_id(tmp_path: Path):

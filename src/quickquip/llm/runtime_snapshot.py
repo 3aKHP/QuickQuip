@@ -72,10 +72,10 @@ def snapshot_entry(method):
 
 def chat_model_entry(method):
     @wraps(method)
-    async def wrapped(self, request):
+    async def wrapped(self, request, **kwargs):
         async with self.configuration_lease():
             if self.config.load_error or self.store is None:
-                return await method(self, request)
+                return await method(self, request, **kwargs)
             from quickquip.llm.config_document import resolve_model_provider
             settings = self.get_chat_settings(request.chat_id, chat_type=request.chat_type)
             try:
@@ -84,7 +84,7 @@ def chat_model_entry(method):
                 provider = None
             token = _REQUEST_PROVIDER.set((self, provider))
             try:
-                return await method(self, request)
+                return await method(self, request, **kwargs)
             finally:
                 _REQUEST_PROVIDER.reset(token)
     return wrapped

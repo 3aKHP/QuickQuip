@@ -5,6 +5,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
+from quickquip.llm.loop_budget import LoopBudgetExceeded
 from quickquip.llm.tools import (
     LLMToolCall,
     LLMToolOutput,
@@ -360,6 +361,8 @@ class ToolRegistry:
             result = registered.handler(arguments, context)
             if asyncio.iscoroutine(result):
                 result = await result
+        except LoopBudgetExceeded:
+            raise
         except Exception as exc:
             return LLMToolResult(
                 call_id=call.id,

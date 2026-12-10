@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import logging
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from quickquip.chat.awakening.config import (
     AwakeningConfig,
@@ -21,6 +21,7 @@ from quickquip.chat.awakening.judge import (
     llm_judge,
     resolve_judge_settings,
 )
+from quickquip.chat.awakening.qa_context import build_qa_context
 from quickquip.chat.awakening.state import AwakeningState, get_state
 from quickquip.chat.awakening.text_signals import (
     QA_FAST_PATTERNS,
@@ -108,6 +109,8 @@ _RELEVANCE_INSTRUCTION = (
 )
 _QA_INSTRUCTION = (
     "判定结果显示用户提出了可能需要你回答的问题。请直接回答当前问题，"
+    "如果眼前的群聊语境不足以理解用户指的是什么，请简短自然地回应或问一句澄清，"
+    "无需为此翻查久远的群聊记录。"
     "不要说明答疑判定或唤醒机制。"
 )
 _PASSIVE_IMAGE_INSTRUCTION = (
@@ -364,6 +367,12 @@ async def check_qa(
     state: AwakeningState | None = None,
     timeout: float = 2.0,
     max_tokens: int = 256,
+    *,
+    recent_messages: Sequence[Mapping[str, Any]] | None = None,
+    user_id: int | str | None = None,
+    bot_self_id: int | str | None = None,
+    mentioned_qq_ids: Sequence[str] = (),
+    now_ts: float | None = None,
 ) -> AwakeningTriggerResult | None:
     """Check if user message is a question needing a professional answer.
 
@@ -380,7 +389,15 @@ async def check_qa(
     st = state or get_state()
 
     # Check LLM cache
-    cache_text = llm_cache_text(message_text, settings.qa_threshold)
+    context = build_qa_context(
+        recent_messages,
+        user_id=user_id,
+        bot_self_id=bot_self_id,
+        mentioned_qq_ids=mentioned_qq_ids,
+        message_text=message_text,
+        now_ts=now_ts,
+    )
+    cache_text = llm_cache_text(message_text, settings.qa_threshold, context=context)
     cached = st.llm_cache_get(_RULE_QA, group_id, cache_text)
     if cached is not None:
         if not cached:
@@ -393,8 +410,11 @@ async def check_qa(
         )
 
     # Stage 2: LLM judge（仅业务 true/false 写入判定缓存；技术失败 fail-closed 不缓存）
+    user_prompt = message_text.strip()
+    if context:
+        user_prompt = f"{context}\n[当前消息] {user_prompt}"
     outcome = await llm_judge(
-        svc, QA_SYSTEM, message_text.strip(), settings.qa_threshold, timeout, max_tokens
+        svc, QA_SYSTEM, user_prompt, settings.qa_threshold, timeout, max_tokens
     )
     cache_business_outcome(st, _RULE_QA, group_id, cache_text, outcome)
 
@@ -420,6 +440,10 @@ async def check_awakening_triggers(
     rule_enabled: Callable[[str], bool] | None = None,
     rate_available: Callable[[str], bool] | None = None,
     config: AwakeningConfig | None = None,
+    recent_messages: Sequence[Mapping[str, Any]] | None = None,
+    bot_self_id: int | str | None = None,
+    mentioned_qq_ids: Sequence[str] = (),
+    now_ts: float | None = None,
 ) -> AwakeningTriggerResult | None:
     if not bool(llm_settings.enabled):
         return None
@@ -458,7 +482,12 @@ async def check_awakening_triggers(
 
     if _rule_enabled(_RULE_QA) and _rate_available(_RULE_QA):
         result = await check_qa(
-            group_id, message_text, settings, svc, st, judge.timeout, judge.max_tokens
+            group_id, message_text, settings, svc, st, judge.timeout, judge.max_tokens,
+            recent_messages=recent_messages,
+            user_id=user_id,
+            bot_self_id=bot_self_id,
+            mentioned_qq_ids=mentioned_qq_ids,
+            now_ts=now_ts,
         )
         if result is not None:
             return result
