@@ -12,11 +12,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from quickquip.common.sensitive_filter import (
-    DEFAULT_OUTPUT_FALLBACK,
-    SensitiveFilter,
-    log_hits as _log_sensitive_hits,
-)
+from quickquip.common.sensitive_filter import SensitiveFilter
 from quickquip.llm.image_preprocessor import ImageDescription
 from quickquip.llm.persona_compiler import match_persona_lore
 from quickquip.llm.reply_presentation import PreparedReply, plain_reply, prepare_reply
@@ -416,33 +412,26 @@ def finalize_reply(
     sensitive: SensitiveFilter,
     scope_key: str,
     allow_empty: bool = False,
+    prepared: PreparedReply | None = None,
 ) -> PreparedReply:
-    """输出后处理：剥推理头、折叠空行、内置搜索来源块与敏感词输出扫描。
-
-    敏感命中只观察不改变重试；blocked 时正文与落库共用 fallback 文本
-    （毒化下一轮上下文的内容不落 history）。``allow_empty``：响应携带
-    模型产出图片而无正文时保持空文本（占位提示会跟图片一起发给用户）。
-    """
-    prepared = prepare_reply(
-        response, empty_placeholder="" if allow_empty else EMPTY_REPLY_PLACEHOLDER,
-    )
-    text = prepared.text
-
-    if response.web_search is not None:
+    """Finalize the prepared output, reusing the recorded projection when available."""
+    if prepared is None:
+        prepared = prepare_reply(
+            response,
+            sensitive_scan=sensitive.scan if sensitive.is_loaded else None,
+            scope_key=scope_key,
+        )
+    report = prepared.web_search
+    if report is not None:
         logger.info(
-            "LLM built-in web search: provider=%s model=%s queries=%s sources=%s",
+            "LLM built-in web search: provider=%s model=%s query_count=%d sources=%s",
             provider_id,
             model,
-            response.web_search.queries,
-            [source.url for source in response.web_search.sources],
+            len(report.queries),
+            [source.url for source in report.sources],
         )
-
-    if sensitive.is_loaded:
-        output_scan = sensitive.scan(text)
-        if output_scan.hits:
-            _log_sensitive_hits("output", scope_key, output_scan)
-        if output_scan.blocked:
-            return plain_reply(DEFAULT_OUTPUT_FALLBACK)
+    if not prepared.text and not allow_empty:
+        return plain_reply(EMPTY_REPLY_PLACEHOLDER)
     return prepared
 
 

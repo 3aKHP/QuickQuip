@@ -375,15 +375,11 @@ def _patch_pipeline_filter(monkeypatch, tmp_path) -> None:
 
 
 def _assert_scrubbed(message: LLMConversationMessage, *, preserved_marker: str) -> None:
-    """长文单命中：标记 scrub（占位符替换、骨架保留），与 search_web 同门槛。
-
-    scrub 产物取归一化形态（casefold、空格剔除），骨架标记按同一口径断言。
-    """
+    """长文单命中时标记 scrub，并保留原始输出结构。"""
     assert message.is_tool_error
     assert SCRUB_PLACEHOLDER in message.content
     assert "blocked" not in message.content
-    normalized_marker = preserved_marker.casefold().replace(" ", "").replace("\t", "")
-    assert normalized_marker in message.content
+    assert preserved_marker in message.content
 
 
 class _BlockedSearchClient:

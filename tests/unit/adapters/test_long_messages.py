@@ -44,7 +44,7 @@ def test_split_long_message_prefers_paragraph_boundaries():
 async def test_send_long_group_message_uses_forward_nodes():
     bot = _ForwardBot()
 
-    await send_long_group_message(
+    delivered = await send_long_group_message(
         bot,
         123,
         "a" * 900,
@@ -52,6 +52,7 @@ async def test_send_long_group_message_uses_forward_nodes():
         log_name="profile",
     )
 
+    assert delivered is True
     assert bot.calls[0][0] == "send_group_forward_msg"
     payload = bot.calls[0][1]
     assert payload["group_id"] == 123
@@ -135,7 +136,7 @@ async def test_send_long_group_message_blocks_before_forward_and_image_fallback(
         lambda *args, **kwargs: rendered.append(args) or b"png",
     )
 
-    await send_long_group_message(
+    delivered = await send_long_group_message(
         bot,
         456,
         "长文内容包含违禁词" * 50,
@@ -143,6 +144,7 @@ async def test_send_long_group_message_blocks_before_forward_and_image_fallback(
         log_name="daily_summary",
     )
 
+    assert delivered is False
     assert rendered == []
     assert len(bot.sent) == 1
     assert bot.sent[0]["group_id"] == 456

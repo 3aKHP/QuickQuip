@@ -10,10 +10,13 @@ mutable state here (remaining image budget) has this single owner.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import replace
+from typing import Any
 
 from quickquip.common.sensitive_filter import (
-    SCRUB_PLACEHOLDER,
+    ScanResult,
+    SensitiveFilter,
     get_filter as _get_sensitive_filter,
     log_hits as _log_sensitive_hits,
 )
@@ -39,6 +42,63 @@ _TOOL_IMAGE_PREPROCESSING_UNAVAILABLE = (
     "工具返回了图片，但当前模型无法直接读取图片，且前置图片识别服务不可用；已省略图片。"
 )
 _TOOL_IMAGE_PREPROCESSING_FAILED = "工具图片转述失败，已省略图片。"
+
+
+def _result_strings(value: object) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _result_strings(key)
+            yield from _result_strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _result_strings(item)
+
+
+def _scrub_result_strings(value: Any, sensitive: SensitiveFilter) -> Any:
+    if isinstance(value, str):
+        return sensitive.scrub(value)
+    if isinstance(value, list):
+        return [_scrub_result_strings(item, sensitive) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_result_strings(item, sensitive) for item in value)
+    if isinstance(value, dict):
+        scrubbed = {}
+        for key, item in value.items():
+            clean_key = _scrub_result_strings(key, sensitive)
+            if clean_key != key:
+                # Keep both values if redaction makes two distinct keys identical.
+                suffix = 2
+                candidate = clean_key
+                while candidate in value or candidate in scrubbed:
+                    candidate = f"{clean_key} ({suffix})"
+                    suffix += 1
+                clean_key = candidate
+            scrubbed[clean_key] = _scrub_result_strings(item, sensitive)
+        return scrubbed
+    return value
+
+
+def _decode_result_content(content: str) -> tuple[str | dict | list, list[Any]]:
+    if not content.lstrip().startswith(("{", "[")):
+        return content, []
+
+    overwritten: list[Any] = []
+
+    def collect_object(pairs: list[tuple[str, Any]]) -> dict:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                # The model could still read overwritten values in the original JSON text.
+                overwritten.append(result[key])
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(content, object_pairs_hook=collect_object), overwritten
+    except (ValueError, RecursionError):
+        return content, []
 
 
 def _append_tool_notice(result: LLMToolResult, notice: str) -> LLMToolResult:
@@ -125,38 +185,38 @@ class ToolResultPipeline:
         tool_result rich in flagged terms then rides into the next
         provider request as part of `messages` and trips the gateway."""
         sensitive = self._sensitive
-        if sensitive is None or not sensitive.is_loaded or not result.content:
+        if sensitive is None or not sensitive.is_loaded:
             return result
-        result_scan = sensitive.scan(
-            result.content + (json.dumps(result.search_metadata, ensure_ascii=False)
-                              if result.search_metadata else "")
-        )
-        if result_scan.hits:
-            _log_sensitive_hits(
-                f"tool_result:{call.name}", self._scope_key, result_scan,
-            )
-        if result_scan.blocked:
-            block_count = sum(
-                1 for h in result_scan.hits if h.severity == "block"
-            )
-            if (
-                block_count > _TOOL_RESULT_SCRUB_HIT_LIMIT
-                or len(result.content) < _TOOL_RESULT_MIN_USABLE_LEN
-            ):
-                return LLMToolResult(
-                    call_id=result.call_id,
-                    name=result.name,
-                    content=_TOOL_RESULT_BLOCK_REPLACEMENT,
-                    is_error=True,
-                )
-            scrubbed = sensitive.scrub(result.content, SCRUB_PLACEHOLDER)
-            return LLMToolResult(
-                call_id=result.call_id,
-                name=result.name,
-                content=scrubbed,
-                is_error=True,
-            )
-        return result
+
+        content, overwritten = _decode_result_content(result.content)
+        metadata = result.search_metadata
+        content_hits = [
+            hit for value in _result_strings((content, overwritten))
+            for hit in sensitive.scan(value).hits
+        ]
+        metadata_scan = ScanResult([
+            hit for value in _result_strings(metadata) for hit in sensitive.scan(value).hits
+        ])
+        combined_scan = ScanResult([*content_hits, *metadata_scan.hits])
+        if combined_scan.hits:
+            _log_sensitive_hits(f"tool_result:{call.name}", self._scope_key, combined_scan)
+
+        if metadata_scan.blocked:
+            result = replace(result, search_metadata=_scrub_result_strings(metadata, sensitive))
+
+        block_count = sum(hit.severity == "block" for hit in content_hits)
+        if not block_count:
+            return result
+        if (
+            block_count > _TOOL_RESULT_SCRUB_HIT_LIMIT
+            or len(result.content) < _TOOL_RESULT_MIN_USABLE_LEN
+        ):
+            scrubbed = _TOOL_RESULT_BLOCK_REPLACEMENT
+        else:
+            scrubbed = _scrub_result_strings(content, sensitive)
+            if isinstance(content, (dict, list)):
+                scrubbed = json.dumps(scrubbed, ensure_ascii=False)
+        return replace(result, content=scrubbed, images=[], is_error=True)
 
     def _apply_image_budget(self, result: LLMToolResult) -> LLMToolResult:
         if result.is_error and result.images:

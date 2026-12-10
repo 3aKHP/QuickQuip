@@ -23,6 +23,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from quickquip.chat.config import BEIJING_TIMEZONE
+from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK
 from quickquip.llm.runtime_snapshot import leased_service
 from quickquip.chat.period_report import (
     PERIOD_WEEKLY,
@@ -44,7 +45,8 @@ MONTHLY_PUBLISH_MAX_AGE_DAYS = 35
 
 # 发送回调契约：接收 store 行（含 group_id/content/model_used 等），送达失败时抛异常。
 # 由 adapter 提供，内部负责 bot_action_trace、合并转发节点与 int(group_id) 转换。
-SendRow = Callable[[dict], Awaitable[None]]
+# False reports that the filter fallback was delivered. None supports older callbacks.
+SendRow = Callable[[dict], Awaitable[bool | None]]
 
 
 def _is_daily_summary_expired(
@@ -235,8 +237,17 @@ async def publish_summary_one(
     group_id = row["group_id"]
     summary_date = row["summary_date"]
     try:
-        await send(row)
-        store.mark_published(group_id, summary_date)
+        delivered = await send(row)
+        if delivered is False:
+            updated = store.mark_published(
+                group_id, summary_date,
+                replacement_content=DEFAULT_OUTPUT_FALLBACK,
+                expected_content=row["content"],
+            )
+            if not updated:
+                return
+        else:
+            store.mark_published(group_id, summary_date)
         logger.info("daily_summary: published for group %s (%s)", group_id, summary_date)
     except Exception as exc:
         record_failure = getattr(store, "record_publish_failure", None)
@@ -460,8 +471,17 @@ async def publish_period_one(
     group_id = row["group_id"]
     period_key = row["period_key"]
     try:
-        await send(row)
-        store.mark_published(group_id, period_type, period_key)
+        delivered = await send(row)
+        if delivered is False:
+            updated = store.mark_published(
+                group_id, period_type, period_key,
+                replacement_content=DEFAULT_OUTPUT_FALLBACK,
+                expected_content=row["content"],
+            )
+            if not updated:
+                return
+        else:
+            store.mark_published(group_id, period_type, period_key)
         logger.info(
             "period_report[%s]: published for group %s (%s)",
             period_type, group_id, period_key,

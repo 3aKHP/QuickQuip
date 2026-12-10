@@ -538,3 +538,45 @@ async def test_period_report_and_daily_summary_render_v3_persona(monkeypatch):
         assert "深蓝风衣" in req.system_prompt
         assert "清静直白短句" in req.system_prompt
         assert "SUMMARY_HIDDEN_ARCHIVE" not in req.system_prompt
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly", "monthly"])
+async def test_summary_scrubs_archive_and_names_and_replaces_blocked_output(
+    monkeypatch, tmp_path, caplog, kind,
+):
+    from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK, SCRUB_PLACEHOLDER
+    from quickquip.llm import summarize
+    from quickquip.llm.config import DailySummaryConfig
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    sensitive = make_sensitive_filter(tmp_path, "block", "foob")
+    monkeypatch.setattr(summarize, "get_filter", lambda: sensitive)
+    stub = _StubClient(LLMResponse(text="总结包含 FoOb", model="m1", finish_reason="stop"))
+    monkeypatch.setattr(summarize, "build_provider_client", lambda provider: stub)
+    archive = [{"ts": 1600000000.0, "sender": "Archive Name", "text": "Original FoOb Text"}]
+    names = {"10002": "Display FoOb Name"}
+    config = _llm_config()
+    kwargs = dict(
+        name_table=names, llm_config=config, default_provider_id="a", default_model="m1",
+        local_tz=LOCAL_TZ,
+    )
+
+    if kind == "daily":
+        result = await summarize.generate_daily_summary(
+            archive, config.personas["default"], "10001", date_label="测试日期",
+            summary_config=DailySummaryConfig(), **kwargs,
+        )
+    else:
+        result = await generate_period_report(
+            archive, config.personas["default"], "10001", period_label="测试日期",
+            period_kind=kind, length_hint=100, model_cascade=["a/m1"], **kwargs,
+        )
+
+    assert result == (DEFAULT_OUTPUT_FALLBACK, "a/m1")
+    request, = stub.requests
+    assert f"Original {SCRUB_PLACEHOLDER} Text" in request.messages[0].content
+    assert f"10002 → Display {SCRUB_PLACEHOLDER} Name" in request.system_prompt
+    assert archive[0]["text"] == "Original FoOb Text"
+    assert names["10002"] == "Display FoOb Name"
+    assert "sensitive_filter[summary_output] blocked scope=10001" in caplog.text
+    assert "foob" not in caplog.text.lower()

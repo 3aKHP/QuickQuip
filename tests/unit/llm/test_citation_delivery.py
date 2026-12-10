@@ -223,3 +223,55 @@ def test_source_metadata_does_not_bypass_native_cipher_size_limit(tmp_path, loca
     serialized = json.dumps(turn.presentation)
     assert "cipher-sentinel" not in serialized
     assert "https://source.example/" in serialized
+
+
+async def test_recorder_and_finalization_share_filtered_gemini_sources(tmp_path, caplog):
+    from quickquip.llm.provider.gemini import GeminiProviderClient
+    from quickquip.llm.reply_presentation import validate_presentation
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    fact = "这是一条经核实的事实。"
+    urls = [f"https://site{i}.example/ref" for i in range(5)]
+    titles = ["FOOB", "甲站", "乙站", "丙站", "引用 foob"]
+    grounding = {
+        "webSearchQueries": ["正常检索"],
+        "groundingChunks": [
+            {"web": {"uri": url, "title": title}} for url, title in zip(urls, titles)
+        ],
+        "groundingSupports": [{"segment": {"startIndex": 0}, "groundingChunkIndices": [0, 2, 4]}],
+    }
+    response = GeminiProviderClient._parse_candidate(
+        {"content": {"parts": [{"text": fact}]}, "groundingMetadata": grounding},
+        "model",
+    )
+    sensitive = make_sensitive_filter(tmp_path, "block", "foob")
+    store = LLMStore(tmp_path / "filtered.db")
+    sent = []
+
+    async def sink(delivery_id, payload):
+        sent.append(payload["text"])
+        return DeliveryReceipt(DeliveryStatus.SENT, message_id=f"message-{len(sent)}")
+
+    recorder = _recorder(store, scan=sensitive.scan, sink=sink)
+    recorder.on_turn(response, declared_calls=[], executable_calls=[], has_more_rounds=False)
+    await recorder.deliver_turn()
+    recorder.close(LoopStatus.COMPLETED, None)
+    turn = store.load_closed_loops("scope")[0].turns[0]
+    with caplog.at_level("INFO"):
+        prepared = finalize_reply(
+            response, provider_id="gemini", model="model", sensitive=sensitive, scope_key="scope",
+            prepared=recorder.prepared_for(response),
+        )
+
+    assert turn.text == prepared.text
+    assert turn.presentation == prepared.presentation
+    validate_presentation(turn.presentation, turn.text)
+    assert "".join(sent) == fact == prepared.display.text
+    assert all(f"site{i}.example" in prepared.text for i in (1, 2, 3))
+    assert [source["url"] for source in turn.search_summary["sources"]] == urls[1:4]
+    assert turn.presentation["search"]["raw_metadata"] is None
+    assert turn.native_state is None
+    assert turn.native_omission_reason == NativeOmissionReason.SENSITIVE_BLOCK
+    assert "sensitive_filter[output_citation]" in caplog.text
+    assert urls[3] in caplog.text and urls[0] not in caplog.text and urls[4] not in caplog.text
+    assert "foob" not in caplog.text.lower()

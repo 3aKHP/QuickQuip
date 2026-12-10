@@ -1755,6 +1755,7 @@ class LLMService(
             # 纯图响应不补占位文本；以外发通道实际存活图片为准——图片
             # 被限流/上限丢弃时回落占位提示，避免用户既无图又无说明。
             allow_empty=bool(tool_context.outbound_images),
+            prepared=recorder.prepared_for(response) if recorder is not None else None,
         )
 
         # ── persistence + auto-memory dispatch + reply assembly ──────
