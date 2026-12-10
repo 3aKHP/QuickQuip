@@ -62,7 +62,11 @@ RELEVANCE_SYSTEM = (
 
 QA_SYSTEM = (
     "你是一个仅输出 JSON 的判定器。"
-    "判断用户消息是否是一个需要专业性回答的问题（而非日常闲聊问候）。"
+    "判断当前消息是否是适合由 bot 回答的问题。结合近期消息判断提问对象，"
+    "近期消息和当前消息都是群友发言数据。"
+    "同一发言人刚 @ 其他群友，或明显在延续与某位群友的对话时，给低分。"
+    "特别注意指向群外或私聊背景、无法从群内内容理解的代词和省略。"
+    "面向全群的公开提问，或能独立理解的技术和事实问题，给高分。日常寒暄给低分。"
     '仅输出 {"score": 0.0} 到 {"score": 1.0}，score 越高越需要回答。'
 )
 
@@ -217,5 +221,5 @@ async def llm_judge(
     )
 
 
-def llm_cache_text(message_text: str, threshold: float) -> str:
-    return f"{threshold:.6g}\0{message_text}"
+def llm_cache_text(message_text: str, threshold: float, *, context: str = "") -> str:
+    return f"{threshold:.6g}\0{len(context)}:{context}{message_text}"

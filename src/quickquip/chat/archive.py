@@ -129,6 +129,10 @@ class ChatArchive:
                 "CREATE INDEX IF NOT EXISTS idx_archive_group_ts"
                 " ON archive_messages(group_id, ts)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_archive_group_user_ts"
+                " ON archive_messages(group_id, user_id, ts)"
+            )
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS archive_meta (
                     key   TEXT PRIMARY KEY,

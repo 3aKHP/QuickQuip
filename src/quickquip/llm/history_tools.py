@@ -302,8 +302,9 @@ SEARCH_GROUP_HISTORY_SPEC = LLMToolSpec(
         "返回命中预览与来源引用。适合查「之前谁说过什么」。"
         "时间用 YYYY-MM-DD 或 ISO 8601（北京时间）；缺省查最近 "
         f"{DEFAULT_WINDOW_DAYS} 天，跨度最大 {MAX_RANGE_DAYS} 天。"
-        "terms 最多 5 个词项，任一命中即算匹配。"
-        "结果含覆盖范围说明；游标 cursor 可向更早方向续查。"
+        "首次搜索至少提供 terms 或 speaker。terms 最多 5 个词项，任一命中即匹配。"
+        "只传 speaker 时按新→旧返回该成员在窗口内的最近发言。"
+        "结果含覆盖范围说明。传 cursor 沿用原搜索快照向更早续查，忽略同时传入的筛选参数。"
         "只读，不改写任何记录。"
     ),
     input_schema={
@@ -312,12 +313,18 @@ SEARCH_GROUP_HISTORY_SPEC = LLMToolSpec(
             "terms": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "1-5 个搜索词项，任一命中即算匹配",
+                "description": "1-5 个搜索词项，任一命中即匹配。首次搜索至少提供 terms 或 speaker",
             },
             "start": {"type": "string", "description": "起始时间（含），缺省为窗口起点"},
             "end": {"type": "string", "description": "结束时间（不含），缺省为现在"},
-            "speaker": {"type": "string", "description": "按成员过滤：QQ 号或名字"},
-            "cursor": {"type": "string", "description": "续查上一页返回的游标"},
+            "speaker": {
+                "type": "string",
+                "description": "QQ 号或唯一匹配的名字。可单独搜索该成员的发言，按新→旧返回",
+            },
+            "cursor": {
+                "type": "string",
+                "description": "沿用原搜索快照续查。忽略同时传入的筛选参数",
+            },
         },
         "required": [],
     },
@@ -466,21 +473,20 @@ async def run_group_history_search(deps: HistoryToolDeps, arguments, context) ->
     if state is None:
         return _DISABLED_REPLY
 
-    raw_terms = arguments.get("terms") or []
     cursor = str(arguments.get("cursor") or "").strip()
 
-    if cursor and not raw_terms:
+    if cursor:
         outcome = await asyncio.to_thread(
             deps.query_service.search_continue,
             group_id, state.session, cursor_token=cursor,
         )
         return _render_search_outcome(deps, outcome, state)
-    if cursor:
-        return "续查只需传 cursor，不要同时传搜索条件。"
 
+    raw_terms = arguments.get("terms") or []
     terms = [str(t).strip() for t in raw_terms if str(t).strip()]
-    if not terms:
-        return "缺少搜索词项：terms 至少提供一个非空词。"
+    speaker = str(arguments.get("speaker") or "").strip()
+    if not terms and not speaker:
+        return "缺少搜索条件：请至少提供 terms 或 speaker。"
 
     now = datetime.now(tz=BEIJING_TZ)
     start = (
@@ -500,7 +506,6 @@ async def run_group_history_search(deps: HistoryToolDeps, arguments, context) ->
         start_dt = end_dt - timedelta(days=MAX_RANGE_DAYS)
 
     speaker_user_ids: list[str] | None = None
-    speaker = str(arguments.get("speaker") or "").strip()
     if speaker:
         if speaker.isdigit():
             speaker_user_ids = [speaker]
@@ -539,9 +544,14 @@ def _render_search_outcome(deps: HistoryToolDeps, outcome, state: HistoryToolSta
 
     if not outcome.hits:
         if outcome.status is QueryStatus.PARTIAL:
+            next_step = (
+                f"可用 cursor 续查：{outcome.cursor_token}"
+                if outcome.scanned_rows > 0 and outcome.cursor_token
+                else "请缩小时间窗口后重试。"
+            )
             return (
                 f"已扫描 {outcome.scanned_rows} 行未见命中，窗口未扫尽，"
-                "不能断言历史中不存在；可用 cursor 续查。\n" + coverage_line
+                f"不能断言历史中不存在。{next_step}\n{coverage_line}"
             )
         return "查询窗口内没有匹配的消息。\n" + coverage_line
 

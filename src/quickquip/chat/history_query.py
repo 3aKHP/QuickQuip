@@ -28,7 +28,7 @@ import logging
 import secrets
 import sqlite3
 import threading
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from time import monotonic
 from typing import Any
@@ -327,13 +327,13 @@ class HistoryQueryService:
         speaker_user_ids: list[str] | None = None,
         max_hits: int = 5,
     ) -> SearchOutcome:
-        """按词项搜索当前群归档窗口（新→旧）。新搜索必须有非空 terms；
-        续页走 ``search_continue``。"""
+        """按词项或成员搜索当前群归档窗口（新→旧）。续页走 ``search_continue``。"""
         gid = self._try_group(group_id)
         if gid is None:
             return SearchOutcome(status=QueryStatus.INVALID_REQUEST, detail="bad_group")
         clean_terms = [str(t).strip() for t in terms if str(t).strip()]
-        if not clean_terms:
+        speaker_ids = [str(u).strip() for u in (speaker_user_ids or []) if str(u).strip()]
+        if not clean_terms and not speaker_ids:
             return SearchOutcome(status=QueryStatus.INVALID_REQUEST, detail="empty_terms")
         if len(clean_terms) > MAX_TERMS:
             return SearchOutcome(status=QueryStatus.INVALID_REQUEST, detail="too_many_terms")
@@ -350,7 +350,7 @@ class HistoryQueryService:
             "terms": clean_terms,
             "start": float(start_ts),
             "end": float(end_ts),
-            "speaker_ids": [str(u) for u in (speaker_user_ids or [])],
+            "speaker_ids": speaker_ids,
             "snapshot_max_id": snapshot,
             "last_key": None,
             "max_hits": int(max_hits),
@@ -466,11 +466,14 @@ class HistoryQueryService:
         )
 
     def _run_search(self, session: HistorySession, state: dict[str, Any]) -> SearchOutcome:
+        # Each cursor advances from its own position, including when a page is retried.
+        state = dict(state)
         gid: str = state["group_id"]
         terms: list[str] = state["terms"]
         max_hits: int = max(1, int(state.get("max_hits", 5)))
         flat_variants = [v for t in terms for v in _term_variants(t)]
         like_clauses = " OR ".join("m.text LIKE ? ESCAPE '\\'" for _ in flat_variants)
+        term_clause = f" AND ({like_clauses})" if flat_variants else ""
         like_params = [f"%{_like_escape(v)}%" for v in flat_variants]
         speaker_ids: list[str] = [u for u in (state.get("speaker_ids") or []) if u]
         speaker_clause = ""
@@ -478,6 +481,12 @@ class HistoryQueryService:
             speaker_clause = (
                 " AND m.user_id IN (" + ",".join("?" for _ in speaker_ids) + ")"
             )
+
+        if "coverage" in state:
+            coverage = CoverageInfo(**state["coverage"]) if state["coverage"] is not None else None
+        else:
+            coverage = self.coverage(gid)
+            state["coverage"] = asdict(coverage) if coverage is not None else None
 
         deadline_at = monotonic() + self.query_deadline_s
         deadline_hit = threading.Event()
@@ -491,7 +500,7 @@ class HistoryQueryService:
         if conn is None:
             return SearchOutcome(
                 status=QueryStatus.UNAVAILABLE,
-                coverage=self.coverage(gid),
+                coverage=coverage,
                 detail="archive_unavailable",
             )
 
@@ -521,8 +530,7 @@ class HistoryQueryService:
                           SELECT 1 FROM recalled_messages r
                           WHERE r.group_id = m.group_id
                             AND r.message_id = m.message_id
-                      ){speaker_clause}{keyset_clause}
-                      AND ({like_clauses})
+                      ){speaker_clause}{keyset_clause}{term_clause}
                     ORDER BY m.ts DESC, m.id DESC
                     LIMIT ?
                     """,
@@ -539,7 +547,7 @@ class HistoryQueryService:
                 ).fetchall()
                 scanned += len(rows)
                 for row in rows:
-                    if self._row_matches(row["text"], flat_variants):
+                    if not flat_variants or self._row_matches(row["text"], flat_variants):
                         hits.append(self._row_to_message(row))
                         if len(hits) >= max_hits:
                             break
@@ -564,13 +572,13 @@ class HistoryQueryService:
             else:
                 return SearchOutcome(
                     status=QueryStatus.UNAVAILABLE,
-                    coverage=self.coverage(gid),
+                    coverage=coverage,
                     detail="database_busy",
                 )
         except sqlite3.Error:
             return SearchOutcome(
                 status=QueryStatus.UNAVAILABLE,
-                coverage=self.coverage(gid),
+                coverage=coverage,
                 detail="database_error",
             )
         finally:
@@ -578,7 +586,7 @@ class HistoryQueryService:
             conn.close()
 
         has_more = not exhausted
-        cursor_token = session.issue(state) if has_more else None
+        cursor_token = session.issue(state) if has_more and scanned else None
         status = (
             QueryStatus.OK
             if hits
@@ -591,7 +599,7 @@ class HistoryQueryService:
             has_more=has_more,
             stop_reason=stop_reason,
             cursor_token=cursor_token,
-            coverage=self.coverage(gid),
+            coverage=coverage,
             internal_state=state,
         )
 

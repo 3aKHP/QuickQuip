@@ -40,6 +40,7 @@ from quickquip.chat.history_query import (
     HistoryQueryService,
     HistorySession,
 )
+from quickquip.llm.loop_budget import LoopBudgetExceeded, current_loop_budget
 from quickquip.llm.provider import LLMRequest
 from quickquip.llm.provider.base import LLMConversationMessage
 from quickquip.llm.provider.trace import (
@@ -609,12 +610,24 @@ async def run_history_investigation(
     limits = limits or InvestigationLimits()
     group_key = str(group_id)
     started = time.monotonic()
-    state = _RunnerState(deadline=started + limits.timeout_seconds, limits=limits)
+    parent_budget = current_loop_budget()
+    own_deadline = started + limits.timeout_seconds
+    deadline = own_deadline
+    if parent_budget is not None:
+        parent_budget.check_model_available()
+        deadline = min(deadline, parent_budget.deadline_monotonic)
+    parent_limited = parent_budget is not None and deadline == parent_budget.deadline_monotonic
+    state = _RunnerState(
+        deadline=deadline,
+        limits=limits,
+    )
     parent_check = _make_parent_check(parent_cancel_check)
 
     def _guard_activity() -> None:
         if parent_check is not None:
             parent_check()
+        if parent_budget is not None:
+            parent_budget.check_deadline()
         if time.monotonic() > state.deadline:
             raise InvestigationDeadline("timeout")
         if state.tool_calls > limits.max_tool_calls:
@@ -765,10 +778,12 @@ async def run_history_investigation(
         parsed = None
         error: str | None = None
         parent_loop_id = current_agent_loop_id()
+        remaining = state.deadline - time.monotonic()
+        investigation_timeout = asyncio.timeout(max(0 if parent_limited else 0.05, remaining))
         try:
             # R05：真实 deadline 包住完整调查（含 provider 等待与重试）；
             # 父失效看门狗在等待期每 2 秒复核一次，取消传播
-            async with asyncio.timeout(max(0.05, state.deadline - time.monotonic())):
+            async with investigation_timeout:
                 with agent_loop_trace_boundary(parent_loop_id), _sub_usage_scope(parent_scope_key):
                     response = await run_with_parent_watchdog(
                         run_tool_call_loop(
@@ -841,6 +856,8 @@ async def run_history_investigation(
                             # 监控（原来只有工具循环被看护，修复等待期间
                             # 父会话清空不能及时取消），修复完成后补一次
                             # 显式复查再进交付路径
+                            if parent_budget is not None:
+                                parent_budget.start_model_call()
                             repaired = await run_with_parent_watchdog(
                                 counting_client.complete(repair_request),
                                 parent_check,
@@ -850,12 +867,14 @@ async def run_history_investigation(
                                 parent_check()
                             parsed = _parse_report(repaired.text or "")
                             error = _validate_report(parsed, recording)
-                        except (InvestigationDeadline, ParentCancelled):
+                        except (InvestigationDeadline, ParentCancelled, LoopBudgetExceeded):
                             raise
                         except Exception as exc:
                             log.warning("history investigation repair failed: %s", exc)
                             error = f"修复调用失败：{exc}"
-        except TimeoutError:
+        except TimeoutError as exc:
+            if parent_limited and investigation_timeout.expired():
+                raise LoopBudgetExceeded("deadline") from exc
             log.info("history investigation timed out after %.0fs", limits.timeout_seconds)
             return _result(
                 "partial",
@@ -874,7 +893,7 @@ async def run_history_investigation(
                 stop_reason=str(exc),
                 detail="调查因预算触顶中止；以下为已读证据。",
             )
-        except ParentCancelled:
+        except (ParentCancelled, LoopBudgetExceeded):
             raise
         except Exception as exc:  # provider/协议层异常：失败返回
             log.warning("history investigation failed: %s", exc)

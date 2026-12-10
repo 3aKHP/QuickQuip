@@ -124,18 +124,20 @@ LLM 对话默认仅在三类显式入口触发：
 
 ### 3.1 唤醒模块
 
-唤醒实现在 `src/quickquip/chat/awakening/`（拆分为 `config`、`state`、`text_signals`、`judge`、`triggers`、`boredom` 六个单向依赖子模块与门面），命令注册位于 `src/quickquip/adapters/nonebot/awakening_plugin.py`，参数由 `config/awakening.toml` 维护。
+唤醒实现在 `src/quickquip/chat/awakening/`，命令注册位于 `src/quickquip/adapters/nonebot/awakening_plugin.py`，参数由 `config/awakening.toml` 维护。
 
 | 规则名 | 触发机制 |
 |---|---|
 | `awakening_extend` | 显式触发 LLM 后，在 `extend_duration` 秒窗口内继续回应同一发言者 |
 | `awakening_interest` | 消息命中全局或当前人格定义的 `interest_topics` 兴趣关键词 |
 | `awakening_relevance` | 先做词重叠快筛，通过后再调用 `quick_judge` 小模型判断是否在延续机器人近期发言 |
-| `awakening_qa` | 先做问句特征快筛，通过后再调用 `quick_judge` 判断是否值得插话解答 |
+| `awakening_qa` | 快筛当前消息的问句特征，通过后由 `quick_judge` 参考近 180 秒内最近三条消息，判断提问是否面向全群或适合机器人作答 |
 | `awakening_boredom` | APScheduler 定时扫描已开启无聊唤醒的沉寂群，按概率主动发送低频冒泡消息 |
 | `awakening_fallback` | 普通群消息按配置的极低概率随机兜底触发 |
 
 相关性与答疑判定复用 `settings.quick_judge` 指定的小模型；对应阈值配置为 `<= 0` 或 `>= 1.0` 时直接关闭该项模型判定。
+
+答疑判定的缓存键包含脱敏后的邻近发言和提及目标。模型超时等技术失败不写入缓存。被动唤醒和无聊唤醒在进入同会话闸门前开始计算 75 秒总时限。一次唤醒及其委派调查共享四轮普通工具批次、六次模型调用和十次渠道 HTTP 尝试的总上限。联网检索及工具发现轮次也计入模型调用次数，图片转述消耗同一轮的模型次数、HTTP 尝试次数和时间。被动轮抑制中间交付，耗尽预算时以 `passive_budget_exceeded` 关闭在途轮次。
 
 `awakening_extend` 仅由前缀或艾特等显式入口开启，且在窗口内自动过滤纯图片、纯 CQ 码、单字语气词和过短碎片消息；其余五类被动唤醒均为单次触发，不会刷新延长窗口。唤醒命中后，运行时仅在当轮请求中附带内部触发背景提示（要求模型自然接话且不暴露唤醒机制），该提示不写入持久化对话历史。除 `awakening_fallback` 外，其余五类唤醒均允许附带群内近期历史图片。无聊唤醒采用双层门控：需同时在 `config/awakening.toml` 配置参数，并由群管理员执行 `/awakening boredom on`（状态持久化于 `data/awakening_boredom_groups.json`）。
 
@@ -299,7 +301,7 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 
 - **内置只读与管理能力**：包含身份查询 `get_identity`、长期记忆四工具、群统计 `get_group_stats`、规则开关查询 `get_rule_status`、近期缓冲检索 `search_recent_messages`、运行时状态与自检工具，以及按需显式加入白名单的 `draw_svg` 和定时消息管理工具 `manage_scheduled_messages`。
 - **同群只读语录工具（`query_group_quotes`）**：群聊默认启用并归入可延迟加载池，私聊自动屏蔽。支持按本群语录编号 `seq` 精确读取，或按正文／提及关键词 `keyword` 与发言人 `speaker`（支持 QQ 号、群名片、标准身份与别名，重名歧义时返回候选提示）分页检索，不传筛选条件时按最新收藏倒序浏览。工具受单次返回 `1200` 估算 token、单次工具循环累计 `3600` 估算 token 双重上限约束；注册为 `ephemeral` 临时结果保留策略，且通过 `redact_quote_arguments` 脱敏落库参数（仅记录查询模式与分页整数，不把搜索词或成员名写入执行记录表）。
-- **群聊历史查询三工具**：当群聊有效开启历史查询（群级 `/llm history on|off|reset` 三态设置优先覆盖全局 `settings.group_history.enabled`，私聊恒关闭）时，额外开放 `search_group_history`、`read_group_history` 与专用子代理工具 `investigate_group_history`，三者同样采用 `ephemeral` 结果保留与参数脱敏策略。
+- **群聊历史查询三工具**：当群聊有效开启历史查询（群级 `/llm history on|off|reset` 三态设置优先覆盖全局 `settings.group_history.enabled`，私聊恒关闭）时，额外开放 `search_group_history`、`read_group_history` 与专用子代理工具 `investigate_group_history`，三者同样采用 `ephemeral` 结果保留与参数脱敏策略。搜索续页沿用初次搜索的覆盖统计和快照，按时间与归档行 ID 定位下一页。[查询工具用法](../admin/tool-discovery.md#6-群聊历史查询工具)
 
 当接入较多内置扩展工具或外部 MCP 工具时，本地工具发现机制（实现细节见[`tool-discovery.md`](tool-discovery.md)）避免在首轮全量下发大体积 JSON Schema，且四类协议适配器共用同一套服务层发现状态：
 

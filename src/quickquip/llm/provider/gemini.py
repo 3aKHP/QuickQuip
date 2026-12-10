@@ -9,6 +9,7 @@ import time
 from typing import Any
 from urllib import parse
 
+from quickquip.llm.loop_budget import LoopBudgetExceeded
 from quickquip.llm.tools import LLMConversationMessage, LLMToolCall
 from quickquip.llm.provider.owner import build_response_owner
 from quickquip.llm.thinking import resolve_thinking
@@ -627,7 +628,7 @@ class GeminiProviderClient(BaseProviderClient):
             sum_recovery_usage(initial, recovered)
             recovered.owner = initial.owner
             return recovered
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, LoopBudgetExceeded):
             _schedule_usage_record(self, request, known_usage, started, stream, "ok")
             raise
         except Exception as exc:

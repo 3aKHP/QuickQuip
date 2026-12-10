@@ -9,13 +9,16 @@
 from __future__ import annotations
 
 import asyncio
+from time import monotonic
 
+import httpx
 import pytest
 
 from plugins.llm_config import ProviderConfig
 from plugins.llm_provider import ClaudeProviderClient, LLMProviderError, LLMRequest
 from plugins.llm_tools import LLMConversationMessage
 
+from quickquip.llm.loop_budget import LoopBudget, LoopBudgetExceeded, loop_budget_scope
 from quickquip.llm.provider import RetryPolicy, build_provider_client
 from quickquip.llm.provider.base import LLMResponse, _is_retryable
 from quickquip.llm.provider.retry import backoff_delay
@@ -274,3 +277,94 @@ def test_factory_explicit_policy_override():
     client = build_provider_client(_config(), retry_policy=RetryPolicy.disabled())
     assert client.retry_policy.max_attempts == 1
     assert client.retry_policy.base_delay == 0.0
+
+
+@pytest.fixture
+def mock_http(monkeypatch):
+    original = httpx.AsyncClient
+    monkeypatch.setenv("K", "synthetic-key")
+
+    def install(handler):
+        monkeypatch.setattr(
+            httpx, "AsyncClient",
+            lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs),
+        )
+
+    return install
+
+
+async def test_physical_cap_shared_across_completions_retries_and_fallback(
+    mock_http, captured_delays,
+):
+    hosts = []
+
+    def handle(request):
+        hosts.append(request.url.host)
+        if len(hosts) == 4:
+            return httpx.Response(
+                200, json={"model": "m", "content": [{"type": "text", "text": "success"}]},
+            )
+        return httpx.Response(429, json={"error": {"message": "rate limited"}})
+
+    mock_http(handle)
+    client = ClaudeProviderClient(_config(
+        retry_max_attempts=5, retry_base_delay=0.25, retry_jitter=0.0,
+        fallback_urls=["https://fallback.example/v1"], stream_enabled=False,
+    ))
+    budget = LoopBudget(4, 6, 10, monotonic() + 10)
+    with loop_budget_scope(budget):
+        assert (await client.complete(_req())).text == "success"
+        with pytest.raises(LoopBudgetExceeded, match="physical_attempt_limit"):
+            await client.complete(_req())
+    assert hosts == ["x", "fallback.example"] * 5
+    assert captured_delays == [0.25, 0.25, 0.5]
+
+
+async def test_retry_refuses_backoff_past_deadline(mock_http, captured_delays):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(429)
+
+    mock_http(handle)
+    client = ClaudeProviderClient(_config(retry_base_delay=60.0, retry_jitter=0.0))
+    budget = LoopBudget(4, 6, 10, monotonic() + 10)
+    with loop_budget_scope(budget), pytest.raises(
+        LoopBudgetExceeded, match="retry_backoff_deadline",
+    ):
+        await client.complete(_req())
+    assert len(calls) == 1
+    assert captured_delays == []
+
+
+@pytest.mark.parametrize("stream_enabled", [False, True])
+async def test_deadline_cancels_stalled_response_body(mock_http, stream_enabled):
+    reading = asyncio.Event()
+    closed = asyncio.Event()
+    requests = []
+
+    class StalledBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"data: {\"type\":\"ping\"}\n\n" if stream_enabled else b"{"
+            reading.set()
+            await asyncio.Future()
+
+        async def aclose(self):
+            closed.set()
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, stream=StalledBody())
+
+    mock_http(handle)
+    client = ClaudeProviderClient(_config(stream_enabled=stream_enabled, timeout_seconds=60))
+    budget = LoopBudget(4, 6, 10, monotonic() + 0.5)
+    with loop_budget_scope(budget):
+        task = asyncio.create_task(client.complete(_req()))
+        await asyncio.wait_for(reading.wait(), timeout=2)
+        with pytest.raises(LoopBudgetExceeded, match="deadline"):
+            await asyncio.wait_for(task, timeout=2)
+    assert len(requests) == 1
+    assert closed.is_set()
+    assert 0 < requests[0].extensions["timeout"]["read"] <= 0.5

@@ -5,6 +5,7 @@ from quickquip.common.admins import message_actor_role
 from quickquip.app.identities import identities as stored_identities
 
 import logging
+from time import time
 
 from quickquip.adapters.nonebot.member_cards import fetch_mention_names
 from quickquip.llm.inputs import extract_llm_input
@@ -53,10 +54,12 @@ def _remember_recent_message(
     message_id: str = "",
     image_urls: list[str] | None = None,
     sender_role: str = "unknown",
+    mentioned_qq_ids: tuple[str, ...] = (),
 ) -> None:
     recent_messages.add_message(
         group_id, user_id, sender_name, canonical_name, rendered_text,
         message_id=message_id, image_urls=image_urls, sender_role=sender_role,
+        mentioned_qq_ids=mentioned_qq_ids,
     )
 
 
@@ -202,10 +205,11 @@ def register_message_matcher(on_message, Message, MessageSegment):
         # 与组装侧（service._resolve_identities）同源，群级覆盖在此路径生效
         identities = svc.group_identities(group_id)
         bot_self_key = str(event.self_id)
+        mentioned_qq_ids = tuple(collect_at_qq_ids(message))
         mention_names = await fetch_mention_names(
             bot,
             group_id,
-            [qq for qq in collect_at_qq_ids(message) if qq != bot_self_key],
+            [qq for qq in mentioned_qq_ids if qq != bot_self_key],
             is_registered=lambda qq: identities.resolve_user(qq).is_registered,
         )
         rendered_message = render_message_for_llm(
@@ -268,7 +272,18 @@ def register_message_matcher(on_message, Message, MessageSegment):
             ):
                 await bot.send(event, reply_message)
 
-        trigger_context = recent_messages.list_recent(group_id, limit=20)
+        trigger_context_ts = time()
+        trigger_context = recent_messages.list_recent(
+            group_id, limit=20, now_ts=trigger_context_ts, include_created_at=True,
+        )
+
+        def remember_current_message() -> None:
+            _remember_recent_message(
+                group_id, user_id, sender_name, canonical_name, rendered_text, message_id,
+                image_urls=rendered_message.image_urls,
+                sender_role=message_actor_role(event).name,
+                mentioned_qq_ids=mentioned_qq_ids,
+            )
 
         llm_settings = svc.get_group_settings(group_id)
         forward_text, forward_image_urls = await extract_forward_content(
@@ -294,11 +309,7 @@ def register_message_matcher(on_message, Message, MessageSegment):
             mention_names=mention_names,
         )
         if llm_input is not None and rule_switch.is_enabled(group_id, "llm_chat"):
-            _remember_recent_message(
-                group_id, user_id, sender_name, canonical_name, rendered_text, message_id,
-                image_urls=rendered_message.image_urls,
-                sender_role=message_actor_role(event).name,
-            )
+            remember_current_message()
             if (
                 not roll_reply("llm_chat", group_id=group_id)
                 or not rate_limiter.allow("llm_chat", user_id)
@@ -400,17 +411,17 @@ def register_message_matcher(on_message, Message, MessageSegment):
             passive_trigger_text,
             llm_settings,
             svc,
+            recent_messages=trigger_context,
+            bot_self_id=event.self_id,
+            mentioned_qq_ids=mentioned_qq_ids,
+            now_ts=trigger_context_ts,
             rule_enabled=lambda rule_name: rule_switch.is_enabled(group_id, rule_name),
             rate_available=lambda rule_name: rate_limiter.can_allow(
                 rule_name, user_id, group_id=group_id
             ),
         )
         if awakening_result and rule_switch.is_enabled(group_id, awakening_result.rule_name):
-            _remember_recent_message(
-                group_id, user_id, sender_name, canonical_name, rendered_text, message_id,
-                image_urls=rendered_message.image_urls,
-                sender_role=message_actor_role(event).name,
-            )
+            remember_current_message()
             if (
                 not roll_reply(awakening_result.rule_name, group_id=group_id)
                 or not rate_limiter.allow(
@@ -453,7 +464,7 @@ def register_message_matcher(on_message, Message, MessageSegment):
                 mentioned_qq_ids=list(rendered_message.mentioned_qq_ids),
             )
             if not result.get("cancelled_reason"):
-                # 排队超耐心取消的轮零生成零发送，不计触发现值统计
+                # 静默取消的轮不计触发现值统计
                 stats_tracker.record_trigger(group_id, awakening_result.rule_name)
             awakening_state.bot_messages.add(group_id, result["reply"])
             with bot_action_trace(
@@ -508,11 +519,7 @@ def register_message_matcher(on_message, Message, MessageSegment):
             repeat_fingerprint=repeat_fingerprint,
         )
         if not result:
-            _remember_recent_message(
-                group_id, user_id, sender_name, canonical_name, rendered_text, message_id,
-                image_urls=rendered_message.image_urls,
-                sender_role=message_actor_role(event).name,
-            )
+            remember_current_message()
             return
         reply_message = _build_rule_reply_message(
             result,
@@ -521,27 +528,15 @@ def register_message_matcher(on_message, Message, MessageSegment):
             MessageSegment,
         )
         if reply_message is None:
-            _remember_recent_message(
-                group_id, user_id, sender_name, canonical_name, rendered_text, message_id,
-                image_urls=rendered_message.image_urls,
-                sender_role=message_actor_role(event).name,
-            )
+            remember_current_message()
             return
         if not rate_limiter.allow(result["rate_limit_key"], user_id, group_id=group_id):
-            _remember_recent_message(
-                group_id, user_id, sender_name, canonical_name, rendered_text, message_id,
-                image_urls=rendered_message.image_urls,
-                sender_role=message_actor_role(event).name,
-            )
+            remember_current_message()
             return
 
         stats_tracker.record_trigger(group_id, result.get("rule_name", "unknown"))
 
-        _remember_recent_message(
-            group_id, user_id, sender_name, canonical_name, rendered_text, message_id,
-            image_urls=rendered_message.image_urls,
-            sender_role=message_actor_role(event).name,
-        )
+        remember_current_message()
         with bot_action_trace(
             trigger_kind=str(result.get("trigger_kind", "rule")),
             reason_code=str(result.get("reason_code", result.get("rule_name", "unknown"))),

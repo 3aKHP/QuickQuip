@@ -23,6 +23,7 @@ import httpx
 
 from quickquip.llm.config import ProviderConfig
 from quickquip.llm.agent_records import ResponseOwner
+from quickquip.llm.loop_budget import LoopBudgetExceeded, current_loop_budget, limit_loop_time
 from quickquip.llm.provider.media_guard import (
     MAX_IMAGE_BYTES,
     InlineMediaBudget,
@@ -475,11 +476,16 @@ class BaseProviderClient:
     def _client_kwargs(self, *, stream_read: bool = False) -> dict[str, Any]:
         """Build httpx.AsyncClient kwargs honoring proxy and timeout config.
 
-        ``stream_read=True`` disables the read timeout so SSE long-lived
-        streams are not killed mid-response (mirrors the mcp.py pattern).
+        Unbudgeted SSE streams have no read timeout. A passive deadline
+        bounds the read timeout as well as the other timeout phases.
         """
         timeout: httpx.Timeout | float
-        if stream_read:
+        budget = current_loop_budget()
+        if budget is not None:
+            remaining = budget.check_deadline()
+            configured = min(self.config.timeout_seconds, remaining)
+            timeout = httpx.Timeout(configured, read=remaining if stream_read else configured)
+        elif stream_read:
             timeout = httpx.Timeout(self.config.timeout_seconds, read=None)
         else:
             timeout = self.config.timeout_seconds
@@ -541,27 +547,33 @@ class BaseProviderClient:
         每次尝试内部已含 fallback_urls 链，退避等待发生在链与链之间；
         被重试吸收的失败不产生额外 usage 记录（明细见 HTTP trace）。
         """
-        if self.single_dispatch:
-            from quickquip.llm.client_fingerprints.retry_context import retry_context
-            with retry_context(0):
-                return await dispatch(request)
+        from quickquip.llm.client_fingerprints.retry_context import retry_context
+
+        budget = current_loop_budget()
         policy = self.retry_policy
         attempt = 0
         while True:
+            if budget is not None:
+                budget.check_attempt_available()
             try:
-                from quickquip.llm.client_fingerprints.retry_context import retry_context
                 with retry_context(attempt):
-                    return await dispatch(request)
+                    async with limit_loop_time(budget):
+                        return await dispatch(request)
             except LLMProviderError as exc:
                 attempt += 1
-                if attempt >= policy.max_attempts or not _is_retryable(exc):
+                if budget is not None:
+                    budget.check_attempt_available()
+                if self.single_dispatch or attempt >= policy.max_attempts or not _is_retryable(exc):
                     raise
                 delay = backoff_delay(attempt - 1, policy)
+                if budget is not None and delay >= budget.check_deadline():
+                    raise LoopBudgetExceeded("retry_backoff_deadline") from exc
                 logger.warning(
                     "LLM call failed (attempt %d/%d), retrying in %.1fs: %s",
                     attempt, policy.max_attempts, delay, exc,
                 )
-                await asyncio.sleep(delay)
+                async with limit_loop_time(budget):
+                    await asyncio.sleep(delay)
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """Dispatch and meter with the explicit request identity bound for tracing."""
@@ -597,7 +609,7 @@ class BaseProviderClient:
             if self.config.stream_enabled:
                 try:
                     response = await self._dispatch_with_retry(self._complete_stream, request)
-                except LLMProviderError:
+                except (LLMProviderError, LoopBudgetExceeded):
                     raise
                 except Exception:
                     if self.single_dispatch:
@@ -606,7 +618,7 @@ class BaseProviderClient:
                     response = await self._dispatch_with_retry(self._complete_non_stream, request)
             else:
                 response = await self._dispatch_with_retry(self._complete_non_stream, request)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, LoopBudgetExceeded):
             _schedule_usage_record(self, request, None, started, stream_used, "cancelled")
             raise
         except Exception as exc:
@@ -830,6 +842,9 @@ class BaseProviderClient:
         self, url: str, headers: dict[str, str], payload: dict[str, Any]
     ) -> dict[str, Any]:
         attempt = self._prepare_http_attempt(url, headers, payload, stream=False)
+        budget = current_loop_budget()
+        if budget is not None:
+            budget.start_attempt()
         headers, payload, body = attempt.headers, attempt.payload, attempt.body
         request_headers = _headers_to_text(headers)
         started = time.monotonic()
@@ -849,7 +864,10 @@ class BaseProviderClient:
         raw = ""
 
         try:
-            async with httpx.AsyncClient(**self._client_kwargs()) as client:
+            async with (
+                limit_loop_time(budget),
+                httpx.AsyncClient(**self._client_kwargs()) as client,
+            ):
                 response = await client.post(url, content=body, headers=headers)
                 response_status = response.status_code
                 response_headers = _headers_to_text(response.headers)
@@ -947,6 +965,9 @@ class BaseProviderClient:
         self, url: str, headers: dict[str, str], payload: dict[str, Any]
     ) -> list[dict[str, Any]]:
         attempt = self._prepare_http_attempt(url, headers, payload, stream=True)
+        budget = current_loop_budget()
+        if budget is not None:
+            budget.start_attempt()
         headers, payload, body = attempt.headers, attempt.payload, attempt.body
         started = time.monotonic()
         call_id = await begin_http_trace(
@@ -965,7 +986,10 @@ class BaseProviderClient:
         response_status: int | None = None
         response_headers = ""
         try:
-            async with httpx.AsyncClient(**self._client_kwargs(stream_read=True)) as client:
+            async with (
+                limit_loop_time(budget),
+                httpx.AsyncClient(**self._client_kwargs(stream_read=True)) as client,
+            ):
                 async with client.stream("POST", url, content=body, headers=headers) as response:
                     response_status = response.status_code
                     response_headers = _headers_to_text(response.headers)

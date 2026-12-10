@@ -16,6 +16,7 @@ import json
 from datetime import datetime
 import logging
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -40,6 +41,13 @@ from quickquip.llm.config import (
 from quickquip.llm.history_projection import HistoryProjectionError
 from quickquip.llm.epoch_history import select_history
 from quickquip.llm.history_safety import prepare_safe_history
+from quickquip.llm.loop_budget import (
+    LoopBudget,
+    LoopBudgetExceeded,
+    current_loop_budget,
+    limit_loop_time,
+    loop_budget_scope,
+)
 from quickquip.llm.request_budget import (
     RequestBudgetExceeded,
     derive_replay_budget,
@@ -118,6 +126,10 @@ from quickquip.llm.service_parts.constants import (
     MAX_STORED_CONVERSATION_MESSAGES,
     MAX_STORED_MEMORY_ITEMS as MAX_STORED_MEMORY_ITEMS,  # noqa: F401 — re-exported via plugins/llm_runtime
     MAX_TRIGGER_CONTEXT_MESSAGES,
+    PASSIVE_LOOP_MAX_MODEL_CALLS,
+    PASSIVE_LOOP_MAX_PHYSICAL_ATTEMPTS,
+    PASSIVE_LOOP_MAX_TOOL_ROUNDS,
+    PASSIVE_LOOP_WALL_CLOCK_BUDGET_S,
     PASSIVE_TRIGGER_QUEUE_PATIENCE_S,
     PRIVATE_UNAVAILABLE_TOOLS as PRIVATE_UNAVAILABLE_TOOLS,  # noqa: F401 — re-exported via plugins/llm_runtime
     SEARCH_TOOL_FAILSAFE_MAX_CALLS_PER_ROUND,
@@ -187,9 +199,10 @@ logger = logging.getLogger(__name__)
 
 # 被动类触发：闸门排队超耐心预算即取消（§5.2）。主动 @/前缀、私聊、
 # 定时不在此列——用户要答案或计划任务按点发话，晚到也要发。
-_PASSIVE_QUEUE_KINDS = frozenset(
+_PASSIVE_TRIGGER_KINDS = frozenset(
     {TriggerKind.GROUP_PASSIVE, TriggerKind.BOREDOM}
 )
+_PASSIVE_BUDGET_REASON = "passive_budget_exceeded"
 
 
 class LLMService(
@@ -1118,33 +1131,52 @@ class LLMService(
         入口限流在适配层排队前消费，锁后不重掷——影响有界（每在途轮至
         多补发一条主动触发），被动类已被耐心预算兜住。
         """
+        budget = None
+        if request.trigger_kind in _PASSIVE_TRIGGER_KINDS:
+            budget = LoopBudget(
+                max_tool_rounds=PASSIVE_LOOP_MAX_TOOL_ROUNDS,
+                max_model_calls=PASSIVE_LOOP_MAX_MODEL_CALLS,
+                max_physical_attempts=PASSIVE_LOOP_MAX_PHYSICAL_ATTEMPTS,
+                deadline_monotonic=monotonic() + PASSIVE_LOOP_WALL_CLOCK_BUDGET_S,
+            )
         scope_key = self.build_chat_scope_key(request.chat_id, request.chat_type)
-        async with self._scope_gate.guarded(scope_key) as hold:
-            if (
-                request.trigger_kind in _PASSIVE_QUEUE_KINDS
-                and hold.waited_s > PASSIVE_TRIGGER_QUEUE_PATIENCE_S
-            ):
-                logger.info(
-                    "被动触发排队过期取消 scope=%s kind=%s wait_s=%.1f",
-                    scope_key, request.trigger_kind, hold.waited_s,
-                )
-                return reply_result(
-                    "", llm_used=False, cancelled_reason="queue_patience_exceeded"
-                )
-            try:
-                if not self.config.load_error and not self.storage_available:
-                    raise SessionStoreError("LLM 会话存储不可用")
-                return await self._generate_reply_for_scope_locked(request)
-            except SessionInvalidated:
-                return reply_result("", llm_used=False, cancelled_reason="session_invalidated")
-            except SessionStoreError:
-                logger.exception("chat session storage failed scope=%s", scope_key)
-                return reply_result("会话存储不可用，请稍后重试。", llm_used=False)
+        try:
+            with loop_budget_scope(budget):
+                async with limit_loop_time(budget) as scope_timeout:
+                    async with self._scope_gate.guarded(scope_key) as hold:
+                        if budget is not None:
+                            budget.check_deadline()
+                            if hold.waited_s > PASSIVE_TRIGGER_QUEUE_PATIENCE_S:
+                                logger.info(
+                                    "被动触发排队过期取消 scope=%s kind=%s wait_s=%.1f",
+                                    scope_key, request.trigger_kind, hold.waited_s,
+                                )
+                                return reply_result(
+                                    "", llm_used=False, cancelled_reason="queue_patience_exceeded"
+                                )
+                        if not self.config.load_error and not self.storage_available:
+                            raise SessionStoreError("LLM 会话存储不可用")
+                        return await self._generate_reply_for_scope_locked(
+                            request, scope_timeout=scope_timeout,
+                        )
+        except LoopBudgetExceeded as exc:
+            if budget is None:
+                raise
+            logger.info("passive reply budget exhausted scope=%s limit=%s", scope_key, exc)
+            return reply_result(
+                "", llm_used=budget.model_calls > 0, cancelled_reason=_PASSIVE_BUDGET_REASON,
+            )
+        except SessionInvalidated:
+            return reply_result("", llm_used=False, cancelled_reason="session_invalidated")
+        except SessionStoreError:
+            logger.exception("chat session storage failed scope=%s", scope_key)
+            return reply_result("会话存储不可用，请稍后重试。", llm_used=False)
 
     @chat_model_entry
     async def _generate_reply_for_scope_locked(
-        self, request: ChatTurnRequest
+        self, request: ChatTurnRequest, *, scope_timeout: asyncio.Timeout | None = None,
     ) -> ReplyResult:
+        budget = current_loop_budget()
         turn = normalize_turn_input(
             request, max_prompt_chars=self.config.runtime.max_prompt_chars
         )
@@ -1258,6 +1290,8 @@ class LLMService(
             )
         else:
             recent_images_source = scene_patch
+        if budget is not None:
+            budget.check_deadline()
         image_outcome = await self._preprocess_images_for_model(
             chat_id=request.chat_id,
             scope_key=scope_key,
@@ -1275,6 +1309,8 @@ class LLMService(
             session=session,
             epoch_id=self._epochs.current_id(epoch_key),
         )
+        if budget is not None:
+            budget.check_model_available()
         check_session()
         if isinstance(image_outcome, dict):
             return image_outcome
@@ -1556,6 +1592,8 @@ class LLMService(
                     recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
                 raise
 
+        if budget is not None:
+            budget.check_model_available()
         try:
             # 拿到群级 persona 后把聊天主链路升级为带人格归因的 scope；
             # scope 生命周期与 provider 调用同处一个函数，退出即复位。
@@ -1581,7 +1619,9 @@ class LLMService(
                 ] or None,
                 delivery_sink=request.delivery_sink,
                 trigger_kind=request.trigger_kind,
-                agent_delivery_intermediate_enabled=settings.agent_delivery_intermediate_enabled,
+                agent_delivery_intermediate_enabled=(
+                    budget is None and settings.agent_delivery_intermediate_enabled
+                ),
                 agent_delivery_final_enabled=settings.agent_delivery_final_enabled,
                 expected_generation=session_generation,
             )
@@ -1690,9 +1730,15 @@ class LLMService(
             if recorder is not None:
                 recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
             raise
-        except asyncio.CancelledError:
+        except (LoopBudgetExceeded, asyncio.CancelledError) as exc:
             if recorder is not None:
-                recorder.close(LoopStatus.INTERRUPTED, "request_cancelled")
+                if isinstance(exc, LoopBudgetExceeded) or (
+                    scope_timeout is not None and scope_timeout.expired()
+                ):
+                    recorder.mark_interrupted(_PASSIVE_BUDGET_REASON)
+                recorder.close(
+                    LoopStatus.INTERRUPTED, recorder.terminal_reason or "request_cancelled",
+                )
             raise
         except DeliveryAborted as exc:
             check_error_session()

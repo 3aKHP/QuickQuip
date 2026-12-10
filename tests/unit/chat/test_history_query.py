@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 
 from quickquip.chat.archive import ChatArchive
@@ -197,6 +198,47 @@ def test_search_validates_request(tmp_path: Path):
         "not-a-number", session, terms=["a"], start_ts=_ts(0), end_ts=_ts(10)
     ).detail == "bad_group"
     assert service.search_continue(G1, session, cursor_token="nope").detail == "bad_cursor"
+
+
+def test_speaker_only_pages_keep_original_snapshot_and_coverage(tmp_path, monkeypatch):
+    service, archive = _make_service(tmp_path)
+    for group, speaker, minute, message_id in [
+        (G1, "1", 0, "at-start"),
+        (G1, "1", 1, "older"),
+        (G1, "1", 1, "newer"),
+        (G1, "1", 2, "recalled"),
+        (G1, "1", 3, "at-end"),
+        (G1, "2", 1, "other-member"),
+        (G2, "1", 1, "other-group"),
+    ]:
+        archive.record(group, "群成员", message_id, ts=_ts(minute), user_id=speaker,
+                       message_id=message_id)
+    archive.record_recall(G1, "recalled")
+    measure_coverage = Mock(wraps=service.coverage)
+    monkeypatch.setattr(service, "coverage", measure_coverage)
+    session = HistorySession()
+    first = service.search(
+        G1, session, terms=[], speaker_user_ids=["1"], start_ts=_ts(0), end_ts=_ts(3), max_hits=2,
+    )
+    assert [hit.text for hit in first.hits] == ["newer", "older"]
+    assert first.coverage is not None and first.coverage.total_messages == 6
+    assert first.cursor_token
+
+    archive.record(G1, "群成员", "new-backfill", ts=_ts(0.5), user_id="1")
+    second = service.search_continue(G1, session, cursor_token=first.cursor_token)
+    assert [hit.text for hit in second.hits] == ["at-start"]
+    assert not second.has_more
+    assert second.coverage == first.coverage
+    repeated = service.search_continue(G1, session, cursor_token=first.cursor_token)
+    assert repeated.hits == second.hits
+    measure_coverage.assert_called_once_with(G1)
+
+    # Cursor state from an older caller can still fill in missing coverage.
+    legacy = dict(session.resolve(first.cursor_token, G1))
+    legacy.pop("coverage")
+    fallback = service.search_continue(G1, session, cursor_token=session.issue(legacy))
+    assert fallback.coverage.total_messages == 7
+    assert fallback.hits == second.hits
 
 
 def test_cursor_rejected_across_groups_and_sessions(tmp_path: Path):

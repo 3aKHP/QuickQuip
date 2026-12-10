@@ -10,11 +10,12 @@ import json
 from datetime import timezone
 from pathlib import Path
 from time import time
+from unittest.mock import Mock
 
 import pytest
 
 from quickquip.chat.archive import ChatArchive
-from quickquip.chat.history_query import HistoryQueryService
+from quickquip.chat.history_query import HistoryQueryService, QueryStatus, SearchOutcome
 from quickquip.llm.agent_records import (
     LoopStatus,
     NativeOmissionReason,
@@ -148,7 +149,7 @@ async def test_search_argument_validation(tmp_path: Path):
     state = HistoryToolState()
     context = _context(history=state)
 
-    assert "至少提供一个非空词" in await run_group_history_search(
+    assert "至少提供 terms 或 speaker" in await run_group_history_search(
         deps, {"terms": []}, context
     )
     assert "时间格式无法解析" in await run_group_history_search(
@@ -159,7 +160,7 @@ async def test_search_argument_validation(tmp_path: Path):
         {"terms": ["a"], "start": "2026-11-07", "end": "2026-11-01"},
         context,
     )
-    assert "续查只需传 cursor" in await run_group_history_search(
+    assert "游标无效或已过期" in await run_group_history_search(
         deps, {"terms": ["a"], "cursor": "whatever"}, context
     )
 
@@ -175,7 +176,7 @@ async def test_speaker_resolution_paths(tmp_path: Path):
     context = _context(history=state)
 
     unique = await run_group_history_search(
-        deps, {"terms": ["说的"], "speaker": "小张"}, context
+        deps, {"speaker": "小张"}, context
     )
     assert "我说的" in unique and "他说的" not in unique
 
@@ -185,12 +186,12 @@ async def test_speaker_resolution_paths(tmp_path: Path):
     assert "他说的" in qq and "我说的" not in qq
 
     ambiguous = await run_group_history_search(
-        deps, {"terms": ["说的"], "speaker": "张"}, context
+        deps, {"speaker": "张"}, context
     )
     assert "多位成员" in ambiguous
 
     unknown = await run_group_history_search(
-        deps, {"terms": ["说的"], "speaker": "不存在的人"}, context
+        deps, {"speaker": "不存在的人"}, context
     )
     assert "没有找到叫" in unknown
 
@@ -203,6 +204,48 @@ async def test_honest_partial_and_empty_rendering(tmp_path: Path):
 
     empty = await run_group_history_search(deps, {"terms": ["不存在"]}, context)
     assert "没有匹配" in empty and "归档覆盖" in empty
+
+
+async def test_speaker_only_cursor_ignores_co_passed_filters(tmp_path):
+    deps = _deps(tmp_path)
+    now = time()
+    for index in range(6):
+        _archive_for(deps).record(
+            G1, "成员", f"发言-{index}", ts=now - index, user_id="1001",
+        )
+    state = HistoryToolState()
+    context = _context(history=state)
+    first = await run_group_history_search(deps, {"speaker": "1001"}, context)
+    assert "发言-4" in first and "发言-5" not in first
+    cursor = first.split("cursor：")[1].strip()
+
+    args = dict(cursor=cursor, terms=["不存在"], speaker="重名成员", start="bad", end="bad")
+    second = await run_group_history_search(deps, args, context)
+    assert "发言-5" in second and "发言-4" not in second
+    for wrong_context in (
+        _context(history=HistoryToolState()),
+        _context(group_id="1000000001", history=state),
+    ):
+        assert "游标无效" in await run_group_history_search(deps, args, wrong_context)
+
+
+@pytest.mark.parametrize("scanned_rows", [0, 3])
+async def test_zero_hit_partial_only_advertises_cursor_with_progress(
+    tmp_path, monkeypatch, scanned_rows,
+):
+    deps = _deps(tmp_path)
+    state = HistoryToolState()
+    cursor = state.session.issue({"kind": "search", "group_id": G1})
+    outcome = SearchOutcome(
+        status=QueryStatus.PARTIAL, scanned_rows=scanned_rows,
+        has_more=True, cursor_token=cursor,
+    )
+    monkeypatch.setattr(deps.query_service, "search", Mock(return_value=outcome))
+    text = await run_group_history_search(deps, {"terms": ["讨论"]}, _context(history=state))
+    if scanned_rows:
+        assert f"cursor 续查：{cursor}" in text
+    else:
+        assert cursor not in text and "缩小时间窗口" in text
 
 
 def test_parse_history_time_beijing_semantics():
