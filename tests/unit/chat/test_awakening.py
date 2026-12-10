@@ -1110,6 +1110,21 @@ class TestCheckQA:
         assert "synthetic-blocked" not in prompt
         assert "太早的发言" not in prompt and "超出条数上限" not in prompt
 
+    async def test_adjacent_chinese_mention_is_extracted_and_email_is_ignored(self, monkeypatch):
+        monkeypatch.setattr(
+            "quickquip.chat.awakening.qa_context.get_filter", SensitiveFilter.empty,
+        )
+        svc = MagicMock()
+        svc.quick_judge_detailed = AsyncMock(return_value=_qj('{"score": 0.1}'))
+        await check_qa(
+            "g1", "怎么识别", _make_settings(qa_threshold=0.5), svc, AwakeningState(),
+            recent_messages=[{"text": "问一下@4s，邮件是 user@example.com"}],
+        )
+
+        prompt = svc.quick_judge_detailed.await_args.args[0]
+        context = json.loads(prompt.split("[待判定内容] ", 1)[1].splitlines()[0])
+        assert context["近期消息"][0]["@目标"] == ["@4s"]
+
     async def test_timeout_with_neighbors_is_retried(self):
         state = AwakeningState()
         settings = _make_settings(qa_threshold=0.5)

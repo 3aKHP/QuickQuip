@@ -13,7 +13,7 @@ from quickquip.common.sensitive_filter import get_filter
 _NEIGHBOR_LIMIT = 3
 _MAX_AGE_SECONDS = 180
 _CQ_AT = re.compile(r"\[CQ:at,qq=(\d+|all)(?=[,\]])")
-_TEXT_AT = re.compile(r"(?<![\w@])@([^\s@，。！？、：；,.!?\[\]]{1,32})")
+_TEXT_AT = re.compile(r"(?<![A-Za-z0-9_@])@([^\s@，。！？、：；,.!?\[\]]{1,32})")
 _MAX_TARGETS = 5
 
 

@@ -293,6 +293,49 @@ def mock_http(monkeypatch):
     return install
 
 
+@pytest.mark.parametrize(
+    ("statuses", "single_dispatch", "max_attempts"),
+    [
+        pytest.param([429, 403], False, 5, id="non-retryable-final-attempt"),
+        pytest.param([429], True, 5, id="single-dispatch"),
+        pytest.param([429, 503], False, 2, id="retry-policy-exhausted"),
+    ],
+)
+async def test_terminal_provider_error_survives_physical_cap(
+    mock_http, captured_delays, monkeypatch, statuses, single_dispatch, max_attempts,
+):
+    responses = iter(statuses)
+    requests = []
+    usage_states = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(next(responses))
+
+    async def record_usage(
+        client, request, response, started, stream_used, state, error_msg="", finished_at=None,
+    ):
+        usage_states.append(state)
+
+    mock_http(handle)
+    monkeypatch.setattr("quickquip.llm.usage._record_usage", record_usage)
+    client = ClaudeProviderClient(
+        _config(
+            retry_max_attempts=max_attempts, retry_base_delay=0.25, retry_jitter=0.0,
+            stream_enabled=False,
+        ),
+        single_dispatch=single_dispatch,
+    )
+    budget = LoopBudget(4, 6, len(statuses), monotonic() + 10)
+    with loop_budget_scope(budget), pytest.raises(LLMProviderError) as exc:
+        await client.complete(_req())
+    await drain_usage_tasks()
+    assert exc.value.status_code == statuses[-1]
+    assert len(requests) == budget.physical_attempts == len(statuses)
+    assert captured_delays == [0.25] * (len(statuses) - 1)
+    assert usage_states == ["error"]
+
+
 async def test_physical_cap_shared_across_completions_retries_and_fallback(
     mock_http, captured_delays,
 ):

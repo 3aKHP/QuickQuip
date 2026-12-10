@@ -561,10 +561,10 @@ class BaseProviderClient:
                         return await dispatch(request)
             except LLMProviderError as exc:
                 attempt += 1
-                if budget is not None:
-                    budget.check_attempt_available()
                 if self.single_dispatch or attempt >= policy.max_attempts or not _is_retryable(exc):
                     raise
+                if budget is not None:
+                    budget.check_attempt_available()
                 delay = backoff_delay(attempt - 1, policy)
                 if budget is not None and delay >= budget.check_deadline():
                     raise LoopBudgetExceeded("retry_backoff_deadline") from exc
