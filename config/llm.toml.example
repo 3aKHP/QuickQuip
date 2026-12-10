@@ -4,6 +4,8 @@
 # 本文件保留旧字段层级；注释说明其迁移与当前配置含义。
 
 [runtime]
+# 单群同时执行的 LLM 轮次上限（1–16）；私聊固定为 1。
+group_max_concurrency = 3
 enabled = true
 default_provider = "openai-main"
 default_persona = "quickquip-default"

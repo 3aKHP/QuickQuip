@@ -3,11 +3,27 @@ from __future__ import annotations
 
 from quickquip.llm.config import REASONING_EFFORT_CHOICES, ProviderConfig
 from quickquip.llm.epoch import EpochKey
-from quickquip.llm.settings import DeliveryDomain
+from quickquip.llm.reply_types import ReplyFence
+from quickquip.llm.session import SessionInvalidated
+from quickquip.llm.settings import DeliveryDomain, resolve_group_settings
 from quickquip.llm.store_parts.agent_records import HistoryMutation
 
 
 class StateMixin:
+    def assert_reply_current(self, fence: ReplyFence) -> None:
+        self.store.assert_chat_session(fence.scope_key, fence.session, fence.generation)
+        if fence.config_revision != self.chat_config_revision(fence.scope_key):
+            raise SessionInvalidated("当前会话的模型或人格已切换")
+        settings = resolve_group_settings(self.scope_settings, self._config, fence.scope_key)
+        if (settings.provider_id, settings.model, settings.persona_id) != fence.binding:
+            raise SessionInvalidated("当前会话的模型或人格已切换")
+
+    def chat_config_revision(self, scope_key: str) -> int:
+        return self._chat_config_revisions.get(scope_key, 0)
+
+    def _advance_chat_config_revision(self, scope_key: str) -> None:
+        self._chat_config_revisions[scope_key] = self.chat_config_revision(scope_key) + 1
+
     def set_chat_enabled(self, chat_id: int | str, enabled: bool, chat_type: str = "group") -> None:
         if chat_type == "private":
             self.store.set_private_chat_active(str(chat_id), enabled)
@@ -193,7 +209,10 @@ class StateMixin:
             resolved = provider.aliases[resolved]
         if resolved not in provider.models:
             raise ValueError(f"provider {provider_id} 未声明模型：{resolved}")
+        settings = self.get_chat_settings(chat_id, chat_type=chat_type)
         self._update_chat_settings(chat_id, chat_type, provider_id=provider_id, model=resolved)
+        if (settings.provider_id, settings.model) != (provider_id, resolved):
+            self._advance_chat_config_revision(self.build_chat_scope_key(chat_id, chat_type))
         return resolved
 
     def set_group_model(self, group_id: int | str, provider_id: str, model: str) -> str:
@@ -209,6 +228,9 @@ class StateMixin:
         # 被杀的正是它。换 provider/model 无需挂钩：纪元键自动开新纪元。
         settings = self.get_chat_settings(chat_id, chat_type=chat_type)
         self._update_chat_settings(chat_id, chat_type, persona_id=persona_id)
+        if settings.persona_id == persona_id:
+            return
+        self._advance_chat_config_revision(self.build_chat_scope_key(chat_id, chat_type))
         provider = self.config.providers.get(settings.provider_id)
         if provider is not None:
             epoch_key = EpochKey(
@@ -430,7 +452,11 @@ class StateMixin:
         rows = self.store.conversation_rows_by_message_id(scope_key, message_id)
         deleted_any = False
         for row in rows:
-            if row["role"] == "user":
+            if row["agent_loop_id"] is None:
+                deleted_any = self.store.delete_unrecorded_conversation_row(
+                    scope_key, int(row["id"]),
+                ) or deleted_any
+            elif row["role"] == "user":
                 # 群友撤回触发消息：按整 Loop 删除处理（§9.3）。
                 deleted_any = (
                     self.store.delete_loop_by_anchor(scope_key, int(row["id"])) or deleted_any

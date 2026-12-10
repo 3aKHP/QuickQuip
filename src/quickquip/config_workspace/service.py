@@ -17,6 +17,7 @@ from quickquip.config_workspace.layout import read_tree, workspace_files
 from quickquip.configuration.merge import same
 from quickquip.config_workspace.storage import FORMAT, Storage
 from quickquip.configuration.files import read_json
+from quickquip.llm.config_document import restore_runtime_defaults
 
 
 def validate_location(directory, root):
@@ -64,6 +65,7 @@ class Workspace:
         state = self.storage.state()
         if state["source"] != str(self.root):
             raise ConfigError("endpoint_changed", "Workspace belongs to a different project root")
+        restore_runtime_defaults(state["base"]["document"])
         return state
 
     def _pending(self):

@@ -430,29 +430,34 @@ function eventTs(event: EpochEvent): number {
 
 const events = computed<EpochEvent[]>(() => timeline.value?.events ?? [])
 
-/** 该时刻生效的锚点（events 真值；时间窗首事件之前取首事件 old_anchor_id，无事件回退快照锚点） */
-function anchorAt(timeMs: number): number {
-  let anchor = events.value.length
-    ? (events.value[0].old_anchor_id ?? 0)
-    : (activeKey.value?.anchor_id ?? 0)
-  for (const event of events.value) {
-    if (eventTs(event) <= timeMs) anchor = event.new_anchor_id ?? 0
+/** 该时刻的行号与发布水位，时间窗首事件之前取该事件的旧边界。 */
+function windowBoundaryAt(timeMs: number | null) {
+  const first = events.value[0]
+  if (timeMs == null || !first) {
+    return { anchorId: activeKey.value?.anchor_id ?? 0, floorSeq: activeKey.value?.floor_seq }
   }
-  return anchor
+  let boundary = { anchorId: first.old_anchor_id, floorSeq: first.old_floor_seq }
+  for (const event of events.value) {
+    if (eventTs(event) <= timeMs) {
+      boundary = {
+        anchorId: event.new_anchor_id ?? 0,
+        floorSeq: event.reason === 'clear' && event.old_floor_seq != null ? 0 : event.new_floor_seq,
+      }
+    }
+  }
+  return boundary
 }
 
-const currentAnchorId = computed(() => {
-  if (selectedTime.value == null) return activeKey.value?.anchor_id ?? 0
-  return anchorAt(selectedTime.value)
-})
+const currentAnchorId = computed(() => windowBoundaryAt(selectedTime.value).anchorId)
 
 async function loadWindowAt(timeMs: number | null) {
   if (!groupKey.value) return
   const seq = ++windowSeq
-  const anchor = timeMs == null ? (activeKey.value?.anchor_id ?? 0) : anchorAt(timeMs)
+  const { anchorId, floorSeq } = windowBoundaryAt(timeMs)
   const beforeTs = timeMs == null ? undefined : new Date(timeMs).toISOString()
   try {
-    const result = await fetchEpochWindow(groupKey.value, anchor, {
+    const result = await fetchEpochWindow(groupKey.value, anchorId, {
+      floorSeq,
       beforeTs,
       before: 26,
       limit: 1024,

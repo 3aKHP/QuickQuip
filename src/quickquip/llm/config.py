@@ -64,6 +64,7 @@ class QuickJudgeConfig:
 @dataclass(slots=True)
 class RuntimeConfig:
     enabled: bool = False
+    group_max_concurrency: int = 3
     memory_enabled: bool = True
     default_provider: str | None = None
     default_persona: str | None = None

@@ -73,6 +73,7 @@ RANGES = {
     "request_input_token_budget": (1, None),
     "max_inline_media_bytes": (0, None),
     "agent_replay_loop_tokens": (512, 4_194_304),
+    "runtime.group_max_concurrency": (1, 16),
     "runtime.tool_max_rounds": (1, 16),
     "runtime.tool_max_calls_per_round": (1, 32),
     "runtime.history_limit": (0, None),

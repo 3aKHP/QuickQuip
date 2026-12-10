@@ -14,6 +14,7 @@ from quickquip.configuration.errors import ConfigError
 from quickquip.config_workspace.codec import decode, encode, parse, render_table
 from quickquip.config_workspace.layout import read_tree
 from quickquip.configuration import snapshot as content
+from quickquip.llm.config_store import dumps, project_document
 
 
 def provider(workspace):
@@ -311,3 +312,46 @@ def test_pack_flushes_writable_files_for_windows(workspace, project, monkeypatch
     assert content.read(root)["document"]["providers"][0]["parameters"]["temperature"] == 0.2
     staged = content.read(root / ".config-staging")
     assert staged["document"]["providers"][0]["parameters"]["temperature"] == 0.3
+
+
+def test_group_concurrency_round_trip_and_old_workspace_default(workspace, project):
+    root, service = project
+    runtime = workspace.storage.directory / "db/llm/settings/runtime.toml"
+    assert read_tree(workspace.storage.directory).snapshot["document"]["settings"]["runtime"][
+        "group_max_concurrency"
+    ] == 3
+
+    # Simulate both the original managed DB and an unpacked workspace predating the field.
+    edit(runtime, lambda value: value.pop("group_max_concurrency"))
+    state_path = workspace.storage.directory / ".qqconf/state.json"
+    state = json.loads(state_path.read_bytes())
+    state["base"]["document"]["settings"]["runtime"].pop("group_max_concurrency")
+    state_path.write_text(json.dumps(state))
+    with sqlite3.connect(root / "config/managed/config.db") as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(runtime_settings)")}
+        assert "group_max_concurrency" not in columns
+        document = json.loads(conn.execute("SELECT document FROM config_meta").fetchone()[0])
+        document["settings"]["runtime"].pop("group_max_concurrency")
+        conn.execute("UPDATE config_meta SET document = ?", (dumps(document),))
+        project_document(conn, document)
+
+    before = runtime.read_bytes()
+    preview = workspace.refresh()
+    assert preview["workspace_changes"] == preview["source_changes"] == preview["conflicts"] == []
+    revision = service.read()["revision"]
+    assert workspace.pack()["phase"] == "unchanged"
+    assert runtime.read_bytes() == before and service.read()["revision"] == revision
+
+    edit(runtime, lambda value: value.update(group_max_concurrency=6))
+    preview = workspace.refresh()
+    assert preview["source_changes"] == preview["conflicts"] == []
+    [change] = preview["workspace_changes"]
+    assert (change["field"], change["before"], change["after"]) == (
+        "document.settings.runtime.group_max_concurrency", 3, 6,
+    )
+    workspace.pack()
+    assert service.read()["document"]["settings"]["runtime"]["group_max_concurrency"] == 6
+    assert read_tree(workspace.storage.directory).snapshot["document"]["settings"]["runtime"][
+        "group_max_concurrency"
+    ] == 6
+    assert workspace.refresh()["workspace_changes"] == workspace.refresh()["source_changes"] == []

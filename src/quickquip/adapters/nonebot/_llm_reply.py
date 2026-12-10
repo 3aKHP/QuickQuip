@@ -9,11 +9,14 @@ import asyncio
 import logging
 import re
 import time
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from weakref import WeakValueDictionary
 
 from nonebot.exception import ActionFailed
 
 from quickquip.llm.agent_records import DeliveryReceipt, DeliveryStatus
+from quickquip.llm.session import SessionInvalidated
 
 if TYPE_CHECKING:
     from nonebot.adapters.onebot.v11 import Message as OneBotMessage
@@ -229,6 +232,7 @@ async def send_with_reply_fallback(
     reply_to_message_id: Any,
     Message: type[OneBotMessage],
     MessageSegment: type[OneBotMessageSegment],
+    check_current: Callable[[], None] | None = None,
 ) -> Any:
     """带引用段发送：协议端显式拒绝（ActionFailed）时去段重发，正文必达。
 
@@ -243,6 +247,8 @@ async def send_with_reply_fallback(
         return await send(quoted)
     except ActionFailed:
         logger.warning("引用段发送被协议端拒绝，去引用重发正文", exc_info=True)
+        if check_current is not None:
+            check_current()
         return await send(message)
 
 
@@ -270,6 +276,22 @@ def build_llm_reply_message(
 
 # 同 scope 相邻发送开始时间的最小间隔（§6.2）：进程内节流表。
 _LAST_SEND_AT: dict[str, float] = {}
+_SEND_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def _scope_send_lock(scope_key: str) -> asyncio.Lock:
+    lock = _SEND_LOCKS.get(scope_key)
+    if lock is None:
+        lock = _SEND_LOCKS[scope_key] = asyncio.Lock()
+    return lock
+
+
+async def _wait_for_send(scope_key: str, interval_ms: int) -> None:
+    last = _LAST_SEND_AT.get(scope_key)
+    if last is not None and interval_ms > 0:
+        wait = interval_ms / 1000 - (time.monotonic() - last)
+        if wait > 0:
+            await asyncio.sleep(wait)
 
 _DEFAULT_INTERVAL_MS = 800
 
@@ -280,6 +302,30 @@ def reply_interval_ms(svc: Any) -> int:
         return int(getattr(svc.config.runtime, "reply_send_interval_ms", _DEFAULT_INTERVAL_MS))
     except (AttributeError, TypeError, ValueError):
         return _DEFAULT_INTERVAL_MS
+
+
+async def send_final_reply(
+    svc, result: dict[str, Any], *, scope_key: str, send, message,
+    Message, MessageSegment, reply_to_message_id: Any = None,
+) -> Any:
+    """Serialize the final single send with Turn batches in the same scope."""
+    fence = result.get("delivery_fence")
+
+    def check_current() -> None:
+        if fence is not None:
+            svc.assert_reply_current(fence)
+
+    async with _scope_send_lock(scope_key):
+        await _wait_for_send(scope_key, reply_interval_ms(svc))
+        try:
+            check_current()
+            _LAST_SEND_AT[scope_key] = time.monotonic()
+            return await send_with_reply_fallback(
+                send, message, reply_to_message_id=reply_to_message_id,
+                Message=Message, MessageSegment=MessageSegment, check_current=check_current,
+            )
+        except SessionInvalidated:
+            return None
 
 
 def reset_delivery_throttle() -> None:
@@ -303,30 +349,50 @@ class OneBotDeliverySink:
 
     def __init__(
         self,
-        send: Callable[[str], Awaitable[Any]],
+        send: Callable[[str], Awaitable[Any]] | None = None,
         *,
         scope_key: str,
         interval_ms: int = 800,
+        send_chunk: Callable[[str, bool, Callable[[], None] | None], Awaitable[Any]] | None = None,
     ) -> None:
-        self._send = send
+        if send_chunk is None:
+            assert send is not None
+
+            async def send_chunk(text, first, check_current):
+                return await send(text)
+
+        self._send_chunk = send_chunk
         self._scope_key = scope_key
-        self._interval_seconds = max(0, int(interval_ms)) / 1000.0
-        # 仅成功回执的可见文本：供冷却缓存/trace 预览消费；失败不污染
-        # （零成功交付不得触发冷却确认）。
+        self._interval_ms = max(0, int(interval_ms))
         self.sent_texts: list[str] = []
 
+    @asynccontextmanager
+    async def turn_batch(self, check_current: Callable[[], None] | None = None):
+        async with _scope_send_lock(self._scope_key):
+            first = True
+
+            async def send(delivery_id: str, payload: dict[str, Any]) -> DeliveryReceipt:
+                nonlocal first
+                await _wait_for_send(self._scope_key, self._interval_ms)
+                if check_current is not None:
+                    check_current()
+                _LAST_SEND_AT[self._scope_key] = time.monotonic()
+                receipt = await self._deliver(str(payload.get("text", "")), first, check_current)
+                first = False
+                return receipt
+
+            yield send
+
     async def __call__(self, delivery_id: str, payload: dict[str, Any]) -> DeliveryReceipt:
-        text = str(payload.get("text", ""))
-        if self._interval_seconds:
-            last = _LAST_SEND_AT.get(self._scope_key)
-            if last is not None:
-                wait = self._interval_seconds - (time.monotonic() - last)
-                if wait > 0:
-                    await asyncio.sleep(wait)
-            _LAST_SEND_AT[self._scope_key] = time.monotonic()
+        async with self.turn_batch() as send:
+            return await send(delivery_id, payload)
+
+    async def _deliver(
+        self, text: str, first: bool, check_current: Callable[[], None] | None,
+    ) -> DeliveryReceipt:
         try:
-            resp = await self._send(text)
-        except asyncio.CancelledError:
+            resp = await self._send_chunk(text, first, check_current)
+        except (asyncio.CancelledError, SessionInvalidated):
             raise
         except Exception as exc:
             lowered = str(exc).lower()
@@ -375,14 +441,12 @@ def make_matcher_sink(
 ) -> OneBotDeliverySink:
     reply_id = _normalize_reply_id(reply_to_message_id)
 
-    async def _send(text: str):
-        nonlocal reply_id
+    async def _send(text: str, first: bool, check_current):
         message = text_only_message(text, Message, MessageSegment, resolve_mention=resolve_mention)
-        # 引用段只挂首个 chunk：消费后即置空，后续 chunk 纯文本。
-        current, reply_id = reply_id, None
         resp = await send_with_reply_fallback(
             matcher.send, message,
-            reply_to_message_id=current, Message=Message, MessageSegment=MessageSegment,
+            reply_to_message_id=reply_id if first else None,
+            Message=Message, MessageSegment=MessageSegment, check_current=check_current,
         )
         if (
             resolve_mention is not None
@@ -392,7 +456,8 @@ def make_matcher_sink(
             commit_mentions(scope_key, message, cooldown_seconds=cooldown_seconds)
         return resp
 
-    return OneBotDeliverySink(_send, scope_key=scope_key, interval_ms=interval_ms)
+    return OneBotDeliverySink(scope_key=scope_key, interval_ms=interval_ms,
+                              send_chunk=_send)
 
 
 def make_group_bot_sink(
@@ -411,13 +476,12 @@ def make_group_bot_sink(
     async def _send_message(message) -> Any:
         return await bot.send_group_msg(group_id=int(group_id), message=message)
 
-    async def _send(text: str):
-        nonlocal reply_id
+    async def _send(text: str, first: bool, check_current):
         message = text_only_message(text, Message, MessageSegment, resolve_mention=resolve_mention)
-        current, reply_id = reply_id, None
         resp = await send_with_reply_fallback(
             _send_message, message,
-            reply_to_message_id=current, Message=Message, MessageSegment=MessageSegment,
+            reply_to_message_id=reply_id if first else None,
+            Message=Message, MessageSegment=MessageSegment, check_current=check_current,
         )
         if (
             resolve_mention is not None
@@ -429,7 +493,8 @@ def make_group_bot_sink(
             )
         return resp
 
-    return OneBotDeliverySink(_send, scope_key=str(group_id), interval_ms=interval_ms)
+    return OneBotDeliverySink(scope_key=str(group_id), interval_ms=interval_ms,
+                              send_chunk=_send)
 
 
 def make_private_bot_sink(
@@ -448,7 +513,7 @@ def record_final_receipt(svc, result: dict[str, Any], sent_msg_id: str) -> None:
     """关闭开关模式下的最终单发回执：新链路用确切 row_id 回填兼容列（§4.1）。"""
     import logging as _logging
 
-    row_id = result.get("agent_turn_row_id")
+    row_id = result.get("assistant_row_id") or result.get("agent_turn_row_id")
     if row_id and sent_msg_id:
         try:
             svc.store.set_first_chunk_message_id(int(row_id), sent_msg_id)
@@ -458,7 +523,7 @@ def record_final_receipt(svc, result: dict[str, Any], sent_msg_id: str) -> None:
                 "final receipt backfill failed for row %s", row_id, exc_info=True
             )
             return
-    if sent_msg_id:
+    if sent_msg_id and "delivery_fence" not in result:
         scope_key = str(result.get("scope_key", "")) or None
         if scope_key:
             svc.store.update_last_assistant_message_id(scope_key, sent_msg_id)

@@ -1,111 +1,180 @@
-"""同 scope 轮次串行闸门（设计 §5.2「同 scope 串行」的实现补齐）。
+"""Admission queues for chat loops. All transitions run on the event loop."""
 
-群主动/被动、私聊、无聊唤醒与定时 LLM 任务共享 per-scope 互斥：新输入
-在 Loop 边界取得执行权，长轮次（如原生生图 4–7 分钟）期间同 scope 的
-后续轮次排队等待，而非并发撞上 ``begin_loop`` 的单飞约束（``LoopNotWritable``
-→ 无记录路径的记账丢失由此杜绝）。等待方取得执行权后再解析配置、装
-配上下文，天然满足 §5.2「取得执行权时再次检查」的时序要求。
-
-进程内存态、无持久队列（§5.2 原文约束：不新增无界持久任务队列）；
-进程崩溃后由新进程执行既有 Loop 恢复。``record_bypass`` 计入所有残余
-成因（闸门未覆盖路径、上轮崩溃残留未关闭 Loop、跨进程写入）——出现
-即需排查，不是常态降级。
-"""
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
+from quickquip.llm.agent_records import TriggerKind
+
+PASSIVE_TRIGGER_KINDS = frozenset({TriggerKind.GROUP_PASSIVE, TriggerKind.BOREDOM})
+_BACKGROUND_KINDS = PASSIVE_TRIGGER_KINDS | {TriggerKind.SCHEDULED_LLM}
 logger = logging.getLogger(__name__)
 
 _REAP_INTERVAL_S = 300.0
 _IDLE_KEEP_S = 900.0
-# 取锁等待超过该秒数（或存在竞争）时记 info 日志，供长轮次排队观测。
-_SLOW_ACQUIRE_LOG_S = 1.0
+
+
+class QueuePatienceExceeded(Exception):
+    """A passive request expired before admission."""
+
+
+class PassivePreempted(Exception):
+    """An explicit request displaced a passive loop."""
+
+
+@dataclass(eq=False, slots=True)
+class _Waiter:
+    ready: asyncio.Future[None]
+    task: asyncio.Task
+    user_id: str | None
+    explicit: bool
+    passive: bool
+    preempted: bool = False
 
 
 @dataclass(slots=True)
 class _GateEntry:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    # 最近一次释放的时钟读数；active>0（持有或排队中）的条目永不回收。
+    limit: int = 1
+    private: bool = False
     released_at: float = 0.0
-    active: int = 0
+    active: set[_Waiter] = field(default_factory=set)
+    pending: deque[_Waiter] = field(default_factory=deque)
+    users: dict[str, deque[_Waiter]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
 class GateHold:
-    """取得执行权的回执：等待方可据此做过期判断（§5.2 被动触发取消）。"""
-
     waited_s: float
 
 
 class ScopeGate:
-    """Per-scope 互斥字典；空闲条目定期回收防无界增长。
-
-    ``clock`` 注入时间源（默认 ``time.monotonic``），测试用假时钟推进
-    回收判定，不依赖真实时钟基址。
-    """
+    """Prioritize eligible explicit requests, then admit background work in order."""
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._entries: dict[str, _GateEntry] = {}
         self._last_reap = clock()
-        self.bypassed_count: int = 0
+        self.bypassed_count = 0
+
+    def record_bypass(self, scope_key: str, detail: str) -> None:
+        self.bypassed_count += 1
+        logger.error("[scope-gate-alarm] record bypass scope=%s: %s", scope_key, detail)
 
     @property
     def tracked_scope_count(self) -> int:
-        """当前跟踪的 scope 条目数（持有/排队/空闲含未回收）。"""
         return len(self._entries)
 
-    def record_bypass(self, scope_key: str, detail: str) -> None:
-        """单飞约束仍在 LoopNotWritable 上撞车的残余成因告警。
-
-        可能成因：闸门未覆盖的生成路径、上轮崩溃残留未关闭 Loop、跨
-        进程写入。出现即需排查，不是常态降级。
-        """
-        self.bypassed_count += 1
-        logger.error(
-            "[scope-gate-alarm] LoopNotWritable 旁路 #%d scope=%s：该轮退回无"
-            "记录路径（成因待排查：闸门外路径/崩溃残留/跨进程写入；%s）",
-            self.bypassed_count, scope_key, detail,
-        )
+    def update_group_limit(self, limit: int) -> None:
+        for entry in self._entries.values():
+            if not entry.private:
+                entry.limit = max(1, limit)
+                self._dispatch(entry)
 
     def _reap(self, now: float) -> None:
         if now - self._last_reap < _REAP_INTERVAL_S:
             return
         self._last_reap = now
         for key, entry in list(self._entries.items()):
-            if entry.active == 0 and now - entry.released_at > _IDLE_KEEP_S:
+            if not entry.active and not entry.pending and now - entry.released_at > _IDLE_KEEP_S:
                 del self._entries[key]
 
+    @staticmethod
+    def _dispatch(entry: _GateEntry) -> None:
+        explicit = [waiter for waiter in entry.pending
+                    if waiter.explicit and not waiter.ready.done()]
+        passive = next((waiter for waiter in entry.active if waiter.passive), None)
+        if passive and not passive.preempted and any(
+            entry.limit == 1 or (
+                waiter.user_id is not None and waiter.user_id == passive.user_id
+            ) for waiter in explicit
+        ):
+            passive.preempted = True
+            passive.task.cancel()
+
+        for waiter in (*explicit, *(w for w in entry.pending if not w.explicit)):
+            if len(entry.active) >= entry.limit:
+                break
+            if waiter.ready.done():
+                continue
+            if waiter.explicit:
+                if passive and passive.preempted and (
+                    entry.limit == 1 or waiter.user_id == passive.user_id
+                ):
+                    continue
+            if waiter.passive and (
+                passive is not None or len(entry.active) >= max(1, entry.limit - 1)
+                or any(active.explicit and active.user_id == waiter.user_id
+                       for active in entry.active if waiter.user_id is not None)
+            ):
+                continue
+            entry.pending.remove(waiter)
+            entry.active.add(waiter)
+            waiter.ready.set_result(None)
+            if waiter.passive:
+                passive = waiter
+
     @asynccontextmanager
-    async def guarded(self, scope_key: str) -> AsyncIterator[GateHold]:
+    async def guarded(
+        self, scope_key: str, *,
+        limit: int = 1,
+        chat_type: str | None = None,
+        user_id: int | str | None = None,
+        trigger_kind: TriggerKind | None = None,
+        patience_s: float | None = None,
+    ) -> AsyncIterator[GateHold]:
         now = self._clock()
         self._reap(now)
-        entry = self._entries.get(scope_key)
-        if entry is None:
-            entry = _GateEntry()
-            self._entries[scope_key] = entry
-        # active 覆盖「排队中 + 持有中」全程：持有期内也绝不被回收，
-        # 否则回收后新建的锁会与在持锁并发放行。
-        entry.active += 1
+        entry = self._entries.setdefault(scope_key, _GateEntry())
+        entry.private = chat_type == "private" or scope_key.startswith("private:")
+        entry.limit = 1 if entry.private else max(1, limit)
+        task = asyncio.current_task()
+        assert task is not None
+        waiter = _Waiter(
+            asyncio.get_running_loop().create_future(), task,
+            str(user_id) if user_id not in (None, "") and not entry.private else None,
+            explicit=trigger_kind not in _BACKGROUND_KINDS,
+            passive=trigger_kind in PASSIVE_TRIGGER_KINDS,
+        )
+        if waiter.explicit and waiter.user_id:
+            users = entry.users.setdefault(waiter.user_id, deque())
+            users.append(waiter)
+            if len(users) == 1:
+                entry.pending.append(waiter)
+        else:
+            entry.pending.append(waiter)
+        self._dispatch(entry)
         try:
-            wait_start = self._clock()
-            contended = entry.lock.locked()
-            await entry.lock.acquire()
-            waited_s = self._clock() - wait_start
-            if contended or waited_s > _SLOW_ACQUIRE_LOG_S:
-                logger.info(
-                    "scope gate acquired scope=%s wait_s=%.1f", scope_key, waited_s
-                )
+            queue_timeout = asyncio.timeout(patience_s)
             try:
-                yield GateHold(waited_s=waited_s)
-            finally:
-                entry.released_at = self._clock()
-                entry.lock.release()
+                async with queue_timeout:
+                    await waiter.ready
+            except TimeoutError as exc:
+                if queue_timeout.expired():
+                    raise QueuePatienceExceeded from exc
+                raise
+            yield GateHold(waited_s=self._clock() - now)
+        except asyncio.CancelledError:
+            if waiter.preempted and task.uncancel() == 0:
+                raise PassivePreempted from None
+            raise
         finally:
-            entry.active -= 1
+            if waiter in entry.active:
+                entry.active.remove(waiter)
+            elif waiter in entry.pending:
+                entry.pending.remove(waiter)
+            if waiter.explicit and waiter.user_id:
+                users = entry.users[waiter.user_id]
+                was_head = users[0] is waiter
+                users.remove(waiter)
+                if not users:
+                    del entry.users[waiter.user_id]
+                elif was_head:
+                    entry.pending.append(users[0])
+            entry.released_at = self._clock()
+            self._dispatch(entry)

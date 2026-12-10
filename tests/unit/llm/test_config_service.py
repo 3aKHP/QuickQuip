@@ -273,6 +273,63 @@ def test_discovery_schema_tokens_works_with_pre_feature_tools_settings(tmp_path,
     assert compiled.tools.discovery_min_schema_tokens == 800
 
 
+def test_group_concurrency_works_with_pre_feature_schema_4(tmp_path, monkeypatch):
+    import quickquip.llm.config_document as config_document
+    import quickquip.llm.config_fields as config_fields
+    import quickquip.llm.config_service as config_service
+    from quickquip.llm.config_store import expected_schema_objects, projection_consistent
+
+    field = "group_max_concurrency"
+    current_registry = config_fields.field_registry
+
+    def pre_feature_registry():
+        registry = current_registry()
+        registry["settings"]["runtime"].pop(field)
+        return registry
+
+    def pre_feature_document():
+        document = empty_document()
+        document["settings"]["runtime"].pop(field)
+        return document
+
+    service = ConfigService(tmp_path / "config.db")
+    with monkeypatch.context() as patch:
+        patch.setattr(config_fields, "field_registry", pre_feature_registry)
+        patch.setattr(config_document, "empty_document", pre_feature_document)
+        patch.setattr(config_service, "empty_document", pre_feature_document)
+        expected_schema_objects.cache_clear()
+        original = service.initialize()
+    expected_schema_objects.cache_clear()
+
+    with service.store.connect() as connection:
+        schema = connection.execute("SELECT schema_version FROM config_meta").fetchone()
+        assert schema[0] == 4
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(runtime_settings)")}
+        assert field not in columns
+        projection_consistent(connection)
+    assert service.initialize() == service.read() == original
+    assert field not in original["document"]["settings"]["runtime"]
+    default = config_document.compile_document(original["document"], tmp_path)
+    assert default.runtime.group_max_concurrency == 3
+    publish(service, original["revision"], "apply-pre-feature-runtime")
+    assert service.read("published") == original
+
+    updated = service.read()
+    updated["document"]["settings"]["runtime"][field] = 6
+    saved = service.replace(updated["document"], updated["revision"])
+    publish(service, saved["revision"], "apply-group-concurrency")
+    reloaded = ConfigService(service.path)
+    assert reloaded.initialize() == reloaded.read("published") == saved
+    assert config_document.compile_document(
+        saved["document"], tmp_path,
+    ).runtime.group_max_concurrency == 6
+    with reloaded.store.connect() as connection:
+        assert {row[1] for row in connection.execute("PRAGMA table_info(runtime_settings)")} == (
+            columns
+        )
+        projection_consistent(connection)
+
+
 def test_persona_few_shot_parameter_works_with_pre_feature_db(tmp_path, monkeypatch):
     """既有配置库不含 persona_few_shot 列时不得触发 schema 漂移，字段随文档存储并支持模型覆盖。"""
     import quickquip.llm.config_fields as config_fields

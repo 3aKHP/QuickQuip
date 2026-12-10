@@ -104,6 +104,21 @@ def history_units(rows: list[dict[str, object]]) -> list[list[dict[str, object]]
     return units
 
 
+def window_start(
+    rows: list[dict[str, object]], keep_rows: int,
+) -> dict[str, object] | None:
+    """Start a published suffix on a unit boundary, keeping the newest unit whole."""
+    skipped = len(rows) - keep_rows
+    if not rows or keep_rows < 1 or skipped <= 0:
+        return None
+    units = history_units(rows)
+    for unit in units:
+        if skipped <= 0:
+            return unit[0]
+        skipped -= len(unit)
+    return units[-1][0]
+
+
 def select_history(
     rows: list[dict[str, object]],
     loops: list[LoadedLoop],

@@ -179,3 +179,22 @@ def test_clear_scope_clears_patch_cursor():
     buf.add_message(1, "u2", "b", "B", "新话", now_ts=5)
     patch = buf.list_patch(1, budget_tokens=800, floor_seconds=0, token_estimator=len, now_ts=20)
     assert [m["text"] for m in patch] == ["新话"]
+
+
+def test_snapshot_recall_and_monotonic_sequence_with_identical_timestamps():
+    buffer = RecentMessageBuffer()
+    options = dict(now_ts=100, floor_seconds=0, budget_tokens=100, token_estimator=len)
+    buffer.add_message("g", "u", "Member", "", "first", message_id="m", now_ts=90)
+    first = buffer.snapshot_patch("g", **options)
+    buffer.add_message("g", "u", "Member", "", "second", now_ts=90)
+    second = buffer.snapshot_patch("g", **options)
+    assert [message["text"] for message in first.messages] == ["first"]
+    assert [message["text"] for message in second.messages] == ["first", "second"]
+    assert second.watermark > first.watermark
+    assert buffer.remove_by_message_id("g", "m")
+    assert first.messages == []
+    assert [message["text"] for message in second.messages] == ["second"]
+    buffer.note_patch_served("g", upto_seq=second.watermark)
+    buffer.note_patch_served("g", upto_seq=first.watermark)
+    buffer.add_message("g", "u", "Member", "", "third", now_ts=90)
+    assert [message["text"] for message in buffer.list_patch("g", **options)] == ["third"]

@@ -17,6 +17,7 @@ from quickquip.adapters.nonebot._llm_reply import (
     make_group_bot_sink,
     mention_cooldown_seconds,
     record_final_receipt,
+    send_final_reply,
     reply_interval_ms,
 )
 
@@ -89,6 +90,7 @@ def register_boredom_scan_job(sched=None) -> int | None:
                     bot, Message, MessageSegment,
                     group_id=str(kwargs["group_id"]),
                     interval_ms=reply_interval_ms(svc),
+                    reply_to_message_id=kwargs.get("message_id"),
                     resolve_mention=build_outbound_mention_resolver(
                         kwargs["group_id"], bot.self_id, svc
                     ),
@@ -128,9 +130,15 @@ def register_boredom_scan_job(sched=None) -> int | None:
                                 plan.reply_result, Message, MessageSegment,
                                 resolve_mention=mention_resolver,
                             )
-                            resp = await bot.send_group_msg(
-                                group_id=int(plan.group_id),
-                                message=outbound,
+                            async def send(message):
+                                return await bot.send_group_msg(
+                                    group_id=int(plan.group_id), message=message,
+                                )
+
+                            resp = await send_final_reply(
+                                svc, plan.reply_result, scope_key=str(plan.group_id),
+                                send=send, message=outbound,
+                                Message=Message, MessageSegment=MessageSegment,
                             )
                             sent_msg_id = (
                                 str(resp.get("message_id", "") or "").strip()

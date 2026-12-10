@@ -6,6 +6,7 @@ from quickquip.adapters.nonebot._llm_reply import (
     build_llm_reply_message,
     make_matcher_sink,
     record_final_receipt,
+    send_final_reply,
     reply_interval_ms,
 )
 from quickquip.llm.inputs import extract_private_llm_input
@@ -162,7 +163,11 @@ def register_private_message_matcher(on_message):
             source="private_message.llm",
         ):
             if str(result.get("reply") or "").strip() or (result.get("images") or []):
-                resp = await matcher.send(build_llm_reply_message(result, Message, MessageSegment))
+                resp = await send_final_reply(
+                    svc, result, scope_key=f"private:{user_id}", send=matcher.send,
+                    message=build_llm_reply_message(result, Message, MessageSegment),
+                    Message=Message, MessageSegment=MessageSegment,
+                )
                 sent_msg_id = str(resp.get("message_id", "")) if isinstance(resp, dict) else ""
                 record_final_receipt(svc, result, sent_msg_id)
         return

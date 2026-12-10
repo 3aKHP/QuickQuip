@@ -189,7 +189,7 @@ def test_clear_context_clears_activations(tmp_path):
     svc.clear_context(1001, chat_type="group")
     scope = svc.build_chat_scope_key(1001, "group")
     assert not svc._skill_activations.is_active(scope, "demo")
-    third = svc._tool_activate_skill({"name": "demo"}, ctx)
+    third = svc._tool_activate_skill({"name": "demo"}, _context())
     assert 'status="activated"' in third
     assert "正文内容" in third
 
@@ -226,6 +226,7 @@ def test_epoch_advance_clears_activations(tmp_path, monkeypatch):
         )
 
     # 未推进：登记保留
+    svc._epochs.maybe_advance(epoch_key, store=svc.store, params=epoch_params)
     monkeypatch.setattr(svc._epochs, "maybe_advance", lambda *a, **k: None)
     _load()
     assert svc._skill_activations.is_active(scope, "demo")
@@ -356,7 +357,7 @@ def test_reactivate_after_window_shrink_reinjects_body(tmp_path):
         epoch_params=EpochParams(),
     )
     assert not svc._skill_activations.is_active(scope, "demo")
-    third = svc._tool_activate_skill({"name": "demo"}, ctx)
+    third = svc._tool_activate_skill({"name": "demo"}, _context())
     assert "独特正文标记" in str(third)
 
 

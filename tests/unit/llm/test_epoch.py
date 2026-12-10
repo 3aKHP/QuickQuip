@@ -20,7 +20,9 @@ from quickquip.llm.epoch import (
     EpochParams,
     estimate_rows_budget,
 )
+from quickquip.llm.epoch_snapshot import build_epoch_snapshot
 from quickquip.llm.store import LLMStore
+from tests.fixtures.agent_loop import seed_out_of_order_loops
 
 
 @pytest.fixture
@@ -386,6 +388,37 @@ def test_snapshot_exports_value_copies(store: LLMStore) -> None:
     # 值拷贝：改导出 dict 不影响进程内真值
     entry["anchor_id"] = 999999
     assert mgr.current_anchor(_KEY) == anchor
+
+
+def test_snapshot_and_evictions_follow_the_publication_floor(llm_service):
+    store = llm_service.store
+    key = EpochKey("1001", "openai-main", "gpt-test")
+    fast, slow = seed_out_of_order_loops(store, key.scope_key)
+    assert slow.anchor_row_id < fast.anchor_row_id
+    manager = llm_service._epochs
+    manager.maybe_advance(key, store=store, params=EpochParams())
+    manager.cap_history_rows(key, store=store, keep_rows=2)
+
+    [entry] = build_epoch_snapshot(llm_service)["keys"]
+    assert entry["frozen_segments"] == 0
+    assert (entry["floor_seq"], entry["anchor_id"]) == (slow.commit_seq, slow.anchor_row_id)
+    a_tokens = estimate_rows_budget([{"content": "Question A"}, {"content": "Answer A"}])
+    b_tokens = estimate_rows_budget([{"content": "Question B"}, {"content": "Answer B"}])
+    assert (entry["window_rows"], entry["window_tokens"]) == (2, a_tokens)
+    assert manager.capture_scope_evictions(key.scope_key, store) == {key: (2, a_tokens)}
+
+    init, trim = store.list_epoch_events(key.scope_key)
+    assert (init["old_floor_seq"], init["new_floor_seq"]) == (0, fast.commit_seq)
+    assert (trim["old_anchor_id"], trim["new_anchor_id"]) == (
+        fast.anchor_row_id, slow.anchor_row_id,
+    )
+    assert (trim["old_floor_seq"], trim["new_floor_seq"]) == (fast.commit_seq, slow.commit_seq)
+    assert (trim["evicted_rows"], trim["evicted_tokens"]) == (2, b_tokens)
+    llm_service.clear_group_context(key.scope_key)
+    clear = store.list_epoch_events(key.scope_key)[-1]
+    assert clear["reason"] == "clear"
+    assert (clear["old_floor_seq"], clear["new_floor_seq"]) == (slow.commit_seq, None)
+    assert (clear["evicted_rows"], clear["evicted_tokens"]) == (2, a_tokens)
 
 
 def test_advance_records_init_and_hot_events(store: LLMStore) -> None:

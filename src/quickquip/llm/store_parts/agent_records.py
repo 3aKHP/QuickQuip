@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from collections import deque
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -55,11 +54,15 @@ from quickquip.llm.agent_records import (
     TurnResponseRecord,
     new_agent_id,
 )
+from quickquip.llm.store_parts.conversation import MAX_STORED_CONVERSATION_MESSAGES
+from quickquip.llm.store_parts.publication import (
+    migrate_publication_order, next_publication_seq, publication_seq_at_row,
+)
 from quickquip.llm.store_parts._base import _utc_now
 
 logger = logging.getLogger(__name__)
 
-_AGENT_SCHEMA_VERSION = 6
+_AGENT_SCHEMA_VERSION = 7
 
 _SESSION_MODEL_DDL = """
     CREATE TABLE IF NOT EXISTS session_client_models (
@@ -98,11 +101,6 @@ _AGENT_SCHEMA_DDL: tuple[str, ...] = (
         legacy INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY (scope_key) REFERENCES agent_scopes(scope_key)
     )
-    """,
-    # 同 scope 最多一个未关闭 Loop（§4.1）。
-    """
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_loops_one_open
-    ON agent_loops(scope_key) WHERE closed_at IS NULL
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_agent_loops_scope_anchor
@@ -350,6 +348,7 @@ class PruneReport:
     # 硬上限仍无法满足时需要推进的活动纪元锚点（调用方负责 reset，§8.4）。
     blocked_active_anchors: tuple[int, ...] = ()
     required_anchor_id: int | None = None
+    required_floor_seq: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,6 +427,7 @@ class LoadedLoop:
     turns: tuple[LoadedTurn, ...]
     # Loop 级全部交付（含 turn 为空的 host_notice / 归因于他 Turn 的条目）。
     deliveries: tuple[LoadedDelivery, ...] = ()
+    commit_seq: int | None = None
 
 
 class AgentRecordsStoreMixin:
@@ -533,6 +533,12 @@ class AgentRecordsStoreMixin:
                 conn.execute(
                     "INSERT INTO agent_schema_migrations (version, applied_at) VALUES (?, ?)",
                     (6, _utc_now()),
+                )
+            if 7 not in applied_versions:
+                migrate_publication_order(conn)
+                conn.execute(
+                    "INSERT INTO agent_schema_migrations (version, applied_at) VALUES (?, ?)",
+                    (7, _utc_now()),
                 )
             if not {1, 2, 3, _AGENT_SCHEMA_VERSION}.issubset(applied_versions):
                 self._verify_agent_schema(conn)
@@ -795,8 +801,7 @@ class AgentRecordsStoreMixin:
     ) -> LoopHandle:
         """创建 Loop 与 user 触发行（§4.2：先临时空 anchor，再回填并验证）。
 
-        generation 失效时抛 ``ScopeGenerationMismatch``；同 scope 已有未
-        关闭 Loop 时抛 ``LoopNotWritable``。
+        generation 失效时抛 ``ScopeGenerationMismatch``。
         """
         if self._unavailable:
             raise RuntimeError("LLM存储 数据库不可用")
@@ -815,13 +820,6 @@ class AgentRecordsStoreMixin:
                     f"scope={scope_key} loop 创建被拒："
                     f"generation {expected_generation} -> {generation}"
                 )
-            open_loop = conn.execute(
-                "SELECT loop_id FROM agent_loops WHERE scope_key = ? AND closed_at IS NULL",
-                (scope_key,),
-            ).fetchone()
-            if open_loop is not None:
-                conn.rollback()
-                raise LoopNotWritable(f"scope={scope_key} 已有未关闭 Loop {open_loop['loop_id']}")
             conn.execute(
                 """
                 INSERT INTO agent_loops (loop_id, scope_key, bot_self_id, scope_generation,
@@ -1524,7 +1522,10 @@ class AgentRecordsStoreMixin:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            self._close_loop_in_transaction(conn, handle, status, reason)
+            if self._close_loop_in_transaction(conn, handle, status, reason):
+                self._trim_published_rows(
+                    conn, handle.scope_key, 0, MAX_STORED_CONVERSATION_MESSAGES,
+                )
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -1535,16 +1536,16 @@ class AgentRecordsStoreMixin:
     def _close_loop_in_transaction(
         self, conn: sqlite3.Connection, handle: LoopHandle,
         status: LoopStatus, reason: str | None,
-    ) -> None:
+    ) -> bool:
         """Share terminal-state convergence with atomic session transitions."""
         row = conn.execute(
             "SELECT closed_at FROM agent_loops WHERE loop_id = ?", (handle.loop_id,)
         ).fetchone()
         if row is None:
             # A concurrent clear removes the Loop and all pending children.
-            return
+            return False
         if row["closed_at"] is not None:
-            return
+            return False
         # 收敛在途子项（§5.5）：未开始的交付 skipped、未落库回执 unknown、
         # 声明未启动的工具 not_executed、执行中未落结果的工具 indeterminate
         # （终止原因见 Loop terminal_reason）。
@@ -1603,10 +1604,11 @@ class AgentRecordsStoreMixin:
             (DeliveryStatus.UNKNOWN, handle.loop_id, DeliveryStatus.SENDING),
         )
         conn.execute(
-            "UPDATE agent_loops SET closed_at = ?, status = ?, terminal_reason = ? "
-            "WHERE loop_id = ?",
-            (_utc_now(), status, reason, handle.loop_id),
+            "UPDATE agent_loops SET closed_at = ?, status = ?, terminal_reason = ?, "
+            "commit_seq = ? WHERE loop_id = ?",
+            (_utc_now(), status, reason, next_publication_seq(conn), handle.loop_id),
         )
+        return True
 
     @staticmethod
     def _loop_closed(conn: sqlite3.Connection, handle: LoopHandle) -> bool:
@@ -1629,7 +1631,7 @@ class AgentRecordsStoreMixin:
                 SELECT * FROM agent_loops
                 WHERE scope_key = ? AND closed_at IS NOT NULL
                   AND (? IS NULL OR anchor_row_id >= ?)
-                ORDER BY anchor_row_id ASC
+                ORDER BY commit_seq ASC
                 """,
                 (scope_key, anchor_row_id, anchor_row_id),
             ).fetchall()
@@ -1741,6 +1743,7 @@ class AgentRecordsStoreMixin:
             user_row=user_row,
             turns=tuple(loaded_turns),
             deliveries=all_deliveries,
+            commit_seq=loop["commit_seq"],
         )
 
     @staticmethod
@@ -1915,6 +1918,8 @@ class AgentRecordsStoreMixin:
         scope_key: str,
         active_anchors: Collection[int],
         policy: RetentionPolicy,
+        *,
+        active_floor_seq: int | None = None,
     ) -> PruneReport:
         """D5 保留：按关闭时间/数量/字节清理最旧完整 Loop（§8.4）。
 
@@ -1928,55 +1933,49 @@ class AgentRecordsStoreMixin:
         deleted: list[str] = []
         blocked: list[int] = []
         required_anchor_id = None
+        required_floor_seq = None
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            floor_seq = active_floor_seq
+            if floor_seq is None and floor_anchor is not None:
+                floor_seq = publication_seq_at_row(conn, scope_key, floor_anchor)
             now = datetime.now(timezone.utc)
             cutoff_iso = datetime.fromtimestamp(
                 now.timestamp() - policy.retention_days * 86400, timezone.utc
             ).isoformat()
             loops = conn.execute(
                 """
-                SELECT loop_id, anchor_row_id, closed_at, record_bytes FROM agent_loops
+                SELECT loop_id, anchor_row_id, closed_at, record_bytes, commit_seq
+                FROM agent_loops
                 WHERE scope_key = ? AND closed_at IS NOT NULL
-                ORDER BY closed_at ASC, anchor_row_id ASC
+                ORDER BY commit_seq ASC
                 """,
                 (scope_key,),
             ).fetchall()
-            queue = deque(dict(row) for row in loops)
-            total_bytes = sum(int(row["record_bytes"]) for row in queue)
-            while queue:
-                row = queue[0]
-                anchor = row["anchor_row_id"]
-                if floor_anchor is not None and anchor is not None and anchor >= floor_anchor:
-                    # 剩余 Loop 全在活动纪元内；硬上限余量只能靠推进锚点。
-                    if len(queue) > policy.max_loops or total_bytes > policy.max_bytes:
-                        blocked = [floor_anchor]
-                        remaining_bytes = total_bytes
-                        remaining_count = len(queue)
-                        for candidate in queue:
-                            if (remaining_count <= policy.max_loops
-                                    and remaining_bytes <= policy.max_bytes):
-                                break
-                            last_row = conn.execute(
-                                "SELECT MAX(id) FROM conversation_messages WHERE agent_loop_id=?",
-                                (candidate["loop_id"],),
-                            ).fetchone()[0]
-                            required_anchor_id = max(
-                                required_anchor_id or 0,
-                                int(last_row or candidate["anchor_row_id"] or 0) + 1,
-                            )
-                            remaining_bytes -= int(candidate["record_bytes"])
-                            remaining_count -= 1
+            with self._publication_readers_lock:
+                protected = tuple(self._publication_readers.get(scope_key, {}).values())
+            count = len(loops)
+            total_bytes = sum(int(row["record_bytes"]) for row in loops)
+            for row in loops:
+                seq = row["commit_seq"]
+                exceeds_cap = count > policy.max_loops or total_bytes > policy.max_bytes
+                if any(start <= seq <= end for start, end in protected):
+                    if exceeds_cap:
+                        blocked = [floor_anchor if floor_anchor is not None else seq]
                     break
-                expired_by_age = str(row["closed_at"]) < cutoff_iso
-                over_count = len(queue) > policy.max_loops
-                over_bytes = total_bytes > policy.max_bytes
-                if not (expired_by_age or over_count or over_bytes):
-                    break
-                self._delete_whole_loop(conn, row["loop_id"])
-                deleted.append(row["loop_id"])
-                queue.popleft()
+                if floor_seq is not None and seq >= floor_seq:
+                    if not exceeds_cap:
+                        break
+                    blocked = [floor_anchor if floor_anchor is not None else floor_seq]
+                    required_floor_seq = seq + 1
+                    required_anchor_id = int(row["anchor_row_id"] or 0) + 1
+                elif exceeds_cap or str(row["closed_at"]) < cutoff_iso:
+                    self._delete_whole_loop(conn, row["loop_id"])
+                    deleted.append(row["loop_id"])
+                else:
+                    continue
+                count -= 1
                 total_bytes -= int(row["record_bytes"])
             conn.commit()
         except BaseException:
@@ -1986,7 +1985,7 @@ class AgentRecordsStoreMixin:
             conn.close()
         return PruneReport(
             deleted_loop_ids=tuple(deleted), blocked_active_anchors=tuple(blocked),
-            required_anchor_id=required_anchor_id,
+            required_anchor_id=required_anchor_id, required_floor_seq=required_floor_seq,
         )
 
     def suppress_delivery(self, handle: LoopHandle, delivery_id: str) -> None:
@@ -2007,7 +2006,7 @@ class AgentRecordsStoreMixin:
         with self._connect() as conn:
             conn.execute(
                 "UPDATE conversation_messages SET message_id = ? "
-                "WHERE id = ? AND message_id IS NULL",
+                "WHERE id = ? AND role = 'assistant' AND (message_id IS NULL OR message_id = '')",
                 (str(qq_message_id), int(message_row_id)),
             )
 
@@ -2267,7 +2266,7 @@ class AgentRecordsStoreMixin:
     def load_closed_loops_by_ids(
         self, scope_key: str, loop_ids: Collection[str]
     ) -> list[LoadedLoop]:
-        """按 ID 读取完整已关闭 Loop（历史投影输入；顺序按 anchor ASC）。"""
+        """按 ID 读取完整已关闭 Loop（历史投影输入；按发布顺序）。"""
         if self._unavailable:
             raise RuntimeError("LLM存储 数据库不可用")
         if not loop_ids:
@@ -2278,7 +2277,7 @@ class AgentRecordsStoreMixin:
                 f"""
                 SELECT * FROM agent_loops
                 WHERE scope_key = ? AND closed_at IS NOT NULL AND loop_id IN ({placeholders})
-                ORDER BY anchor_row_id ASC
+                ORDER BY commit_seq ASC
                 """,
                 (scope_key, *loop_ids),
             ).fetchall()

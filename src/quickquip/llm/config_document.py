@@ -46,6 +46,7 @@ from quickquip.llm.client_fingerprints.catalog import (
 __all__ = [
     "ConfigError",
     "empty_document",
+    "restore_runtime_defaults",
     "upgrade_document",
     "validate_document",
     "compile_document",
@@ -85,6 +86,13 @@ def empty_document() -> dict:
         "routes": {name: [] for name in ROUTES},
         "settings": settings,
     }
+
+
+
+def restore_runtime_defaults(document: dict) -> None:
+    """Restore fields introduced after existing managed snapshots were written."""
+    runtime = document["settings"]["runtime"]
+    runtime.setdefault("group_max_concurrency", c.RuntimeConfig().group_max_concurrency)
 
 
 def upgrade_document(document: Any) -> tuple[Any, list[dict]]:

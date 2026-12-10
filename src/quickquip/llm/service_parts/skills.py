@@ -23,6 +23,7 @@ fail-closed 返回"未安装"文本（不抛异常）。
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 
 from quickquip.common.paths import SKILLS_EXAMPLE_DIR
@@ -57,7 +58,8 @@ from quickquip.llm.skills import (
     search_skill_resources,
 )
 from quickquip.llm.skills import SkillActivationState
-from quickquip.llm.tools import LLMToolOutput, ToolExecutionContext
+from quickquip.llm.skills.tools.activate import contains_activation_body
+from quickquip.llm.tools import LLMConversationMessage, LLMToolOutput, ToolExecutionContext
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +230,26 @@ class SkillsToolMixin:
 
     # ── handlers ────────────────────────────────────────────────
 
+    @staticmethod
+    def visible_skill_activations(
+        scope: str, skills: dict[str, LoadedSkill],
+        messages: Sequence[LLMConversationMessage],
+    ) -> SkillActivationState:
+        state = SkillActivationState()
+        for message in messages:
+            if message.role != "tool" or message.tool_name != "activate_skill":
+                continue
+            for skill in skills.values():
+                if contains_activation_body(message.content, skill):
+                    state.record(scope, skill.name, skill.body_sha256)
+        return state
+
+    @staticmethod
+    def _activation_state(context: ToolExecutionContext) -> SkillActivationState:
+        if context.skill_activations is None:
+            context.skill_activations = SkillActivationState()
+        return context.skill_activations
+
     def _skills_disabled_result(self) -> LLMToolOutput | None:
         if not self.config.skills.enabled:
             return LLMToolOutput(
@@ -244,7 +266,11 @@ class SkillsToolMixin:
             return disabled
         name = str(arguments.get("name", "")).strip()
         scope = self._context_scope_key(context)
-        skill = self._skills_catalog_by_name.get(name)
+        skills = context.skill_catalog
+        if skills is None:
+            skills = self._skills_catalog_by_name
+        state = self._activation_state(context)
+        skill = skills.get(name)
         record = True
         if skill is not None:
             sensitive = _get_sensitive_filter()
@@ -258,13 +284,17 @@ class SkillsToolMixin:
                 if scan.blocked:
                     _log_sensitive_hits(f"skill_activation:{name}", scope, scan)
                     record = False
+        tail_row_id = self.store.latest_conversation_row_id(scope)
+        if skill is not None and record:
+            # This scope-wide record is used by /skill list. Model dedup uses its own state.
+            self._skill_activations.record(scope, name, skill.body_sha256, tail_row_id)
         return activate_skill(
             name=name,
-            skills=self._skills_catalog_by_name,
-            state=self._skill_activations,
+            skills=skills,
+            state=state,
             scope=scope,
             record=record,
-            tail_row_id=self.store.latest_conversation_row_id(scope),
+            tail_row_id=tail_row_id,
         )
 
     def _tool_read_skill_resource(
@@ -278,8 +308,9 @@ class SkillsToolMixin:
         return read_skill_resource(
             skill_name=str(arguments.get("skill", "")).strip(),
             path=str(arguments.get("path", "")).strip(),
-            skills=self._skills_catalog_by_name,
-            state=self._skill_activations,
+            skills=(self._skills_catalog_by_name
+                    if context.skill_catalog is None else context.skill_catalog),
+            state=self._activation_state(context),
             scope=self._context_scope_key(context),
             max_bytes=self.config.skills.resource_max_bytes,
             start_line=start_line if isinstance(start_line, int) else None,
@@ -295,8 +326,9 @@ class SkillsToolMixin:
         return search_skill_resources(
             skill_name=str(arguments.get("skill", "")).strip(),
             query=str(arguments.get("query", "")),
-            skills=self._skills_catalog_by_name,
-            state=self._skill_activations,
+            skills=(self._skills_catalog_by_name
+                    if context.skill_catalog is None else context.skill_catalog),
+            state=self._activation_state(context),
             scope=self._context_scope_key(context),
             is_regex=bool(arguments.get("is_regex", False)),
             case_sensitive=bool(arguments.get("case_sensitive", False)),
@@ -319,8 +351,9 @@ class SkillsToolMixin:
             path=str(arguments.get("path", "")).strip(),
             script_args=raw_args,
             timeout_ms=timeout_ms if isinstance(timeout_ms, int) else None,
-            skills=self._skills_catalog_by_name,
-            state=self._skill_activations,
+            skills=(self._skills_catalog_by_name
+                    if context.skill_catalog is None else context.skill_catalog),
+            state=self._activation_state(context),
             scope=self._context_scope_key(context),
             default_timeout_ms=self.config.skills.script_timeout_ms,
             max_output_bytes=self.config.skills.script_max_output_bytes,

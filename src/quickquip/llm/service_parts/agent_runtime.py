@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -91,9 +92,7 @@ class RecorderConfig:
 class TurnRecorder:
     """单 Loop 的记录器：由 service 持有，tool_loop 通过钩子驱动。
 
-    scope 串行已由入口 ScopeGate（service_parts/scope_gate.py）保证；
-    generation 屏障由 store 写入校验兜底（ScopeGenerationMismatch →
-    Loop 关闭为 interrupted）。
+    每个记录器独立维护该 Loop 的提交与交付状态，写入时复核会话代次。
     """
 
     def __init__(
@@ -104,6 +103,7 @@ class TurnRecorder:
         config: RecorderConfig,
         sink: DeliverySink | None,
         sensitive_scan: Callable[[str], ScanResult] | None = None,
+        check_current: Callable[[], None] | None = None,
     ):
         self._store = store
         self._handle = handle
@@ -117,6 +117,7 @@ class TurnRecorder:
             else None
         )
         self._sensitive_scan = sensitive_scan
+        self._check_current = check_current
         self._delivery_count = 0
         self._delivery_stats = {"sent": 0, "failed": 0, "unknown": 0, "skipped": 0, "suppressed": 0}
         self._final_turn_record: TurnRecord | None = None
@@ -357,37 +358,46 @@ class TurnRecorder:
         # 循环体自然跳过。
         if record is None or self._sink is None:
             return
-        for delivery_id in record.delivery_ids:
-            if self._terminal_reason is not None:
-                break
-            if delivery_id in suppressed_ids:
-                # 中间轮关闭的 suppressed 项不进入 sink：防止把抑制正文发出。
-                continue
-            item = plan.get(delivery_id)
-            chunk_text = (
-                item.display_text if item is not None and item.display_text is not None
-                else text[item.source_start:item.source_end] if item is not None else text
-            )
-            # 范围恒等要求段落分隔换行归前段（§6.1），段尾空白只属于显示层：
-            # 发送前 rstrip；剥离后为空的纯空白段按策略抑制，不发送空消息。
-            chunk_text = chunk_text.rstrip()
-            if not chunk_text:
-                self._store.suppress_delivery(self._handle, delivery_id)
-                self._delivery_stats["suppressed"] += 1
-                continue
-            attempt = self._store.start_delivery(self._handle, delivery_id)
-            receipt = await self._sink(delivery_id, {"text": chunk_text})
-            if receipt.status == DeliveryStatus.SENT and receipt.message_id:
-                self._store.set_first_chunk_message_id(record.message_row_id, receipt.message_id)
-            self._store.finish_delivery(attempt, receipt)
-            self._delivery_stats[str(receipt.status)] = (
-                self._delivery_stats.get(str(receipt.status), 0) + 1
-            )
-            self._delivery_count += 1
-            if receipt.status in (DeliveryStatus.FAILED, DeliveryStatus.UNKNOWN):
-                # D3：终止当前 Loop 后续生成、工具启动和交付。
-                self._terminal_reason = f"delivery_{receipt.status}"
-                raise DeliveryAborted(self._terminal_reason)
+        if not plan or len(suppressed_ids) == len(plan):
+            return
+        batch = getattr(type(self._sink), "turn_batch", None)
+        delivery = batch(self._sink, self._check_current) if batch else nullcontext(self._sink)
+        async with delivery as send:
+            for delivery_id in record.delivery_ids:
+                if self._terminal_reason is not None:
+                    break
+                if delivery_id in suppressed_ids:
+                    # 中间轮关闭的 suppressed 项不进入 sink：防止把抑制正文发出。
+                    continue
+                item = plan.get(delivery_id)
+                chunk_text = (
+                    item.display_text if item is not None and item.display_text is not None
+                    else text[item.source_start:item.source_end] if item is not None else text
+                )
+                # 范围恒等要求段落分隔换行归前段（§6.1），段尾空白只属于显示层：
+                # 发送前 rstrip；剥离后为空的纯空白段按策略抑制，不发送空消息。
+                chunk_text = chunk_text.rstrip()
+                if not chunk_text:
+                    self._store.suppress_delivery(self._handle, delivery_id)
+                    self._delivery_stats["suppressed"] += 1
+                    continue
+                if self._check_current is not None:
+                    self._check_current()
+                attempt = self._store.start_delivery(self._handle, delivery_id)
+                receipt = await send(delivery_id, {"text": chunk_text})
+                if receipt.status == DeliveryStatus.SENT and receipt.message_id:
+                    self._store.set_first_chunk_message_id(
+                        record.message_row_id, receipt.message_id,
+                    )
+                self._store.finish_delivery(attempt, receipt)
+                self._delivery_stats[str(receipt.status)] = (
+                    self._delivery_stats.get(str(receipt.status), 0) + 1
+                )
+                self._delivery_count += 1
+                if receipt.status in (DeliveryStatus.FAILED, DeliveryStatus.UNKNOWN):
+                    # D3：终止当前 Loop 后续生成、工具启动和交付。
+                    self._terminal_reason = f"delivery_{receipt.status}"
+                    raise DeliveryAborted(self._terminal_reason)
 
     def on_tool_started(self, execution_id: str) -> None:
         try:
