@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from quickquip.llm.skills import LoadedSkill, SkillActivationState
 
 
 @dataclass(slots=True)
@@ -104,6 +107,8 @@ class ToolExecutionContext:
     web_search: object | None = None
     # Per-request cumulative token budget for query_group_quotes (#343).
     quote_query_tokens_used: int = 0
+    skill_activations: SkillActivationState | None = None
+    skill_catalog: dict[str, LoadedSkill] | None = None
     # 工具产出、需要直接发给用户的外发图片（与回喂模型的 images 语义相反）。
     # 每次请求新建的 context 即累加器，service 在工具循环结束后统一收进回复结果。
     outbound_images: list[LLMInlineImage] = field(default_factory=list)

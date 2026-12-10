@@ -21,6 +21,7 @@ async def test_shared_provider_prioritizes_direct_chat_and_measures_both_queues(
 ):
     provider = llm_service.config.providers["openai-main"]
     provider.max_concurrency = 1
+    llm_service.config.runtime.group_max_concurrency = 1
     provider.stream_enabled = False
     clock = 100.0
     scope_clock = clock
@@ -35,9 +36,9 @@ async def test_shared_provider_prioritizes_direct_chat_and_measures_both_queues(
     scope_entered = asyncio.Event()
 
     @asynccontextmanager
-    async def watch_scope(scope):
+    async def watch_scope(scope, **kwargs):
         scope_entered.set()
-        async with real_guard(scope) as hold:
+        async with real_guard(scope, **kwargs) as hold:
             yield hold
 
     monkeypatch.setattr(gate, "guarded", watch_scope)

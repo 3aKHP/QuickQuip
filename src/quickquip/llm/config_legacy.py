@@ -14,7 +14,7 @@ from quickquip.llm.personas import (
     _read_personas as _personas_read,
 )
 from quickquip.llm.skills import MAX_SCRIPT_TIMEOUT_MS
-from quickquip.llm.config_fields import check_provider_concurrency
+from quickquip.llm.config_fields import check_provider_concurrency, check_value
 from quickquip.llm.config import (
     TriggerConfig,
     AutoSearchConfig,
@@ -436,6 +436,13 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
     personas = load_personas_only(config_path)
 
     runtime_raw = expand_env_value(as_dict(data.get("runtime")))
+    group_max_concurrency = runtime_raw.get(
+        "group_max_concurrency", RuntimeConfig().group_max_concurrency,
+    )
+    check_value(
+        group_max_concurrency, int, "runtime.group_max_concurrency",
+        "runtime.group_max_concurrency",
+    )
     # 【现场】补丁两键防护：非法取值静默通过会让 budget=0 的「关停」意图
     # 实际仍服役最新 1 条且无告警——与相邻 epoch_* 键的回退范式对齐
     recent_context_token_budget = int(runtime_raw.get("recent_context_token_budget", 800))
@@ -508,6 +515,7 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
         logger.debug("[runtime] agent_delivery_enabled 已被两枚新键取代，忽略旧键")
     config = LLMConfig(
         runtime=RuntimeConfig(
+            group_max_concurrency=group_max_concurrency,
             claude_code_device_id=str(runtime_raw.get("claude_code_device_id", "")).strip(),
             enabled=as_bool(runtime_raw.get("enabled", False), default=False),
             memory_enabled=as_bool(runtime_raw.get("memory_enabled", True), default=True),

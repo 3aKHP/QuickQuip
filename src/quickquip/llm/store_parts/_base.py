@@ -14,6 +14,7 @@ from quickquip.llm.scope_types import GroupSettingsOverride as GroupSettingsOver
 import json
 import logging
 import re
+from threading import RLock
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -75,6 +76,8 @@ class _StoreBase:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._unavailable = False
+        self._publication_readers_lock = RLock()
+        self._publication_readers: dict[str, dict[object, tuple[int, int]]] = {}
         # epoch_events 过期清理的按日节流标记（EpochEventsStoreMixin 使用）
         self._epoch_events_cleanup_date: str | None = None
         try:

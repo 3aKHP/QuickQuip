@@ -1140,6 +1140,11 @@
                   "gemini_cli_install_id": {
                     "type": "string"
                   },
+                  "group_max_concurrency": {
+                    "maximum": 16,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
                   "history_limit": {
                     "minimum": 0,
                     "type": "integer"

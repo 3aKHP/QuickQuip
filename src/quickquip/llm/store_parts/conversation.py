@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 from quickquip.llm.store_parts._base import _utc_now
+from quickquip.llm.store_parts.publication import publication_seq_at_row, trim_published_rows
+
+
+MAX_STORED_CONVERSATION_MESSAGES = 2048
 
 
 def _normalize_conversation_row(row) -> dict[str, str]:
@@ -114,6 +122,79 @@ class ConversationStoreMixin:
             for row in rows
         ]
 
+    def history_watermark(self) -> int:
+        with self._connect() as conn:
+            return int(conn.execute("SELECT seq FROM conversation_publication").fetchone()[0])
+
+    @contextmanager
+    def protect_published_history(
+        self, scope: str, floor_seq: int, watermark: int,
+    ) -> Iterator[None]:
+        """Prevent retention from changing an in-flight request's retry window."""
+        token = object()
+        with self._publication_readers_lock:
+            self._publication_readers.setdefault(scope, {})[token] = (floor_seq, watermark)
+        try:
+            yield
+        finally:
+            with self._publication_readers_lock:
+                readers = self._publication_readers[scope]
+                del readers[token]
+                if not readers:
+                    del self._publication_readers[scope]
+
+    def _trim_published_rows(
+        self, conn: sqlite3.Connection, scope: str, floor_seq: int, keep_last: int,
+    ) -> None:
+        with self._publication_readers_lock:
+            protected = tuple(self._publication_readers.get(scope, {}).values())
+            trim_published_rows(conn, scope, floor_seq, keep_last, protected)
+
+    def published_history(
+        self, scope: str, floor_seq: int = 0, watermark: int | None = None,
+    ) -> list[dict[str, object]]:
+        """Read complete published units in replay order, through an optional watermark.
+
+        Failed or interrupted Loops with no assistant row stay in execution records.
+        Legacy standalone rows and completed user-only Loops remain visible.
+        """
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT m.*, COALESCE(l.commit_seq, m.history_seq) AS publication_seq
+                FROM conversation_messages m
+                LEFT JOIN agent_loops l ON l.loop_id = m.agent_loop_id
+                LEFT JOIN agent_turns t ON t.message_row_id = m.id
+                WHERE m.group_id = ?
+                  AND (m.agent_loop_id IS NULL OR l.closed_at IS NOT NULL)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM agent_loops active
+                      WHERE active.scope_key = m.group_id AND active.closed_at IS NULL
+                        AND active.anchor_row_id = m.id
+                  )
+                  AND publication_seq >= ?
+                  AND (? IS NULL OR publication_seq <= ?)
+                  AND (l.loop_id IS NULL OR l.status NOT IN ('failed', 'interrupted')
+                       OR EXISTS (
+                           SELECT 1 FROM conversation_messages a
+                           WHERE a.agent_loop_id = l.loop_id AND a.role = 'assistant'
+                       ))
+                ORDER BY publication_seq, COALESCE(t.turn_index, -1), m.id
+            """, (scope, floor_seq, watermark, watermark)).fetchall()
+        return [
+            {
+                **_normalize_conversation_row(row),
+                "id": int(row["id"]),
+                "message_id": "" if row["message_id"] is None else str(row["message_id"]),
+                "agent_loop_id": row["agent_loop_id"],
+                "publication_seq": int(row["publication_seq"]),
+            }
+            for row in rows
+        ]
+
+    def history_seq_at_row(self, scope: str, row_id: int) -> int:
+        with self._connect() as conn:
+            return publication_seq_at_row(conn, scope, row_id)
+
     def latest_conversation_row_id(self, group_id: int | str) -> int:
         """该会话当前最大行 id（无行时 0）——Skill 激活登记的尾部锚点用。"""
         if self._unavailable:
@@ -196,8 +277,9 @@ class ConversationStoreMixin:
         self,
         group_id: int | str,
         *,
-        floor_id: int | None,
+        floor_id: int | None = None,
         keep_last: int,
+        floor_seq: int | None = None,
     ) -> None:
         """按纪元锚点裁剪：删除 floor_id 以下（所有纪元键都不再需要）或超出
         keep_last 硬上限的行。floor_id 取该 scope 所有纪元键的最老锚点；
@@ -207,22 +289,11 @@ class ConversationStoreMixin:
         if self._unavailable:
             raise RuntimeError("LLM存储 数据库不可用")
         with self._connect() as conn:
-            conn.execute(
-                """
-                DELETE FROM conversation_messages
-                WHERE group_id = ?
-                  AND (
-                      id < ?
-                      OR id NOT IN (
-                          SELECT id FROM conversation_messages
-                          WHERE group_id = ?
-                          ORDER BY id DESC
-                          LIMIT ?
-                      )
-                  )
-                """,
-                (str(group_id), int(floor_id or 0), str(group_id), int(keep_last)),
-            )
+            conn.execute("BEGIN IMMEDIATE")
+            scope = str(group_id)
+            if floor_seq is None:
+                floor_seq = publication_seq_at_row(conn, scope, int(floor_id or 0))
+            self._trim_published_rows(conn, scope, floor_seq, keep_last)
 
     def count_conversation_messages(self, group_id: int | str) -> int:
         if self._unavailable:
@@ -265,6 +336,14 @@ class ConversationStoreMixin:
                 (str(group_id), str(message_id)),
             )
             return int(cursor.rowcount)
+
+    def delete_unrecorded_conversation_row(self, scope: str, row_id: int) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM conversation_messages WHERE group_id = ? AND id = ? "
+                "AND agent_loop_id IS NULL", (scope, row_id),
+            )
+            return cursor.rowcount > 0
 
     def conversation_rows_by_message_id(
         self, group_id: int | str, message_id: str

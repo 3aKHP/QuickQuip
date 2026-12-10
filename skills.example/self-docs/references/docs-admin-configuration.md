@@ -169,7 +169,7 @@
 | `claude_code_device_id` | 可选的 Claude Code 设备身份（64 位小写 hex 字符串）；留空时自动使用 `data/client_identity.json` 中的持久化随机身份 | `""` |
 | `gemini_cli_install_id` | 可选的 Gemini CLI 安装 UUIDv4；留空时自动使用持久化随机身份，见[请求指纹 Profile](client-fingerprints.md) | `""` |
 | `history_limit` | **历史兼容字段**（仅保留解析兼容，不参与默认窗口计算）。默认由下方的“会话纪元（Epoch）”自动管理；当群聊或私聊通过 `/llm context_limit <n>` 手动固定窗口行数时，保留最新 `n` 行（上限 `1024` 条） | `10` |
-| `history_max_messages_per_group` | **历史兼容字段**（解析后忽略其值）。对话存储现按会话纪元锚点裁剪，单会话硬上限为 `2048` 行 | `40` |
+| `history_max_messages_per_group` | **历史兼容字段**（解析后忽略其值）。已发布的历史按完整单元裁剪，通常保留至多 `2048` 行。进行中轮次使用的窗口在该轮结束后再裁剪 | `40` |
 | `memory_limit` | 单轮自动召回正文条数，最多 5 条；同时受 2048 token 总预算限制 | `5` |
 | `memory_max_items_per_group` | 每个群或私聊最多存储的记忆条数；满额拒绝新增，保留已有条目 | `1000` |
 | `max_prompt_chars` | System Prompt 最大字符数限制 | `4000` |
@@ -188,6 +188,7 @@
 | `recent_context_token_budget` | 单次群聊请求额外带入近期群消息的 token 预算，从最新消息往前选取。仅支持全局设置 | `800` |
 | `recent_context_floor_seconds` | 最近多少秒内的群消息可再次补入请求，帮助模型理解当前聊天语境。仅支持全局设置 | `300` |
 | `request_input_token_budget` | 单次请求输入预算（应用估算）。优先使用渠道／模型覆盖，其次由模型容量减输出预留推导，最后使用此默认值。超限会先缩减历史；仍超限时停止请求 | `96000` |
+| `group_max_concurrency` | 单群可同时执行的 LLM 轮次数（`1`～`16`）。同一成员的主动请求依次执行，私聊固定为 1。被动唤醒每群最多运行一轮，主动请求优先入队 | `3` |
 | `agent_record_retention_days` | 已结束的对话轮（Closed Loop）在数据库中的保留天数（按结束时间计算） | `30` |
 | `agent_record_max_loops_per_scope` | 每个会话最多保留的已结束 Loop 数量上限（当数量或下方字节数任一触顶时，自动清理最旧的完整 Loop，并同步推进受影响的活动纪元） | `1000` |
 | `agent_record_max_bytes_per_scope` | 每个会话的 Loop 业务记录最大字节数上限（按 UTF-8 字节计量，默认 64 MiB） | `67108864` |
@@ -196,9 +197,11 @@
 | `agent_delivery_final_enabled` | **最终回复“按自然段拆分多条发送”全局默认开关**：设为 `true` 时，最终长回复会按自然段拆成多条 QQ 消息依次发送；设为 `false` 时整条合并发送。<br>*(注：以上两个交付开关相互独立；从旧版迁移时原有的 `agent_delivery_enabled` 会同时赋给这两个开关。各群或私聊可通过 `/llm delivery intermediate/final/all ...` 命令或后台“群 LLM”页按会话单独覆盖。)* | `false` |
 | `reply_split_threshold_chars` | 开启分段发送后，回复总长度超过多少个字符（Unicode code points）才触发自然分段 | `800` |
 | `reply_chunk_max_chars` | 分段发送时，单段源文本的最大字符数上限（独立于 OneBot 协议报文限制） | `1200` |
-| `reply_send_interval_ms` | 同一会话内连续发送多段消息时，相邻两次发送开始时间的最小间隔毫秒数（范围 `0`～`10000`） | `800` |
+| `reply_send_interval_ms` | 同一会话内相邻两次 LLM 发送开始时间的最小间隔毫秒数（范围 `0`～`10000`） | `800` |
 | `reply_max_chunks_per_loop` | 单次对话循环最多允许向外交付的消息条目总数上限（含文本段、图片/媒体与提示通知，范围 `1`～`256`） | `64` |
 | `mention_cooldown_seconds` | 机器人出站 `@群成员` 的同目标冷却秒数：在冷却时间窗内重复 `@` 同一个人会被自动降级为纯文本称呼（范围 `0`～`86400`，设为 `0` 关闭冷却） | `600` |
+
+应用新配置后，等待中的轮次使用新并发上限。调低上限时，已开始的轮次可以收尾，释放足够名额后才会接纳下一轮。这个设置控制聊天轮次，渠道的 `max_concurrency` 同时约束发往该渠道的 HTTP 请求。
 
 > **会话纪元（`epoch_*`）覆盖与数学约束**：
 > - 上表中的 **6 个 `epoch_*` 参数**均支持在单个渠道或模型的 `parameters` 对象中同名覆盖（例如为缓存较长但对冷场不敏感的渠道单独调大 `epoch_cold_idle_seconds`），未覆盖的字段自动继承全局 `settings.runtime` 的值；而 2 个 `recent_context_*` 参数仅限全局配置，不支持渠道覆盖。

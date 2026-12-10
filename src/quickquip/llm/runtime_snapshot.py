@@ -166,6 +166,7 @@ class RuntimeSnapshotMixin:
                 value, snapshot.resources, snapshot.image_preprocessor
             )
             self._runtime_snapshot.apply_provider_limits()
+            self._scope_gate.update_group_limit(value.runtime.group_max_concurrency)
 
     @property
     def mcp_manager(self):
@@ -328,6 +329,7 @@ class RuntimeSnapshotMixin:
         self._runtime_snapshot = snapshot
         self._config = snapshot.config
         snapshot.apply_provider_limits()
+        self._scope_gate.update_group_limit(snapshot.config.runtime.group_max_concurrency)
         if old.resources is not snapshot.resources:
             old.resources.retired = True
             self._retired_resources.add(old.resources)

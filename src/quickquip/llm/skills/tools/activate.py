@@ -1,6 +1,6 @@
 """activate_skill：把 SKILL.md 正文以带标记工具结果注入会话历史尾部。
 
-激活是纯上下文注入：同 scope 同 hash 去重（第二次调用返回简短"已激活"
+激活是纯上下文注入：可见正文的同名同 hash 激活去重（第二次调用返回简短"已激活"
 文本，不重复注入正文）；activate 未安装名字 fail-closed 返回错误文本。
 name 参数 schema 的 enum 即当前目录名单（每次注册/刷新时动态生成），
 模型编不出不存在的名字。
@@ -80,6 +80,13 @@ def activate_skill(
     if record:
         state.record(scope, name, skill.body_sha256, tail_row_id=tail_row_id)
     return format_activation_block(skill, status=ACTIVATION_STATUS_ACTIVATED)
+
+
+
+def contains_activation_body(content: str, skill: LoadedSkill) -> bool:
+    """Require the complete body in visibly replayed tool output before deduplicating."""
+    marker = format_activation_block(skill, status=ACTIVATION_STATUS_ACTIVATED).partition("\n")[0]
+    return "\n".join((marker, skill.body, "[/skill_activation]")) in content
 
 
 def require_active_skill(

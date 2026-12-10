@@ -10,7 +10,17 @@ from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     from quickquip.llm.agent_records import TriggerKind
+    from quickquip.llm.session import SessionIdentity
     from quickquip.llm.service_parts.agent_runtime import DeliverySink
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyFence:
+    scope_key: str
+    session: SessionIdentity
+    generation: int
+    config_revision: int
+    binding: tuple[str, str, str]
 
 
 class ReplyResult(TypedDict, total=False):
@@ -31,7 +41,10 @@ class ReplyResult(TypedDict, total=False):
     model: str
     images: list[str]
     scope_key: str
+    assistant_row_id: int
     agent_turn_row_id: int
+    delivery_fence: ReplyFence
+    cancelled_reason: str
 
 
 @dataclass(slots=True)
@@ -45,7 +58,7 @@ class ChatTurnRequest:
 
     chat_id: int | str
     chat_type: str
-    user_id: int | str
+    user_id: int | str | None
     sender_name: str
     prompt: str
     sender_role: str = "unknown"

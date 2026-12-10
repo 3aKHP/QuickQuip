@@ -430,7 +430,7 @@ const SETTINGS_BLOCKS: Record<string, SettingsBlock[]> = {
   conversation: [
     { title: '总开关与全局默认', section: 'runtime', fields: ['enabled', 'memory_enabled', 'default_provider', 'default_persona', 'client_cluster', 'claude_code_device_id', 'gemini_cli_install_id'], tip: 'LLM 功能总开关；默认渠道留空时自动使用第一个启用的渠道。' },
     { title: '群聊触发规则', section: 'triggers' },
-    { title: '回复拆分与发送节奏', section: 'runtime', fields: ['max_prompt_chars', 'reply_split_threshold_chars', 'reply_chunk_max_chars', 'reply_send_interval_ms', 'reply_max_chunks_per_loop', 'mention_cooldown_seconds'] },
+    { title: '回复拆分与发送节奏', section: 'runtime', fields: ['group_max_concurrency', 'max_prompt_chars', 'reply_split_threshold_chars', 'reply_chunk_max_chars', 'reply_send_interval_ms', 'reply_max_chunks_per_loop', 'mention_cooldown_seconds'] },
     { title: '全局失败重试策略', section: 'runtime', fields: ['retry_max_attempts', 'retry_base_delay', 'retry_jitter'], tip: '这是全局默认；渠道与模型可以在各自的「参数覆盖」里单独覆盖。' },
   ],
   context: [

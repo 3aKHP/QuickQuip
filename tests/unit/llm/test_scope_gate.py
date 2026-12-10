@@ -173,3 +173,43 @@ async def test_degraded_service_generate_reply_returns_graceful_error(monkeypatc
         user_id=2002, sender_name="甲", prompt="测试"
     )
     assert "LLM 配置不可用" in private_result["reply"]
+
+
+async def test_capacity_updates_admit_waiters_without_new_requests():
+    gate = ScopeGate()
+    waiting = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def queued_request():
+        waiting.set()
+        async with gate.guarded("group", user_id="other"):
+            entered.set()
+
+    async with asyncio.timeout(5):
+        async with gate.guarded("group", user_id="first"):
+            task = asyncio.create_task(queued_request())
+            await waiting.wait()
+            assert not entered.is_set()
+            gate.update_group_limit(2)
+            await entered.wait()
+            await task
+
+
+async def test_private_chat_type_takes_priority_over_capacity_changes():
+    gate = ScopeGate()
+    waiting = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def queued_request():
+        waiting.set()
+        async with gate.guarded("scope", chat_type="private", limit=4):
+            entered.set()
+
+    async with asyncio.timeout(5):
+        async with gate.guarded("scope", chat_type="private", limit=4):
+            task = asyncio.create_task(queued_request())
+            await waiting.wait()
+            gate.update_group_limit(8)
+            assert not task.done()
+        await task
+    assert entered.is_set()

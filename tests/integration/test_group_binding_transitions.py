@@ -49,7 +49,7 @@ system_prompt = "你是另一个测试人格。"
 
 
 @pytest.mark.parametrize("write_path", ["web", "command"])
-async def test_group_binding_switch_preserves_inflight_and_other_group(
+async def test_group_binding_switch_invalidates_inflight_and_preserves_other_group(
     binding_service, monkeypatch, patch_provider_builder, write_path,
 ):
     service = binding_service
@@ -109,7 +109,8 @@ async def test_group_binding_switch_preserves_inflight_and_other_group(
             "alternate", "alternate-model", "alternate-persona",
         )
         release.set()
-        assert (await asyncio.wait_for(old_reply, timeout=10))["llm_used"]
+        stale = await asyncio.wait_for(old_reply, timeout=10)
+        assert stale["reply"] == "" and stale["cancelled_reason"] == "session_invalidated"
         assert (await reply(10001))["llm_used"]
         assert (await reply(10002))["llm_used"]
     finally:

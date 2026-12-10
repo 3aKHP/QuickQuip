@@ -324,6 +324,7 @@ async def test_passive_deadline_before_agent_loop(
         await asyncio.Future()
 
     if stage == "queue":
+        monkeypatch.setattr(llm_service.config.runtime, "group_max_concurrency", 1)
         async with llm_service._scope_gate.guarded("1001"):
             result = await asyncio.wait_for(
                 _reply(llm_service, trigger_kind=TriggerKind.GROUP_PASSIVE), timeout=5,

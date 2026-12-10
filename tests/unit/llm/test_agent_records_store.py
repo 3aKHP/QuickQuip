@@ -31,7 +31,6 @@ from quickquip.llm.store_parts.agent_records import (
     AgentStoreError,
     HistoryMutation,
     LoopHandle,
-    LoopNotWritable,
     LoopRecordBudgetExceeded,
     RetentionPolicy,
     ScopeGenerationMismatch,
@@ -164,7 +163,7 @@ def test_migration_is_idempotent(tmp_path: Path):
         count = conn.execute("SELECT COUNT(*) c FROM agent_loops").fetchone()["c"]
         versions = conn.execute("SELECT COUNT(*) c FROM agent_schema_migrations").fetchone()["c"]
     assert count == 4
-    assert versions == 6
+    assert versions == 7
 
 
 @pytest.mark.parametrize("old_version", [1, 2])
@@ -178,6 +177,14 @@ def test_upgrade_detaches_missing_messages_and_preserves_turn_evidence(tmp_path,
     with store._connect() as conn:
         # Recreate the pre-fix schema, then delete history through its old behavior.
         conn.execute("DROP TRIGGER IF EXISTS detach_agent_turn_message")
+        conn.execute("DROP TRIGGER publish_unrecorded_message")
+        conn.execute("DROP TABLE conversation_publication")
+        conn.execute("DROP INDEX idx_agent_loops_scope_commit")
+        conn.execute("DROP INDEX idx_agent_loops_open")
+        conn.execute("CREATE UNIQUE INDEX idx_agent_loops_one_open ON agent_loops(scope_key) "
+                     "WHERE closed_at IS NULL")
+        conn.execute("ALTER TABLE agent_loops DROP COLUMN commit_seq")
+        conn.execute("ALTER TABLE conversation_messages DROP COLUMN history_seq")
         conn.execute("DELETE FROM agent_schema_migrations WHERE version > ?", (old_version,))
         if old_version == 1:
             for table in ("agent_scopes", "session_archives"):
@@ -275,7 +282,7 @@ def test_concurrent_runtime_upgrade_preserves_legacy_data(tmp_path: Path, monkey
             == original_rows
         )
         assert conn.execute("SELECT COUNT(*) FROM agent_loops").fetchone()[0] == 4
-        assert conn.execute("SELECT COUNT(*) FROM agent_schema_migrations").fetchone()[0] == 6
+        assert conn.execute("SELECT COUNT(*) FROM agent_schema_migrations").fetchone()[0] == 7
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
@@ -298,10 +305,29 @@ def test_begin_loop_writes_user_trigger_row(store: LLMStore):
     assert user["message_id"] == "trigger-1"
 
 
-def test_second_open_loop_rejected(store: LLMStore):
-    _begin(store)
-    with pytest.raises(LoopNotWritable):
-        store.begin_loop("1001", 0, TriggerKind.GROUP_DIRECT, _user_payload("再来"))
+def test_closed_loops_replay_in_commit_order_and_reclosing_is_idempotent(store: LLMStore):
+    first = _begin(store)
+    second = store.begin_loop("1001", 0, TriggerKind.GROUP_DIRECT, _user_payload("再来"))
+    assert store.published_history("1001") == []
+
+    store.commit_turn(second, _response("第二轮回复"), [], [])
+    store.close_loop(second, LoopStatus.COMPLETED, None)
+    watermark = store.history_watermark()
+    store.append_conversation_message("1001", None, "assistant", "旧式独立消息")
+    store.commit_turn(first, _response("第一轮回复"), [], [])
+    store.close_loop(first, LoopStatus.COMPLETED, None)
+    store.close_loop(second, LoopStatus.FAILED, "late_close")
+
+    loops = store.load_closed_loops("1001")
+    assert [loop.loop_id for loop in loops] == [second.loop_id, first.loop_id]
+    assert loops[0].commit_seq == watermark < loops[1].commit_seq
+    assert loops[0].status == LoopStatus.COMPLETED
+    assert [row["content"] for row in store.published_history("1001", watermark=watermark)] == [
+        "再来", "第二轮回复",
+    ]
+    assert [row["content"] for row in store.published_history("1001")] == [
+        "再来", "第二轮回复", "旧式独立消息", "你好", "第一轮回复",
+    ]
 
 
 def test_commit_turn_atomic_write(store: LLMStore):
@@ -755,3 +781,24 @@ def test_search_metadata_follows_tool_result_retention_in_sqlite(store, retentio
         assert payload["content"] == ""
     else:
         assert payload["search"] == metadata and payload["content"] == "FACT"
+
+
+def test_retention_and_trim_defer_removing_a_published_retry_window(store):
+    first = _begin(store)
+    store.commit_turn(first, _response("Published first"), [], [])
+    store.close_loop(first, LoopStatus.COMPLETED, None)
+    watermark = store.history_watermark()
+    published = store.published_history("1001")
+    with store.protect_published_history("1001", 0, watermark):
+        newer = store.begin_loop("1001", 0, TriggerKind.GROUP_DIRECT, _user_payload("Next"))
+        store.commit_turn(newer, _response("Published next"), [], [])
+        store.close_loop(newer, LoopStatus.COMPLETED, None)
+        store.crop_conversation_messages("1001", keep_last=2)
+        assert store.published_history("1001", watermark=watermark) == published
+        report = store.prune_closed_loops("1001", (), RetentionPolicy(max_loops=1))
+        assert report.deleted_loop_ids == ()
+    report = store.prune_closed_loops("1001", (), RetentionPolicy(max_loops=1))
+    assert report.deleted_loop_ids == (first.loop_id,)
+    assert [row["content"] for row in store.published_history("1001")] == [
+        "Next", "Published next",
+    ]

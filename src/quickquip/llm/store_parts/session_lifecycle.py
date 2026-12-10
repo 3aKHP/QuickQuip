@@ -14,6 +14,7 @@ from quickquip.llm.session import (
     SessionIdentity, SessionInvalidated, SessionStoreError, SessionModelProjection,
     create_session_identity,
 )
+from quickquip.llm.store_parts.publication import publication_seq_at_row
 from quickquip.llm.store_parts._base import _utc_now
 from quickquip.llm.agent_records import LoopStatus, TriggerKind
 from quickquip.llm.store_parts.agent_records import LoopHandle
@@ -135,12 +136,20 @@ class SessionLifecycleMixin:
         with self._session_connection() as conn:
             self._check_chat_session(conn, scope, identity, generation)
 
-    def _clear_session_scope(self, conn: sqlite3.Connection, scope: str) -> int:
+    def _clear_session_scope(
+        self, conn: sqlite3.Connection, scope: str, *, keep_active_receipts: bool = False,
+    ) -> int:
+        if keep_active_receipts:
+            self._detach_active_receipts(conn, scope)
         old_session = self._ensure_session_scope(conn, scope)["session_id"]
         deleted = conn.execute(
             "DELETE FROM conversation_messages WHERE group_id = ?", (scope,),
         ).rowcount
-        conn.execute("DELETE FROM agent_loops WHERE scope_key = ?", (scope,))
+        conn.execute(
+            "DELETE FROM agent_loops WHERE scope_key = ? "
+            "AND (terminal_reason IS NOT 'session_reset' OR NOT ?)",
+            (scope, keep_active_receipts),
+        )
         conn.execute(
             "UPDATE agent_scopes SET session_id = NULL, session_created_at = NULL, "
             "generation = generation + 1, history_revision = history_revision + 1 "
@@ -149,9 +158,35 @@ class SessionLifecycleMixin:
         self._prune_session_models(conn, old_session)
         return deleted
 
+    def _detach_active_receipts(self, conn: sqlite3.Connection, scope: str) -> None:
+        """Keep transport evidence for active sends while clearing their conversation data."""
+        active = conn.execute("""
+            SELECT loop_id, scope_generation, trigger_kind FROM agent_loops l
+            WHERE scope_key = ? AND closed_at IS NULL AND EXISTS (
+                SELECT 1 FROM agent_deliveries d WHERE d.loop_id = l.loop_id
+                  AND d.status IN ('sent', 'sending')
+            )
+        """, (scope,)).fetchall()
+        for row in active:
+            loop_id = row["loop_id"]
+            handle = LoopHandle(loop_id, scope, row["scope_generation"],
+                                TriggerKind(row["trigger_kind"]))
+            self._close_loop_in_transaction(conn, handle, LoopStatus.INTERRUPTED, "session_reset")
+            conn.execute("""
+                UPDATE agent_deliveries SET turn_id = NULL, tool_execution_id = NULL,
+                    source_start = NULL, source_end = NULL, wrappers_json = NULL,
+                    attachment_refs_json = NULL, notice_text = NULL, display_text = NULL
+                WHERE loop_id = ?
+            """, (loop_id,))
+            conn.execute("DELETE FROM agent_turns WHERE loop_id = ?", (loop_id,))
+            conn.execute(
+                "UPDATE agent_loops SET anchor_row_id = NULL, record_bytes = 0 WHERE loop_id = ?",
+                (loop_id,),
+            )
+
     def clear_chat_session(self, scope: str) -> int:
         with self._session_connection(write=True) as conn:
-            return self._clear_session_scope(conn, scope)
+            return self._clear_session_scope(conn, scope, keep_active_receipts=True)
 
     def _set_private_enabled(self, conn: sqlite3.Connection, scope: str, enabled: bool) -> None:
         self._ensure_session_scope(conn, scope)
@@ -292,12 +327,15 @@ class SessionLifecycleMixin:
         *, user_message: dict | None, assistant_text: str | None,
         floor_id: int | None = None, keep_last: int | None = None,
         assistant_presentation: dict[str, Any] | None = None,
-    ) -> None:
+        floor_seq: int | None = None,
+    ) -> int | None:
         """Commit the legacy reply atomically under the captured session fence."""
         with self._session_connection(write=True) as conn:
             self._check_chat_session(conn, scope, identity, generation)
+            user_row_id = None
+            assistant_row_id = None
             if user_message is not None:
-                conn.execute(
+                cursor = conn.execute(
                     "INSERT INTO conversation_messages (group_id, user_id, sender_name, "
                     "canonical_name, role, content, created_at, message_id, "
                     "raw_content, sender_role) "
@@ -307,6 +345,7 @@ class SessionLifecycleMixin:
                      user_message["message_id"], user_message["raw_content"],
                      user_message.get("sender_role", "unknown")),
                 )
+                user_row_id = cursor.lastrowid
             if assistant_text is not None:
                 metadata = None
                 if assistant_presentation is not None:
@@ -317,15 +356,21 @@ class SessionLifecycleMixin:
                     metadata = json.dumps(assistant_presentation, ensure_ascii=False)
                     if len(metadata.encode("utf-8")) > MAX_LOOP_RECORD_BYTES:
                         raise ValueError("reply presentation exceeds storage budget")
-                conn.execute(
+                cursor = conn.execute(
                     "INSERT INTO conversation_messages "
                     "(group_id, role, content, created_at, presentation_json) "
                     "VALUES (?, 'assistant', ?, ?, ?)",
                     (scope, assistant_text, _utc_now(), metadata),
                 )
+                assistant_row_id = cursor.lastrowid
+                if user_row_id is not None:
+                    conn.execute(
+                        "UPDATE conversation_messages SET history_seq = "
+                        "(SELECT history_seq FROM conversation_messages WHERE id = ?) "
+                        "WHERE id = ?", (user_row_id, assistant_row_id),
+                    )
             if keep_last is not None:
-                conn.execute(
-                    "DELETE FROM conversation_messages WHERE group_id = ? AND (id < ? OR "
-                    "id NOT IN (SELECT id FROM conversation_messages WHERE group_id = ? "
-                    "ORDER BY id DESC LIMIT ?))", (scope, int(floor_id or 0), scope, keep_last),
-                )
+                if floor_seq is None:
+                    floor_seq = publication_seq_at_row(conn, scope, int(floor_id or 0))
+                self._trim_published_rows(conn, scope, floor_seq, keep_last)
+            return assistant_row_id

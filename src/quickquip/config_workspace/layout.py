@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import re
 from pathlib import Path
 from dataclasses import asdict
+from quickquip.llm.config import RuntimeConfig
 from quickquip.llm.config import PricingRates
 
 from quickquip.configuration.errors import ConfigError
@@ -218,7 +219,15 @@ def render_tree(snapshot, original=None):
     if "db/llm/order.toml" in original or order["providers"] != provider_order:
         add("db/llm/order.toml", order)
     for name, value in doc["settings"].items():
-        add(f"db/llm/settings/{name}.toml", _omit_nulls(value))
+        path = f"db/llm/settings/{name}.toml"
+        fields = _omit_nulls(value)
+        if (
+            name == "runtime" and path in original
+            and fields.get("group_max_concurrency") == RuntimeConfig().group_max_concurrency
+            and "group_max_concurrency" not in decode(parse(original[path], path))
+        ):
+            fields.pop("group_max_concurrency")
+        add(path, fields)
     add("db/llm/routes.toml", doc["routes"])
     add("db/llm/pricing.toml", {"rules": _omit_nulls(doc["pricing"])})
     for scope, value in snapshot["scopes"].items():

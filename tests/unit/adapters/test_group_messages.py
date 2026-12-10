@@ -20,6 +20,7 @@ import quickquip.chat.awakening.config as awakening_config_module
 import quickquip.chat.awakening.state as awakening_state_module
 from quickquip.adapters.nonebot._llm_reply import reset_mention_cooldowns
 from quickquip.chat.repeat_detector import RepeatAction
+from quickquip.chat.rule_switch import GroupRuleSwitch
 from quickquip.chat.awakening import (
     AwakeningConfig,
     AwakeningDefaults,
@@ -527,53 +528,49 @@ def _snap_with_jingzi():
     return IdentitySnapshot(index=index, names={})
 
 
-async def test_explicit_reply_quotes_trigger_message(harness_factory):
-    """主动触发：最终单发带 reply 段引用触发消息。"""
-    h = harness_factory(_llm_settings(allow_prefix=True))
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "passive"])
+@pytest.mark.parametrize("quote_enabled", [True, False], ids=["default", "disabled"])
+async def test_quote_switch_controls_each_turn_and_final_reply(
+    harness_factory, monkeypatch, explicit, quote_enabled,
+):
+    h = harness_factory(_llm_settings(allow_prefix=explicit))
+    h.svc.config.runtime.reply_send_interval_ms = 0
+    switches = GroupRuleSwitch()
+    monkeypatch.setattr(gm, "rule_switch", switches)
+    if not quote_enabled:
+        assert switches.disable(100, "llm_quote_reply")
 
-    event = DummyGroupEvent(
-        DummyMessage([text_seg("/ai 你好")]), message_id="12345"
-    )
-    await h.handle(event)
+    if explicit:
+        text = "/ai 你好"
+    else:
+        h.awakening_state.bot_messages.add(
+            100, "the Kubernetes deployment failed with ImagePullBackOff"
+        )
+        _seed_recent(h, ["早上好", "今天吃什么"])
+        text = "Kubernetes ImagePullBackOff again?"
 
-    sent = h.recorder.sent[-1]
-    assert sent[0].type == "reply"
-    assert sent[0].data["id"] == "12345"
-    assert sent[1].type == "text"
+    batches = (("第一轮第一段", "第一轮第二段"), ("第二轮第一段", "第二轮第二段"))
 
+    async def generate_reply(*, delivery_sink, **kwargs):
+        for turn, chunks in enumerate(batches):
+            async with delivery_sink.turn_batch() as send:
+                for index, chunk in enumerate(chunks):
+                    await send(f"chunk-{turn}-{index}", {"text": chunk})
+        return {"reply": "最终答复", "llm_used": True}
 
-async def test_quote_reply_switch_off_sends_plain(harness_factory, monkeypatch):
-    """llm_quote_reply 关闭后，回复不带引用段。"""
-    h = harness_factory(_llm_settings(allow_prefix=True))
-    monkeypatch.setattr(gm, "rule_switch", FakeRuleSwitch(disabled={"llm_quote_reply"}))
-
-    event = DummyGroupEvent(
-        DummyMessage([text_seg("/ai 你好")]), message_id="12345"
-    )
-    await h.handle(event)
-
-    sent = h.recorder.sent[-1]
-    assert all(seg.type != "reply" for seg in sent)
-
-
-async def test_passive_reply_quotes_trigger_message(harness_factory):
-    """被动唤醒（提问/兴趣触发）：回复同样引用触发消息。"""
-    h = harness_factory()
-    h.awakening_state.bot_messages.add(
-        100, "the Kubernetes deployment failed with ImagePullBackOff"
-    )
-    _seed_recent(h, ["早上好", "今天吃什么"])
-
-    event = DummyGroupEvent(
-        DummyMessage([text_seg("Kubernetes ImagePullBackOff again?")]),
-        message_id="23456",
-    )
+    h.svc.generate_reply.side_effect = generate_reply
+    event = DummyGroupEvent(DummyMessage([text_seg(text)]), message_id="12345")
     await h.handle(event)
 
     h.svc.generate_reply.assert_awaited_once()
-    sent = h.recorder.sent[-1]
-    assert sent[0].type == "reply"
-    assert sent[0].data["id"] == "23456"
+    quote = [("reply", {"id": "12345"})] if quote_enabled else []
+    assert [_segment_snapshot(message) for message in h.recorder.sent] == [
+        [*quote, ("text", {"text": "第一轮第一段"})],
+        [("text", {"text": "第一轮第二段"})],
+        [*quote, ("text", {"text": "第二轮第一段"})],
+        [("text", {"text": "第二轮第二段"})],
+        [*quote, ("text", {"text": "最终答复"})],
+    ]
 
 
 def _enable_at_mention(h, monkeypatch):

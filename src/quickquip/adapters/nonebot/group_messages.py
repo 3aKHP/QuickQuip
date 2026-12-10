@@ -20,7 +20,7 @@ from quickquip.adapters.nonebot._llm_reply import (
     mention_cooldown_seconds,
     record_final_receipt,
     reply_interval_ms,
-    send_with_reply_fallback,
+    send_final_reply,
 )
 from quickquip.adapters.nonebot.voice import append_voice_transcripts, transcribe_message_records
 from quickquip.common.bot_action_trace import bot_action_trace
@@ -89,7 +89,7 @@ def _result_reason(result: dict) -> str:
 
 
 def _quote_reply_target(group_id, message_id: str) -> str | None:
-    """群级开关开启时返回应引用的触发消息 id（机械化接线，LLM 无感）。"""
+    """群级开关开启时返回应引用的触发消息 ID。"""
     if message_id and rule_switch.is_enabled(group_id, "llm_quote_reply"):
         return message_id
     return None
@@ -376,9 +376,8 @@ def register_message_matcher(on_message, Message, MessageSegment):
                         result, Message, MessageSegment,
                         resolve_mention=mention_resolver,
                     )
-                    resp = await send_with_reply_fallback(
-                        matcher.send,
-                        outbound,
+                    resp = await send_final_reply(
+                        svc, result, scope_key=str(group_id), send=matcher.send, message=outbound,
                         reply_to_message_id=reply_to,
                         Message=Message,
                         MessageSegment=MessageSegment,
@@ -489,9 +488,8 @@ def register_message_matcher(on_message, Message, MessageSegment):
                         result, Message, MessageSegment,
                         resolve_mention=mention_resolver,
                     )
-                    resp = await send_with_reply_fallback(
-                        matcher.send,
-                        outbound,
+                    resp = await send_final_reply(
+                        svc, result, scope_key=str(group_id), send=matcher.send, message=outbound,
                         reply_to_message_id=reply_to,
                         Message=Message,
                         MessageSegment=MessageSegment,

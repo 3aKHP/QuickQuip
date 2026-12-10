@@ -14,15 +14,17 @@ from typing import TYPE_CHECKING, Any
 
 from quickquip.common.sensitive_filter import SensitiveFilter
 from quickquip.llm.image_preprocessor import ImageDescription
+from quickquip.llm.image_routing import RECENT_IMAGE_CONTEXT_PREFIX
 from quickquip.llm.persona_compiler import match_persona_lore
 from quickquip.llm.reply_presentation import PreparedReply, plain_reply, prepare_reply
-from quickquip.llm.reply_types import ChatTurnRequest, ReplyResult
+from quickquip.llm.reply_types import ChatTurnRequest, ReplyFence, ReplyResult
 from quickquip.llm.provider import LLMRequest
 from quickquip.llm.session import SessionIdentity
 
 if TYPE_CHECKING:
+    from quickquip.common.recent_message_buffer import RecentSceneSnapshot
     from quickquip.llm.config import PersonaConfig, ProviderConfig
-    from quickquip.llm.epoch import EpochKey, EpochParams
+    from quickquip.llm.epoch import EpochKey, EpochParams, EpochRead
     from quickquip.llm.persona_compiler import PersonaV3Compiled
     from quickquip.llm.provider import LLMResponse
     from quickquip.llm.settings import ResolvedGroupSettings
@@ -52,6 +54,8 @@ def reply_result(
     images: list[str] | None = None,
     scope_key: str | None = None,
     agent_turn_row_id: int | None = None,
+    delivery_fence: ReplyFence | None = None,
+    assistant_row_id: int | None = None,
     cancelled_reason: str | None = None,
 ) -> ReplyResult:
     """回复返回 dict 的唯一构造点：基础四键恒在，其余键按路径显式携带。"""
@@ -71,6 +75,10 @@ def reply_result(
         result["scope_key"] = scope_key
     if agent_turn_row_id is not None:
         result["agent_turn_row_id"] = agent_turn_row_id
+    if delivery_fence is not None:
+        result["delivery_fence"] = delivery_fence
+    if assistant_row_id is not None:
+        result["assistant_row_id"] = assistant_row_id
     if cancelled_reason is not None:
         # 本轮在生成前被取消（如被动触发排队超耐心）：适配层据此跳过
         # 发送确认类副作用（冷却/统计），不得当作已发送。
@@ -244,6 +252,9 @@ class TurnRequestAssembler:
     epoch_params: "EpochParams"
     provider: "ProviderConfig"
     scene_patch_snapshot: list[dict[str, str]] | None
+    epoch_read: EpochRead
+    check_session: Callable[[], None]
+    get_moderation_cutoff: Callable[[], float | None]
 
     # 当轮消息材料（规范化后）
     mentioned_qq_ids: list[str] | None
@@ -253,6 +264,7 @@ class TurnRequestAssembler:
     memories: list[dict[str, object]]
     effective_image_urls: list[str]
     recent_images_source: list[dict[str, str]] | None
+    recent_image_snapshot: RecentSceneSnapshot | None
     request_quoted_image_urls: list[str]
     request_forward_image_urls: list[str]
     quoted_is_bot_self: bool
@@ -289,6 +301,7 @@ class TurnRequestAssembler:
 
     def assemble(self) -> LLMRequest:
         """首轮和预算重建复用已消费的补丁，按最新历史重新去重。"""
+        self.check_session()
         self.history, self.participants, self.scene_patch, self.projected_segments = (
             self.load_history(
                 chat_id=self.chat_id,
@@ -306,6 +319,7 @@ class TurnRequestAssembler:
                 epoch_params=self.epoch_params,
                 provider=self.provider,
                 replay_budget=self.replay_budget,
+                epoch_read=self.epoch_read,
             )
         )
         mention_profiles = self.collect_mention_profiles(
@@ -353,12 +367,30 @@ class TurnRequestAssembler:
             + f"\n当前发言者 QQ={self.user_id}，角色={self.sender_role}，"
             f"消息 ID={self.message_id or '未知'}")
         self.turn_envelope = "\n".join(self.envelope_parts.values())
+        recent_images = (
+            self.recent_images_source if self.recent_image_snapshot is None
+            else self.recent_image_snapshot.messages
+        )
+        descriptions = self.image_descriptions
+        if recent_images is not None and self.include_recent_images:
+            cutoff = self.get_moderation_cutoff()
+            recent_images = [
+                row for row in recent_images
+                if (cutoff is None or not isinstance(row.get("created_at"), (int, float))
+                    or row["created_at"] > cutoff)
+            ]
+            urls = {url for row in recent_images for url in row.get("image_urls", [])}
+            descriptions = [
+                description for description in descriptions
+                if (not description.context_label.startswith(RECENT_IMAGE_CONTEXT_PREFIX)
+                    or description.source_url in urls)
+            ]
         message_kwargs: dict[str, Any] = {
             "prompt": self.trimmed_prompt,
             "image_urls": self.effective_image_urls,
             "history": self.history,
             "recent_messages": self.scene_patch,
-            "recent_images_messages": self.recent_images_source,
+            "recent_images_messages": recent_images,
             "chat_type": self.chat_type,
             "group_id": str(self.chat_id),
             "current_sender_name": self.sender_name,
@@ -372,7 +404,7 @@ class TurnRequestAssembler:
             "quoted_is_bot_self": self.quoted_is_bot_self,
             "forward_text": self.forward_text,
             "forward_image_urls": self.request_forward_image_urls,
-            "image_descriptions": self.image_descriptions or None,
+            "image_descriptions": descriptions or None,
             "include_recent_images": self.include_recent_images and not self.is_non_vision,
             "turn_envelope": self.turn_envelope,
             "projected_history_segments": self.projected_segments,

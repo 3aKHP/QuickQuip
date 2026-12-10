@@ -12,6 +12,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from copy import deepcopy
+from contextlib import ExitStack
 import json
 from datetime import datetime
 import logging
@@ -41,7 +42,7 @@ from quickquip.llm.config import (
     provider_builtin_search_active,
 )
 from quickquip.llm.history_projection import HistoryProjectionError
-from quickquip.llm.epoch_history import select_history
+from quickquip.llm.epoch_history import select_history, window_start
 from quickquip.llm.history_safety import prepare_safe_history
 from quickquip.llm.loop_budget import (
     LoopBudget,
@@ -57,7 +58,10 @@ from quickquip.llm.request_budget import (
 )
 from quickquip.llm.agent_records import LoopStatus, TriggerKind
 from quickquip.llm.service_parts.agent_runtime import DeliveryAborted, TurnRecorder
-from quickquip.llm.service_parts.scope_gate import ScopeGate
+from quickquip.llm.service_parts.scope_gate import (
+    PASSIVE_TRIGGER_KINDS, PassivePreempted, QueuePatienceExceeded, ScopeGate,
+)
+from quickquip.llm.store_parts.conversation import MAX_STORED_CONVERSATION_MESSAGES
 from quickquip.llm.store_parts.agent_records import (
     AgentStoreError, LoopNotWritable, ScopeGenerationMismatch,
 )
@@ -91,6 +95,7 @@ from quickquip.llm.epoch import (
     EpochKey,
     EpochManager,
     EpochParams,
+    EpochRead,
     estimate_rows_budget,
 )
 from quickquip.llm.provider import (
@@ -120,12 +125,11 @@ from quickquip.llm.reply_chain import (
     normalize_turn_input,
     reply_result,
 )
-from quickquip.llm.reply_types import ChatTurnRequest, ReplyResult
+from quickquip.llm.reply_types import ChatTurnRequest, ReplyFence, ReplyResult
 from quickquip.llm.session import SessionIdentity, SessionInvalidated, SessionStoreError
 from quickquip.llm.service_parts.constants import (
     MAX_MEMORY_RETRIEVAL_ITEMS as MAX_MEMORY_RETRIEVAL_ITEMS,
     DEFAULT_ENABLED_TOOLS as DEFAULT_ENABLED_TOOLS,  # noqa: F401 — re-exported via plugins/llm_runtime
-    MAX_STORED_CONVERSATION_MESSAGES,
     MAX_STORED_MEMORY_ITEMS as MAX_STORED_MEMORY_ITEMS,  # noqa: F401 — re-exported via plugins/llm_runtime
     MAX_TRIGGER_CONTEXT_MESSAGES,
     PASSIVE_LOOP_MAX_MODEL_CALLS,
@@ -199,11 +203,6 @@ _GROUP_CACHE_MAX = 512
 
 logger = logging.getLogger(__name__)
 
-# 被动类触发：闸门排队超耐心预算即取消（§5.2）。主动 @/前缀、私聊、
-# 定时不在此列——用户要答案或计划任务按点发话，晚到也要发。
-_PASSIVE_TRIGGER_KINDS = frozenset(
-    {TriggerKind.GROUP_PASSIVE, TriggerKind.BOREDOM}
-)
 _PASSIVE_BUDGET_REASON = "passive_budget_exceeded"
 
 
@@ -256,8 +255,9 @@ class LLMService(
         self._epochs = EpochManager()
         # 最近一封信封的六段分解（进程内旁路，纪元看板实时态数据源）
         self._envelope_cache = EnvelopeBreakdownCache()
-        # 同 scope 轮次串行闸门（设计 §5.2）：新输入在 Loop 边界取得执行权
+        # Slot admission precedes settings resolution and request assembly.
         self._scope_gate = ScopeGate()
+        self._chat_config_revisions: dict[str, int] = {}
         self._init_error: str | None = None
 
         self._register_builtin_tools()
@@ -590,6 +590,13 @@ class LLMService(
 
         return _guard
 
+    def _sweep_published_history(self, scope_key: str) -> None:
+        self.store.crop_conversation_messages(
+            scope_key, floor_seq=self._epochs.oldest_floor_seq(scope_key),
+            keep_last=MAX_STORED_CONVERSATION_MESSAGES,
+        )
+        self.maintain_agent_retention(scope_key)
+
     def maintain_agent_retention(self, scope_key: str) -> None:
         """D5 保留维护（§8.4）：Loop 关闭后调用，按三上限清理最旧完整 Loop。
 
@@ -602,20 +609,16 @@ class LLMService(
             max_loops=self.config.runtime.agent_record_max_loops_per_scope,
             max_bytes=self.config.runtime.agent_record_max_bytes_per_scope,
         )
-        active_anchors = [
-            anchor
-            for anchor in [self._epochs.oldest_anchor(scope_key)]
-            if anchor is not None
-        ]
-        report = self.store.prune_closed_loops(scope_key, active_anchors, policy)
-        if report.required_anchor_id is not None:
+        report = self.store.prune_closed_loops(
+            scope_key, (), policy, active_floor_seq=self._epochs.oldest_floor_seq(scope_key),
+        )
+        if report.required_floor_seq is not None:
             self._epochs.advance_scope(
-                scope_key, report.required_anchor_id, store=self.store, reason="retention",
+                scope_key, report.required_floor_seq, store=self.store, reason="retention",
             )
             self._skill_activations.clear_scope(scope_key)
-            remaining = self._epochs.oldest_anchor(scope_key)
             report = self.store.prune_closed_loops(
-                scope_key, [remaining] if remaining is not None else [], policy,
+                scope_key, (), policy, active_floor_seq=self._epochs.oldest_floor_seq(scope_key),
             )
         if report.deleted_loop_ids:
             logger.info(
@@ -729,6 +732,7 @@ class LLMService(
         agent_delivery_intermediate_enabled: bool,
         agent_delivery_final_enabled: bool,
         expected_generation: int | None = None,
+        check_current=None,
     ):
         """创建 Loop 与 user 触发行（§5.3.1），返回 TurnRecorder。
 
@@ -778,8 +782,6 @@ class LLMService(
         except ScopeGenerationMismatch as exc:
             raise SessionInvalidated("会话在开始执行前已失效") from exc
         except LoopNotWritable as exc:
-            # 闸门应已串行化同 scope 轮次：仍撞单飞约束即闸门旁路（编程
-            # 错误），告警计数后走既有无记录路径兜底。
             self._scope_gate.record_bypass(scope_key, str(exc))
             return None
         except AgentStoreError:
@@ -797,6 +799,7 @@ class LLMService(
                 reply_max_chunks_per_loop=runtime.reply_max_chunks_per_loop,
             ),
             sink=delivery_sink or self._delivery_sink,
+            check_current=check_current,
             sensitive_scan=(
                 _get_sensitive_filter().scan
                 if _get_sensitive_filter().is_loaded
@@ -872,6 +875,19 @@ class LLMService(
             ),
         )
 
+    def _capture_epoch_read(
+        self, key: EpochKey, params: EpochParams, settings: ResolvedGroupSettings,
+    ) -> EpochRead:
+        if self._epochs.maybe_advance(key, store=self.store, params=params):
+            self._skill_activations.clear_scope(key.scope_key)
+        self._epochs.activate(key, store=self.store)
+        if settings.history_limit is not None:
+            self._epochs.cap_history_rows(key, store=self.store, keep_rows=settings.history_limit)
+        self._skill_activations.drop_outdated(
+            key.scope_key, self._epochs.current_anchor(key) or 0,
+        )
+        return self._epochs.capture_read(key, self.store.history_watermark())
+
     def _load_scrubbed_history_and_participants(
         self,
         *,
@@ -890,42 +906,17 @@ class LLMService(
         epoch_params: EpochParams,
         provider: ProviderConfig | None = None,
         replay_budget: int | None = None,
+        epoch_read: EpochRead | None = None,
     ) -> tuple[
         list[dict[str, object]],
         list[dict[str, str]],
         list[dict[str, str]] | None,
         dict[str, list[LLMConversationMessage]],
     ]:
-        # 会话纪元读取：只追加锚点窗口（懒初始化/冷场/触顶/行数兜底的推进判定
-        # 全部在 EpochManager 内），纪元内前缀逐字节稳定。相关查询仍走
-        # list_recent_conversation_messages 的 DESC LIMIT 尾读——两个消费者
-        # 两种读模式，勿在此"统一"。
-        epoch_event = self._epochs.maybe_advance(epoch_key, store=self.store, params=epoch_params)
-        if epoch_event is not None:
-            # 锚点推进 = 窗口内历史被丢弃：激活注入的正文可能随之出窗，
-            # 清掉登记让模型需要时重新激活（重新注入正文）。
-            self._skill_activations.clear_scope(scope_key)
-        self._epochs.activate(epoch_key, store=self.store)
-        anchor = self._epochs.current_anchor(epoch_key) or 0
-        if settings.history_limit is not None:
-            # 显式 /llm context_limit 覆盖：尊重"更小窗口"意图，退化为该会话的
-            # 行数兜底滚动窗（每轮按行数重新锚定）。
-            backstop = self.store.find_anchor_row_id_by_rows(scope_key, settings.history_limit)
-            if backstop is not None:
-                backstop = self.store.align_history_anchor(scope_key, backstop)
-                if backstop > anchor:
-                    self._epochs.rebuild(
-                        epoch_key, store=self.store, reason="context_limit", anchor=backstop,
-                    )
-                    anchor = self._epochs.current_anchor(epoch_key) or 0
-        # 窗口守卫（Deep-CR L1-3/L3-1）：生效锚点越过登记的激活尾部即激活轮
-        # 出窗，清掉登记让重新激活走完整注入——否则去重短路会向模型声称
-        # "正文不再重复注入"而正文已不可见。覆盖锚点推进类收缩（行数兜底；
-        # 纪元推进另有整体清除）；词表归档与投影降级类（行不动、可见面变）
-        # 不在本守卫内，残留登记的自救是模型自行 read_skill_resource。
-        self._skill_activations.drop_outdated(scope_key, anchor)
-        history = self.store.list_conversation_messages_since(
-            scope_key, anchor, limit=None,
+        if epoch_read is None:
+            epoch_read = self._capture_epoch_read(epoch_key, epoch_params, settings)
+        history = self.store.published_history(
+            scope_key, epoch_read.floor_seq, epoch_read.watermark,
         )
         if sensitive.is_loaded and history:
             # Re-scan history with the *current* word list — entries written
@@ -957,38 +948,22 @@ class LLMService(
                 sensitive=sensitive,
                 effort=settings.reasoning_effort,
                 replay_budget=replay_budget,
+                epoch_read=epoch_read,
             )
 
-        # 【现场】补丁自取：仅群聊、调用方未显式注入（None=自取，[]=显式空，
-        # 后者是测试注入口）、buffer 已绑定。去重 = history 已覆盖的
-        # message_id ∪ 当前触发消息（_remember_recent_message 先于本调用，
-        # 触发消息已在 buffer）。读即服役：取出后立即推进游标。
-        exclude_ids = {
-            str(item["message_id"]) for item in history if item.get("message_id")
-        }
+        exclude_ids = {str(item["message_id"]) for item in history if item.get("message_id")}
         if message_id:
             exclude_ids.add(str(message_id))
-        if (
-            recent_messages is None
-            and chat_type == "group"
-            and self.recent_message_buffer is not None
-        ):
-            recent_messages = self.recent_message_buffer.list_patch(
-                scope_key,
-                exclude_message_ids=exclude_ids,
-                budget_tokens=self.config.runtime.recent_context_token_budget,
-                floor_seconds=self.config.runtime.recent_context_floor_seconds,
-                token_estimator=estimate_tokens,
-                min_created_at_exclusive=(
-                    self.recent_message_buffer.get_moderation_cutoff(scope_key, provider.id)
-                    if provider is not None else None
-                ),
-            )
-            self.recent_message_buffer.note_patch_served(scope_key)
+        cutoff = (
+            self.recent_message_buffer.get_moderation_cutoff(scope_key, provider.id)
+            if provider is not None and self.recent_message_buffer is not None else None
+        )
         if recent_messages is not None:
             recent_messages = [
                 item for item in recent_messages
-                if not item.get("message_id") or str(item["message_id"]) not in exclude_ids
+                if (not item.get("message_id") or str(item["message_id"]) not in exclude_ids)
+                and (cutoff is None or not isinstance(item.get("created_at"), (int, float))
+                     or item["created_at"] > cutoff)
             ]
         participants = self._collect_known_participants(
             user_id=user_id,
@@ -1004,19 +979,17 @@ class LLMService(
     def _projected_history_segments(
         self, *, scope_key: str, history: list[dict[str, object]],
         provider: ProviderConfig, model: str, sensitive: SensitiveFilter,
-        effort: str = "", replay_budget: int | None = None,
+        effort: str = "", replay_budget: int | None = None, epoch_read: EpochRead | None = None,
     ) -> dict[str, list[LLMConversationMessage]]:
         """Freeze allowed historical expressions, rebuilding the epoch on changes."""
         key = EpochKey(scope_key, provider.id, model)
         params = self.config.resolve_epoch_params(provider)
-        if self._epochs.current_id(key) is None:
-            self._epochs.maybe_advance(key, store=self.store, params=params)
+        if epoch_read is None:
+            if self._epochs.current_id(key) is None:
+                self._epochs.maybe_advance(key, store=self.store, params=params)
+            epoch_read = self._epochs.capture_read(key, self.store.history_watermark())
         loop_ids = {str(row["agent_loop_id"]) for row in history if row.get("agent_loop_id")}
         loaded = self.store.load_closed_loops_by_ids(scope_key, loop_ids) if loop_ids else []
-        closed_ids = {loop.loop_id for loop in loaded}
-        # An active Loop is never installed as historical input.
-        history[:] = [row for row in history if not row.get("agent_loop_id")
-                      or row["agent_loop_id"] in closed_ids]
         loaded, archive_loop_ids = prepare_safe_history(loaded, sensitive)
         target = None if provider.fallback_urls else build_response_owner(
             provider, primary_endpoint_url(provider, model), model,
@@ -1025,7 +998,7 @@ class LLMService(
         profile = json.dumps((asdict(target) if target else None, provider.protocol,
                               budget, effort or provider.reasoning_effort,
                               self.config.runtime.tool_calling_enabled), sort_keys=True)
-        previous = self._epochs.frozen_history(key)
+        previous = epoch_read.history
         try:
             selection = select_history(
                 history, loaded, previous=previous, target=target,
@@ -1038,20 +1011,22 @@ class LLMService(
             )
         except HistoryProjectionError:
             logger.exception("history projection failed scope=%s; using stored text", scope_key)
-            self._epochs.rebuild(key, store=self.store, reason="history")
-            return {}
-        if selection.reason:
-            self._epochs.rebuild(
-                key, store=self.store, reason=selection.reason, anchor=selection.anchor,
+            self._epochs.finish_read(
+                key, epoch_read, store=self.store, history=None, reason="history",
             )
-            self._skill_activations.clear_scope(scope_key)
+            return {}
+        anchor = selection.frozen.rows[0] if selection.anchor is not None else None
+        self._epochs.finish_read(
+            key, epoch_read, store=self.store, history=selection.frozen,
+            reason=selection.reason, anchor=anchor,
+        )
+        if selection.reason:
             logger.info(
                 "epoch history rebuilt scope=%s epoch=%s reason=%s replay_tokens=%d diff=%s",
-                scope_key, self._epochs.current_id(key), selection.reason,
+                scope_key, epoch_read.epoch_id, selection.reason,
                 selection.frozen.replay_tokens, selection.diff_summary or "-",
             )
         history[:] = selection.frozen.rows
-        self._epochs.install_history(key, selection.frozen)
         return deepcopy(selection.frozen.segments)
 
     def _persist_turn_and_build_reply(
@@ -1079,7 +1054,7 @@ class LLMService(
         tool_context: ToolExecutionContext,
         recorder_rows_written: bool = False,
         presentation: dict | None = None,
-    ) -> dict[str, object]:
+    ) -> ReplyResult:
         current_identity = self._resolve_identities(str(chat_id)).resolve_user(user_id, sender_name)
         user_message = None
         if store_user_message and not recorder_rows_written:
@@ -1098,14 +1073,12 @@ class LLMService(
                 "content": stored_prompt, "message_id": str(message_id) if message_id else None,
                 "raw_content": raw_turn,
             }
-        self.store.append_session_reply(
+        assistant_row_id = self.store.append_session_reply(
             scope_key, session, session_generation, user_message=user_message,
             assistant_text=None if recorder_rows_written else text,
             assistant_presentation=(
                 None if recorder_rows_written or tool_context.ephemeral_touched else presentation
             ),
-            floor_id=self._epochs.oldest_anchor(scope_key),
-            keep_last=MAX_STORED_CONVERSATION_MESSAGES,
         )
 
         # 发送回执按群回填无记录路径的 assistant 行（无 agent_turn_row_id 时
@@ -1118,24 +1091,14 @@ class LLMService(
             model=model,
             scope_key=scope_key,
             images=outbound_images_payload(tool_context),
+            assistant_row_id=assistant_row_id,
         )
 
     async def _generate_reply_for_scope(self, request: ChatTurnRequest) -> ReplyResult:
-        """同 scope 串行闸门（设计 §5.2）：新输入在 Loop 边界取得执行权。
-
-        取得执行权后再做配置解析与上下文装配，满足「取得执行权时再次
-        检查」的时序；长轮次（原生生图）期间同 scope 后续轮次在此排队。
-        被动类触发（群被动唤醒/无聊唤醒）排队超过耐心预算即取消本轮：
-        排到长生成之后的插话已是过期噪音，空回复出口由适配层既有守卫
-        静默吞掉；主动/私聊/定时触发不限时——晚到也要发。
-
-        资格复查的有意取舍（§5.2 残余项）：rule_switch 开关、回复掷骰与
-        入口限流在适配层排队前消费，锁后不重掷——影响有界（每在途轮至
-        多补发一条主动触发），被动类已被耐心预算兜住。
-        """
+        """Admit a chat request before resolving its settings and history."""
         budget = None
         priority = CallPriority.EXPLICIT
-        if request.trigger_kind in _PASSIVE_TRIGGER_KINDS:
+        if request.trigger_kind in PASSIVE_TRIGGER_KINDS:
             priority = CallPriority.PASSIVE
             budget = LoopBudget(
                 max_tool_rounds=PASSIVE_LOOP_MAX_TOOL_ROUNDS,
@@ -1153,23 +1116,27 @@ class LLMService(
                 loop_budget_scope(budget),
             ):
                 async with limit_loop_time(budget) as scope_timeout:
-                    async with self._scope_gate.guarded(scope_key) as hold:
+                    async with self._scope_gate.guarded(
+                        scope_key,
+                        limit=self.config.runtime.group_max_concurrency,
+                        chat_type=request.chat_type,
+                        user_id=request.user_id,
+                        trigger_kind=request.trigger_kind,
+                        patience_s=PASSIVE_TRIGGER_QUEUE_PATIENCE_S if budget else None,
+                    ) as hold:
                         metrics.scope_wait_ms = hold.waited_s * 1000
                         if budget is not None:
                             budget.check_deadline()
-                            if hold.waited_s > PASSIVE_TRIGGER_QUEUE_PATIENCE_S:
-                                logger.info(
-                                    "被动触发排队过期取消 scope=%s kind=%s wait_s=%.1f",
-                                    scope_key, request.trigger_kind, hold.waited_s,
-                                )
-                                return reply_result(
-                                    "", llm_used=False, cancelled_reason="queue_patience_exceeded"
-                                )
                         if not self.config.load_error and not self.storage_available:
                             raise SessionStoreError("LLM 会话存储不可用")
-                        return await self._generate_reply_for_scope_locked(
-                            request, scope_timeout=scope_timeout,
-                        )
+                        with ExitStack() as history_reader:
+                            return await self._generate_admitted_reply(
+                                request, history_reader=history_reader, scope_timeout=scope_timeout,
+                            )
+        except QueuePatienceExceeded:
+            return reply_result("", llm_used=False, cancelled_reason="queue_patience_exceeded")
+        except PassivePreempted:
+            return reply_result("", llm_used=False, cancelled_reason="passive_preempted")
         except LoopBudgetExceeded as exc:
             if budget is None:
                 raise
@@ -1184,10 +1151,13 @@ class LLMService(
             return reply_result("会话存储不可用，请稍后重试。", llm_used=False)
 
     @chat_model_entry
-    async def _generate_reply_for_scope_locked(
-        self, request: ChatTurnRequest, *, scope_timeout: asyncio.Timeout | None = None,
+    async def _generate_admitted_reply(
+        self, request: ChatTurnRequest, *, history_reader: ExitStack,
+        scope_timeout: asyncio.Timeout | None = None,
     ) -> ReplyResult:
         budget = current_loop_budget()
+        if request.user_id is None:
+            request = replace(request, user_id="")
         turn = normalize_turn_input(
             request, max_prompt_chars=self.config.runtime.max_prompt_chars
         )
@@ -1243,8 +1213,13 @@ class LLMService(
 
         session, session_generation = self.store.get_or_create_chat_session(scope_key)
 
+        fence = ReplyFence(
+            scope_key, session, session_generation, self.chat_config_revision(scope_key),
+            (settings.provider_id, settings.model, settings.persona_id),
+        )
+
         def check_session() -> None:
-            self.store.assert_chat_session(scope_key, session, session_generation)
+            self.assert_reply_current(fence)
 
         # ── history load + sensitive scrub + 【现场】补丁自取 + participants ──
         # 先于图片预处理：补丁去重要用 history 的 message_id，而预处理的
@@ -1256,6 +1231,31 @@ class LLMService(
             model=settings.model or provider.default_model,
         )
         epoch_params = self.config.resolve_epoch_params(provider)
+        epoch_read = self._capture_epoch_read(epoch_key, epoch_params, settings)
+        history_reader.callback(self._sweep_published_history, scope_key)
+        history_reader.enter_context(self.store.protect_published_history(
+            scope_key, epoch_read.floor_seq, epoch_read.watermark,
+        ))
+        ambient_snapshot = None
+        scene_patch_snapshot = request.recent_messages
+        buffer = self.recent_message_buffer
+        if scene_patch_snapshot is None and request.chat_type == "group" and buffer is not None:
+            visible_ids = {
+                str(row["message_id"]) for row in self.store.published_history(
+                    scope_key, epoch_read.floor_seq, epoch_read.watermark,
+                ) if row.get("message_id")
+            }
+            if request.message_id:
+                visible_ids.add(str(request.message_id))
+            ambient_snapshot = buffer.snapshot_patch(
+                scope_key,
+                exclude_message_ids=visible_ids,
+                budget_tokens=self.config.runtime.recent_context_token_budget,
+                floor_seconds=self.config.runtime.recent_context_floor_seconds,
+                token_estimator=estimate_tokens,
+                min_created_at_exclusive=buffer.get_moderation_cutoff(scope_key, provider.id),
+            )
+            scene_patch_snapshot = ambient_snapshot.messages
         (
             history,
             participants,
@@ -1269,36 +1269,35 @@ class LLMService(
             sensitive=sensitive,
             user_id=request.user_id,
             sender_name=request.sender_name,
-            recent_messages=request.recent_messages,
+            recent_messages=scene_patch_snapshot,
             message_id=request.message_id,
             quoted_sender_name=request.quoted_sender_name,
             quoted_user_id=request.quoted_user_id,
             epoch_key=epoch_key,
             epoch_params=epoch_params,
             provider=provider,
+            epoch_read=epoch_read,
         )
 
         # ── image preprocessing & non-VLM stripping ──────────────────
-        scene_patch_snapshot = list(scene_patch) if scene_patch is not None else None
         # 被动唤醒「看见近期图」是全量快照语义（TTL 窗，list_recent），不随【现场】
         # 补丁的增量游标收窄——无聊唤醒恰在冷场（补丁最空）时触发，增量图源会让
         # 该特性静默失效。文本上下文仍走增量补丁（scene_patch）；显式注入
         # recent_messages（测试注入口）时注入列表即图源，不被 buffer 覆盖。
+        def moderation_cutoff() -> float | None:
+            return buffer.get_moderation_cutoff(scope_key, provider.id) if buffer else None
+
+        recent_image_snapshot = None
         if (
             request.include_recent_images
             and request.recent_messages is None
             and request.chat_type == "group"
-            and self.recent_message_buffer is not None
+            and buffer is not None
         ):
-            recent_images_source: list[dict[str, str]] | None = (
-                self.recent_message_buffer.list_recent(
-                    scope_key,
-                    min_created_at_exclusive=self.recent_message_buffer.get_moderation_cutoff(
-                        scope_key, provider.id,
-                    ),
-                    include_created_at=True,
-                )
+            recent_image_snapshot = buffer.snapshot_recent(
+                scope_key, min_created_at_exclusive=moderation_cutoff(), include_created_at=True,
             )
+            recent_images_source = recent_image_snapshot.messages
         else:
             recent_images_source = scene_patch
         if budget is not None:
@@ -1318,7 +1317,7 @@ class LLMService(
             include_recent_images=request.include_recent_images,
             sensitive=sensitive,
             session=session,
-            epoch_id=self._epochs.current_id(epoch_key),
+            epoch_id=epoch_read.epoch_id,
         )
         if budget is not None:
             budget.check_model_available()
@@ -1441,7 +1440,7 @@ class LLMService(
             chat_type=request.chat_type,
             scope_key=scope_key,
             session=session,
-            get_epoch_id=lambda: self._epochs.current_id(epoch_key),
+            get_epoch_id=lambda: epoch_read.epoch_id,
             settings=settings,
             sensitive=sensitive,
             user_id=request.user_id,
@@ -1453,13 +1452,17 @@ class LLMService(
             epoch_params=epoch_params,
             provider=provider,
             scene_patch_snapshot=scene_patch_snapshot,
+            epoch_read=epoch_read,
+            check_session=check_session,
+            get_moderation_cutoff=moderation_cutoff,
             mentioned_qq_ids=request.mentioned_qq_ids,
             analysis_prompt=turn.analysis_prompt,
             trimmed_prompt=turn.trimmed_prompt,
             quoted_prompt=turn.quoted_prompt,
             memories=memories,
             effective_image_urls=effective_image_urls,
-            recent_images_source=recent_images_source,
+            recent_images_source=recent_images_source if recent_image_snapshot is None else None,
+            recent_image_snapshot=recent_image_snapshot,
             request_quoted_image_urls=request_quoted_image_urls,
             request_forward_image_urls=request_forward_image_urls,
             quoted_is_bot_self=request.quoted_is_bot_self,
@@ -1517,26 +1520,25 @@ class LLMService(
                         provider_id=provider.id,
                         model=llm_request.model,
                     )
-                degraded = self._epochs.force_advance_to_hot(
-                    epoch_key, store=self.store, params=epoch_params
+                candidate = self._epochs._pick_anchor_by_tokens(
+                    assembler.history, epoch_params.hot_target_tokens,
                 )
-                if degraded is None:
-                    frozen = self._epochs.frozen_history(epoch_key)
+                if not candidate or int(candidate["publication_seq"]) <= epoch_read.floor_seq:
+                    frozen = epoch_read.history
                     if frozen and frozen.replay_tokens:
                         assembler.replay_budget = max(1, frozen.replay_tokens // 2)
-                    elif len(assembler.history) > 4:
-                        candidate = int(assembler.history[len(assembler.history) // 2]["id"])
-                        aligned = self.store.align_history_anchor(scope_key, candidate)
-                        if aligned > (self._epochs.current_anchor(epoch_key) or 0):
-                            degraded = self._epochs.rebuild(
-                                epoch_key, store=self.store, reason="budget", anchor=aligned,
-                            )
-                    if degraded is None and assembler.replay_budget is None:
-                        return reply_result(
-                            BUDGET_EXCEEDED_REPLY, llm_used=False,
-                            provider_id=provider.id, model=llm_request.model,
-                        )
-                self._skill_activations.clear_scope(scope_key)
+                    else:
+                        candidate = window_start(assembler.history, len(assembler.history) // 2)
+                if candidate and int(candidate["publication_seq"]) > epoch_read.floor_seq:
+                    self._epochs.finish_read(
+                        epoch_key, epoch_read, store=self.store, history=None,
+                        reason="budget", anchor=candidate,
+                    )
+                elif assembler.replay_budget is None:
+                    return reply_result(
+                        BUDGET_EXCEEDED_REPLY, llm_used=False,
+                        provider_id=provider.id, model=llm_request.model,
+                    )
                 budget_retry_used = True
                 logger.info("epoch budget rebuild scope=%s", scope_key)
                 llm_request = assembler.assemble()
@@ -1565,6 +1567,7 @@ class LLMService(
                 if item.get("message_id") and item.get("role", "user") == "user"
             }
 
+        skill_catalog = dict(self._skills_catalog_by_name)
         tool_context = ToolExecutionContext(
             group_id=request.chat_id,
             user_id=request.user_id,
@@ -1580,6 +1583,10 @@ class LLMService(
                 else None
             ),
             memory_sources=memory_sources(),
+            skill_catalog=skill_catalog,
+            skill_activations=self.visible_skill_activations(
+                scope_key, skill_catalog, assembler.messages,
+            ),
         )
 
         recorder: TurnRecorder | None = None
@@ -1635,6 +1642,7 @@ class LLMService(
                 ),
                 agent_delivery_final_enabled=settings.agent_delivery_final_enabled,
                 expected_generation=session_generation,
+                check_current=check_session,
             )
             while True:
                 try:
@@ -1711,7 +1719,7 @@ class LLMService(
                     if request.recent_messages is None:
                         stripped_items = list(assembler.scene_patch or [])
                         if has_recent_images or has_recent_descriptions:
-                            stripped_items.extend(assembler.recent_images_source or [])
+                            stripped_items.extend(recent_images_source or [])
                         stripped_cutoff_ts = max(
                             (
                                 float(created_at) for item in stripped_items
@@ -1729,9 +1737,13 @@ class LLMService(
                     scene_patch_retry_used = True
                     assembler.scene_patch_snapshot = []
                     assembler.recent_images_source = []
+                    assembler.recent_image_snapshot = None
                     assembler.image_descriptions = kept_descriptions
                     llm_request = assembler.assemble()
                     tool_context.memory_sources = memory_sources()
+                    tool_context.skill_activations = self.visible_skill_activations(
+                        scope_key, skill_catalog, assembler.messages,
+                    )
                     check_session()
             if stripped_cutoff_ts is not None and self.recent_message_buffer is not None:
                 self.recent_message_buffer.note_moderation_cutoff(
@@ -1765,6 +1777,7 @@ class LLMService(
                 llm_used=True,
                 provider_id=provider.id,
                 model=llm_request.model,
+                delivery_fence=fence,
             )
         except LLMProviderError as exc:
             logger.warning(
@@ -1784,6 +1797,7 @@ class LLMService(
                 llm_used=True,
                 provider_id=provider.id,
                 model=llm_request.model,
+                delivery_fence=fence,
                 # 工具已产出的图片不因后续 LLM 调用失败而丢弃
                 images=outbound_images_payload(tool_context),
             )
@@ -1800,6 +1814,7 @@ class LLMService(
                 llm_used=True,
                 provider_id=provider.id,
                 model=llm_request.model,
+                delivery_fence=fence,
                 images=outbound_images_payload(tool_context),
             )
 
@@ -1858,25 +1873,30 @@ class LLMService(
                 LoopStatus.INTERRUPTED if recorder.terminal_reason else LoopStatus.COMPLETED
             )
             recorder.close(terminal_status, recorder.terminal_reason)
-            self.maintain_agent_retention(scope_key)
             if recorder.final_turn_record is not None:
-                result_payload = dict(result_payload)
-                result_payload["agent_turn_row_id"] = recorder.final_turn_record.message_row_id
+                row_id = recorder.final_turn_record.message_row_id
+                if row_id is not None:
+                    result_payload["assistant_row_id"] = row_id
+                    result_payload["agent_turn_row_id"] = row_id
         if recorder is not None and settings.agent_delivery_final_enabled:
             # 最终轮分段模式：最终正文已由 sink 交付，reply 不再二次发送
             # （§5.1）。中间轮单开（最终轮关）时最终正文仍走旧单发路径，
             # reply 必须保留；无记录路径（同 scope 并发触发 / store 不可用）
             # 没有任何 sink 交付，reply 仍是唯一出口，置空会把整条回复静默
             # 吞掉。
-            result_payload = dict(result_payload)
             result_payload["reply"] = ""
+        result_payload["delivery_fence"] = fence
+        if ambient_snapshot is not None and buffer is not None and (
+            recorder is None or recorder.terminal_reason is None
+        ):
+            buffer.note_patch_served(scope_key, upto_seq=ambient_snapshot.watermark)
         return result_payload
 
     async def generate_reply(
         self,
         *,
         group_id: int | str,
-        user_id: int | str,
+        user_id: int | str | None,
         sender_name: str,
         prompt: str,
         sender_role: str = "unknown",
@@ -2017,6 +2037,7 @@ def _degraded_llm_service(error: Exception) -> LLMService:
     service._group_vocabs = OrderedDict()
     service.store = None
     service._scope_gate = ScopeGate()
+    service._chat_config_revisions = {}
     return service
 
 

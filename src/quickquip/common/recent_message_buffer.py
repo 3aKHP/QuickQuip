@@ -3,8 +3,10 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import count
 from time import time
 from typing import Any
+from weakref import WeakSet
 
 
 @dataclass(slots=True)
@@ -18,6 +20,14 @@ class RecentMessage:
     image_urls: list[str] = field(default_factory=list)
     sender_role: str = "unknown"
     mentioned_qq_ids: tuple[str, ...] = ()
+    seq: int = 0
+
+
+@dataclass(eq=False, slots=True, weakref_slot=True)
+class RecentSceneSnapshot:
+    scope: str
+    watermark: int
+    messages: list[dict[str, Any]]
 
 
 class RecentMessageBuffer:
@@ -32,8 +42,10 @@ class RecentMessageBuffer:
         self.max_messages_per_group = max_messages_per_group
         self.ttl_seconds = ttl_seconds
         self.messages: OrderedDict[str, deque[RecentMessage]] = OrderedDict()
-        # group_key -> 上次补丁服役时刻（created_at 水位）；读即服役语义见 list_patch
-        self._patch_cursors: dict[str, float] = {}
+        # A shared counter keeps each scope monotonic across eviction and clearing.
+        self._sequence = count(1)
+        self._patch_cursors: dict[str, int] = {}
+        self._snapshots: WeakSet[RecentSceneSnapshot] = WeakSet()
         self._moderation_cutoffs: dict[tuple[str, str], float] = {}
 
     def _now(self, now_ts: float | None = None) -> float:
@@ -115,6 +127,7 @@ class RecentMessageBuffer:
                 message_id=str(message_id) if message_id else "",
                 image_urls=normalized_image_urls,
                 mentioned_qq_ids=mentioned_qq_ids,
+                seq=next(self._sequence),
             )
         )
         self._touch_group(group_key)
@@ -160,10 +173,10 @@ class RecentMessageBuffer:
 
         候选 = （上次服役之后的新消息）∪（floor_seconds 滑动保底窗内的消息），
         剔除 exclude_message_ids（history 已覆盖者与当前触发消息）；
-        无 message_id 的消息无法去重、始终保留。
+        无 message_id 的消息也按序号计算增量。
         之后按 token_estimator 从最新往回截到 budget_tokens（至少保留最新一条）。
 
-        本方法不推进游标——调用方在消费后调 note_patch_served（读即服役）。
+        本方法不推进游标。调用方在成功后提交读取时的序号。
         返回 dict 在 list_recent 形态上附加 created_at 键。
         """
         current_ts = self._now(now_ts)
@@ -174,12 +187,12 @@ class RecentMessageBuffer:
             return []
 
         self._touch_group(group_key)
-        served_until = self._patch_cursors.get(group_key, float("-inf"))
+        served_until = self._patch_cursors.get(group_key, 0)
         floor_from = current_ts - floor_seconds
         candidates = [
             item
             for item in queue
-            if (item.created_at > served_until or item.created_at >= floor_from)
+            if (item.seq > served_until or item.created_at >= floor_from)
             and (min_created_at_exclusive is None or item.created_at > min_created_at_exclusive)
             and (not item.message_id or item.message_id not in exclude_message_ids)
         ]
@@ -196,11 +209,34 @@ class RecentMessageBuffer:
 
         return [self._item_to_dict(item, include_created_at=True) for item in kept]
 
-    def note_patch_served(self, group_id: int | str, now_ts: float | None = None) -> None:
-        """推进补丁游标到 now（读即服役：失败轮丢失超保底窗的旧补丁，由 floor 兜底）。"""
+    def snapshot_patch(self, group_id: int | str, **options: Any) -> RecentSceneSnapshot:
+        scope = str(group_id)
+        return self._capture(scope, self.list_patch(scope, **options))
+
+    def snapshot_recent(self, group_id: int | str, **options: Any) -> RecentSceneSnapshot:
+        scope = str(group_id)
+        return self._capture(scope, self.list_recent(scope, **options))
+
+    def _capture(self, scope: str, messages: list[dict[str, Any]]) -> RecentSceneSnapshot:
+        queue = self.messages.get(scope)
+        snapshot = RecentSceneSnapshot(scope, queue[-1].seq if queue else 0, messages)
+        self._snapshots.add(snapshot)
+        return snapshot
+
+    def note_patch_served(
+        self, group_id: int | str, now_ts: float | None = None, *, upto_seq: int | None = None,
+    ) -> None:
+        """Advance to the entry watermark once the request completes successfully."""
         group_key = str(group_id)
-        self._patch_cursors[group_key] = self._now(now_ts)
-        # 游标表不随消息过期自动清，做个廉价上界：超出 max_groups 时丢弃沉寂群的游标
+        if upto_seq is None:
+            upto_seq = max(
+                (item.seq for item in self.messages.get(group_key, ())
+                 if now_ts is None or item.created_at <= now_ts),
+                default=0,
+            )
+        if group_key not in self.messages:
+            return
+        self._patch_cursors[group_key] = max(self._patch_cursors.get(group_key, 0), upto_seq)
         if len(self._patch_cursors) > self.max_groups:
             for key in list(self._patch_cursors):
                 if key not in self.messages:
@@ -209,6 +245,9 @@ class RecentMessageBuffer:
     def clear_scope(self, group_id: int | str) -> bool:
         group_key = str(group_id)
         self._patch_cursors.pop(group_key, None)
+        for snapshot in self._snapshots:
+            if snapshot.scope == group_key:
+                snapshot.messages.clear()
         for key in list(self._moderation_cutoffs):
             if key[0] == group_key:
                 del self._moderation_cutoffs[key]
@@ -232,10 +271,15 @@ class RecentMessageBuffer:
 
     def remove_by_message_id(self, group_id: int | str, message_id: str) -> bool:
         group_key = str(group_id)
+        msg_key = str(message_id)
+        for snapshot in self._snapshots:
+            if snapshot.scope == group_key:
+                snapshot.messages[:] = [
+                    item for item in snapshot.messages if item["message_id"] != msg_key
+                ]
         queue = self.messages.get(group_key)
         if queue is None:
             return False
-        msg_key = str(message_id)
         remaining = [m for m in queue if m.message_id != msg_key]
         if len(remaining) == len(queue):
             return False

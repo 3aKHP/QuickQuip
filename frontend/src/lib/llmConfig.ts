@@ -141,6 +141,7 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
     claude_code_device_id: { label: 'Claude Code 设备标识', hint: '可选的 64 位十六进制 ID；所有 CC 渠道共用。留空使用持久随机身份，可填写已有 CC 的 userID。' },
     gemini_cli_install_id: { label: 'Gemini CLI 安装标识', hint: '可选 UUIDv4；所有 Gemini CLI 渠道共用。留空使用持久随机身份，可填写已有客户端的安装 ID。' },
     enabled: { label: '启用 LLM 功能', hint: '总开关。开启前至少需要一个可用渠道。' },
+    group_max_concurrency: { label: '单群并发轮次上限', hint: '范围为 1–16，默认 3。私聊固定为 1。' },
     memory_enabled: { label: '启用记忆', hint: '关闭后不再读写群记忆。' },
     default_provider: { label: '默认渠道', hint: '留空自动使用第一个启用的渠道。' },
     default_persona: { label: '默认人格', hint: '未指定群人格时使用的人格名。' },
