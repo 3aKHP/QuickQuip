@@ -43,9 +43,12 @@ from quickquip.llm.config import (
     AGENT_REPLAY_LOOP_TOKENS_CEILING,
     DEFAULT_MAX_INLINE_MEDIA_BYTES,
     RESPONSES_PROFILE_IDS,
+    RESPONSES_PROMPT_PLACEMENTS,
     REASONING_EFFORT_CHOICES,
     DEFAULT_RESPONSES_PROFILE_ID,
 )
+
+from quickquip.llm.responses_capabilities import prompt_override_conflict
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +192,9 @@ def _parse_single_provider(
             str(entry.get("responses_profile", DEFAULT_RESPONSES_PROFILE_ID)).strip().lower()
             or DEFAULT_RESPONSES_PROFILE_ID
         ),
+        responses_system_prompt_placement=str(
+            entry.get("responses_system_prompt_placement", "instructions")
+        ).strip().lower(),
         reasoning_effort=str(entry.get("reasoning_effort", "")).strip().lower(),
         epoch_context_tokens=_as_optional_int(entry.get("epoch_context_tokens")),
         epoch_cold_idle_seconds=_as_optional_int(entry.get("epoch_cold_idle_seconds")),
@@ -836,6 +842,11 @@ def _validate_and_fix_config(config: LLMConfig) -> None:
         # openai_responses 专属键的词表校验（模块级常量单源，供
         # provider/openai_responses 反向引用与守护测试对齐）。
         if provider.protocol == "openai_responses":
+            placement = provider.responses_system_prompt_placement
+            if placement not in RESPONSES_PROMPT_PLACEMENTS:
+                provider_errors.append("非法 responses_system_prompt_placement")
+            if key := prompt_override_conflict(placement, provider.extra_body):
+                provider_errors.append(f"developer_input 模式禁止覆盖 extra_body.{key}")
             if provider.responses_profile not in RESPONSES_PROFILE_IDS:
                 provider_errors.append(
                     f"非法 responses_profile {provider.responses_profile!r}"

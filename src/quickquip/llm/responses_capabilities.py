@@ -10,3 +10,12 @@ RESPONSES_HOSTED_TOOLS = MappingProxyType({
 })
 
 RESPONSES_STANDALONE_SEARCH = frozenset({"codex-relay-standalone-search"})
+
+
+def prompt_override_conflict(placement: str, extra_body: dict) -> str | None:
+    """Fields reserved for the adapter when it builds the developer prefix."""
+    if placement == "developer_input":
+        for key in ("input", "instructions"):
+            if key in extra_body:
+                return key
+    return None

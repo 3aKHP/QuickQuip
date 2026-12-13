@@ -122,7 +122,10 @@ async def test_epoch_restore_and_new_session_lifecycles(tmp_path, capture):
     assert_identity(seen[3], seen[3].headers["session-id"])
 
 
-async def test_native_tool_reasoning_phase_and_image_replay_are_preserved(tmp_path, capture):
+@pytest.mark.parametrize("placement", ["instructions", "developer_input"])
+async def test_native_tool_reasoning_phase_and_image_replay_are_preserved(
+    tmp_path, capture, placement,
+):
     from io import BytesIO
     from PIL import Image
     from quickquip.llm.tools import LLMInlineImage
@@ -142,8 +145,12 @@ async def test_native_tool_reasoning_phase_and_image_replay_are_preserved(tmp_pa
         LLMConversationMessage("tool", "result", tool_call_id="call_1", inline_images=[
             LLMInlineImage(image.getvalue(), "image/png", "synthetic")])])
     original = deepcopy(req)
-    await build_provider_client(config(tmp_path)).complete(req)
+    cfg = config(tmp_path, responses_system_prompt_placement=placement)
+    await build_provider_client(cfg).complete(req)
     body = json.loads(seen[0].content)
+    if placement == "developer_input":
+        assert body["instructions"] == ""
+        assert body["input"].pop(0) == {"role": "developer", "content": req.system_prompt}
     assert body["input"][1:4] == native
     assert body["input"][4] == {
         "type": "function_call_output", "call_id": "call_1", "output": "result",

@@ -737,3 +737,61 @@ def test_existing_business_provider_style_survives_effective_model_resolution():
     assert resolve_model_provider(config, "p", "m").style_overrides == "existing-style"
     provider.model_parameters = {"m": {"style_overrides": ""}}
     assert resolve_model_provider(config, "p", "m").style_overrides == ""
+
+
+@pytest.mark.parametrize("key,value", [("input", []), ("instructions", ""), ("instructions", None)])
+def test_responses_placement_validates_effective_body(key, value):
+    doc = document()
+    provider = doc["providers"][0]
+    provider["protocol"] = "openai_responses"
+    base = provider["parameters"]
+    model = provider["models"][0]["parameters"]
+    field = "responses_system_prompt_placement"
+    base["extra_body"] = {key: value}
+    model.update({field: "developer_input", "extra_body": None})
+    with pytest.raises(ConfigError) as err:
+        validate_document(doc)
+    assert err.value.field_path == f"providers[0].parameters.extra_body.{key}"
+    model["extra_body"] = {}
+    validate_document(doc)
+    base[field] = "developer_input"
+    with pytest.raises(ConfigError):
+        validate_document(doc)
+    base["extra_body"] = {"metadata": {"tag": "ok"}}
+    model.update({field: None, "extra_body": {key: value}})
+    with pytest.raises(ConfigError) as err:
+        validate_document(doc)
+    assert err.value.field_path == f"providers[0].models[0].parameters.extra_body.{key}"
+    model[field] = "instructions"
+    validate_document(doc)
+
+
+def test_responses_placement_roundtrip_and_override(tmp_path):
+    from quickquip.llm.config_service import ConfigService
+    from quickquip.llm.config_store import projection_consistent
+
+    field = "responses_system_prompt_placement"
+    doc = document()
+    provider = doc["providers"][0]
+    provider["protocol"] = "openai_responses"
+    provider["parameters"][field] = "developer_input"
+    provider["models"][0]["parameters"][field] = None
+    service = ConfigService(tmp_path / "config.db", config_dir=tmp_path)
+    service.initialize()
+    first = service.replace(doc, service.read()["revision"])
+    config = compile_document(service.read()["document"], tmp_path)
+    assert resolve_model_provider(config, "p", "short").responses_system_prompt_placement == (
+        "developer_input"
+    )
+    override = resolve_model_provider(config, "p", "short", {field: "instructions"})
+    assert override.responses_system_prompt_placement == "instructions"
+    provider["models"][0]["parameters"][field] = "instructions"
+    service.replace(doc, first["revision"])
+    config = compile_document(service.read()["document"], tmp_path)
+    assert resolve_model_provider(config, "p", "short").responses_system_prompt_placement == (
+        "instructions"
+    )
+    with service.store.connect() as conn:
+        projection_consistent(conn)
+        for table in ("provider_parameters", "model_parameters"):
+            assert field not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}

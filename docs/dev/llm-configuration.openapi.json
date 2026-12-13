@@ -414,6 +414,17 @@
                               "null"
                             ]
                           },
+                          "responses_system_prompt_placement": {
+                            "enum": [
+                              "instructions",
+                              "developer_input",
+                              null
+                            ],
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
                           "retry_base_delay": {
                             "minimum": 0,
                             "type": [
@@ -650,6 +661,17 @@
                         "codex-relay-standalone-search",
                         "openai-public",
                         "responses-plaintext-reasoning",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "responses_system_prompt_placement": {
+                      "enum": [
+                        "instructions",
+                        "developer_input",
                         null
                       ],
                       "type": [
@@ -1906,6 +1928,17 @@
                                   "null"
                                 ]
                               },
+                              "responses_system_prompt_placement": {
+                                "enum": [
+                                  "instructions",
+                                  "developer_input",
+                                  null
+                                ],
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
                               "retry_base_delay": {
                                 "minimum": 0,
                                 "type": [
@@ -2142,6 +2175,17 @@
                             "codex-relay-standalone-search",
                             "openai-public",
                             "responses-plaintext-reasoning",
+                            null
+                          ],
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "responses_system_prompt_placement": {
+                          "enum": [
+                            "instructions",
+                            "developer_input",
                             null
                           ],
                           "type": [
@@ -3438,6 +3482,17 @@
                             "null"
                           ]
                         },
+                        "responses_system_prompt_placement": {
+                          "enum": [
+                            "instructions",
+                            "developer_input",
+                            null
+                          ],
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
                         "retry_base_delay": {
                           "minimum": 0,
                           "type": [
@@ -3674,6 +3729,17 @@
                       "codex-relay-standalone-search",
                       "openai-public",
                       "responses-plaintext-reasoning",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "responses_system_prompt_placement": {
+                    "enum": [
+                      "instructions",
+                      "developer_input",
                       null
                     ],
                     "type": [
@@ -4033,6 +4099,17 @@
                               "null"
                             ]
                           },
+                          "responses_system_prompt_placement": {
+                            "enum": [
+                              "instructions",
+                              "developer_input",
+                              null
+                            ],
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
                           "retry_base_delay": {
                             "minimum": 0,
                             "type": [
@@ -4269,6 +4346,17 @@
                         "codex-relay-standalone-search",
                         "openai-public",
                         "responses-plaintext-reasoning",
+                        null
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "responses_system_prompt_placement": {
+                      "enum": [
+                        "instructions",
+                        "developer_input",
                         null
                       ],
                       "type": [

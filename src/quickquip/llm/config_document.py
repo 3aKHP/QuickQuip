@@ -38,6 +38,7 @@ from quickquip.llm.config_fields import (
     metadata,
 )
 from quickquip.llm.personas import load_personas
+from quickquip.llm.responses_capabilities import prompt_override_conflict
 from quickquip.llm.skills.parser import MAX_NAME_LENGTH, SKILL_NAME_PATTERN
 from quickquip.llm.client_fingerprints.catalog import (
     PROTOCOLS, get_catalog, FingerprintRuntime, header_value, resolve_profile,
@@ -419,6 +420,27 @@ def parse_capability_packs(raw: Any) -> c.CapabilityPacksConfig:
     return c.CapabilityPacksConfig(**options, packs=packs)
 
 
+def _validate_prompt_placement(provider: dict, path: str) -> None:
+    if provider["protocol"] != "openai_responses":
+        return
+    base = provider["parameters"]
+    placement = base.get("responses_system_prompt_placement") or "instructions"
+    body = base.get("extra_body") or {}
+    if key := prompt_override_conflict(placement, body):
+        reject(f"{path}.parameters.extra_body.{key}", "developer_input 模式禁止覆盖此字段")
+    for i, model in enumerate(provider["models"]):
+        params = model["parameters"]
+        effective = params.get("responses_system_prompt_placement") or placement
+        # An explicit empty object replaces the provider's entire extra_body.
+        inherit = params.get("extra_body") is None
+        if key := prompt_override_conflict(effective, body if inherit else params["extra_body"]):
+            location = path if inherit else f"{path}.models[{i}]"
+            reject(
+                f"{location}.parameters.extra_body.{key}",
+                f"模型 {model['model']} 使用 developer_input，禁止覆盖此字段",
+            )
+
+
 def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
     """Normalize a complete replacement; no secret expansion or silent clamping."""
     allowed = {"format_version", "providers", "style_profiles", "pricing", "routes", "settings"}
@@ -546,6 +568,7 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
                                         location + ".parameters.extra_body")
             entries.append(model)
         base["models"] = entries
+        _validate_prompt_placement(base, path)
         models[ident] = names
         if base["default_model"] not in names:
             reject(path + ".default_model", "默认模型不存在", "dependency_conflict")

@@ -4,7 +4,7 @@
 
 - ``store: false`` + 每轮全量回放：请求不携带 ``previous_response_id``，
   历史由 input items 数组完整表达（与 QuickQuip 历史投影/冻结契约对齐）。
-- ``instructions`` 折叠 system；工具结果 ``function_call_output`` 按
+- 系统提示按配置写入 instructions 或前置 developer 消息；工具结果按
   call_id 关联；工具产出图片不能挂 output item，完整工具批次结束后经
   合成 user 消息统一 flush（对齐 openai.py 现做法）。
 - call_id 记账 fail-closed：未声明先输出/重复声明/重复应答/声明无应答
@@ -163,7 +163,11 @@ def build_responses_payload(
     if request.allow_tool_calls and request.builtin_search and "web_search" in profile.hosted_tools:
         payload["include"].append("web_search_call.action.sources")
     if request.system_prompt:
-        payload["instructions"] = request.system_prompt
+        if config.responses_system_prompt_placement == "developer_input":
+            payload["instructions"] = ""
+            payload["input"].insert(0, {"role": "developer", "content": request.system_prompt})
+        else:
+            payload["instructions"] = request.system_prompt
     if request.allow_tool_calls:
         tools = serialize_responses_tools(
             request.tools, profile, builtin_search=request.builtin_search,

@@ -50,6 +50,7 @@ LEGACY_PROJECTED_SETTINGS_COLUMNS = {
 # These parameters are read from the configuration document. Keep the
 # existing schema-4 parameter columns for relational lookups.
 DOCUMENT_ONLY_PARAMETERS = frozenset({
+    "responses_system_prompt_placement",
     "gemini_empty_response_recovery",
     "gemini_empty_response_recovery_max_output_tokens",
     "moderation_rejection_patterns",

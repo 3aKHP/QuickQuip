@@ -501,6 +501,9 @@ style_profile = "openai_family"
 #     web_search，改用原生 web.run 调用 /alpha/search 独立搜索端点并将搜索材料作为工具结果保存
 #     （需渠道同时支持 namespace 工具和独立搜索端点，受工具调用许可约束）。
 # responses_profile = "openai-public"
+# 系统指令默认放在顶层 instructions。GPT-6.2 起可选 developer_input 复用稳定指令前缀。
+# 启用前确认端点接受空 instructions，并移除 extra_body 中的 input 和 instructions。
+# responses_system_prompt_placement = "instructions"
 # reasoning_effort：思考档位（全协议通用）。可选六档 low / medium / high / xhigh / max / ultra；
 # 留空表示不发送思考参数（由上游采用模型默认档位）。各协议按后端能力自动映射与降档钳制：
 #   - openai chat：顶层 reasoning_effort 按模型家族词表钳制；
