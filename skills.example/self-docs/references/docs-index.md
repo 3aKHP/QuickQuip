@@ -24,7 +24,7 @@ QuickQuip 是一套基于 NoneBot2 + OneBot V11 的熟人群聊基础设施，�
 |------|------|
 | [user/group-commands.md](user/group-commands.md) | 群内指令速查——AI 对话、联网搜索、故障机器人转写、贴吧搬运、每日总结等全部命令，含常见问题 |
 | [user/group-games.md](user/group-games.md) | 群内游戏指南——数字炸弹、21点、俄罗斯轮盘、牛牛大作战玩法和命令速查 |
-| [user/llm-tool-discovery.md](user/llm-tool-discovery.md) | AI 工具发现说明——为什么机器人有时会先找工具，再调用外部能力回答 |
+| [user/llm-tool-discovery.md](user/llm-tool-discovery.md) | 会话工具与群聊历史——为什么机器人有时会先找工具，再调用外部能力回答 |
 | [user/llm-skills.md](user/llm-skills.md) | AI Skill 扩展能力说明——Skill 是什么、`/skill list` 查看已装技能与官方预置包体验 |
 | [user/private-commands.md](user/private-commands.md) | 私聊指令速查——会话管理、AI 配置、记忆管理，群聊 vs 私聊功能对比 |
 | [user/three-kingdoms-memes.md](user/three-kingdoms-memes.md) | 新三国梗触发指南——内置电视剧彩蛋的触发词、语境条件和限流说明 |
@@ -43,7 +43,7 @@ QuickQuip 是一套基于 NoneBot2 + OneBot V11 的熟人群聊基础设施，�
 | [admin/client-fingerprints.md](admin/client-fingerprints.md) | 请求指纹 Profile——品牌 UA、安装与纪元身份及模板配置 |
 | [admin/configuration.md](admin/configuration.md) | 完整配置参考——`.env` 环境变量、LLM 配置数据库、`generation.toml`、`awakening.toml`、`chat_rules.toml`、`games.toml`、`sensitive_words.toml`、`personas/` 所有可配项 |
 | [admin/environment.md](admin/environment.md) | 环境变量管理——根 `.env` 变量的新增、覆写、删除、凭据热更新与 `env-agent` 接入 |
-| [admin/tool-discovery.md](admin/tool-discovery.md) | LLM 工具发现配置——大量 MCP 工具接入时的 `tool_search`、`tool_list`、常驻工具和排障建议 |
+| [admin/tool-discovery.md](admin/tool-discovery.md) | 配置主面工具、能力包和 MCP 准入预算 |
 | [admin/mcp-servers.md](admin/mcp-servers.md) | MCP Server 接入指南——本地 echo 首次练习、transport 选择、接入清单与排障 |
 | [admin/skills.md](admin/skills.md) | Skill 系统部署与安全模型——`skills/` 目录约定、脚本执行隔离、资源上限与预置 Skill |
 | [admin/game-config.md](admin/game-config.md) | 游戏系统管理——结束对局、停用方式、参数配置、数据维护与排障 |

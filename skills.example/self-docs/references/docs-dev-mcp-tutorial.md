@@ -90,7 +90,7 @@ QuickQuip 把 MCP 作为工具后端来源之一：MCP 工具与内置工具进�
 |----|------|---------|
 | server 级 | `include_tools` / `exclude_tools` | 桥接前，决定哪些 MCP 工具被注册 |
 | 全局级 | `settings.tools.enabled` + `enabled_mode` | 组装请求时，决定暴露给模型的工具集合 |
-| 请求加载策略 | `settings.tools.discovery_mode` | 决定首轮携带哪些常驻工具，按需动态加载其他工具并在同一会话纪元内跨轮保留 |
+| 主面预算 | `settings.tools` | 按固定能力包与 MCP 服务分组准入工具 |
 
 模型使用工具前，需开启 `settings.runtime.tool_calling_enabled`，其默认值为 `false`。全局级的行为是：`enabled = []` 时使用默认名单加全部已注册 MCP 工具；非空名单中，`enabled_mode = "append"` 在默认集合上追加所列工具，`enabled_mode = "replace"` 按所列名称精确过滤，MCP 工具同样受该名单约束。空名单在两种模式下都使用默认集合。
 
@@ -459,7 +459,7 @@ MCP 规范自 `2026-07-28` 版起划分为两个纪元，QuickQuip 两者都支�
 
 - [`docs/admin/mcp-servers.md`](../admin/mcp-servers.md)：本地 echo 首次练习、服务配置与工具调用验证；
 - [`mcp-integration.md`](mcp-integration.md)：设计决策与边界——目标边界、推荐路线、docker socket 取舍与安全决策的记录；
-- [`tool-discovery.md`](tool-discovery.md)：工具发现的策略、数据流与测试覆盖；
+- [`tool-discovery.md`](tool-discovery.md)：主面编译、预算与实时撤权；
 - [`docs/admin/configuration.md`](../admin/configuration.md)：`config/managed/config.db` 全量字段参考（含 `settings.mcp` 段）；
 - MCP 上游规范：<https://modelcontextprotocol.io>——协议方法、传输定义与各版本规范的权威来源。
 

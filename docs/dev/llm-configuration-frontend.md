@@ -160,7 +160,8 @@
 | `auto_search` | 本地自动联网搜索开关与单轮搜索次数上限 |
 | `quick_judge` | 唤醒轻量判定模型路由、请求超时与输出 Token 上限 |
 | `image_preprocessing` | 非视觉主模型的前置识图开关、视觉模型路由、转述提示词与输出上限 |
-| `tools` | 内置工具白名单、`append`／`replace` 启用模式、工具发现模式、数量／Schema 体积双触发线与 `always_loaded` 常驻列表 |
+| `tools` | 白名单、`append`／`replace`、固定能力包和主面预算 |
+| `capability_packs` | 委派预算、只读工具白名单、子模型说明和 Skill |
 | `group_history` | 群聊历史查询全局默认开关，以及专用历史调查执行器的渠道／模型选择、总超时秒数、模型调用上限与历史工具调用上限 |
 | `skills` | Skill 总开关、自定义目录路径及目录／读取／检索／脚本超时与输出字节上限（Skill 包文件本身在独立“Skill”页面查看管理） |
 | `mcp` | MCP 总开关与服务列表（按 `stdio` / `docker` / `http` / `sse` 动态切换连接表单、工具过滤名单与 `legacy` / `auto` / `modern` 版本协商字段） |
