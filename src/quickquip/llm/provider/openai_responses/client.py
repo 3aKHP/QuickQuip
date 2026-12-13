@@ -19,6 +19,8 @@ import logging
 from dataclasses import replace
 from typing import Any
 
+from quickquip.llm.config import RESPONSES_PROMPT_PLACEMENTS
+from quickquip.llm.responses_capabilities import prompt_override_conflict
 from quickquip.llm.provider.base import (
     BaseProviderClient,
     LLMProviderError,
@@ -89,6 +91,11 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
     async def _build_request_parts(
         self, request: LLMRequest
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        placement = self.config.responses_system_prompt_placement
+        if placement not in RESPONSES_PROMPT_PLACEMENTS:
+            raise LLMProviderError("非法 responses_system_prompt_placement")
+        if key := prompt_override_conflict(placement, self.config.extra_body):
+            raise LLMProviderError(f"developer_input 模式禁止覆盖 extra_body.{key}")
         url = self.config.base_url.rstrip("/") + "/responses"
         headers = {
             **self.config.headers,

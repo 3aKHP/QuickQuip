@@ -130,6 +130,54 @@ def test_payload_store_false_include_and_instructions():
     assert "previous_response_id" not in payload
 
 
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+def test_developer_prompt_only_changes_the_outbound_prefix(profile):
+    from copy import deepcopy
+
+    request = _history_replay_request()
+    request.system_prompt = "  保留空白\n第二行\n"
+    original = deepcopy(request)
+    base = _payload(request, _config(responses_profile=profile))
+    assert base["instructions"] == request.system_prompt
+    config = _config(responses_profile=profile, responses_system_prompt_placement="developer_input")
+    expected = {
+        **base, "instructions": "",
+        "input": [{"role": "developer", "content": request.system_prompt}, *base["input"]],
+    }
+    assert _payload(request, config) == _payload(request, config) == expected
+    assert request == original
+    request.system_prompt = ""
+    empty = _payload(request, config)
+    assert "instructions" not in empty and empty["input"] == base["input"]
+
+
+def test_developer_prompt_separates_owners_without_invalidating_old_history():
+    from dataclasses import asdict
+    from quickquip.llm.provider.owner import build_response_owner, owner_matches
+
+    def owner(mode):
+        config = _config(responses_system_prompt_placement=mode)
+        return build_response_owner(config, config.base_url + "/responses", "gpt-test")
+
+    old = owner("instructions")
+    assert old.profile_fingerprint == "37493a681a4fceea6324c2d550efdec1"
+    new = owner("developer_input")
+    assert owner_matches(asdict(new), owner("developer_input"))
+    assert not owner_matches(asdict(old), new)
+    assert not owner_matches(asdict(new), old)
+
+
+@pytest.mark.parametrize("key,value", [("input", []), ("instructions", None)])
+async def test_developer_prompt_rejects_body_override_before_dispatch(key, value, monkeypatch):
+    config = _config(responses_system_prompt_placement="developer_input", extra_body={key: value})
+    client = FakeOpenAIResponsesClient(config, [])
+    monkeypatch.setattr(client, "_download_image", lambda url: pytest.fail("unexpected image GET"))
+    message = LLMConversationMessage("user", "hi", image_urls=["https://example.test/img"])
+    with pytest.raises(LLMProviderError, match=f"extra_body[.]{key}"):
+        await client.complete(_request([message]))
+    assert not client.payloads
+
+
 def test_payload_relay_profile_omits_service_tier():
     payload = _payload(
         _request([LLMConversationMessage(role="user", content="hi")]),
@@ -359,6 +407,8 @@ def test_native_items_replayed_verbatim_once():
 def test_call_id_accounting_fail_closed(messages, detail):
     with pytest.raises(LLMProviderError, match=detail):
         serialize_input_items(messages, [[] for _ in messages], provider_id="fake")
+    with pytest.raises(LLMProviderError, match=detail):
+        _payload(_request(messages), _config(responses_system_prompt_placement="developer_input"))
 
 
 def test_duplicate_declaration_fail_closed():
@@ -948,9 +998,11 @@ def test_config_accepts_responses_provider(tmp_path: Path):
         default_model = "gpt-5.2"
         models = ["gpt-5.2"]
         reasoning_effort = "high"
+        responses_system_prompt_placement = "developer_input"
         """,
     )
     provider = loaded.providers["rp"]
+    assert provider.responses_system_prompt_placement == "developer_input"
     assert provider.protocol == "openai_responses"
     assert provider.responses_profile == "openai-public"  # 缺省
     assert provider.reasoning_effort == "high"
@@ -960,6 +1012,8 @@ def test_config_accepts_responses_provider(tmp_path: Path):
     "extra",
     [
         'responses_profile = "mimo-subset"',
+        'responses_system_prompt_placement = "unknown"',
+        'responses_system_prompt_placement = "developer_input"\nextra_body = {input = []}',
         'reasoning_effort = "extreme"',
     ],
 )
@@ -1401,9 +1455,10 @@ _OK_BODY = _completed_body(
 )
 
 
-async def test_client_400_history_reasoning_degrades_and_retries(caplog):
+@pytest.mark.parametrize("placement", ["instructions", "developer_input"])
+async def test_client_400_history_reasoning_degrades_and_retries(placement, caplog):
     client = _RejectingThenOkFake(
-        _config(),
+        _config(responses_system_prompt_placement=placement),
         LLMProviderError("HTTP 400 bad request", status_code=400, http_reject=True),
         [_OK_BODY],
     )
@@ -1411,6 +1466,10 @@ async def test_client_400_history_reasoning_degrades_and_retries(caplog):
         response = await client.complete(_history_replay_request())
     assert response.text == "降级后回答"
     assert len(client.payloads) == 2
+    if placement == "developer_input":
+        for payload in client.payloads:
+            assert payload["input"][0]["role"] == "developer"
+            assert sum(i.get("role") == "developer" for i in payload["input"]) == 1
     first_input = client.payloads[0]["input"]
     second_input = client.payloads[1]["input"]
     assert any(item.get("type") == "reasoning" for item in first_input)
@@ -1554,7 +1613,8 @@ async def test_client_degrade_retry_metering_two_rows(monkeypatch):
     assert calls == [("error", False), ("ok", True)]
 
 
-async def test_client_stream_400_history_reasoning_degrades_and_retries():
+@pytest.mark.parametrize("placement", ["instructions", "developer_input"])
+async def test_client_stream_400_history_reasoning_degrades_and_retries(placement):
     """流式主路径（生产默认）的降级重试：SSE 传输抛 HTTP 400 后剥历史
     reasoning 重试一次，非流式端点不被触碰。"""
 
@@ -1576,13 +1636,17 @@ async def test_client_stream_400_history_reasoning_degrades_and_retries():
             return [{"type": "response.completed", "response": body}]
 
     client = _StreamRejectingThenOkFake(
-        _config(),
+        _config(responses_system_prompt_placement=placement),
         LLMProviderError("HTTP 400 bad request", status_code=400, http_reject=True),
         [_OK_BODY],
     )
     response = await client.complete(_history_replay_request())
     assert response.text == "降级后回答"
     assert len(client.stream_payloads) == 2
+    if placement == "developer_input":
+        for payload in client.stream_payloads:
+            assert payload["input"][0]["role"] == "developer"
+            assert sum(i.get("role") == "developer" for i in payload["input"]) == 1
     assert not client.payloads, "非流式端点不被触碰"
     second = client.stream_payloads[1]["input"]
     assert not any(item.get("id") == "rs_hist" for item in second)
@@ -1839,8 +1903,15 @@ def test_relay_search_and_function_call_reconcile_and_pair_replay():
     messages = [LLMConversationMessage(role="assistant", content="",
                                       native_content=response.native_blocks),
                 LLMConversationMessage(role="tool", content="结果", tool_call_id="call_1")]
-    assert _payload(_request(messages, allow_tool_calls=True, builtin_search=True),
-                    _config(responses_profile="codex-relay-hosted-tools"))["input"][:2] == items
+    request = _request(messages, allow_tool_calls=True, builtin_search=True)
+    config = _config(responses_profile="codex-relay-hosted-tools")
+    original = _payload(request, config)
+    assert original["input"][:2] == items
+    config.responses_system_prompt_placement = "developer_input"
+    prefixed = _payload(request, config)
+    assert prefixed["input"][1:] == original["input"]
+    assert prefixed["tools"] == original["tools"]
+    assert prefixed["include"] == original["include"]
     corrupted = deepcopy(events)
     corrupted[-1]["response"] = deepcopy(body)
     corrupted[-1]["response"]["output"][0]["id"] = "other"

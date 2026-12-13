@@ -263,6 +263,7 @@ DISABLED_PROVIDER_REPLY = (
 # （provider/openai_responses/）从本模块取词表——config 不能 import
 # provider 包（base.py 依赖 config，反向才不构成环），守护测试断言两侧相等。
 RESPONSES_PROFILE_IDS = frozenset(RESPONSES_HOSTED_TOOLS)
+RESPONSES_PROMPT_PLACEMENTS = ("instructions", "developer_input")
 REASONING_EFFORT_CHOICES = ("low", "medium", "high", "xhigh", "max", "ultra")
 DEFAULT_RESPONSES_PROFILE_ID = "openai-public"
 
@@ -302,6 +303,7 @@ class ProviderConfig:
     # RESPONSES_PROFILE_IDS / DEFAULT_RESPONSES_PROFILE_ID（provider/
     # openai_responses/profiles.py 反向引用）。
     responses_profile: str = DEFAULT_RESPONSES_PROFILE_ID
+    responses_system_prompt_placement: str = "instructions"
     # 思考档位（全协议生效），词表单源 REASONING_EFFORT_CHOICES；留空 =
     # 不发思考参数 = 模型默认档。到各协议 wire 参数的翻译与钳制集中在
     # thinking.resolve_thinking（openai_responses 走其 profile 词表层）。

@@ -124,6 +124,7 @@ PROVIDER_CONCURRENCY_TYPE = get_type_hints(c.ProviderConfig)["max_concurrency"]
 ENUMS = {
     "reasoning_effort": ("", *c.REASONING_EFFORT_CHOICES),
     "responses_profile": tuple(sorted(c.RESPONSES_PROFILE_IDS)),
+    "responses_system_prompt_placement": c.RESPONSES_PROMPT_PLACEMENTS,
     "cache_ttl": ("", "5m", "1h"),
     "persona_few_shot": ("auto", "on", "off"),
     "tools.enabled_mode": ("append", "replace"),
