@@ -17,6 +17,7 @@ from quickquip.llm.config_document import (
     ConfigError,
     empty_document,
     upgrade_document,
+    TOOL_UPGRADE_KINDS,
     validate_document,
 )
 from quickquip.llm.config_store import (
@@ -592,16 +593,18 @@ class ConfigService:
                 "Draft changed since it was read",
                 details={"actual": draft["revision"]},
             )
-        normalized = validate_document(document, config_dir=self.config_dir)
+        upgraded, changes = upgrade_document(document)
+        normalized = validate_document(upgraded, config_dir=self.config_dir)
         report = validation_report(normalized, draft["document"], config_dir=self.config_dir)
         report["warnings"] = [
             {
-                "code": "pricing_upgraded",
+                "code": ("tools_upgraded" if change["kind"] in TOOL_UPGRADE_KINDS
+                         else "pricing_upgraded"),
                 "field_path": change["field_path"],
-                "message": "Format 1 catch-all price was reassigned or dropped",
+                "message": "Historical configuration was upgraded",
                 "details": change,
             }
-            for change in upgrade_document(document)[1]
+            for change in changes
         ] + report["warnings"]
         return {
             **report,

@@ -512,40 +512,16 @@ def test_record_epoch_event_cleans_up_expired(store: LLMStore) -> None:
     assert [e["reason"] for e in store.list_epoch_events("1001")] == ["hot"]
 
 
-def test_epoch_sticky_tools_preserve_order_cap_and_clear_on_transitions(store: LLMStore) -> None:
-    mgr = EpochManager()
+def test_persona_change_rotates_epoch_without_moving_anchor_below_cold_water(
+    store: LLMStore,
+) -> None:
+    manager = EpochManager()
+    key = EpochKey("1001", "p1", "m1")
     params = EpochParams()
-    key_a = EpochKey("1001", "p1", "m1")
-    key_b = EpochKey("1001", "p1", "m2")
-    mgr.maybe_advance(key_a, store=store, params=params)
-    mgr.maybe_advance(key_b, store=store, params=params)
-    eid_a = mgr.current_id(key_a)
+    manager.maybe_advance(key, store=store, params=params)
+    original = manager.capture_read(key, store.history_watermark())
+    anchor = manager.current_anchor(key)
 
-    # Stale epoch_id ignored; valid epoch_id preserves order, dedupes, and respects cap
-    mgr.remember_loaded_tools(key_a, ["tool_x"], epoch_id="stale-id", max_tools=3)
-    assert mgr.loaded_tools(key_a) == ()
-
-    mgr.remember_loaded_tools(key_a, ["tool_b", "tool_a", "tool_b"], epoch_id=eid_a, max_tools=3)
-    mgr.remember_loaded_tools(key_a, ["tool_c", "tool_d"], epoch_id=eid_a, max_tools=3)
-    assert mgr.loaded_tools(key_a) == ("tool_b", "tool_a", "tool_c")
-    assert mgr.loaded_tools(key_b) == ()
-
-    # Rebuild clears sticky tools
-    mgr.rebuild(key_a, store=store, reason="history")
-    assert mgr.loaded_tools(key_a) == ()
-
-    # Persona switch (advance_to_cold_water) clears sticky tools AND rotates epoch_id
-    eid_a2 = mgr.current_id(key_a)
-    mgr.remember_loaded_tools(key_a, ["tool_x"], epoch_id=eid_a2)
-    assert mgr.loaded_tools(key_a) == ("tool_x",)
-    mgr.advance_to_cold_water(key_a, store=store, params=params)
-    assert mgr.loaded_tools(key_a) == ()
-    assert mgr.current_id(key_a) != eid_a2
-    # In-flight tool load from old persona is rejected
-    mgr.remember_loaded_tools(key_a, ["tool_stale"], epoch_id=eid_a2)
-    assert mgr.loaded_tools(key_a) == ()
-
-    # reset_scope clears all keys in scope
-    mgr.remember_loaded_tools(key_b, ["tool_y"], epoch_id=mgr.current_id(key_b))
-    mgr.reset_scope("1001", store=store)
-    assert mgr.loaded_tools(key_b) == ()
+    assert manager.advance_to_cold_water(key, store=store, params=params) is None
+    assert manager.current_id(key) != original.epoch_id
+    assert manager.current_anchor(key) == anchor

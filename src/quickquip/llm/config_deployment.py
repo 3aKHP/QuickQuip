@@ -106,7 +106,9 @@ def publish_offline(service, revision, request_id, stopped, *, environment=None)
         with expansion_environment(values):
             document = validate_document(target["document"], config_dir=service.config_dir)
             compiled = compile_document(document, revision=revision, config_dir=service.config_dir)
-            validate_runtime_configuration(compiled, document, environment=values)
+            validate_runtime_configuration(
+                compiled, document, environment=values, config_dir=service.config_dir,
+            )
             service.validate_group_overrides(document)
         stopped.verify(root, "bot")
         with service.execution.connect(write=True) as connection:

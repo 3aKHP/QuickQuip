@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import count as sequence_counter
 import uuid
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from quickquip.llm.token_estimate import estimate_tokens
 
 if TYPE_CHECKING:
     from quickquip.llm.store import LLMStore
+    from quickquip.llm.surface_plan import SurfacePlan
     from quickquip.llm.epoch_history import FrozenHistory
 
 logger = logging.getLogger(__name__)
@@ -64,8 +66,8 @@ class EpochState:
     history: FrozenHistory | None = None
     floor_seq: int = 0
     released: bool = False
-    # 纪元内已动态发现并装载的工具名（保序去重），纪元重建或重置时清空。
-    loaded_tool_names: list[str] = field(default_factory=list)
+    surface_fingerprint: str = ""
+    surface_read_order: int = 0
 
 
 @dataclass(slots=True)
@@ -78,6 +80,8 @@ class EpochRead:
     history: FrozenHistory | None
     shared_history: FrozenHistory | None
     shared_epoch_id: str
+    surface_plan: SurfacePlan | None = None
+    capture_order: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +115,7 @@ class EpochManager:
 
     def __init__(self, *, clock: Callable[[], float] = time.time) -> None:
         self._clock = clock
+        self._read_order = sequence_counter(1)
         self._states: dict[EpochKey, EpochState] = {}
 
     def maybe_advance(
@@ -162,7 +167,33 @@ class EpochManager:
     def capture_read(self, key: EpochKey, watermark: int) -> EpochRead:
         state = self._states[key]
         return EpochRead(watermark, state.floor_seq, state.id, state.history, state.history,
-                         state.id)
+                         state.id, capture_order=next(self._read_order))
+
+    def bind_surface(
+        self, key: EpochKey, read: EpochRead, *, surface_plan: SurfacePlan, store: LLMStore,
+    ) -> bool:
+        """Bind a turn's declarations while retaining its historical publication bounds."""
+        state = self._states.get(key)
+        read.surface_plan = surface_plan
+        if (state is None or state.id != read.shared_epoch_id
+                or state.history is not read.shared_history
+                or state.surface_read_order > read.capture_order):
+            read.history = None
+            read.epoch_id = create_epoch_id()
+            read.shared_epoch_id = read.epoch_id
+            read.shared_history = None
+            return False
+        state.surface_read_order = read.capture_order
+        previous = state.surface_fingerprint
+        state.surface_fingerprint = surface_plan.fingerprint
+        if not previous or previous == surface_plan.fingerprint:
+            return False
+        self._advance(
+            state, store, key, state.anchor_id, reason="surface", floor_seq=state.floor_seq,
+        )
+        read.history = read.shared_history = None
+        read.epoch_id = read.shared_epoch_id = state.id
+        return True
 
     def finish_read(
         self, key: EpochKey, read: EpochRead, *, store: LLMStore,
@@ -171,9 +202,10 @@ class EpochManager:
     ) -> None:
         # This compare-and-update contains no await. An older request can rebuild its
         # own projection without replacing a sibling's newer shared history.
-        state = self._states[key]
+        state = self._states.get(key)
         owns_projection = (
-            state.id == read.shared_epoch_id and state.history is read.shared_history
+            state is not None and state.id == read.shared_epoch_id
+            and state.history is read.shared_history
         )
         read.history = history
         if anchor is not None:
@@ -243,33 +275,6 @@ class EpochManager:
         state = self._states.get(key)
         return state.id if state is not None else None
 
-    def loaded_tools(self, key: EpochKey) -> tuple[str, ...]:
-        """返回当前纪元已粘性保留的动态工具名（只读保序快照）。"""
-        state = self._states.get(key)
-        return tuple(state.loaded_tool_names) if state is not None else ()
-
-    def remember_loaded_tools(
-        self,
-        key: EpochKey,
-        names: Sequence[str],
-        *,
-        epoch_id: str | None = None,
-        max_tools: int | None = None,
-    ) -> None:
-        """把本轮新装载的工具按序记住到当前纪元；过期 epoch_id 忽略。"""
-        state = self._states.get(key)
-        if state is None or (epoch_id is not None and state.id != epoch_id):
-            return
-        cap = max(1, min(max_tools, 64)) if max_tools is not None else None
-        existing = set(state.loaded_tool_names)
-        for name in names:
-            if not name or name in existing:
-                continue
-            if cap is not None and len(state.loaded_tool_names) >= cap:
-                break
-            state.loaded_tool_names.append(name)
-            existing.add(name)
-
     def snapshot(self) -> list[dict[str, object]]:
         """全量锚点状态的值拷贝导出（epoch_snapshot action 消费）。
 
@@ -287,7 +292,7 @@ class EpochManager:
                 "epoch_id": state.id,
                 "frozen_segments": state.history.segment_count if state.history else 0,
                 "replay_tokens": state.history.replay_tokens if state.history else 0,
-                "loaded_tools": len(state.loaded_tool_names),
+                "surface_fingerprint": state.surface_fingerprint,
             }
             # list() 先把 items 原子快照（C 层循环不释放 GIL）：epoch_snapshot
             # 经 asyncio.to_thread 在 worker 线程执行，迭代期间事件循环线程
@@ -368,11 +373,10 @@ class EpochManager:
         if total > params.cold_trigger_tokens:
             candidate = self._pick_anchor_by_tokens(rows, params.cold_target_tokens)
             event = self._advance_to_row(key, state, store, candidate, reason, total)
-        # persona 切换后缓存重新烧入，T 从切换点重新计；清空旧人格粘性工具，
+        # persona 切换后缓存重新烧入，T 从切换点重新计，
         # 未触发 _advance 时同样轮换 epoch_id 以拦截旧人格在途请求的回写。
         if event is None:
             state.id = create_epoch_id()
-        state.loaded_tool_names.clear()
         state.last_activity_at = self._clock()
         return event
 
@@ -441,7 +445,6 @@ class EpochManager:
             state.floor_seq = floor_seq
         state.id = create_epoch_id()
         state.history = None
-        state.loaded_tool_names.clear()
         logger.info(
             "epoch advance scope=%s provider=%s model=%s reason=%s anchor=%d->%d tokens=%d",
             key.scope_key,

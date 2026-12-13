@@ -8,7 +8,7 @@ messages 拼装等运行时依赖由 service 调用点以绑定可调用现取�
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -28,7 +28,8 @@ if TYPE_CHECKING:
     from quickquip.llm.persona_compiler import PersonaV3Compiled
     from quickquip.llm.provider import LLMResponse
     from quickquip.llm.settings import ResolvedGroupSettings
-    from quickquip.llm.tools import LLMConversationMessage, LLMToolSpec
+    from quickquip.llm.tools import LLMConversationMessage
+    from quickquip.llm.surface_plan import SurfacePlan
 
 logger = logging.getLogger(__name__)
 
@@ -274,13 +275,9 @@ class TurnRequestAssembler:
     is_non_vision: bool
 
     # 请求静态段（system_prompt 已含 session_preset 的渲染效果）
-    tool_specs: list["LLMToolSpec"]
-    builtin_search_active: bool
+    surface_plan: SurfacePlan
     system_prompt: str
 
-    tools_allowed: bool = False
-    get_tool_specs: Callable[[], list["LLMToolSpec"]] | None = None
-    get_loaded_tool_names: Callable[[], Sequence[str]] | None = None
 
     # 装配产物（assemble() 每次重建）
     history: list[dict[str, object]] = field(default_factory=list)
@@ -348,11 +345,7 @@ class TurnRequestAssembler:
         envelope_kwargs: dict[str, Any] = {
             "participants": self.participants,
             "mention_profiles": mention_profiles,
-            "provider_id": self.provider.id,
-            "history_enabled": self.history_enabled,
         }
-        if self.get_loaded_tool_names is not None:
-            envelope_kwargs["extra_loaded_names"] = self.get_loaded_tool_names()
         if matched_lore:
             envelope_kwargs["persona_lore"] = matched_lore
         self.envelope_parts = self.build_turn_envelope(
@@ -420,14 +413,10 @@ class TurnRequestAssembler:
             messages=self.messages,
             temperature=self.provider.temperature,
             max_output_tokens=self.provider.max_output_tokens,
-            tools=(
-                self.get_tool_specs()
-                if self.get_tool_specs is not None
-                else self.tool_specs
-            ),
-            allow_tool_calls=self.tools_allowed,
+            tools=list(self.surface_plan.tool_specs),
+            allow_tool_calls=self.surface_plan.allow_tool_calls,
             tool_choice="auto",
-            builtin_search=self.builtin_search_active,
+            builtin_search=self.surface_plan.builtin_search_active,
             reasoning_effort=self.settings.reasoning_effort or None,
         )
 

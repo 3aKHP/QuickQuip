@@ -303,13 +303,15 @@ class SensitiveFilter:
                     )
         return ScanResult(sorted(hits.values(), key=lambda hit: (hit.end, hit.start)))
 
-    def scrub(self, text: str, placeholder: str = SCRUB_PLACEHOLDER) -> str:
-        """Replace block-level matches while preserving surrounding text verbatim."""
-        if not self._state.block_count:
+    def scrub(
+        self, text: str, placeholder: str = SCRUB_PLACEHOLDER, *, severity: str = "block",
+    ) -> str:
+        """Replace matches at the selected severity, preserving surrounding text."""
+        if not self.is_loaded:
             return text
         result = self.scan(text)
         block_spans = sorted(
-            ((h.start, h.end) for h in result.hits if h.severity == "block"),
+            ((h.start, h.end) for h in result.hits if h.severity == severity),
             key=lambda s: s[0],
         )
         if not block_spans:

@@ -424,8 +424,6 @@ async def test_service_supplies_remaining_budget_without_chat_history(monkeypatc
         ),
         tool_registry=None,
         image_preprocessor=None,
-        _is_tool_discovery_enabled=lambda *args, **kwargs: False,
-        _get_enabled_tool_names=lambda **kwargs: ["web_run"],
     )
     await LLMService._run_tool_call_loop(
         host,
@@ -460,8 +458,6 @@ async def test_service_search_material_fits_the_effective_context_window(monkeyp
         config=config,
         tool_registry=None,
         image_preprocessor=None,
-        _is_tool_discovery_enabled=lambda *args, **kwargs: False,
-        _get_enabled_tool_names=lambda **kwargs: ["web_run"],
     )
     await LLMService._run_tool_call_loop(
         host, provider=p, request=r,

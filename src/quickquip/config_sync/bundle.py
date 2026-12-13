@@ -198,7 +198,7 @@ def validate_bundle(bundle: dict, *, environment=False) -> dict:
         if environment:
             from quickquip.llm.config_preflight import validate_runtime_configuration
 
-            validate_runtime_configuration(compiled, normalized)
+            validate_runtime_configuration(compiled, normalized, config_dir=root / "config")
         reports = ("daily_summary", "daily_briefing", "weekly_report", "monthly_report")
         if compiled.runtime.enabled or any(getattr(compiled, key).enabled for key in reports):
             if compiled.runtime.default_persona not in compiled.personas:

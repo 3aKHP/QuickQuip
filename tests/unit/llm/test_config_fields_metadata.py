@@ -15,7 +15,7 @@ from quickquip.llm.config_fields import PARAMETER_TYPES, SETTINGS, check_value, 
 _meta = metadata()
 
 _SAMPLE_BY_TYPE = {
-    "array": ["tool_search"],
+    "array": ["get_identity"],
     "object": {"thinking": {"type": "enabled"}},
     "string": "sample",
     "integer": 1,
@@ -31,7 +31,7 @@ def _check_settings_field(section: str, key: str, sample: Any) -> None:
 
 def test_metadata_generic_types_are_not_strings() -> None:
     assert _meta["settings"]["tools"]["enabled"]["type"] == "array"
-    assert _meta["settings"]["tools"]["always_loaded"]["type"] == "array"
+    assert _meta["settings"]["tools"]["pinned_packs"]["type"] == "array"
     assert _meta["parameters"]["extra_body"]["type"] == "object"
 
 
@@ -39,7 +39,7 @@ def test_metadata_generic_types_are_not_strings() -> None:
     ("section", "key"),
     [
         ("tools", "enabled"),
-        ("tools", "always_loaded"),
+        ("tools", "pinned_packs"),
         ("triggers", "default_prefix"),
         ("runtime", "history_limit"),
         ("runtime", "memory_enabled"),

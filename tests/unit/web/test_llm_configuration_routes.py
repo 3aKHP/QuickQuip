@@ -242,3 +242,50 @@ def test_configuration_maintenance_reports_conflict_without_saving(client, confi
     assert response.status_code == 409
     assert response.json()['code'] == 'configuration_busy'
     assert config_service.read() == before
+
+
+def test_historical_import_reports_same_changes_as_cli_and_toml(client, config_service, tmp_path):
+    from quickquip.llm.config_cli import execute, parser
+    from quickquip.llm.config_migration import migrate_legacy
+    from tests.fixtures.configs import MIN_LLM_CONFIG_TOML
+
+    login(client)
+    legacy = tmp_path / "llm.toml"
+    legacy.write_text(
+        MIN_LLM_CONFIG_TOML.replace(
+            "[tools]\nenabled = []",
+            '[tools]\nenabled = ["tool_list"]\nenabled_mode = "replace"\ndiscovery_mode = "on"',
+        ) + '\n[pricing.models.gpt-test]\ninput_per_mtok = 1.0\n',
+        encoding="utf-8",
+    )
+    migrated, report = migrate_legacy(legacy)
+    historical = json.loads(json.dumps(migrated))
+    historical["format_version"] = 1
+    historical["pricing"][0]["provider_id"] = None
+    historical["settings"]["tools"].update(enabled=["tool_list"], discovery_mode="on")
+    revision = config_service.read()["revision"]
+    imported = tmp_path / "historical.json"
+    imported.write_text(json.dumps(historical), encoding="utf-8")
+    args = parser().parse_args([
+        "--db", str(config_service.path), "import", str(imported),
+        "--expected-revision", str(revision), "--preview",
+    ])
+    preview = client.post(f"{BASE}/import/preview", json={
+        "document": historical, "expected_draft_revision": revision,
+    })
+    assert preview.status_code == 200, preview.text
+    result = preview.json()
+    assert result == execute(args)
+    changes = [
+        warning["details"] for warning in result["warnings"]
+        if warning["code"] in {"pricing_upgraded", "tools_upgraded"}
+    ]
+    assert changes == [
+        change for change in report["changes"]
+        if change["kind"] in {"converted", "retired_field_dropped", "retired_tool_dropped"}
+    ]
+    assert {change["kind"] for change in changes} == {
+        "converted", "retired_field_dropped", "retired_tool_dropped",
+    }
+    assert result["document"]["settings"]["tools"]["enabled_mode"] == "replace"
+    assert result["document"]["settings"]["tools"]["enabled"] == []

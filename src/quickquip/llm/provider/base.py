@@ -304,6 +304,7 @@ class LLMRequest:
     builtin_search: bool = False
     session: SessionIdentity | None = None
     epoch_id: str | None = None
+    allow_hosted_tools: bool = True
 
 
 @dataclass(slots=True)

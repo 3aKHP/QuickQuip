@@ -4,14 +4,84 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import wraps
 from weakref import WeakSet
 
-from quickquip.llm.config import LLMConfig
+from quickquip.llm.config import CapabilityPacksConfig, LLMConfig, MCPConfig, ToolsConfig
 from quickquip.llm.mcp import MCPClientManager
+from quickquip.llm.mcp.types import server_allows_tool
+from quickquip.llm.service_parts.scope_gate import PASSIVE_TRIGGER_KINDS
 from quickquip.llm.provider.scheduler import apply_provider_limits
 from quickquip.llm.tool_registry import ToolRegistry
+
+
+@dataclass(frozen=True, slots=True)
+class LiveToolAuthorization:
+    revision: int
+    tools_allowed: bool
+    skills_enabled: bool
+    tools: ToolsConfig
+    capabilities: CapabilityPacksConfig
+    mcp: MCPConfig
+    manager: MCPClientManager
+
+    @classmethod
+    def capture(cls, config: LLMConfig, manager: MCPClientManager):
+        return cls(
+            config.revision, config.runtime.tool_calling_enabled, config.skills.enabled,
+            deepcopy(config.tools),
+            deepcopy(config.capability_packs), deepcopy(config.mcp), manager,
+        )
+
+    @property
+    def replaces_tools(self) -> bool:
+        return self.tools.enabled_mode == "replace"
+
+    def allows_alias(self, alias: str) -> bool:
+        return not self.replaces_tools or any(name.strip() == alias for name in self.tools.enabled)
+
+    def pack_enabled(self, pack_id: str, trigger_kind) -> bool:
+        from quickquip.llm.capability_pack import USE_CAPABILITY_TOOL_NAME
+
+        return (
+            self.tools_allowed and self.mcp.enabled and self.capabilities.enabled
+            and self.allows_alias(USE_CAPABILITY_TOOL_NAME)
+            and (self.capabilities.allow_passive or trigger_kind not in PASSIVE_TRIGGER_KINDS)
+            and any(pack.id == pack_id and pack.enabled for pack in self.capabilities.packs)
+        )
+
+    def binding(self, manager, fingerprint, *, pack_id=None, trigger_kind=None):
+        from quickquip.llm.capability_pack import USE_CAPABILITY_TOOL_NAME, matches_pack_tool
+        from quickquip.llm.surface_plan import MCPBindingFingerprint
+
+        if (fingerprint is None or manager is not self.manager or not self.tools_allowed
+                or not self.mcp.enabled or not self.allows_alias(fingerprint.alias)):
+            return None
+        binding = manager.get_binding(fingerprint.alias)
+        if binding is None or MCPBindingFingerprint.from_binding(binding) != fingerprint:
+            return None
+        server = next((s for s in self.mcp.servers if s.id == binding.server_id), None)
+        if server is None or not server_allows_tool(server, binding.tool_name):
+            return None
+        owners = [
+            pack for pack in self.capabilities.packs
+            if self.capabilities.enabled and pack.enabled
+            and matches_pack_tool(pack, binding, server)
+        ]
+        if len(owners) > 1:
+            return None
+        owner = owners[0] if owners else None
+        if pack_id is not None:
+            if (not self.pack_enabled(pack_id, trigger_kind)
+                    or owner is None or owner.id != pack_id):
+                return None
+        elif (owner is not None and owner.hide_from_main
+              and owner.id not in self.tools.pinned_packs
+              and self.allows_alias(USE_CAPABILITY_TOOL_NAME)):
+            return None
+        return binding
 
 
 @dataclass(eq=False)
@@ -139,6 +209,17 @@ class RuntimeSnapshotMixin:
             self._config, RuntimeResources(self._mcp_manager, self._tool_registry),
             self._image_preprocessor,
         )
+        self._live_auth = LiveToolAuthorization.capture(self._config, self._mcp_manager)
+        self._bind_mcp_status_owner(self._mcp_manager)
+
+    def _bind_mcp_status_owner(self, manager):
+        manager.is_status_owner = lambda: self._live_auth.manager is manager
+
+    def is_live_pack_enabled(self, pack_id, trigger_kind):
+        return self._live_auth.pack_enabled(pack_id, trigger_kind)
+
+    def authorized_mcp_binding(self, manager, fingerprint, **scope):
+        return self._live_auth.binding(manager, fingerprint, **scope)
 
     def _snapshot(self):
         return current_snapshot(self) or getattr(self, "_runtime_snapshot", None)
@@ -165,6 +246,7 @@ class RuntimeSnapshotMixin:
             self._runtime_snapshot = RuntimeSnapshot(
                 value, snapshot.resources, snapshot.image_preprocessor
             )
+            self._live_auth = LiveToolAuthorization.capture(value, snapshot.resources.manager)
             self._runtime_snapshot.apply_provider_limits()
             self._scope_gate.update_group_limit(value.runtime.group_max_concurrency)
 
@@ -179,6 +261,9 @@ class RuntimeSnapshotMixin:
         snapshot = self._snapshot()
         if snapshot is not None:
             snapshot.resources.manager = value
+            if snapshot is self._runtime_snapshot:
+                self._live_auth = LiveToolAuthorization.capture(snapshot.config, value)
+                self._bind_mcp_status_owner(value)
 
     @property
     def tool_registry(self):
@@ -222,6 +307,16 @@ class RuntimeSnapshotMixin:
                 _LEASE.reset(token)
                 if tools_token is not None:
                     _TASK_TOOLS.reset(tools_token)
+
+    @contextmanager
+    def isolated_tool_registry(self):
+        token = _TASK_TOOLS.set(TaskToolBindings(
+            self, self.tool_registry.fork(), {}, False, [],
+        ))
+        try:
+            yield
+        finally:
+            _TASK_TOOLS.reset(token)
 
     @asynccontextmanager
     async def configuration_lease(self):
@@ -316,6 +411,7 @@ class RuntimeSnapshotMixin:
         resources = old.resources
         if force_mcp or old.config.mcp != config.mcp:
             resources = RuntimeResources(MCPClientManager(), ToolRegistry())
+            self._bind_mcp_status_owner(resources.manager)
         snapshot = RuntimeSnapshot(config, resources)
         with self.configuration_view(snapshot):
             if resources is not old.resources:
@@ -328,6 +424,9 @@ class RuntimeSnapshotMixin:
         old = self._runtime_snapshot
         self._runtime_snapshot = snapshot
         self._config = snapshot.config
+        self._live_auth = LiveToolAuthorization.capture(snapshot.config, snapshot.resources.manager)
+        snapshot.resources.manager.surface_status = {}
+        snapshot.resources.manager.write_status_file()
         snapshot.apply_provider_limits()
         self._scope_gate.update_group_limit(snapshot.config.runtime.group_max_concurrency)
         if old.resources is not snapshot.resources:

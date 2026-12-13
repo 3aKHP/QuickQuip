@@ -290,7 +290,6 @@ async def test_memory_tools_honor_explicit_read_only_set(llm_service):
     mid = llm_service.remember_memory("10001", "人工约定")
     llm_service.config.tools.enabled_mode = "replace"
     llm_service.config.tools.enabled = ["list_memories"]
-    llm_service.config.tools.discovery_mode = "off"
     for name, args in [
         ("write_memory", {"content": "模型新增"}),
         ("delete_memory", {"id": mid, "version": 1}),

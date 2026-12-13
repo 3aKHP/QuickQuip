@@ -10,7 +10,7 @@ mutable state here (remaining image budget) has this single owner.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from typing import Any
 
@@ -130,8 +130,12 @@ class ToolResultPipeline:
     same point as before this extraction.
     """
 
-    def __init__(self, *, provider, request: LLMRequest, context, image_preprocessor=None):
+    def __init__(
+        self, *, provider, request: LLMRequest, context, image_preprocessor=None,
+        on_filtered_result: Callable[[LLMToolResult], None] | None = None,
+    ):
         self._image_preprocessor = image_preprocessor
+        self._on_filtered_result = on_filtered_result
         self._session = request.session
         self._epoch_id = request.epoch_id
         self._non_vision_model = context.model in provider.non_vision_models
@@ -168,6 +172,9 @@ class ToolResultPipeline:
 
     async def process_result(self, call, result: LLMToolResult) -> LLMToolResult:
         result = self._enforce_sensitive_result(call, result)
+        if self._on_filtered_result is not None:
+            # Evidence can be sent to a different model with its own image budget and vision gate.
+            self._on_filtered_result(result)
         result = self._apply_image_budget(result)
         if result.images and self._non_vision_model:
             result = await self._preprocess_images(call, result)

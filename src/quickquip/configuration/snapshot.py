@@ -19,8 +19,9 @@ from quickquip.configuration.inventory import (
 )
 from quickquip.configuration import text
 from quickquip.configuration.images import read_only
-from quickquip.llm.config_document import restore_runtime_defaults
-from quickquip.llm.config_document import validate_document
+from quickquip.llm.config_document import (
+    restore_runtime_defaults, upgrade_document, validate_document,
+)
 from quickquip.llm.config_service import ConfigService
 from quickquip.llm.scope_types import GroupSettingsOverride
 from quickquip.llm.config import REASONING_EFFORT_CHOICES
@@ -60,7 +61,7 @@ def read(root, *, files=None):
                 if key in scope:
                     scope[key] = bool(scope[key])
         modes = dict(connection.execute("SELECT group_id,text_mode FROM niuniu_group_text"))
-        document = json.loads(meta["document"])
+        document, _ = upgrade_document(json.loads(meta["document"]))
         restore_runtime_defaults(document)
     return {
         "document": document, "scopes": scopes, "text_modes": modes,

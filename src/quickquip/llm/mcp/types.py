@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 from PIL import Image, UnidentifiedImageError
 
+from quickquip.llm.config import MCPServerConfig
 from quickquip.llm.sanitize import MAX_SAFE_ERROR_LENGTH, mask_urls, sanitize_error_message
 from quickquip.llm.tools import LLMInlineImage, LLMToolOutput
 
@@ -103,6 +104,8 @@ class MCPToolBinding:
     tool_name: str
     description: str
     input_schema: dict[str, Any]
+    generation: int = 0
+    legacy_alias: str = ""
 
 
 @dataclass(slots=True)
@@ -123,6 +126,9 @@ class MCPServerStatus:
     era: str = "unknown"
     failure_kind: str = ""
     negotiated_protocol_version: str = ""
+    discovered_count: int = 0
+    registered_count: int = 0
+    unmatched_exclude_tools: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -236,7 +242,21 @@ def _sanitize_tool_name(value: str) -> str:
 def _build_tool_alias(server_id: str, tool_name: str, prefix: str | None = None) -> str:
     base_prefix = _sanitize_tool_name(prefix or server_id)
     base_tool = _sanitize_tool_name(tool_name)
-    alias = f"mcp_{base_prefix}_{base_tool}"
+    if base_tool.lower() == base_prefix.lower():
+        alias = f"mcp_{base_prefix}"
+    elif base_tool.lower().startswith((f"{base_prefix.lower()}_", f"{base_prefix.lower()}-")):
+        alias = f"mcp_{base_tool}"
+    else:
+        alias = f"mcp_{base_prefix}_{base_tool}"
+    return _limit_tool_alias(alias, server_id, tool_name)
+
+
+def _legacy_tool_alias(server_id: str, tool_name: str, prefix: str | None = None) -> str:
+    alias = f"mcp_{_sanitize_tool_name(prefix or server_id)}_{_sanitize_tool_name(tool_name)}"
+    return _limit_tool_alias(alias, server_id, tool_name)
+
+
+def _limit_tool_alias(alias: str, server_id: str, tool_name: str) -> str:
     if len(alias) <= 64:
         return alias
 
@@ -250,8 +270,19 @@ def _normalize_tool_filter(items: list[str]) -> set[str]:
     return {item.strip() for item in items if item.strip()}
 
 
-def _tool_filter_matches(filters: set[str], *, tool_name: str, alias: str) -> bool:
-    return tool_name in filters or alias in filters
+def tool_selectors(server: MCPServerConfig, tool_name: str) -> frozenset[str]:
+    return frozenset((
+        tool_name,
+        _build_tool_alias(server.id, tool_name, server.tool_prefix),
+        _legacy_tool_alias(server.id, tool_name, server.tool_prefix),
+    ))
+
+
+def server_allows_tool(server: MCPServerConfig, tool_name: str) -> bool:
+    selectors = tool_selectors(server, tool_name)
+    include = _normalize_tool_filter(server.include_tools or server.allowed_tools)
+    exclude = _normalize_tool_filter(server.exclude_tools)
+    return server.enabled and (not include or bool(include & selectors)) and not exclude & selectors
 
 
 def _detect_alias_conflicts(bindings: list[MCPToolBinding]) -> set[str]:

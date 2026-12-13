@@ -65,7 +65,7 @@ async def test_chat_identity_survives_rounds_model_persona_idle_crop_and_restart
     assert stub.last_request.session != original
 
 
-async def test_tool_discovery_and_continuation_keep_the_frozen_identity(
+async def test_tool_continuation_keeps_the_frozen_identity(
     llm_service, patch_provider_builder,
 ):
     stub = StubToolCallingProviderClient()
@@ -260,7 +260,7 @@ async def test_archive_during_tool_processing_drops_late_results(
             ]
 
     spec = llm_service.tool_registry.get_specs(["get_identity"])[0]
-    llm_service.tool_registry.register(spec, handler, always_loaded=True)
+    llm_service.tool_registry.register(spec, handler)
     llm_service.config.providers["openai-main"].non_vision_models.append("gpt-test")
     llm_service.image_preprocessor = Preprocessor()
     stub = StubToolCallingProviderClient()

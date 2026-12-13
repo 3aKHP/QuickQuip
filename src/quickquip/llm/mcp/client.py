@@ -8,6 +8,7 @@ and dispatches tool execution by alias.
 from __future__ import annotations
 
 import asyncio
+from itertools import count
 import json
 import logging
 from typing import Any
@@ -36,6 +37,7 @@ from quickquip.llm.mcp.types import (
     MCP_FAILURE_MODERN_NEGOTIATION,
     _build_tool_alias,
     _detect_alias_conflicts,
+    _legacy_tool_alias,
     _sanitize_error_message,
     _sanitize_server_text,
     _sanitize_url,
@@ -43,10 +45,13 @@ from quickquip.llm.mcp.types import (
     _format_tool_result,
     _normalize_tool_filter,
     _schema_from_tool,
-    _tool_filter_matches,
+    server_allows_tool,
+    tool_selectors,
 )
 
 logger = logging.getLogger(__name__)
+
+_BINDING_GENERATIONS = count(1)
 
 _MODERN_SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
 
@@ -280,10 +285,44 @@ class MCPClientManager:
         self._clients: dict[str, MCPClient] = {}
         self._bindings: dict[str, MCPToolBinding] = {}
         self._statuses: dict[str, MCPServerStatus] = {}
+        self._binding_generations: dict[str, int] = {}
+        self._invalidated_servers: set[str] = set()
+        self._listed_tools: dict[str, list[dict[str, Any]]] = {}
+        self._config: MCPConfig | None = None
+        self.surface_status: dict = {}
+        self.is_status_owner = lambda: True
+
+    @property
+    def needs_refresh(self) -> bool:
+        return bool(self._invalidated_servers)
+
+    def invalidate_server_tools(self, server_id: str) -> None:
+        self._invalidate_servers((server_id,))
+
+    def invalidate_all_tools(self) -> None:
+        self._invalidate_servers(tuple(self._clients))
+
+    def _invalidate_servers(self, server_ids) -> None:
+        for server_id in server_ids:
+            self._binding_generations[server_id] = next(_BINDING_GENERATIONS)
+            self._invalidated_servers.add(server_id)
+            if status := self._statuses.get(server_id):
+                status.registered_count = status.tool_count = 0
+        self.surface_status = {}
+        self.write_status_file()
 
     @property
     def bindings(self) -> dict[str, MCPToolBinding]:
-        return dict(self._bindings)
+        return {
+            alias: binding for alias, binding in self._bindings.items()
+            if binding.server_id not in self._invalidated_servers
+        }
+
+    def get_binding(self, alias: str) -> MCPToolBinding | None:
+        binding = self._bindings.get(alias)
+        if binding is None or binding.server_id in self._invalidated_servers:
+            return None
+        return binding
 
     def get_statuses(self) -> list[MCPServerStatus]:
         return [self._statuses[key] for key in sorted(self._statuses)]
@@ -338,10 +377,14 @@ class MCPClientManager:
         last_exc: Exception | None = None
         for attempt in range(1, attempts + 1):
             client = MCPClient(server)
+            client._session.on_tools_changed = self.invalidate_server_tools
             try:
                 await client.start()
                 tools = await client.list_tools()
                 return client, tools
+            except asyncio.CancelledError:
+                await client.aclose()
+                raise
             except Exception as exc:
                 last_exc = exc
                 await client.aclose()
@@ -356,12 +399,16 @@ class MCPClientManager:
         assert last_exc is not None
         raise last_exc
 
-    async def sync(self, config: MCPConfig, *, force_pull: bool = False) -> list[MCPToolBinding]:
-        await self.aclose()
-        self._statuses = {}
-        self._bindings = {}
+    async def sync(
+        self, config: MCPConfig, *, force_pull: bool = False, force: bool = False,
+    ) -> list[MCPToolBinding]:
+        if force or force_pull or self._config != config or not self.needs_refresh:
+            await self.aclose()
+            self._statuses = {}
+            self._config = config
 
         if not config.enabled:
+            self.write_status_file()
             return []
 
         bindings: list[MCPToolBinding] = []
@@ -383,14 +430,35 @@ class MCPClientManager:
             )
             client: MCPClient | None = None
             try:
-                if force_pull and server.transport == "docker":
-                    await self._pull_image(server)
-                client, tools = await self._connect_with_retry(server)
-                server_bindings = self._build_bindings(server, tools)
-                bindings.extend(server_bindings)
-                self._clients[server.id] = client
+                client = self._clients.get(server.id)
+                generation = self._binding_generations.get(server.id)
+                if client is None:
+                    generation = next(_BINDING_GENERATIONS)
+                    self._binding_generations[server.id] = generation
+                    if force_pull and server.transport == "docker":
+                        await self._pull_image(server)
+                    client, tools = await self._connect_with_retry(server)
+                    self._clients[server.id] = client
+                elif server.id in self._invalidated_servers:
+                    tools = await client.list_tools()
+                else:
+                    tools = self._listed_tools[server.id]
+                if generation == self._binding_generations[server.id]:
+                    self._listed_tools[server.id] = tools
+                    self._invalidated_servers.discard(server.id)
+                    bindings.extend(self._build_bindings(server, tools))
+                status.discovered_count = sum(
+                    bool(str(tool.get("name", "")).strip()) for tool in tools
+                )
+                present = set().union(*(tool_selectors(server, str(tool.get("name", "")).strip())
+                                        for tool in tools if str(tool.get("name", "")).strip()))
+                status.unmatched_exclude_tools = tuple(sorted(
+                    _normalize_tool_filter(server.exclude_tools) - present
+                ))
+                if status.unmatched_exclude_tools:
+                    logger.warning("MCP %s unmatched_exclude_tools: %s", server.id,
+                                   ", ".join(status.unmatched_exclude_tools))
                 status.connected = True
-                status.tool_count = len(server_bindings)
                 status.detail = self._describe_server(server, client)
                 status.server_identity = self._server_identity(client)
                 status.era = client.era
@@ -423,11 +491,17 @@ class MCPClientManager:
                     )
 
         self._bindings = {binding.alias: binding for binding in bindings}
-        self._write_status_file()
-        return bindings
+        for binding in self.bindings.values():
+            self._statuses[binding.server_id].registered_count += 1
+        for status in self._statuses.values():
+            status.tool_count = status.registered_count
+        self.write_status_file()
+        return list(self.bindings.values())
 
-    def _write_status_file(self) -> None:
-        """Write current MCP status to a JSON file shared with web-admin."""
+    def write_status_file(self) -> None:
+        """Write the active manager's status to the Web Admin snapshot."""
+        if not self.is_status_owner():
+            return
         try:
             from quickquip.common.paths import MCP_STATUS_JSON_PATH
 
@@ -440,7 +514,12 @@ class MCPClientManager:
                     "transport": s.transport,
                     "enabled": s.enabled,
                     "connected": s.connected,
-                    "tool_count": s.tool_count,
+                    "tool_count": (0 if s.id in self._invalidated_servers else s.tool_count),
+                    "discovered_count": s.discovered_count,
+                    "registered_count": (0 if s.id in self._invalidated_servers
+                                         else s.registered_count),
+                    "unmatched_exclude_tools": s.unmatched_exclude_tools,
+                    "bindings_pending": s.id in self._invalidated_servers,
                     "error": s.error,
                     "detail": s.detail,
                     "server_identity": s.server_identity,
@@ -450,16 +529,20 @@ class MCPClientManager:
                     "negotiated_protocol_version": s.negotiated_protocol_version,
                 })
             bindings_list = []
-            for alias, b in self._bindings.items():
+            for alias, b in self.bindings.items():
                 bindings_list.append({
                     "alias": alias,
                     "server_id": b.server_id,
                     "tool_name": b.tool_name,
                     "description": b.description,
+                    "legacy_alias": b.legacy_alias,
                 })
-            tmp = path.with_suffix(".tmp")
+            import os
+
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
             tmp.write_text(
-                json.dumps({"statuses": statuses, "bindings": bindings_list},
+                json.dumps({"statuses": statuses, "bindings": bindings_list,
+                            "surface": self.surface_status},
                            ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
@@ -474,9 +557,9 @@ class MCPClientManager:
         context: ToolExecutionContext,
     ) -> LLMToolOutput:
         _ = context
-        binding = self._bindings.get(alias)
+        binding = self.get_binding(alias)
         if binding is None:
-            raise MCPError(f"未知 MCP 工具：{alias}")
+            raise MCPError(f"MCP 工具绑定不可用：{alias}")
         client = self._clients.get(binding.server_id)
         if client is None:
             raise MCPError(f"MCP server 未连接：{binding.server_id}")
@@ -502,6 +585,9 @@ class MCPClientManager:
         clients = list(self._clients.values())
         self._clients = {}
         self._bindings = {}
+        self._invalidated_servers.clear()
+        self._listed_tools.clear()
+        self.surface_status = {}
         for client in clients:
             await client.aclose()
 
@@ -510,17 +596,13 @@ class MCPClientManager:
         server: MCPServerConfig,
         tools: list[dict[str, Any]],
     ) -> list[MCPToolBinding]:
-        include = _normalize_tool_filter(server.include_tools or server.allowed_tools)
-        exclude = _normalize_tool_filter(server.exclude_tools)
         bindings: list[MCPToolBinding] = []
         for raw_tool in tools:
             tool_name = str(raw_tool.get("name", "")).strip()
             if not tool_name:
                 continue
             alias = _build_tool_alias(server.id, tool_name, prefix=server.tool_prefix)
-            if include and not _tool_filter_matches(include, tool_name=tool_name, alias=alias):
-                continue
-            if exclude and _tool_filter_matches(exclude, tool_name=tool_name, alias=alias):
+            if not server_allows_tool(server, tool_name):
                 continue
             bindings.append(
                 MCPToolBinding(
@@ -530,6 +612,8 @@ class MCPClientManager:
                     description=str(raw_tool.get("description", "")).strip()
                     or f"MCP tool {tool_name} from {server.id}",
                     input_schema=_schema_from_tool(raw_tool),
+                    generation=self._binding_generations.get(server.id, 0),
+                    legacy_alias=_legacy_tool_alias(server.id, tool_name, server.tool_prefix),
                 )
             )
         return bindings

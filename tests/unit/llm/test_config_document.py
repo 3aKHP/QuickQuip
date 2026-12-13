@@ -451,7 +451,7 @@ output_per_mtok = 3.0
     assert list(frozen.pricing) == ["openai-main/gpt-test", "response-only"]
     assert list(config.pricing_references) == [("openai-main", "gpt-test")]
     assert config.pricing_references[("openai-main", "gpt-test")].input_per_mtok == 0
-    dropped = [c for c in report["changes"] if c["field_path"] == "pricing.response-only"]
+    dropped = [c for c in report["changes"] if c.get("model") == "response-only"]
     assert dropped[0]["kind"] == "unmatched_dropped"
     assert source.read_text() == original
     assert migrate_legacy(source)[0] == doc
@@ -515,7 +515,7 @@ def test_format_1_catch_all_prices_upgrade_to_single_provider_owners(tmp_path):
         {"provider_id": "ghost", "model": "m", **rate},
     ]
     upgraded, changes = upgrade_document(doc)
-    assert upgraded["format_version"] == 2
+    assert upgraded["format_version"] == 3
     kinds = [(c["kind"], c.get("provider_id")) for c in changes]
     assert kinds == [
         ("duplicate_dropped", "p"),

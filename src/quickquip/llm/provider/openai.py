@@ -18,6 +18,20 @@ from quickquip.llm.provider.base import (
 )
 
 
+def serialize_openai_tools(specs):
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": spec.name,
+                "description": spec.description,
+                "parameters": spec.input_schema,
+            },
+        }
+        for spec in specs
+    ]
+
+
 class OpenAIProviderClient(BaseProviderClient):
     @staticmethod
     def _extract_reasoning_content(thinking_blocks: list[dict[str, Any]]) -> str:
@@ -144,17 +158,7 @@ class OpenAIProviderClient(BaseProviderClient):
         if self.config.extra_body:
             payload.update(self.config.extra_body)
         if request.allow_tool_calls and request.tools:
-            payload["tools"] = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": spec.name,
-                        "description": spec.description,
-                        "parameters": spec.input_schema,
-                    },
-                }
-                for spec in request.tools
-            ]
+            payload["tools"] = serialize_openai_tools(request.tools)
             payload["tool_choice"] = request.tool_choice
         headers = self._assemble_headers(request, headers)
         # These protocols retain adapter-owned authentication precedence.

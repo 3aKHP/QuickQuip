@@ -78,7 +78,9 @@ async def test_success_strips_scene_reuses_recorder_and_admits_immediate_new_mes
 
     assert result["reply"] == "Safe reply"
     assert complete.await_count == 3
-    initial, retry, _ = [call.args[0] for call in complete.await_args_list]
+    initial, retry, continuation = [call.args[0] for call in complete.await_args_list]
+    assert initial.tools == retry.tools == continuation.tools
+    assert initial.system_prompt == retry.system_prompt == continuation.system_prompt
     assert "【现场】" in initial.messages[-1].content
     assert "old scene" in initial.messages[-1].content
     assert "【现场】" not in retry.messages[-1].content

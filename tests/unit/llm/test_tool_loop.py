@@ -19,8 +19,8 @@ from quickquip.llm.tools import (
 )
 
 
-@pytest.mark.parametrize("tool_name", ["search_web", "tool_search", "tool_list"])
-async def test_budget_caps_model_completions_for_uncounted_tool_rounds(tool_name):
+async def test_budget_caps_model_completions_for_uncounted_tool_rounds():
+    tool_name = "search_web"
     tool = AsyncMock(return_value="tool result")
     registry = ToolRegistry()
     spec = LLMToolSpec(

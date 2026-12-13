@@ -11,7 +11,7 @@ from quickquip.llm.config import PricingRates
 from quickquip.configuration.errors import ConfigError
 from quickquip.config_workspace.codec import decode, encode, parse, render_table
 from quickquip.configuration.inventory import read_files, safe_path, entry
-from quickquip.llm.config_document import empty_document
+from quickquip.llm.config_document import empty_document, upgrade_document
 
 
 @dataclass
@@ -69,7 +69,7 @@ def _names(values, original):
     return result
 
 
-def read_tree(directory):
+def read_tree(directory, *, baseline_format_version=None):
     directory = Path(directory)
     for folder in (
         "db",
@@ -87,6 +87,8 @@ def read_tree(directory):
             "legacy_workspace", "Keep the old workspace and unpack into a new directory"
         )
     document = empty_document()
+    if baseline_format_version in (1, 2):
+        document["format_version"] = baseline_format_version
     paths, providers, styles, scopes = {}, {}, {}, {}
     for group in ("providers", "styles"):
         folder = directory / f"db/llm/{group}"
@@ -177,6 +179,7 @@ def read_tree(directory):
                 "Unknown database configuration file",
                 path.relative_to(directory).as_posix(),
             )
+    document, _ = upgrade_document(document)
     snapshot = {
         "document": document,
         "scopes": scopes,
