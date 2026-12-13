@@ -797,17 +797,6 @@ async def run_history_investigation(
                         search_tool_name="search_web",  # 受限面内不存在，仅占位
                         search_failsafe_max_rounds=limits.max_model_calls + 2,
                         search_failsafe_max_calls_per_round=SUB_BATCH_CALLS_PER_ROUND,
-                        tool_discovery_enabled=False,
-                        enabled_tool_names=[
-                            SEARCH_GROUP_HISTORY_SPEC.name,
-                            READ_GROUP_HISTORY_SPEC.name,
-                            COUNT_GROUP_HISTORY_SPEC.name,
-                        ],
-                        initial_tool_names=[
-                            SEARCH_GROUP_HISTORY_SPEC.name,
-                            READ_GROUP_HISTORY_SPEC.name,
-                            COUNT_GROUP_HISTORY_SPEC.name,
-                        ],
                         on_provider_activity=_guard_activity,
                     ),
                         parent_check,

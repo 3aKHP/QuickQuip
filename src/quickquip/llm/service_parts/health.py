@@ -10,6 +10,7 @@ from quickquip.llm.config import (
     PersonaConfig,
     ProviderConfig,
 )
+from quickquip.llm.config_document import resolve_model_provider
 from quickquip.llm.health import HealthReport
 from quickquip.llm.health import build_health_report, format_health_report
 from quickquip.llm.provider.openai_responses.profiles import resolve_profile
@@ -51,10 +52,43 @@ _MCP_FAILURE_FALLBACK_LABEL = "连接失败"
 
 
 class HealthMixin:
-    # MRO contract: HealthMixin calls self._get_enabled_tool_names (ToolMixin),
+    # MRO contract: HealthMixin compiles the current surface through ToolMixin and uses
     # self.build_chat_scope_key / self._scope_label
     # (ScopeMixin), and the bound runtime integrations. These must
     # precede HealthMixin in the LLMService base list.
+    def _status_surface(self, group_id, chat_type, settings):
+        try:
+            provider = resolve_model_provider(self.config, settings.provider_id, settings.model)
+        except ValueError:
+            return None
+        from quickquip.llm.surface_plan import mcp_tool_spec
+
+        with self.isolated_tool_registry():
+            self.tool_registry.unregister_by_source("mcp:")
+            bindings = self.mcp_manager.bindings if self.config.mcp.enabled else {}
+            for binding in bindings.values():
+                self.tool_registry.register(mcp_tool_spec(binding), None, source="mcp:status")
+            return self.compile_surface_plan(
+                provider, model=settings.model, chat_type=chat_type,
+                history_enabled=self._effective_history_enabled(group_id, chat_type), record=False,
+            )
+
+    def _surface_summary(self, plan):
+        if plan is None:
+            return "主面：等待可用模型"
+        discovered = sum(status.discovered_count for status in self._get_mcp_statuses())
+        registered = len(self.mcp_manager.bindings)
+        line = (
+            f"主面（修订 {self.config.revision}）：准入 {plan.admitted_count} 个工具，"
+            f"约 {plan.estimated_schema_tokens} schema token，"
+            f"能力包 {len(plan.capability_catalog_packs)} 个\n"
+            f"MCP 工具：发现 {discovered} 个，注册 {registered} 个，"
+            f"主面准入 {len(plan.mcp_bindings)} 个"
+        )
+        if plan.skipped_groups:
+            line += "\n主面预算跳过：" + "、".join(plan.skipped_groups)
+        return line
+
     def _get_mcp_statuses(self) -> list[MCPServerStatus]:
         return self.mcp_manager.get_statuses()
 
@@ -109,7 +143,18 @@ class HealthMixin:
 
         connected = sum(1 for item in statuses if item.connected)
         lines.append(f"连接数：{connected}/{len(statuses)}")
-        lines.append(f"工具数：{len(self.mcp_tool_names)}")
+        registered = len(self.mcp_manager.bindings)
+        lines.append(f"发现 {sum(s.discovered_count for s in statuses)} 个，注册 {registered} 个")
+        surface = self.mcp_manager.surface_status
+        admitted = set(surface.get("admitted_aliases", ()))
+        if surface:
+            lines.append(
+                f"最近主面（修订 {surface['revision']}，{surface['chat_type']}，"
+                f"{surface['provider']}/{surface['model']}）："
+                f"MCP 准入 {len(admitted)} 个，约 {surface['estimated_schema_tokens']} schema token"
+            )
+            if surface["skipped_groups"]:
+                lines.append("主面预算跳过：" + "、".join(surface["skipped_groups"]))
         for status in statuses:
             state = "ON" if status.connected else ("OFF" if not status.enabled else "ERROR")
             era_tag = format_mcp_era_tag(status.negotiation, status.era)
@@ -126,9 +171,13 @@ class HealthMixin:
                     error_part = f" error={label}"
             lines.append(
                 f"- {status.id} [{status.transport}{era_tag}] {state} tools={status.tool_count}"
+                f"（发现 {status.discovered_count}，注册 "
+                f"{sum(b.server_id == status.id for b in self.mcp_manager.bindings.values())}）"
                 + (f" server={status.server_identity}" if status.server_identity else "")
                 + error_part
             )
+            if status.unmatched_exclude_tools and verbose:
+                lines.append("  未命中的排除项：" + "、".join(status.unmatched_exclude_tools))
         return "\n".join(lines)
 
     def _summarize_mcp_status(self) -> str:
@@ -246,6 +295,7 @@ class HealthMixin:
         lines.append(f"记忆注入：{'ON' if settings.memory_enabled else 'OFF'}")
         lines.append(f"工具调用：{'ON' if self.config.runtime.tool_calling_enabled else 'OFF'}")
         lines.append(f"MCP：{self._summarize_mcp_status()}")
+        lines.append(self._surface_summary(self._status_surface(group_id, chat_type, settings)))
         lines.append(f"Provider：{settings.provider_id}")
         lines.append(f"Model：{settings.model}")
         lines.append(self._format_effort_status(settings, chat_type=chat_type))
@@ -282,10 +332,9 @@ class HealthMixin:
         lines.append(f"记忆注入：{'ON' if settings.memory_enabled else 'OFF'}")
         lines.append(f"工具调用：{'ON' if self.config.runtime.tool_calling_enabled else 'OFF'}")
         lines.append(f"MCP：{self._summarize_mcp_status()}")
-        enabled_tool_names = self._get_enabled_tool_names(
-            chat_type=chat_type, provider_id=settings.provider_id,
-            history_enabled=self._effective_history_enabled(group_id, chat_type),
-        )
+        plan = self._status_surface(group_id, chat_type, settings)
+        lines.append(self._surface_summary(plan))
+        enabled_tool_names = [spec.name for spec in plan.tool_specs] if plan else []
         lines.append(f"工具列表：{', '.join(enabled_tool_names) or '无'}")
         lines.append(f"Provider：{settings.provider_id}")
         lines.append(f"Model：{settings.model}")
@@ -320,6 +369,8 @@ class HealthMixin:
     ) -> HealthReport:
         settings = self.get_chat_settings(group_id, chat_type=chat_type)
         scope_key = self.build_chat_scope_key(group_id, chat_type)
+        plan = self._status_surface(group_id, chat_type, settings)
+        statuses = self._get_mcp_statuses()
         return await build_health_report(
             config=self.config,
             settings=settings,
@@ -328,10 +379,24 @@ class HealthMixin:
             db_path=self.store.path if self.store is not None else LLM_DB_PATH,
             vocab_path=self.vocab_path,
             identity_path=self.identity_path,
-            tool_names=self._get_enabled_tool_names(
-                chat_type=chat_type, provider_id=settings.provider_id,
-                history_enabled=self._effective_history_enabled(group_id, chat_type),
-            ),
+            tool_names=[spec.name for spec in plan.tool_specs] if plan else [],
+            surface_details={
+                "revision": self.config.revision,
+                "chat_type": chat_type,
+                "provider": settings.provider_id,
+                "model": settings.model,
+                "history_enabled": self._effective_history_enabled(group_id, chat_type),
+                "admitted_count": plan.admitted_count,
+                "estimated_schema_tokens": plan.estimated_schema_tokens,
+                "active_pack_count": len(plan.capability_catalog_packs),
+                "skipped_groups": list(plan.skipped_groups),
+                "warnings": list(plan.warnings),
+            } if plan else {},
+            mcp_surface_details={
+                "discovered_count": sum(s.discovered_count for s in statuses),
+                "registered_count": len(self.mcp_manager.bindings),
+                "admitted_count": len(plan.mcp_bindings) if plan else 0,
+            },
             mcp_status_summary=self._summarize_mcp_status(),
             mcp_enabled=self.config.mcp.enabled,
             mcp_tool_count=(self._get_shared_mcp_health() or ("", len(self.mcp_tool_names)))[1],

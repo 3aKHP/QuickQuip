@@ -105,6 +105,8 @@ async def build_health_report(
     image_preprocessor_bound: bool = False,
     sensitive_filter: SensitiveFilter | None = None,
     sensitive_filter_path: Path = CONFIG_SENSITIVE_WORDS_TOML,
+    surface_details: dict | None = None,
+    mcp_surface_details: dict | None = None,
 ) -> HealthReport:
     started = time.monotonic()
     items: list[HealthCheckItem] = []
@@ -225,15 +227,16 @@ async def build_health_report(
         )
     )
 
-    enabled_tool_count = len(tool_names)
-    tool_status = "ok" if not config.runtime.tool_calling_enabled or enabled_tool_count else "warn"
+    enabled_tool_count = (surface_details or {}).get("admitted_count", len(tool_names))
+    tool_status = "warn" if (surface_details or {}).get("warnings") else "ok"
     items.append(
         HealthCheckItem(
             "tools",
             tool_status,
             f"工具调用 {'开启' if config.runtime.tool_calling_enabled else '关闭'}，"
             f"可用工具 {enabled_tool_count} 个",
-            {"enabled": config.runtime.tool_calling_enabled, "tools": tool_names},
+            {"enabled": config.runtime.tool_calling_enabled, "tools": tool_names,
+             **(surface_details or {})},
         )
     )
 
@@ -242,7 +245,7 @@ async def build_health_report(
             "mcp",
             "ok" if not mcp_enabled or mcp_tool_count else "warn",
             mcp_status_summary,
-            {"enabled": mcp_enabled, "tool_count": mcp_tool_count},
+            {"enabled": mcp_enabled, "tool_count": mcp_tool_count, **(mcp_surface_details or {})},
         )
     )
 

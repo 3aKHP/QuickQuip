@@ -107,28 +107,30 @@ timeout = 2.0      # 秒；reasoning 模型延迟更高，需调大（如 6.0）
 max_tokens = 256   # 默认 256；reasoning 模型的思考 token 计入该预算，按需调大
 
 [tools]
-# enabled 是工具名单：留空 [] 用默认白名单 + 全部 MCP 工具；
-# 非空时的作用方式由 enabled_mode 决定。
-#   append  （默认）在默认白名单 + MCP 工具之上追加——启用可选内置工具
-#           （如 draw_svg 画图，还需在 generation.toml [svg] 开 enabled；
-#           manage_scheduled_messages 让 LLM 管理当前群定时消息）写这里；
-#           get_group_stats / get_rule_status / get_health_status 群状态与
-#           自检工具默认不暴露，需要时同样写这里。
-#   replace 精确过滤：只暴露所列工具（含 MCP），用于主动收敛暴露面。
+# append 在内置默认工具和直挂 MCP 工具上追加，可填 draw_svg、get_health_status 等可选工具。
+# replace 只允许名单中的内置工具名和已注册的 MCP 别名，空列表关闭主面工具。
 enabled = []
 enabled_mode = "append"
-# 工具发现：工具较多时仅常驻核心工具，其余工具通过 tool_search（支持关键词搜索或
-# select:名称1,名称2 按名批量加载）及 tool_list 按需加载，并在同一会话纪元内跨轮粘性保留。
-# auto 模式在可延迟工具数超过 discovery_min_tools，或可延迟工具的估算 Schema Token 总量
-# 超过 discovery_min_schema_tokens 时自动启用（满足任一条件即触发，后者设为 0 关闭体积判断）。
-# 默认常驻 9 项：群聊默认启用 15 项（含 query_group_quotes，可延迟 6 项），接入 ≥1 个 MCP 工具
-# 或开启群聊历史查询即触发；私聊默认启用 14 项（可延迟 5 项），接入 ≥2 个 MCP 工具即触发。
-discovery_mode = "auto"       # off | on | auto
-discovery_min_tools = 6
-discovery_min_schema_tokens = 2000
-discovery_search_limit = 5
-discovery_max_loaded_tools = 12
-always_loaded = ["tool_search", "tool_list", "get_identity", "list_memories", "read_memory", "write_memory", "delete_memory", "search_web", "activate_skill"]
+# 按顺序将能力包中审核通过的只读工具固定到主面。
+pinned_packs = []
+max_main_tools = 48
+max_main_schema_tokens = 12000
+
+[capability_packs]
+# 启用后，模型可把只读任务委派给包内工具。留空的渠道与模型跟随会话。
+enabled = false
+provider_id = ""
+model = ""
+
+# [[capability_packs.packs]]
+# id = "library"
+# mcp_server_id = "library"
+# description = "查询馆藏目录与条目。"
+# allowed_tools = ["search_entries", "read_entry"]
+# hide_from_main = true
+# max_tools = 32
+# instructions = "报告中附上条目出处。"
+# skills = ["library-guide"]
 
 # 群聊历史查询：允许模型按需搜索与阅读本群聊天归档（只读，仅限同群，私聊不启用）。
 # 全局默认关闭；群内 /llm history on|off|reset 或 Web Admin“群 LLM”页设置的群级开关优先覆盖全局默认。

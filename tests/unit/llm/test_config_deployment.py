@@ -193,4 +193,16 @@ def test_offline_publication_preserves_legacy_execution_snapshot_bytes(tmp_path)
     with stopped_service(tmp_path, "bot") as stopped:
         service.publish_offline(1, "legacy-published", stopped)
     assert service.execution.read_published()["document"] == dumps(document)
-    assert service.read("published")["document"]["format_version"] == 2
+    assert service.read("published")["document"]["format_version"] == 3
+
+
+def test_offline_gate_rejects_core_surface_overflow(deployment):
+    root, service = deployment
+    doc = service.read()["document"]
+    doc["settings"]["runtime"]["tool_calling_enabled"] = True
+    doc["settings"]["tools"]["max_main_tools"] = 8
+    target = service.prepare_deployment(doc, 1)
+    with stopped_service(root, "bot") as stopped, pytest.raises(ConfigError) as error:
+        service.publish_offline(target["revision"], "oversized-core", stopped)
+    assert error.value.code == "surface_budget_exceeded"
+    assert service.read("published")["revision"] == 1

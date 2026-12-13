@@ -242,5 +242,4 @@ def register_memory_tools(registry, store, settings, capacity, enabled) -> None:
             handler,
             category="memory",
             keywords=["记忆", "memory"],
-            always_loaded=True,
         )

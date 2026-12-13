@@ -7,7 +7,7 @@
 - 合规接缝（D6）：skill 工具产出与 search_web 结果同门槛过敏感词扫描
   （tool_result_pipeline 统一接缝：长文标记 scrub、短文/多命中整段丢弃）。
 - 热部署（D3）：首轮空目录 → 放入 skill → 次轮 catalog 块出现，且扫描/
-  惰性注册先于 specs 计算（prepare_skill_catalog_for_turn），4 个工具
+  惰性注册先于 specs 计算（prepare_surface_skills），4 个工具
   当轮即进广告 specs、activate 当轮可执行。
 
 预置资产照单测先例复制 skills.example/ 到临时目录（忽略 __pycache__），

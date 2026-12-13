@@ -9,7 +9,6 @@ from quickquip.llm.loop_budget import LoopBudgetExceeded, current_loop_budget, l
 from quickquip.llm.provider import LLMRequest
 from quickquip.llm.provider.metrics import measure_provider_request
 from quickquip.llm.provider.trace import trace_agent_loop
-from quickquip.llm.tool_discovery import ToolDiscovery
 from quickquip.llm.tool_result_pipeline import ToolResultPipeline
 from quickquip.llm.tools import LLMConversationMessage, LLMToolResult
 
@@ -29,27 +28,21 @@ async def run_tool_call_loop(
     search_failsafe_max_rounds: int,
     search_failsafe_max_calls_per_round: int,
     search_max_calls_per_round: int = 3,
-    tool_discovery_enabled: bool = False,
-    tool_search_name: str = "tool_search",
-    tool_list_name: str = "tool_list",
-    enabled_tool_names: list[str] | None = None,
-    initial_tool_names: list[str] | None = None,
-    tool_discovery_search_limit: int = 5,
-    tool_discovery_max_loaded_tools: int = 12,
     image_preprocessor=None,
     turn_recorder=None,
     request_guard=None,
     on_provider_activity=None,
-    on_tools_loaded: Callable[[list[str]], None] | None = None,
     on_round_complete: Callable[[int], None] | None = None,
     result_space_probe: Callable[[LLMRequest], int] | None = None,
+    tool_round_ceiling: int = 16,
+    on_filtered_tool_result: Callable[[LLMToolResult], None] | None = None,
 ):
 
     budget = current_loop_budget()
     if budget is not None:
         budget.check_model_available()
     client = build_provider_client(provider)
-    max_rounds = max(0, min(runtime_config.tool_max_rounds, 16))
+    max_rounds = max(0, min(runtime_config.tool_max_rounds, tool_round_ceiling))
     max_calls = max(1, min(runtime_config.tool_max_calls_per_round, 32))
     effective_search_max_calls = max(
         1, min(search_max_calls_per_round, search_failsafe_max_calls_per_round)
@@ -65,28 +58,13 @@ async def run_tool_call_loop(
     # 副本不再入业务持久层（工具参数与引用其内容的 reasoning 都可能携带
     # 临时载荷）；内存协议状态不受影响。
     history_state = getattr(context, "history", None)
-    discovery = ToolDiscovery(
-        enabled=tool_discovery_enabled,
-        tool_registry=tool_registry,
-        tool_search_name=tool_search_name,
-        tool_list_name=tool_list_name,
-        enabled_tool_names=enabled_tool_names,
-        initial_tool_names=initial_tool_names,
-        search_limit=tool_discovery_search_limit,
-        max_loaded_tools=tool_discovery_max_loaded_tools,
-        request_tools=request.tools,
-    )
     result_pipeline = ToolResultPipeline(
         provider=provider,
         request=request,
         context=context,
         image_preprocessor=image_preprocessor,
+        on_filtered_result=on_filtered_tool_result,
     )
-
-    if tool_discovery_enabled:
-        current_request = replace(
-            current_request, tools=discovery.loaded_specs(current_request.tools),
-        )
 
     hosted_search_count = 0
     for round_index in range(search_failsafe_max_rounds + 1):
@@ -162,15 +140,13 @@ async def run_tool_call_loop(
                 await turn_recorder.deliver_turn()
             return response
 
-        meta_tool_names = {search_tool_name, tool_search_name, tool_list_name}
         search_calls = [call for call in response.tool_calls if call.name == search_tool_name]
         other_calls = [call for call in response.tool_calls if call.name != search_tool_name]
-        counted_calls = [call for call in other_calls if call.name not in meta_tool_names]
-        has_counted_calls = bool(counted_calls)
+        has_counted_calls = bool(other_calls)
 
         if budget is not None:
             # A tool batch needs a subsequent model completion even if it only
-            # contains search or discovery calls.
+            # contains search calls.
             budget.check_model_available()
         if has_counted_calls and counted_rounds >= max_rounds:
             if budget is not None:
@@ -428,19 +404,12 @@ async def run_tool_call_loop(
             if request_guard is not None:
                 request_guard(current_request)
             execution_id = execution_ids.get(call.id)
-            permitted = call.name in declared_names and (
-                not tool_discovery_enabled or discovery.is_loaded(call.name)
-            )
+            permitted = call.name in declared_names
             if not permitted:
                 result = LLMToolResult(
                     call_id=call.id,
                     name=call.name,
-                    content=(
-                        (f"工具 {call.name} 尚未加载，"
-                         f"请先调用 {tool_search_name} 搜索并加载相关工具。")
-                        if tool_discovery_enabled else
-                        f"工具 {call.name} 未在当前请求声明，已拒绝执行。"
-                    ),
+                    content=f"工具 {call.name} 未在当前请求声明，已拒绝执行。",
                     is_error=True,
                 )
                 if turn_recorder is not None and execution_id is not None:
@@ -459,41 +428,6 @@ async def run_tool_call_loop(
                         result = await result_pipeline.process_result(call, result)
             if request_guard is not None:
                 request_guard(current_request)
-            if tool_discovery_enabled and call.name == tool_search_name and not result.is_error:
-                newly_loaded, not_loaded = discovery.load_from_search_call(call)
-                if not_loaded:
-                    # 上限/启用面截断的纠正行：handler 侧无法感知本 run 的
-                    # 装载余量，这里以装载权威身份补正承诺，防止下一轮
-                    # 撞"尚未加载"错误白白多耗一轮。
-                    result.content += (
-                        f"\n注意：以下工具未加载（已达加载上限或不可用）："
-                        f"{'、'.join(not_loaded)}。请先使用已加载的工具。"
-                    )
-                if newly_loaded:
-                    if on_tools_loaded is not None:
-                        on_tools_loaded(newly_loaded)
-                    logger.info(
-                        "LLM tool discovery loaded tools: provider=%s model=%s names=%s",
-                        provider.id,
-                        response.model,
-                        newly_loaded,
-                    )
-            if tool_discovery_enabled and call.name == tool_list_name and not result.is_error:
-                newly_loaded, not_loaded = discovery.load_from_list_call(call)
-                if not_loaded:
-                    result.content += (
-                        f"\n注意：以下工具未加载（已达加载上限或不可用）："
-                        f"{'、'.join(not_loaded)}。请先使用已加载的工具。"
-                    )
-                if newly_loaded:
-                    if on_tools_loaded is not None:
-                        on_tools_loaded(newly_loaded)
-                    logger.info(
-                        "LLM tool list loaded tools: provider=%s model=%s names=%s",
-                        provider.id,
-                        response.model,
-                        newly_loaded,
-                    )
             tool_results.append(result)
             if permitted and turn_recorder is not None and execution_id is not None:
                 turn_recorder.on_tool_finished(
@@ -515,7 +449,6 @@ async def run_tool_call_loop(
         current_request = replace(
             current_request,
             messages=[*current_request.messages, assistant_message, *tool_messages],
-            tools=discovery.loaded_specs(current_request.tools),
         )
 
     raise RuntimeError("工具调用循环未按预期结束")

@@ -30,9 +30,9 @@ from quickquip.common.sensitive_filter import (
     log_hits as _log_sensitive_hits,
     reload_filter as _reload_sensitive_filter,
 )
-from quickquip.llm.search_policy import BUILTIN_SEARCH_MODES, resolve_search_mode
 from quickquip.llm.provider.metrics import provider_request_metrics
 from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
+from quickquip.llm.capability_pack import CapabilityPackConcurrencyPool
 
 from quickquip.llm.config import (
     DISABLED_PROVIDER_REPLY,
@@ -141,8 +141,6 @@ from quickquip.llm.service_parts.constants import (
     SEARCH_TOOL_FAILSAFE_MAX_CALLS_PER_ROUND,
     SEARCH_TOOL_FAILSAFE_MAX_ROUNDS,
     SEARCH_TOOL_NAME,
-    TOOL_LIST_NAME,
-    TOOL_SEARCH_NAME,
 )
 from quickquip.llm.service_parts import (
     DrawSvgToolMixin,
@@ -167,6 +165,7 @@ from quickquip.llm.usage import (
 )
 from quickquip.llm.settings import ResolvedGroupSettings, resolve_group_settings
 from quickquip.llm.store import LLMStore
+from quickquip.llm.surface_plan import render_capability_catalog
 from quickquip.llm.tool_registry import ToolRegistry
 from quickquip.llm.runtime_snapshot import RuntimeSnapshotMixin, chat_model_entry, snapshot_entry
 from quickquip.llm.history_tools import HistoryToolState
@@ -257,6 +256,7 @@ class LLMService(
         self._envelope_cache = EnvelopeBreakdownCache()
         # Slot admission precedes settings resolution and request assembly.
         self._scope_gate = ScopeGate()
+        self._capability_pack_pool = CapabilityPackConcurrencyPool()
         self._chat_config_revisions: dict[str, int] = {}
         self._init_error: str | None = None
 
@@ -436,7 +436,7 @@ class LLMService(
         persona: PersonaConfig,
         group_id: int | str,
         chat_type: str,
-        tool_specs: list[LLMToolSpec],
+        tool_specs: Sequence[LLMToolSpec],
         provider_style_overrides: str = "",
         session_preset: str = "",
         provider_id: str | None = None,
@@ -444,6 +444,7 @@ class LLMService(
         search_mode: str | None = None,
         skills_catalog_block: str = "",
         compiled_persona: PersonaV3Compiled | None = None,
+        capability_catalog_block: str = "",
     ) -> str:
         return build_system_prompt(
             persona=persona,
@@ -457,19 +458,12 @@ class LLMService(
                      and self.config.runtime.tool_calling_enabled else "none")
                 )
             ),
-            tool_discovery_enabled=self._is_tool_discovery_enabled(
-                chat_type, provider_id=provider_id
-            ),
-            tool_search_name=TOOL_SEARCH_NAME,
-            tool_list_name=TOOL_LIST_NAME,
-            deferred_tool_categories=self._get_deferred_tool_categories(
-                chat_type, provider_id=provider_id
-            ),
             chat_type=chat_type,
             provider_style_overrides=provider_style_overrides,
             session_preset=session_preset,
             skills_catalog_block=skills_catalog_block,
             compiled_persona=compiled_persona,
+            capability_catalog_block=capability_catalog_block,
         )
 
     def _build_turn_envelope(
@@ -481,9 +475,6 @@ class LLMService(
         participants: list[dict[str, str]] | None = None,
         mention_profiles: list[dict[str, str]] | None = None,
         persona_lore: list[object] | tuple[object, ...] | None = None,
-        provider_id: str | None = None,
-        history_enabled: bool = False,
-        extra_loaded_names: Sequence[str] | None = None,
     ) -> dict[str, str]:
         # 时钟唯一注入点：信封以外的 prompt 组装全链路无时钟。返回分段分解，
         # join 由 TurnRequestAssembler 统一执行（字节口径单点）。
@@ -496,12 +487,7 @@ class LLMService(
             participants=participants,
             mention_profiles=mention_profiles,
             persona_lore=persona_lore,
-            deferred_tool_names=self._get_deferred_tool_names(
-                chat_type,
-                provider_id=provider_id,
-                history_enabled=history_enabled,
-                extra_loaded_names=extra_loaded_names,
-            ),
+
         )
 
     def _collect_mention_profiles(
@@ -838,12 +824,6 @@ class LLMService(
             on_provider_activity=lambda: self._epochs.note_activity(
                 epoch_key, epoch_id=request.epoch_id,
             ),
-            on_tools_loaded=lambda names: self._epochs.remember_loaded_tools(
-                epoch_key,
-                names,
-                epoch_id=request.epoch_id,
-                max_tools=self.config.tools.discovery_max_loaded_tools,
-            ),
             build_provider_client=build_provider_client,
             tool_registry=self.tool_registry,
             runtime_config=self.config.runtime,
@@ -853,21 +833,6 @@ class LLMService(
             search_failsafe_max_rounds=SEARCH_TOOL_FAILSAFE_MAX_ROUNDS,
             search_failsafe_max_calls_per_round=SEARCH_TOOL_FAILSAFE_MAX_CALLS_PER_ROUND,
             search_max_calls_per_round=self.config.auto_search.search_max_calls_per_round,
-            tool_discovery_enabled=self._is_tool_discovery_enabled(
-                context.chat_type,
-                provider_id=provider.id,
-                history_enabled=history_enabled,
-            ),
-            tool_search_name=TOOL_SEARCH_NAME,
-            tool_list_name=TOOL_LIST_NAME,
-            enabled_tool_names=self._get_enabled_tool_names(
-                chat_type=context.chat_type,
-                provider_id=provider.id,
-                history_enabled=history_enabled,
-            ),
-            initial_tool_names=[spec.name for spec in request.tools],
-            tool_discovery_search_limit=self.config.tools.discovery_search_limit,
-            tool_discovery_max_loaded_tools=self.config.tools.discovery_max_loaded_tools,
             image_preprocessor=self.image_preprocessor,
             result_space_probe=(
                 _result_space_probe if (history_enabled or provider.responses_profile
@@ -995,9 +960,14 @@ class LLMService(
             provider, primary_endpoint_url(provider, model), model,
         )
         budget = derive_replay_budget(self.config, provider, model)
+        surface = epoch_read.surface_plan
+        search_enabled = (
+            surface.allow_tool_calls and surface.builtin_search_active if surface else
+            self.config.runtime.tool_calling_enabled and provider_builtin_search_active(provider)
+        )
         profile = json.dumps((asdict(target) if target else None, provider.protocol,
-                              budget, effort or provider.reasoning_effort,
-                              self.config.runtime.tool_calling_enabled), sort_keys=True)
+                              budget, effort or provider.reasoning_effort, search_enabled),
+                             sort_keys=True)
         previous = epoch_read.history
         try:
             selection = select_history(
@@ -1006,8 +976,7 @@ class LLMService(
                 target_ratio=params.hot_target_tokens / params.cap_tokens,
                 archive_loop_ids=archive_loop_ids, effort=effort or provider.reasoning_effort,
                 rebuild_budget=replay_budget,
-                responses_search_enabled=(self.config.runtime.tool_calling_enabled
-                                          and provider_builtin_search_active(provider)),
+                responses_search_enabled=search_enabled,
             )
         except HistoryProjectionError:
             logger.exception("history projection failed scope=%s; using stored text", scope_key)
@@ -1372,29 +1341,16 @@ class LLMService(
                 dict(item, recalled=False) for item in directory
                 if item['id'] not in recalled_ids]
 
-        # skills 现扫 + 惰性注册先于 tool specs 计算：新 skill 首次出现的
-        # 当轮即进入 spec 广告面；catalog 块与 specs 出自同一次扫描
-        # （一轮只扫一次目录）。
-        skills_catalog_block = self.prepare_skill_catalog_for_turn(
-            provider=provider, model=settings.model
+        history_enabled = self._effective_history_enabled(request.chat_id, request.chat_type)
+        surface_plan = self.compile_surface_plan(
+            provider, model=settings.model, chat_type=request.chat_type,
+            history_enabled=history_enabled,
         )
-        search_mode = resolve_search_mode(
-            provider, tools_allowed=self.config.runtime.tool_calling_enabled,
-            local_search_enabled=self.config.auto_search.enabled,
+        self._epochs.bind_surface(
+            epoch_key, epoch_read, surface_plan=surface_plan, store=self.store,
         )
-        builtin_search_active = search_mode in BUILTIN_SEARCH_MODES
-        history_enabled = self._effective_history_enabled(
-            request.chat_id, request.chat_type
-        )
-        tool_specs = (
-            self._get_enabled_tool_specs(
-                chat_type=request.chat_type,
-                provider_id=provider.id,
-                history_enabled=history_enabled,
-            )
-            if self.config.runtime.tool_calling_enabled
-            else []
-        )
+        search_mode = surface_plan.search_mode
+        capability_catalog_block = render_capability_catalog(surface_plan.capability_catalog_packs)
         session_preset = (
             self.get_session_preset(scope_key) if request.chat_type == "private" else ""
         )
@@ -1407,15 +1363,15 @@ class LLMService(
             persona,
             request.chat_id,
             request.chat_type,
-            tool_specs,
+            surface_plan.tool_specs,
             provider_style_overrides=provider.style_overrides,
             session_preset=session_preset,
             provider_id=provider.id,
-            builtin_search_active=builtin_search_active,
             search_mode={"gemini_grounding": "builtin", "local": "searxng"}.get(
                 search_mode, search_mode),
-            skills_catalog_block=skills_catalog_block,
+            skills_catalog_block=surface_plan.skills_catalog_block,
             compiled_persona=compiled_persona,
+            capability_catalog_block=capability_catalog_block,
         )
         compiled_examples = (
             compiled_persona.dialogue_examples
@@ -1470,22 +1426,7 @@ class LLMService(
             image_descriptions=image_descriptions,
             include_recent_images=request.include_recent_images,
             is_non_vision=is_non_vision,
-            tool_specs=tool_specs,
-            tools_allowed=self.config.runtime.tool_calling_enabled,
-            get_tool_specs=(
-                (
-                    lambda: self._get_enabled_tool_specs(
-                        chat_type=request.chat_type,
-                        provider_id=provider.id,
-                        history_enabled=history_enabled,
-                        extra_loaded_names=self._epochs.loaded_tools(epoch_key),
-                    )
-                )
-                if self.config.runtime.tool_calling_enabled
-                else (lambda: [])
-            ),
-            get_loaded_tool_names=lambda: self._epochs.loaded_tools(epoch_key),
-            builtin_search_active=builtin_search_active,
+            surface_plan=surface_plan,
             system_prompt=system_prompt,
             persona=persona,
             compiled_persona=compiled_persona,
@@ -1584,9 +1525,13 @@ class LLMService(
             ),
             memory_sources=memory_sources(),
             skill_catalog=skill_catalog,
+            surface_plan=surface_plan,
             skill_activations=self.visible_skill_activations(
                 scope_key, skill_catalog, assembler.messages,
             ),
+            trigger_kind=request.trigger_kind,
+            parent_cancel_check=check_session,
+            persona_id=settings.persona_id or None,
         )
 
         recorder: TurnRecorder | None = None
@@ -2037,6 +1982,7 @@ def _degraded_llm_service(error: Exception) -> LLMService:
     service._group_vocabs = OrderedDict()
     service.store = None
     service._scope_gate = ScopeGate()
+    service._capability_pack_pool = CapabilityPackConcurrencyPool()
     service._chat_config_revisions = {}
     return service
 

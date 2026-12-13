@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from quickquip.llm.config import PricingRates
 from quickquip.llm.config_fields import field_registry
 from quickquip.llm.config_document import FORMAT_VERSION
+from quickquip.llm.skills.parser import MAX_NAME_LENGTH, SKILL_NAME_PATTERN
 
 
 def _field(spec):
@@ -89,6 +90,33 @@ def document_schema():
             "properties": {key: _field(spec) for key, spec in fields.items()},
         }
     settings["mcp"]["properties"]["servers"] = {"type": "array", "items": {"type": "object"}}
+    string_list = {"type": "array", "items": {"type": "string"}}
+    settings["tools"]["properties"]["enabled"] = string_list
+    settings["tools"]["properties"]["pinned_packs"] = {
+        "type": "array", "uniqueItems": True, "items": {"type": "string", "minLength": 1},
+    }
+    settings["capability_packs"]["properties"]["packs"] = {
+        "type": "array",
+        "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["id", "mcp_server_id"],
+            "properties": {
+                "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+                "mcp_server_id": {"type": "string", "minLength": 1},
+                "description": {"type": "string"},
+                "allowed_tools": {**string_list, "maxItems": 64},
+                "enabled": {"type": "boolean"},
+                "hide_from_main": {"type": "boolean"},
+                "max_tools": {"type": "integer", "minimum": 1, "maximum": 64},
+                "instructions": {"type": "string", "maxLength": 4000},
+                "skills": {
+                    "type": "array", "maxItems": 64, "uniqueItems": True,
+                    "items": {"type": "string", "maxLength": MAX_NAME_LENGTH,
+                              "pattern": SKILL_NAME_PATTERN.pattern},
+                },
+            },
+        },
+    }
     rates = {
         key: {"type": ["number", "null"] if key.startswith("cache_") else "number", "minimum": 0}
         if key.endswith("per_mtok")
@@ -129,10 +157,27 @@ def document_schema():
     }
 
 
+def import_document_schema():
+    historical = document_schema()
+    properties = historical["properties"]
+    properties["format_version"] = {"enum": [1, 2]}
+    properties["settings"]["properties"]["tools"]["properties"].update({
+        "discovery_mode": {"type": "string", "enum": ["auto", "on", "off"]},
+        "discovery_min_tools": {"type": "integer"},
+        "discovery_min_schema_tokens": {"type": "integer"},
+        "discovery_search_limit": {"type": "integer"},
+        "discovery_max_loaded_tools": {"type": "integer"},
+        "always_loaded": {"type": "array", "items": {"type": "string"}},
+    })
+    properties["pricing"]["items"]["properties"]["provider_id"] = {"type": ["string", "null"]}
+    return {"oneOf": [historical, {"$ref": "#/components/schemas/ConfigDocument"}]}
+
+
 def enrich_openapi(schema):
     schema = deepcopy(schema)
     components = schema.setdefault("components", {}).setdefault("schemas", {})
     components["ConfigDocument"] = document_schema()
+    components["ConfigImportDocument"] = import_document_schema()
     components["ConfigEnvelope"] = {
         "type": "object",
         "required": ["revision", "document"],
@@ -306,9 +351,13 @@ def enrich_openapi(schema):
         components["DocumentBody"]["properties"]["document"] = {
             "$ref": "#/components/schemas/ConfigDocument"
         }
+    if "ImportDocumentBody" in components:
+        components["ImportDocumentBody"]["properties"]["document"] = {
+            "$ref": "#/components/schemas/ConfigImportDocument"
+        }
     if "ValidateBody" in components:
         components["ValidateBody"]["properties"]["document"] = {
-            "anyOf": [{"$ref": "#/components/schemas/ConfigDocument"}, {"type": "null"}]
+            "anyOf": [{"$ref": "#/components/schemas/ConfigImportDocument"}, {"type": "null"}]
         }
     schema.setdefault("components", {}).setdefault("securitySchemes", {})["AdminSession"] = {
         "type": "apiKey",

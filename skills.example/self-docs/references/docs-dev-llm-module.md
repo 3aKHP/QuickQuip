@@ -48,7 +48,7 @@ LLM 相关核心模块与职责如下：
 | `src/quickquip/app/message_pipeline.py` | 应用组合根：装配 `chat` / `games` / `tieba` / `llm` 单例、组织 `resolve_reply()` 规则链、管理配置热重载与持久化优雅关闭 |
 | `src/quickquip/llm/service.py` | `LLMService` 门面，按 `ChatTurnRequest` 编排会话设置、提示词、记忆、工具与模型调用；子域实现拆分至 `service_parts/` |
 | `src/quickquip/llm/reply_chain.py` | `TurnRequestAssembler` 首轮与预算降级装配，统一处理输入规范化、纯文字引用／纯图默认提示补齐、输出清洗与回复构造 |
-| `src/quickquip/llm/epoch.py`、`epoch_history.py` | 会话纪元锚点推进、同纪元动态工具粘性保留（`loaded_tool_names`）、历史表达冻结与行指纹差异诊断 |
+| `src/quickquip/llm/epoch.py`、`epoch_history.py` | 会话纪元锚点推进、主面代际绑定、历史表达冻结与行指纹差异诊断 |
 | `src/quickquip/llm/prompting.py` | 组装静态 `system_prompt`、当轮 `【轮次上下文】` 信封、场景块消息与发言者标签 |
 | `src/quickquip/llm/persona_compiler.py` | Persona v3 三段式系统提示词编译、少样本对话示例（`dialogue_examples`）装配与 `[[lore]]` 角色百科触发匹配 |
 | `src/quickquip/llm/config.py`、`config_document.py` | 运行时业务配置对象、配置文档 schema 校验、版本迁移、依赖检查与渠道／模型有效参数解析 |
@@ -61,7 +61,7 @@ LLM 相关核心模块与职责如下：
 | `src/quickquip/llm/thinking.py` | 将内部六档思考设置映射为四类协议的请求参数与模型代际钳制规则 |
 | `src/quickquip/llm/tool_loop.py` | 工具调用多轮循环编排、Agent Loop 记录写入与分段消息交付推进 |
 | `src/quickquip/llm/tool_registry.py` | 工具白名单注册、参数 JSON Schema 校验、调度执行，以及结果保留策略（`ephemeral`）与落库参数脱敏器声明 |
-| `src/quickquip/llm/tool_discovery.py` | 单次工具循环内的动态已加载集合（`loaded_names`）维护与 `select:`／裸名显式点名解析；`tool_search` / `tool_list` 元工具 handler 位于 `service_parts/tools.py` |
+| `src/quickquip/llm/surface_plan.py` | 编译主面工具声明、协议预算、包目录和执行绑定 |
 | `src/quickquip/llm/tool_result_pipeline.py` | 工具执行前后的统一安全管线：参数与结果敏感词扫描、单请求工具图片字节预算、非视觉模型图片转述与降级 |
 | `src/quickquip/llm/history_tools.py`、`history_investigation.py` | 群历史查询工具（`search_group_history` / `read_group_history`）与独立上下文受限历史调查子代理（`investigate_group_history`，见 [ADR-0027](adr/0027-history-investigation-executor.md)） |
 | `src/quickquip/chat/history_query.py` | `chat_archive.db` 之上的同群只读查询层：SQL 过滤、keyset 游标分页、来源引用标记与已撤回消息屏蔽 |
@@ -80,7 +80,7 @@ LLM 相关核心模块与职责如下：
 
 ### 请求组装与协议处理
 
-`LLMService` 的内部实现按职责拆分为 `service_parts/` 下的多个 Mixin，分别管理作用域解析、MCP 生命周期、内置工具与工具发现、群语录工具、SVG 绘图、定时消息工具、Skill 注入、单发命令生成、图像预处理、健康检查、运行状态、记忆工具和 Agent Loop 执行，完整导出清单见 `service_parts/__init__.py`。回复主链路中，`reply_chain.py` 的 `TurnRequestAssembler` 统一承接首轮请求与输入超限时的降级重装，配合 `normalize_turn_input`、`finalize_reply` 与 `reply_result` 完成输入规整、输出过滤和返回字典构造；该模块只接收显式参数，保持从 `service.py` 到 `reply_chain.py` 的单向依赖。
+`LLMService` 的内部实现按职责拆分为 `service_parts/` 下的多个 Mixin，分别管理作用域解析、MCP 生命周期、内置工具与主面、群语录工具、SVG 绘图、定时消息工具、Skill 注入、单发命令生成、图像预处理、健康检查、运行状态、记忆工具和 Agent Loop 执行，完整导出清单见 `service_parts/__init__.py`。回复主链路中，`reply_chain.py` 的 `TurnRequestAssembler` 统一承接首轮请求与输入超限时的降级重装，配合 `normalize_turn_input`、`finalize_reply` 与 `reply_result` 完成输入规整、输出过滤和返回字典构造；该模块只接收显式参数，保持从 `service.py` 到 `reply_chain.py` 的单向依赖。
 
 周期报告输入先经 `chat/period_serializer.py` 压缩：按自然日分节、按分钟聚合时间块，同一成员的连续发言用斜杠合并，重复刷屏折叠为 `×N`，长链接仅保留域名，机器人自身消息标注 `(bot)`。日报与周报直接序列化完整时间窗；月报先由 `build_monthly_chat_input` 按自然周切分 `input_char_budget`，完整保留低消息量的平静日，再将剩余字符预算分配给高活跃日并按需等距抽稀，最终输出带周次小节标题的压缩文本。
 
@@ -143,7 +143,7 @@ LLM 对话默认仅在三类显式入口触发：
 
 相关性与答疑判定复用 `settings.quick_judge` 指定的小模型；对应阈值配置为 `<= 0` 或 `>= 1.0` 时直接关闭该项模型判定。
 
-答疑判定的缓存键包含脱敏后的邻近发言和提及目标。模型超时等技术失败不写入缓存。被动唤醒和无聊唤醒在进入同会话闸门前开始计算 75 秒总时限。一次唤醒及其委派调查共享四轮普通工具批次、六次模型调用和十次渠道 HTTP 尝试的总上限。联网检索及工具发现轮次也计入模型调用次数，图片转述消耗同一轮的模型次数、HTTP 尝试次数和时间。被动轮抑制中间交付，耗尽预算时以 `passive_budget_exceeded` 关闭在途轮次。
+答疑判定的缓存键包含脱敏后的邻近发言和提及目标。模型超时等技术失败不写入缓存。被动唤醒和无聊唤醒在进入同会话闸门前开始计算 75 秒总时限。一次唤醒及其委派调查共享四轮普通工具批次、六次模型调用和十次渠道 HTTP 尝试的总上限。联网检索轮次也计入模型调用次数，图片转述消耗同一轮的模型次数、HTTP 尝试次数和时间。被动轮抑制中间交付，耗尽预算时以 `passive_budget_exceeded` 关闭在途轮次。
 
 `awakening_extend` 仅由前缀或艾特等显式入口开启，且在窗口内自动过滤纯图片、纯 CQ 码、单字语气词和过短碎片消息；其余五类被动唤醒均为单次触发，不会刷新延长窗口。唤醒命中后，运行时仅在当轮请求中附带内部触发背景提示（要求模型自然接话且不暴露唤醒机制），该提示不写入持久化对话历史。除 `awakening_fallback` 外，其余五类唤醒均允许附带群内近期历史图片。无聊唤醒采用双层门控：需同时在 `config/awakening.toml` 配置参数，并由群管理员执行 `/awakening boredom on`（状态持久化于 `data/awakening_boredom_groups.json`）。
 
@@ -186,7 +186,7 @@ LLM 对话默认仅在三类显式入口触发：
 **会话纪元（Session Epoch）窗口管理**：LLM 问答往返持久化在 `data/llm.db` 中，每次组装请求时由 `EpochManager` 按键 `scope × provider × model` 维护读取窗口：
 
 - **固定锚点与冻结历史**：每个纪元键在进程内存中持有发布水位 `floor_seq`、对应起点行号 `anchor_id`、纪元 UUID、历史表达快照 `FrozenHistory` 以及同纪元动态加载工具列表 `loaded_tool_names`。历史行首次进入窗口时选定文本或协议原生表达并冻结，同一纪元后续轮次直接在尾部追加新片段，维持前缀字节稳定以命中上游缓存；单次发送前的临时降级在请求副本上进行，不污染已冻结快照。
-- **同纪元工具列表粘性**：同一会话纪元内通过 `tool_search` 或 `tool_list` 动态加载的工具按加载顺序保存在 `EpochState.loaded_tool_names` 中，跨后续对话轮次自动保留在 `LLMRequest.tools` 内，同时从当轮信封的延迟工具按名公告中扣除（静态 `system_prompt` 仍只渲染 `always_loaded` 常驻工具，确保系统提示前缀不变）。当发生纪元推进或重建、`/llm persona use` 切换人格、`clear_context` 清空上下文或进程重启时，粘性工具列表立即清空（且切换人格即使未移动锚点也会轮换纪元 UUID，拦截在途旧请求回写）。
+- **主面变化**：工具声明、协议投影、Skill 版本或执行绑定变化时，刷新纪元并保留历史锚点。
 - **冷场与触顶自动缩窗**：空闲时长按该纪元键最近一次模型调用开始或结束时刻计算（工具续轮、失败和取消同样刷新活跃时间）。当空闲超过 `T` 秒且窗口估算体积超过 `H_cold` 时，触发**冷场缩窗**前移锚点至 `L_cold`；当窗口体积超过上限 `cap` 时，触发**触顶缩窗**前移锚点至热水位 `L_hot`。默认参数为 `T=300s`、`L_cold=4000`、`H_cold=5000`、`L_hot=32000`、`cap=64000`（估算 token，可在渠道或模型的 `parameters` 中覆盖）。
 - **发布顺序**：SQLite 在 Loop 首次关闭的事务中分配全局递增的 `commit_seq`。会话回放按该顺序展开完整 Loop，因此后结束的轮次追加在已发布的前缀之后。无执行记录的旧消息与兼容回复使用同一发布序列。失败或中断且没有助手行的 Loop 只保留执行记录。请求开始时固定发布水位，降级重装时在水位内复核历史与撤回状态。纪元看板和驱逐统计沿用发布顺序。按时间回看时，完整 Loop 从关闭时刻起可见。
 - **对齐边界与行数硬顶**：窗口单次最多读取 1024 行，裁剪边界严格对齐完整 Agent Loop（无 Loop 旧消息按 `user`／`assistant` 成对对齐），并在满足总预算的前提下尽量保留最近两个完整对话单元；若最新单个 Loop 自身超过 1024 行则整轮保留，交由回放预算与总输入预算控制体积。
@@ -283,7 +283,7 @@ LLM 对话默认仅在三类显式入口触发：
 - **发送边界与回执**：同一会话串行发送每个 Turn 的完整分段和最终单条回复。回执按该 Turn 写入的助手行 ID 回填。切换模型、人格或清空会话后，等待中的请求按新设置装配，旧轮次停止派发后续正文。
 - **触发消息引用**：群级开关 `llm_quote_reply` 默认开启。开启时，每个 Turn 的首段和最终单条回复都引用群内触发消息。OneBot 明确拒绝引用段时补发纯正文，超时等传输结果未决时保留原尝试。
 - **周期报告读时解析**：日报、周报、月报与每日播报在序列化归档消息时实时查询最新身份索引替换标准名，仅当不同 QQ 发生同名碰撞时才为碰撞者附加 QQ 号后缀以节省输入体积。
-- **静态前缀与当轮信封边界**：当前时间、星期、节日、窗口内发言参与者、被艾特成员档案、自动召回记忆、命中词表、Persona v3 命中角色百科（`lore`）以及工具发现开启时的延迟工具按名公告，全部汇总在当轮 `user` 消息头部的 `【轮次上下文】` 信封中动态渲染。只要配置、人格、常驻工具与已安装 Skill 清单未变，`system_prompt` 跨轮跨日保持字节级恒定。`envelope_meter` 将当轮信封体积记入用量表的 `envelope_tokens`（同一 Agent Loop 内多次模型调用记录同一信封值，统计单轮平均开销时应取 **AVG**）。`identities.yaml` 缺失、为空或成功加载条目数均在启动和重载时输出明确日志。
+- **静态前缀与当轮信封边界**：当前时间、星期、节日、窗口内发言参与者、被艾特成员档案、自动召回记忆、命中词表、Persona v3 命中角色百科（`lore`）均汇总在当轮 `user` 消息头部的 `【轮次上下文】` 信封中动态渲染。只要配置、人格、准入工具与 Skill 清单未变，`system_prompt` 跨轮跨日保持字节级恒定。`envelope_meter` 将当轮信封体积记入用量表的 `envelope_tokens`（同一 Agent Loop 内多次模型调用记录同一信封值，统计单轮平均开销时应取 **AVG**）。`identities.yaml` 缺失、为空或成功加载条目数均在启动和重载时输出明确日志。
 
 ---
 
@@ -299,12 +299,12 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 - `style_profiles` 与 `pricing`：共享风格字典，以及按 `(provider_id, model)` 精确匹配的模型单价表。
 - `routes`：`daily_summary`、`daily_briefing`、`weekly_report`、`monthly_report` 四类周期任务的有序模型级联列表（支持 `{provider_id, model}` 与 `"@default"`）。
 - `settings.runtime` / `triggers` / `auto_search` / `quick_judge` / `image_preprocessing`：全局聊天开关、上下文纪元与预算默认值、触发前缀、自动搜索引导、轻量判定模型与前置识图模型。
-- `settings.tools` / `group_history` / `skills` / `mcp`：工具白名单与工具发现策略、群聊历史查询默认开关与历史调查执行器参数、Skill 资源限额以及外部 MCP 服务定义。
+- `settings.tools` / `group_history` / `skills` / `mcp`：工具白名单和主面预算、群聊历史查询默认开关与历史调查执行器参数、Skill 资源限额以及外部 MCP 服务定义。
 - `settings.daily_summary` / `daily_briefing` / `weekly_report` / `monthly_report`：四类报告的定时 Cron、最少消息门槛与篇幅提示。
 
 完整字段定义与默认值见[管理员配置参考](../admin/configuration.md)，管理端 HTTP 契约见 [LLM 配置后端接口](llm-configuration-api.md)。人格 TOML（`config/personas/`）与多模态生成配置（`config/generation.toml`）独立于 `config.db` 按各自文件生命周期管理。
 
-### 6.2 内置工具与工具发现
+### 6.2 内置工具与主面
 
 开启全局工具总开关 `settings.runtime.tool_calling_enabled`（默认关闭）后，运行时按作用域与功能门控组装当前会话的已启用工具集合：
 
@@ -312,10 +312,9 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 - **同群只读语录工具（`query_group_quotes`）**：群聊默认启用并归入可延迟加载池，私聊自动屏蔽。支持按本群语录编号 `seq` 精确读取，或按正文／提及关键词 `keyword` 与发言人 `speaker`（支持 QQ 号、群名片、标准身份与别名，重名歧义时返回候选提示）分页检索，不传筛选条件时按最新收藏倒序浏览。工具受单次返回 `1200` 估算 token、单次工具循环累计 `3600` 估算 token 双重上限约束；注册为 `ephemeral` 临时结果保留策略，且通过 `redact_quote_arguments` 脱敏落库参数（仅记录查询模式与分页整数，不把搜索词或成员名写入执行记录表）。
 - **群聊历史查询三工具**：当群聊有效开启历史查询（群级 `/llm history on|off|reset` 三态设置优先覆盖全局 `settings.group_history.enabled`，私聊恒关闭）时，额外开放 `search_group_history`、`read_group_history` 与专用子代理工具 `investigate_group_history`，三者同样采用 `ephemeral` 结果保留与参数脱敏策略。搜索续页沿用初次搜索的覆盖统计和快照，按时间与归档行 ID 定位下一页。[查询工具用法](../admin/tool-discovery.md#6-群聊历史查询工具)
 
-当接入较多内置扩展工具或外部 MCP 工具时，本地工具发现机制（实现细节见[`tool-discovery.md`](tool-discovery.md)）避免在首轮全量下发大体积 JSON Schema，且四类协议适配器共用同一套服务层发现状态：
+每轮会话冻结一份主面计划，后续工具循环和重试复用相同的工具声明及静态目录。
+能力包可将已审核的只读 MCP 工具下沉到专用模型。完整契约见[主面冻结与派发](tool-discovery.md)。
 
-- **启用条件**：默认 `discovery_mode = "auto"` 统计不在 `always_loaded` 常驻列表中的可延迟工具；当可延迟工具数量超过 `discovery_min_tools`（默认 `6`），**或**可延迟工具的协议中立 Schema 估算体积总和超过 `discovery_min_schema_tokens`（默认 `2000`，设为 `0` 关闭体积触发线）时自动启用发现模式。未达阈值时直接下发全部已启用工具。
-- **按名公告、批量加载与同纪元粘性**：发现模式启用后，静态系统提示词仅渲染常驻工具以保持前缀稳定，首轮 `LLMRequest.tools` 包含常驻工具与当前会话纪元已粘性加载的工具，同时在当轮信封末尾附一行可延迟工具按名公告（仅含名称，扣除常驻工具、当前纪元已加载工具与发现元工具）。模型可直接调用 `tool_search(query="select:工具A,工具B")` 一次精确批量加载多个工具，也可按关键词搜索或用 `tool_list` 分组浏览兜底。新装载的工具在紧随其后的循环轮次立即可用，并在同一会话纪元内跨轮粘性保留（总装载数受 `discovery_max_loaded_tools` 封顶）。
 
 ### 6.3 Skill 系统
 
@@ -487,7 +486,7 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 | 角色设定、三段式声腔与角色百科 | `config/personas/*.toml`、`persona_compiler.py` 及渠道／模型风格参数 |
 | 群成员认人与出站艾特还原 | `llm_about/identities.yaml`、`llm/identity.py` 与 `_llm_reply.py` |
 | 昵称别名与群内黑话释义 | `llm_about/vocab.yaml` 与 `llm/vocab.py` |
-| 工具可见范围、按需发现与同纪元粘性 | `settings.tools`、`service_parts/tools.py`、`tool_discovery.py` 与 `epoch.py` |
+| 主面工具可见范围和代际 | `settings.tools`、`service_parts/tools.py`、`surface_plan.py` 与 `epoch.py` |
 | 长期记忆、群历史与群语录检索 | `service_parts/memory_tools.py`、`history_tools.py`、`quote_tools.py` 及对应存储层 |
 
 受管数据库配置经草稿保存与独立应用任务生效，人格与 `llm_about/` 资料可通过 `/llm reload` 或后台动作重载。动手改动前先对照 Trace 与生效参数定位问题所在层，保持协议适配、上下文编排与业务存储之间的单向边界。

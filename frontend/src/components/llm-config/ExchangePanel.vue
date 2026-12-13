@@ -28,7 +28,7 @@
         v-model="importText"
         rows="10"
         spellcheck="false"
-        placeholder='粘贴配置 JSON，例如 { "format_version": 2, ... }'
+        placeholder='粘贴配置 JSON，例如 { "format_version": 3, ... }'
         :disabled="store.busy.value"
         @input="preview = null"
       />

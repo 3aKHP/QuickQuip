@@ -265,7 +265,7 @@
 
 ### `settings.group_history` — 群聊历史查询
 
-控制对话模型按需只读检索本群聊天归档库（`data/chat_archive.db`）的能力；全局默认关闭，群级三态设置（`/llm history on|off|reset` 或 Web Admin“群 LLM”页）优先于全局默认值，私聊不提供该组工具。详见[工具发现配置](tool-discovery.md)。
+控制对话模型按需只读检索本群聊天归档库（`data/chat_archive.db`）的能力；全局默认关闭，群级三态设置（`/llm history on|off|reset` 或 Web Admin“群 LLM”页）优先于全局默认值，私聊不提供该组工具。详见[主面工具与能力包配置](tool-discovery.md)。
 
 | 键名 | 说明 | 默认值 |
 |----|------|--------|
@@ -282,24 +282,16 @@
 |----|------|--------|
 | `enabled` | 自定义工具名单列表。为空数组 `[]` 时，默认暴露所有内置默认白名单工具与全部已启用的 MCP 工具；非空时按下方 `enabled_mode` 规则生效 | `[]` |
 | `enabled_mode` | 当 `enabled` 非空时的作用模式：<br>• **`append`（默认，追加模式）**：在内置默认白名单与全部已启用 MCP 工具的基础上，额外开启列入的按需内置工具；<br>• **`replace`（替换模式）**：严格精确白名单，仅向模型暴露 `enabled` 中明确列出的工具 | `append` |
-| `discovery_mode` | 工具按需发现模式（用于节省海量 MCP 工具占用的上下文 Token）：<br>• `off`：全量直接暴露所有工具定义；<br>• `on`：仅暴露常驻工具（`always_loaded`），其余工具通过 `tool_search` 按需动态加载；<br>• `auto`（默认）：当可延迟加载的工具数量超过 `discovery_min_tools`，或其 schema 总量超过 `discovery_min_schema_tokens` 阈值时，自动启用按需发现 | `auto` |
-| `discovery_min_tools` | `auto` 模式下触发按需发现的“可延迟工具”数量阈值 | `6` |
-| `discovery_min_schema_tokens` | `auto` 模式下触发按需发现的“可延迟工具 schema 总量”阈值（token 估算，与数量阈值满足其一即触发；`0` 关闭该控线） | `2000` |
-| `discovery_search_limit` | 模型单次调用 `tool_search` 最多返回并加载的工具数量 | `5` |
-| `discovery_max_loaded_tools` | 单次会话中允许同时加载的工具总数上限（含常驻工具；达到该上限后停止新增加载，已加载的工具集合保持可用） | `12` |
-| `always_loaded` | 开启工具发现时，第一轮就直接暴露给模型的常驻工具名列表（未配置时使用右侧内置默认集合） | `["tool_search", "tool_list", "get_identity", "list_memories", "read_memory", "write_memory", "delete_memory", "search_web", "activate_skill"]` |
+| `pinned_packs` | 按顺序将指定能力包的已审核工具固定到主面 | `[]` |
+| `max_main_tools` | 主面最终协议工具数上限，允许 8–128 | `48` |
+| `max_main_schema_tokens` | 主面序列化工具声明的估算 token 上限，允许 1000–64000 | `12000` |
 
-> **内置工具范围与按需发现说明**：
-> - **默认启用的内置工具**：除 `always_loaded` 中的 9 个常驻工具外，默认白名单还包含进入延迟池的 `search_recent_messages`、`get_llm_status`、只读群语录查询 `query_group_quotes`（仅群聊可用，支持按编号、关键词与发言人检索），Skill 启用时的 `read_skill_resource`、`search_skill_resources`、`run_skill_script`，以及本群开启群历史查询时的 `search_group_history`、`read_group_history`、`investigate_group_history`（仅群聊可用）。
-> - **5 个按需启用（Opt-in）的内置工具**：以下工具默认关闭，需在 `settings.tools.enabled` 中配合 `enabled_mode = "append"` 填入名称开启（`append` 模式会完整保留默认白名单与已启用的 MCP 工具；若需像 v1.11 及更早版本那样仅暴露指定工具，可显式设为 `enabled_mode = "replace"`）：
->   - `draw_svg`：SVG 矢量画图（须同时在 `config/generation.toml` 中设置 `[svg] enabled = true`）；
->   - `get_group_stats`：查看当前群消息统计与活跃用户排行（仅群聊可用）；
->   - `get_rule_status`：查看当前群规则开关状态（仅群聊可用）；
->   - `get_health_status`：执行内部配置与运行组件轻量自检（群聊与私聊均可用）；
->   - `manage_scheduled_messages`：查看、创建、启停或删除当前群的定时消息任务（仅群聊可用）。
-> - **按名批量加载与纪元粘性保留**：`tool_search` 和 `tool_list` 是 QuickQuip 本地实现的元工具（详见 [tool-discovery.md](tool-discovery.md)）。开启按需发现时，每轮上下文信封会向模型列出当前可延迟加载的工具名，模型既可按关键词搜索，也可通过 `tool_search` 的 `select:名称1,名称2` 语法一次批量加载多个已知工具，或用 `tool_list` 浏览分组兜底。动态加载的工具在同一会话纪元（`scope × provider × model`）内跨轮次粘性保留并维持原有顺序，当轮延迟池清单会自动扣除已加载工具，同时保持 `system_prompt` 静态前缀稳定以提高缓存命中率；当纪元推进／重建、切换人格、清空会话或重启进程时自动重置。
+主面工具从会话首轮起可用。`replace` 按名单精确选取工具，空名单关闭主面工具；
+`append` 在默认内置和直挂 MCP 工具上追加。群语录和群历史工具受群聊及相应功能
+开关约束。启用原生搜索的渠道使用对应的搜索声明。
 
----
+能力包配置、MCP 选择器和预算排障见[主面工具与能力包配置](tool-discovery.md)。
+
 
 ### `providers` — 模型渠道与请求参数定义（支持多个）
 
@@ -574,7 +566,7 @@ QuickQuip 内部统一的 6 个思考档位（`low` → `ultra`）在发送给�
 | `network` | `docker` | 容器网络模式（如 `"host"`；留空使用 Docker 默认网桥） | — |
 | `container_workdir` | `docker` | 容器内部工作目录（留空使用镜像默认 WORKDIR） | — |
 
-> **最佳实践建议**：当接入像 GitHub MCP 这样包含数十个工具的大型 Server 时，生产环境强烈建议先用 `include_tools` 将范围收窄到安全的只读类工具，再配合 `settings.tools.discovery_mode` 让模型通过 `tool_search` / `tool_list` 按需加载。
+> 大型 MCP 服务可用 `include_tools` 收窄注册范围，再将审核过的只读工具归入[能力包](tool-discovery.md)。
 
 ---
 

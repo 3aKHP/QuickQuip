@@ -197,18 +197,25 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
     max_tokens: { label: '输出上限', unit: 'token' },
   },
   tools: {
-    enabled: { label: '额外启用工具', hint: '在默认白名单与 MCP 工具之上追加。' },
+    enabled: { label: '额外启用工具', hint: '填写内置工具名或唯一注册的 MCP 别名。' },
     enabled_mode: { label: '启用方式', hint: '追加＝在默认集合上加；替换＝严格只用列表内工具。' },
-    discovery_mode: { label: '工具发现', hint: '自动＝工具数量或 schema 体量达到阈值时按需检索。' },
-    discovery_min_tools: { label: '触发发现的工具数下限' },
-    discovery_min_schema_tokens: {
-      label: '触发发现的 schema 体量下限',
-      unit: 'token',
-      hint: '可延迟工具 schema 总量超过该值同样开启发现；0 关闭该控线。',
-    },
-    discovery_search_limit: { label: '每次检索返回数' },
-    discovery_max_loaded_tools: { label: '最多同时装载工具数' },
-    always_loaded: { label: '常驻工具', hint: '无论发现机制如何都直接装载。' },
+    pinned_packs: { label: '固定到主面的能力包', hint: '填写能力包 ID，按列表顺序准入。' },
+    max_main_tools: { label: '主面工具数上限' },
+    max_main_schema_tokens: { label: '主面 schema 预算', unit: 'token' },
+  },
+  capability_packs: {
+    enabled: { label: '启用能力包委派' },
+    provider_id: { label: '委派渠道', hint: '留空跟随当前对话渠道。' },
+    model: { label: '委派模型', hint: '留空使用当前会话模型或委派渠道的默认模型。' },
+    timeout_seconds: { label: '委派时限', unit: '秒' },
+    max_model_calls: { label: '每次委派的模型调用上限' },
+    max_tool_calls: { label: '每次委派的工具调用上限' },
+    max_input_tokens: { label: '单次模型输入预算', unit: 'token' },
+    max_total_tokens: { label: '委派总预算', unit: 'token' },
+    max_concurrent_global: { label: '全局并发上限' },
+    max_concurrent_per_scope: { label: '单会话并发上限' },
+    report_max_tokens: { label: '回传报告预算', unit: 'token' },
+    allow_passive: { label: '允许被动触发时委派' },
   },
   group_history: {
     enabled: {
@@ -300,7 +307,6 @@ export const MCP_NEGOTIATION_OPTIONS = ['legacy', 'auto', 'modern']
 /** 枚举值的中文显示名（提交仍用后端枚举值） */
 export const ENUM_OPTION_LABELS: Record<string, Record<string, string>> = {
   'tools.enabled_mode': { append: '追加（默认集合之上追加）', replace: '替换（只用列表内工具）' },
-  'tools.discovery_mode': { off: '关闭', on: '开启', auto: '自动（不足时按需检索）' },
 }
 
 /* ────────────────────────────────────────────────────────────────────────

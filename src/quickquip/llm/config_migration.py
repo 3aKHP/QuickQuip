@@ -18,6 +18,7 @@ from quickquip.llm.config_document import (
     _secrets,
     empty_document,
     upgrade_document,
+    RETIRED_TOOL_FIELDS,
     validate_document,
 )
 from quickquip.llm.config_fields import PARAMETER_TYPES, RANGES
@@ -195,6 +196,9 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
             value = asdict(getattr(legacy, name))
             value.pop("model_cascade", None)
             doc["settings"][name] = value
+        doc["settings"]["tools"].update({
+            key: raw["tools"][key] for key in RETIRED_TOOL_FIELDS if key in raw.get("tools", {})
+        })
         doc["style_profiles"] = dict(legacy.style_profiles)
         doc["settings"]["tools"]["enabled_mode"] = legacy.tools.enabled_mode
         if "enabled_mode" not in raw.get("tools", {}):
@@ -306,9 +310,8 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
         for key, rates in legacy.pricing.items():
             doc["pricing"].append({"provider_id": None, "model": key, **asdict(rates)})
         doc["format_version"] = 1
-        doc, pricing_changes = upgrade_document(doc)
-        for change in pricing_changes:
-            report["changes"].append({**change, "field_path": "pricing." + change["model"]})
+        doc, changes = upgrade_document(doc)
+        report["changes"].extend(changes)
         report["source_counts"] = {
             "providers": len(raw_providers),
             "models": sum(len(p.models) for p in legacy.providers.values()),

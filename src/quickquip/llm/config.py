@@ -129,17 +129,9 @@ class ToolsConfig:
     # enabled 列表的作用模式：append = 在默认白名单 + MCP 工具之上追加
     # （默认，opt-in 工具的启用路径）；replace = 精确过滤，只暴露所列工具
     enabled_mode: str = "append"  # append | replace
-    discovery_mode: str = "auto"  # off | on | auto
-    # 与默认面联动校准：私聊默认 14（群聊默认 15）、常驻 9，可延迟数 = 5–6 + MCP 工具数；
-    # 阈值 6 保持「≥2 个 MCP 工具即开启发现」的既有 auto 边界。
-    discovery_min_tools: int = 6
-    # 体量控线：可延迟工具的 schema 总 token 超过该值时 auto 同样开启
-    # 发现（与个数阈值 OR 关系）。个数制对 schema 体重不敏感——少量重型
-    # MCP 工具足以常驻挤占上下文时也应触发；0 关闭该控线。
-    discovery_min_schema_tokens: int = 2000
-    discovery_search_limit: int = 5
-    discovery_max_loaded_tools: int = 12
-    always_loaded: list[str] = field(default_factory=list)
+    pinned_packs: list[str] = field(default_factory=list)
+    max_main_tools: int = 48
+    max_main_schema_tokens: int = 12_000
 
 
 @dataclass(slots=True)
@@ -173,6 +165,36 @@ class GroupHistoryConfig:
     investigation_timeout_seconds: int = 240
     investigation_max_calls: int = 10
     investigation_tool_calls: int = 30
+
+
+@dataclass(slots=True)
+class CapabilityPackConfig:
+    id: str = ""
+    description: str = ""
+    mcp_server_id: str = ""
+    allowed_tools: list[str] = field(default_factory=list)
+    enabled: bool = True
+    hide_from_main: bool = True
+    max_tools: int = 32
+    instructions: str = ""
+    skills: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class CapabilityPacksConfig:
+    enabled: bool = False
+    provider_id: str = ""
+    model: str = ""
+    timeout_seconds: int = 90
+    max_model_calls: int = 8
+    max_tool_calls: int = 20
+    max_input_tokens: int = 32_000
+    max_total_tokens: int = 120_000
+    max_concurrent_global: int = 4
+    max_concurrent_per_scope: int = 2
+    report_max_tokens: int = 2_000
+    allow_passive: bool = False
+    packs: list[CapabilityPackConfig] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -428,6 +450,7 @@ class LLMConfig:
     revision: int = 0
     load_error: str | None = None
     source_path: Path | None = None
+    capability_packs: CapabilityPacksConfig = field(default_factory=CapabilityPacksConfig)
 
     @property
     def is_available(self) -> bool:

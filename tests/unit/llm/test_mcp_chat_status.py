@@ -111,7 +111,7 @@ def test_disabled_server_shows_off_without_detail(llm_service, monkeypatch):
 
 
 def _manager() -> MCPClientManager:
-    return MCPClientManager.__new__(MCPClientManager)
+    return MCPClientManager()
 
 
 def test_server_identity_uses_name_and_version():

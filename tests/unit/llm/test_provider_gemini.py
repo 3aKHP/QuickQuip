@@ -106,11 +106,7 @@ async def test_gemini_builtin_tool_schemas_match_parameters_contract(llm_service
     _url, _headers, payload = await client._build_request_parts(request)
 
     declarations = payload["tools"][0]["functionDeclarations"]
-    tool_list = next(item for item in declarations if item["name"] == "tool_list")
-    assert tool_list["parameters"]["properties"]["names"] == {
-        "type": "array",
-        "items": {"type": "string"},
-    }
+    assert all(item["name"] not in {"tool_search", "tool_list"} for item in declarations)
 
     missing_items: list[str] = []
     invalid_enums: list[str] = []

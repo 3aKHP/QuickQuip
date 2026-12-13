@@ -12,7 +12,6 @@ from quickquip.llm.tools import (
     LLMToolResult,
     LLMToolSpec,
     ToolExecutionContext,
-    ToolManifestEntry,
 )
 from quickquip.llm.token_estimate import estimate_tokens
 
@@ -53,70 +52,13 @@ class RegisteredTool:
     source: str = "builtin"
     category: str = ""
     keywords: list[str] | None = None
-    always_loaded: bool = False
     # 结果保留政策（ADR-0005）："bounded"（默认）或 "ephemeral"（正文不
     # 入业务持久层，tool_loop 据此把 retention 传给记录器）。
     result_retention: str = "bounded"
     # 持久化声明参数的脱敏器（ephemeral 工具必配）：入参为原始
     # arguments_json，返回可落库的白名单 JSON；None = 原样保留。
     redact_arguments: Callable[[str], str] | None = None
-
-
-def _collect_schema_argument_names(schema: dict[str, Any]) -> list[str]:
-    properties = schema.get("properties", {})
-    if not isinstance(properties, dict):
-        return []
-    return [str(name) for name in properties if str(name).strip()]
-
-
-def _normalize_search_terms(text: str) -> list[str]:
-    normalized = text.lower().replace("_", " ").replace("-", " ")
-    terms = [part for part in normalized.split() if part]
-    stripped = text.strip().lower()
-    if stripped and stripped not in terms:
-        terms.append(stripped)
-    return terms
-
-
-def _score_manifest_entry(entry: ToolManifestEntry, query: str, category: str = "") -> int:
-    query_terms = _normalize_search_terms(query)
-    if not query_terms:
-        return 0
-
-    category_filter = category.strip().lower()
-    if category_filter:
-        category_text = entry.category.lower()
-        source_text = entry.source.lower()
-        if category_filter not in category_text and category_filter not in source_text:
-            return 0
-
-    name_text = entry.name.lower().replace("_", " ")
-    description_text = entry.description.lower()
-    category_text = entry.category.lower()
-    source_text = entry.source.lower()
-    argument_text = " ".join(entry.argument_names).lower().replace("_", " ")
-    keyword_text = " ".join(entry.keywords).lower().replace("_", " ")
-    searchable_text = " ".join(
-        [name_text, description_text, category_text, source_text, argument_text, keyword_text]
-    )
-
-    score = 0
-    for term in query_terms:
-        if term == entry.name.lower() or term == name_text:
-            score += 120
-        elif term in name_text:
-            score += 80
-        if term in keyword_text:
-            score += 50
-        if term in description_text:
-            score += 35
-        if term in argument_text:
-            score += 25
-        if term in category_text or term in source_text:
-            score += 20
-        if term in searchable_text:
-            score += 5
-    return score
+    invalid_arguments_content: str = ""
 
 
 def _is_type_match(expected_type: str, value: Any) -> bool:
@@ -190,9 +132,9 @@ class ToolRegistry:
         source: str = "builtin",
         category: str = "",
         keywords: list[str] | None = None,
-        always_loaded: bool = False,
         result_retention: str = "bounded",
         redact_arguments: Callable[[str], str] | None = None,
+        invalid_arguments_content: str = "",
     ) -> None:
         self._tools[spec.name] = RegisteredTool(
             spec=spec,
@@ -200,9 +142,9 @@ class ToolRegistry:
             source=source,
             category=category,
             keywords=list(keywords or []),
-            always_loaded=always_loaded,
             result_retention=result_retention,
             redact_arguments=redact_arguments,
+            invalid_arguments_content=invalid_arguments_content,
         )
 
     def retention_of(self, name: str) -> str:
@@ -223,6 +165,10 @@ class ToolRegistry:
 
     def unregister(self, name: str) -> None:
         self._tools.pop(name, None)
+
+    def unregister_by_source(self, prefix: str) -> None:
+        for name in [name for name, tool in self._tools.items() if tool.source.startswith(prefix)]:
+            self.unregister(name)
 
     def has_tool(self, name: str) -> bool:
         return name in self._tools
@@ -247,86 +193,6 @@ class ToolRegistry:
             seen.add(normalized)
         return specs
 
-    def list_manifest(self, enabled_names: list[str] | None = None) -> list[ToolManifestEntry]:
-        if enabled_names is None:
-            tools = list(self._tools.values())
-        else:
-            enabled_set = {name.strip() for name in enabled_names if name.strip()}
-            tools = [item for item in self._tools.values() if item.spec.name in enabled_set]
-        return [
-            ToolManifestEntry(
-                name=item.spec.name,
-                description=item.spec.description,
-                source=item.source,
-                category=item.category,
-                keywords=list(item.keywords or []),
-                argument_names=_collect_schema_argument_names(item.spec.input_schema),
-                always_loaded=item.always_loaded,
-            )
-            for item in tools
-        ]
-
-    def list_groups(self, enabled_names: list[str] | None = None) -> list[dict[str, Any]]:
-        groups: dict[str, dict[str, Any]] = {}
-        for entry in self.list_manifest(enabled_names):
-            group_name = entry.category or entry.source or "builtin"
-            group = groups.setdefault(
-                group_name,
-                {
-                    "name": group_name,
-                    "source": entry.source,
-                    "tool_count": 0,
-                    "sample_tools": [],
-                },
-            )
-            group["tool_count"] += 1
-            if len(group["sample_tools"]) < 5:
-                group["sample_tools"].append(entry.name)
-        return sorted(groups.values(), key=lambda item: str(item["name"]))
-
-    def list_manifest_page(
-        self,
-        *,
-        enabled_names: list[str] | None = None,
-        group: str = "",
-        page: int = 1,
-        limit: int = 20,
-    ) -> tuple[list[ToolManifestEntry], int]:
-        group_filter = group.strip().lower()
-        entries = self.list_manifest(enabled_names)
-        if group_filter:
-            entries = [
-                item for item in entries
-                if group_filter in (item.category or "").lower()
-                or group_filter in item.source.lower()
-            ]
-        entries.sort(key=lambda item: item.name)
-        total = len(entries)
-        safe_limit = max(1, min(limit, 50))
-        safe_page = max(1, page)
-        start = (safe_page - 1) * safe_limit
-        return entries[start:start + safe_limit], total
-
-    def search_manifest(
-        self,
-        query: str,
-        *,
-        enabled_names: list[str] | None = None,
-        exclude_names: list[str] | None = None,
-        category: str = "",
-        limit: int = 5,
-    ) -> list[ToolManifestEntry]:
-        excluded = {name.strip() for name in exclude_names or [] if name.strip()}
-        scored: list[tuple[int, ToolManifestEntry]] = []
-        for entry in self.list_manifest(enabled_names):
-            if entry.name in excluded:
-                continue
-            score = _score_manifest_entry(entry, query, category)
-            if score > 0:
-                scored.append((score, entry))
-        scored.sort(key=lambda item: (-item[0], item[1].name))
-        return [entry for _, entry in scored[: max(1, min(limit, 20))]]
-
     async def execute(self, call: LLMToolCall, context: ToolExecutionContext) -> LLMToolResult:
         registered = self._tools.get(call.name)
         if registered is None:
@@ -343,7 +209,7 @@ class ToolRegistry:
             return LLMToolResult(
                 call_id=call.id,
                 name=call.name,
-                content=f"工具参数 JSON 解析失败：{exc}",
+                content=registered.invalid_arguments_content or f"工具参数 JSON 解析失败：{exc}",
                 is_error=True,
             )
 
@@ -353,7 +219,7 @@ class ToolRegistry:
             return LLMToolResult(
                 call_id=call.id,
                 name=call.name,
-                content=f"工具参数校验失败：{exc}",
+                content=registered.invalid_arguments_content or f"工具参数校验失败：{exc}",
                 is_error=True,
             )
 

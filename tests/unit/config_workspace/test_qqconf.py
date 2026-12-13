@@ -355,3 +355,35 @@ def test_group_concurrency_round_trip_and_old_workspace_default(workspace, proje
         "group_max_concurrency"
     ] == 6
     assert workspace.refresh()["workspace_changes"] == workspace.refresh()["source_changes"] == []
+
+
+def test_format_two_workspace_merges_unpacked_edits_and_can_publish(workspace, project):
+    from copy import deepcopy
+    from quickquip.config_workspace.layout import workspace_files
+    from quickquip.config_sync.endpoint import Endpoint
+
+    root, service = project
+    state = workspace.storage.state()
+    old_state = deepcopy(state)
+    doc = old_state["base"]["document"]
+    doc["format_version"] = 2
+    doc["settings"]["tools"] = {
+        "enabled": ["tool_list"], "enabled_mode": "replace",
+        "discovery_mode": "on", "discovery_min_tools": 7,
+    }
+    old_state["base"]["document"]["settings"].pop("capability_packs")
+    workspace.storage.save(
+        workspace_files(state["base"]), workspace_files(old_state["base"]), old_state,
+    )
+    provider = workspace.storage.directory / "db/llm/providers/alpha.toml"
+    provider.write_text(provider.read_text().replace("temperature = 1.0", "temperature = 0.6"))
+    draft = service.read()
+    draft["document"]["providers"][0]["parameters"]["timeout_seconds"] = 42
+    service.replace(draft["document"], draft["revision"])
+    workspace.pack()
+    merged = Endpoint(root).capture()["bundle"]["document"]
+    assert merged["format_version"] == 3
+    params = merged["providers"][0]["parameters"]
+    assert params["temperature"] == 0.6 and params["timeout_seconds"] == 42
+    assert merged["settings"]["tools"]["enabled_mode"] == "append"
+    assert "discovery_mode" not in merged["settings"]["tools"]

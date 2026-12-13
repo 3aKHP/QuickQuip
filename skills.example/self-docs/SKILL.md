@@ -39,7 +39,7 @@ description: QuickQuip 官方、与部署版本对齐的公开文档副本：群
 | ADR 编写模板 | `references/docs-dev-adr-template.md` |
 | 群聊命令（触发 AI、语录、留言、管理员命令等） | `references/docs-user-group-commands.md` |
 | 群内游戏玩法（金币经济等） | `references/docs-user-group-games.md` |
-| AI 工具发现（用户视角） | `references/docs-user-llm-tool-discovery.md` |
+| 会话工具与群聊历史（用户视角） | `references/docs-user-llm-tool-discovery.md` |
 | AI Skill 扩展能力（用户视角） | `references/docs-user-llm-skills.md` |
 | 私聊命令、私聊与群聊区别 | `references/docs-user-private-commands.md` |
 | 新三国梗触发 | `references/docs-user-three-kingdoms-memes.md` |
@@ -56,7 +56,7 @@ description: QuickQuip 官方、与部署版本对齐的公开文档副本：群
 | 记录身份迁移与验收 | `references/docs-admin-record-identities.md` |
 | 敏感词过滤器 | `references/docs-admin-sensitive-filter.md` |
 | Skill 系统部署与安全模型 | `references/docs-admin-skills.md` |
-| LLM 工具发现配置 | `references/docs-admin-tool-discovery.md` |
+| 主面工具与能力包配置 | `references/docs-admin-tool-discovery.md` |
 | Web Admin 管理后台 | `references/docs-admin-web-admin.md` |
 | 项目架构与结构 | `references/docs-dev-architecture.md` |
 | LLM 模块实现说明 | `references/docs-dev-llm-module.md` |
@@ -75,7 +75,7 @@ description: QuickQuip 官方、与部署版本对齐的公开文档副本：群
 | Skill 编写与脚本教程 | `references/docs-dev-skill-tutorial.md` |
 | MCP 概念与接入教程 | `references/docs-dev-mcp-tutorial.md` |
 | STS 公式化回复模块 | `references/docs-dev-sts-formula.md` |
-| 工具发现实现说明 | `references/docs-dev-tool-discovery.md` |
+| 主面冻结与派发契约 | `references/docs-dev-tool-discovery.md` |
 | CR 评审流程、独立评审 agent 约定 | `references/claude-agents-quickquip-cr-reviewer.md` |
 | 提 Issue（备忘/Memo 模板） | `references/github-issue_template-memo.md` |
 | 提 PR 怎么写（通用模板、变更分级） | `references/github-pull_request_template.md` |

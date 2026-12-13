@@ -19,6 +19,7 @@ from quickquip.config_sync.bundle import (
     validate_bundle,
 )
 from quickquip.config_sync.state import State, identifier
+from quickquip.llm.config_document import upgrade_document
 from quickquip.llm.config_errors import ConfigError
 from quickquip.llm.config_service import ConfigService
 
@@ -78,7 +79,7 @@ class Endpoint:
         raw_draft_hash, raw_published_hash = digest(draft), digest(published)
         from quickquip.llm.config_document import validate_document
 
-        draft = validate_document(draft, config_dir=self.root / "config")
+        draft = validate_document(upgrade_document(draft)[0], config_dir=self.root / "config")
         published = validate_document(published, config_dir=self.root / "config")
         document = draft if source == "draft" else published
         bundle = validate_bundle({"format": FORMAT, "document": document, "assets": assets})

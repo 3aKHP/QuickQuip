@@ -27,7 +27,7 @@
 
 ## 文档导航
 
-- `docs/index.md` → `references/docs-index.md` — QuickQuip 文档导航 ｜ 关键词：/skill list、.env、generation.toml、awakening.toml、chat_rules.toml、games.toml、sensitive_words.toml、personas/、env-agent、tool_search
+- `docs/index.md` → `references/docs-index.md` — QuickQuip 文档导航 ｜ 关键词：/skill list、.env、generation.toml、awakening.toml、chat_rules.toml、games.toml、sensitive_words.toml、personas/、env-agent、skills/
 
 ## 项目术语
 
@@ -38,7 +38,7 @@
 - `docs/user/group-commands.md` → `references/docs-user-group-commands.md` — QuickQuip 群内指令速查 ｜ 关键词：/ai 你的问题、/search 关键词、/roll 2d6、/ai、/ai 你觉得今天适合熬夜吗、@机器人 这句话是什么意思、/search news 关键词、/search finance 关键词、/search news OpenAI 最新模型、/defectify
 - `docs/user/group-games.md` → `references/docs-user-group-games.md` — QuickQuip 群内游戏指南 ｜ 关键词：config/games.toml、/game start 数字炸弹、/game start 21点 200、/game start 俄罗斯轮盘 200、/注册牛牛、/签到、/金币、/金币排行、/game list、/game stop
 - `docs/user/llm-skills.md` → `references/docs-user-llm-skills.md` — AI Skill 扩展能力说明 ｜ 关键词：/ai、/skill list、/ai 你的 /quote 命令怎么用？、/ai 你支持什么配置？、/ai 这个报错是什么意思？、/ai 服务器现在负载高吗？、/ai 内存还剩多少？磁盘快满了吗？、/ai 机器人怎么有点卡，是不是内存不足？
-- `docs/user/llm-tool-discovery.md` → `references/docs-user-llm-tool-discovery.md` — AI 工具发现说明 ｜ 关键词：/ai 搜一下 Python 3.13 的官方发布公告、/ai 查查群里有没有关于阿桃喜欢什么的记忆、/llm mcp、draw_svg、/ai 用 GitHub 工具列出 3aKHP/QuickQuip 当前仍开放的 issue、/ai 用 draw_svg 画一张架构草图、/llm history on、/llm history status、/llm history off、/llm history reset
+- `docs/user/llm-tool-discovery.md` → `references/docs-user-llm-tool-discovery.md` — 会话工具与群聊历史 ｜ 关键词：/ai 搜一下 Python 3.13 的官方发布公告、/ai 查查群里有没有关于阿桃喜欢什么的记忆、/llm mcp、draw_svg、/ai 用 GitHub 工具列出 3aKHP/QuickQuip 当前仍开放的 issue、/ai 用 draw_svg 画一张架构草图、/llm history on、/llm history status、/llm history off、/llm history reset
 - `docs/user/private-commands.md` → `references/docs-user-private-commands.md` — QuickQuip 私聊指令速查 ｜ 关键词：/ai、/start_session、/end_session、/resume_session、<尖括号>、[方括号]、/resume_session [N]、/sessions、/delete_session N、/start_session --preset "请用英文回复"
 - `docs/user/three-kingdoms-memes.md` → `references/docs-user-three-kingdoms-memes.md` — 新三国梗触发指南 ｜ 关键词：config/presets/three_kingdoms.toml、config/chat_rules.toml
 
@@ -62,7 +62,7 @@
 - `docs/admin/sensitive-filter.md` → `references/docs-admin-sensitive-filter.md` — 敏感词过滤部署与维护 ｜ 关键词：config/sensitive_words.toml、words、block、soft、/llm reload、/llm health verbose、sensitive_filter、GET /ops/api/sensitive-filter/status、output_citation、[内容已屏蔽]
 - `docs/admin/skills.md` → `references/docs-admin-skills.md` — Skill 系统（`skills/`） ｜ 关键词：skills/、description、SKILL.md、references/、scripts/、.py、.sh、self-docs、host-healthcheck、settings.skills.catalog_dir
 - `docs/admin/storage-migration.md` → `references/docs-admin-storage-migration.md` — 将配置与运行数据分开存储（存储迁移指南） ｜ 关键词：1.16.3、schema 3、1.16.4、data/llm_config.db、migration_required、init、start.bat、config/managed/config.db、data/config_runtime.db、config/managed/scheduled_messages.json
-- `docs/admin/tool-discovery.md` → `references/docs-admin-tool-discovery.md` — LLM 工具发现配置 ｜ 关键词：always_loaded、query_group_quotes、tool_search、select:名称1,名称2、scope × provider × model、system_prompt、settings.tools、enabled、append、enabled_mode = "replace"
+- `docs/admin/tool-discovery.md` → `references/docs-admin-tool-discovery.md` — 主面工具与能力包配置 ｜ 关键词：/llm status、append、draw_svg、get_health_status、replace、max_main_tools、max_main_schema_tokens、use_capability、pinned_packs、include_tools
 - `docs/admin/web-admin.md` → `references/docs-admin-web-admin.md` — Web Admin 管理后台 ｜ 关键词：/ops/、.env、WEB_ADMIN_PASSWORD、start.bat、http://127.0.0.1:5104/ops/、ssh -N -L 5104:127.0.0.1:5104 user@server、web-admin、up -d、/ops/#/stats、/llm effort
 
 ## 开发文档
@@ -86,7 +86,7 @@
 - `docs/dev/sts-formula.md` → `references/docs-dev-sts-formula.md` — STS 公式化回复模块 ｜ 关键词：quickquip.sts、quickquip.llm、formulas/card_le/、formulas/defectify/、/defectify、nkhoit/spire-archive、v0.107.1、scripts/maintenance/refresh_sts_lexicon.py、src/quickquip/sts/sts_lexicon.json、14e05c09dc38
 - `docs/dev/style.md` → `references/docs-dev-style.md` — QuickQuip 代码规范与架构原则 ｜ 关键词：architecture.md、branching.md、documenting.md、line-length = 100、E + F、any、data/、.env、prod/、utils.py
 - `docs/dev/testing.md` → `references/docs-dev-testing.md` — QuickQuip 测试纪律 ｜ 关键词：style.md、CONTRIBUTING.md、branching.md、in、len(MCP_FAILURE_KINDS) == 8、isinstance(result, str)、sleep、try、assert False、except Exception
-- `docs/dev/tool-discovery.md` → `references/docs-dev-tool-discovery.md` — LLM 工具发现实现说明 ｜ 关键词：always_loaded、tool_search、select:、tool_list、LLMRequest.tools、src/quickquip/llm/tools.py、LLMToolSpec、ToolManifestEntry、src/quickquip/llm/tool_registry.py、src/quickquip/llm/service_parts/tools.py
+- `docs/dev/tool-discovery.md` → `references/docs-dev-tool-discovery.md` — LLM 主面冻结与派发契约 ｜ 关键词：surface_plan.py、EpochManager.bind_surface、surface、tests/unit/llm/、tests/integration/test_capability_pack.py
 - `docs/dev/versioning.md` → `references/docs-dev-versioning.md` — QuickQuip 版本号约定 ｜ 关键词：Major.Minor.Patch、branching.md、pyproject.toml、version、frontend/package.json、1.15.1-dev.0、1.15.1-dev.1、1.15.1-rc.1、1.15.1、1.16.0-dev.0
 - `docs/dev/web-admin.md` → `references/docs-dev-web-admin.md` — Web Admin 会话与执行机制 ｜ 关键词：HttpOnly、auth_basic、/ops/api/*、429、/ops/、GET /ops/api/auth/me、WEB_ADMIN_PASSWORD、POST /ops/api/auth/login、Set-Cookie、POST /ops/api/auth/logout
 

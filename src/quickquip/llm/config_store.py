@@ -21,7 +21,7 @@ DOCUMENT_ONLY_SETTINGS = {
     }),
     # 体量控线阈值无关系查询需求；文档式存储保持既有库 tools_settings
     # 列集不变（对照 parameters 的 DOCUMENT_ONLY_PARAMETERS 同款策略）。
-    "tools": frozenset({"discovery_min_schema_tokens"}),
+    "tools": frozenset({"pinned_packs", "max_main_tools", "max_main_schema_tokens"}),
     # #72 群聊历史查询全局面：整节无关系查询需求，全部走文档式存储，
     # 既有库不新增 group_history_settings 表（空投影段跳过建表）。
     "group_history": frozenset({
@@ -32,6 +32,20 @@ DOCUMENT_ONLY_SETTINGS = {
         "investigation_max_calls",
         "investigation_tool_calls",
     }),
+    "capability_packs": frozenset({
+        "enabled", "provider_id", "model", "timeout_seconds", "max_model_calls",
+        "max_tool_calls", "max_input_tokens", "max_total_tokens", "max_concurrent_global",
+        "max_concurrent_per_scope", "report_max_tokens", "allow_passive", "packs",
+    }),
+}
+LEGACY_PROJECTED_SETTINGS_COLUMNS = {
+    "tools": (
+        ("discovery_mode", "TEXT", "auto"),
+        ("discovery_min_tools", "INTEGER", 6),
+        ("discovery_search_limit", "INTEGER", 5),
+        ("discovery_max_loaded_tools", "INTEGER", 12),
+        ("always_loaded", "TEXT", "[]"),
+    ),
 }
 # These parameters are read from the configuration document. Keep the
 # existing schema-4 parameter columns for relational lookups.
@@ -111,12 +125,17 @@ def declared_schema(*, legacy=False):
             fields.pop("client_cluster", None)
         if name == "mcp":
             fields["servers"] = {"type": "array"}
-        if not fields:
+        settings_columns = ", ".join(filter(None, (
+            _columns(fields),
+            ", ".join(f'"{key}" {kind}' for key, kind, _ in
+                      LEGACY_PROJECTED_SETTINGS_COLUMNS.get(name, ())),
+        )))
+        if not settings_columns:
             # 全量 document-only 的 section（如 group_history）：不建关系表。
             continue
         statements.append(
             f'CREATE TABLE IF NOT EXISTS "{name}_settings" '
-            f"(singleton INTEGER PRIMARY KEY CHECK(singleton=1), {_columns(fields)});"
+            f"(singleton INTEGER PRIMARY KEY CHECK(singleton=1), {settings_columns});"
         )
     return "\n".join(statements)
 
@@ -329,7 +348,10 @@ def project_document(conn, document):
     """Maintain relational indexes in the same transaction as the draft."""
     from quickquip.llm.config_fields import field_registry
 
+    from quickquip.llm.config_document import FORMAT_VERSION
+
     registry = field_registry()
+    legacy = document.get("format_version", FORMAT_VERSION) < 3
     for name, section_fields in registry["settings"].items():
         # 全量 document-only 的 section 没有关系表（declared_schema 跳过）。
         hidden = DOCUMENT_ONLY_SETTINGS.get(name, ())
@@ -386,6 +408,14 @@ def project_document(conn, document):
         conn.execute("INSERT INTO config_settings VALUES(?,?)", (name, dumps(settings)))
         projected = {k: v for k, v in settings.items()
                      if k not in DOCUMENT_ONLY_SETTINGS.get(name, ())}
+        if name == "tools":
+            projected = {
+                key: settings[key] for key in ("enabled", "enabled_mode") if key in settings
+            }
+            projected.update({
+                key: settings.get(key, default) if legacy else default
+                for key, _, default in LEGACY_PROJECTED_SETTINGS_COLUMNS[name]
+            })
         if not projected:
             continue
         _insert_fields(conn, f"{name}_settings", {"singleton": 1}, projected)

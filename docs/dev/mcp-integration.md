@@ -99,11 +99,10 @@ MCP 集成由三层组成：
 
 MCP 总开关与单服务 `enabled` 控制连接装载，全局开关 `settings.runtime.tool_calling_enabled`（默认 `false`）控制是否向模型开放工具调用。
 
-接入包含大量工具的 MCP 服务时，建议先在 `settings.mcp.servers` 中用 `include_tools`／`exclude_tools` 裁剪需要注册的子集，再由 `settings.tools` 管理请求装载策略。默认 `discovery_mode = "auto"` 在可延迟工具数量超过 `discovery_min_tools` 或可延迟工具 Schema 估算总体积超过 `discovery_min_schema_tokens` 时自动开启按需发现：首轮请求携带 `always_loaded` 常驻工具与当前纪元已加载工具，模型通过 `tool_search`（支持关键词检索与 `select:` 精确批量加载）或 `tool_list` 按需装载目标 MCP 工具，装载结果进入下一轮请求并在同一会话纪元内跨轮保留。
+接入大型 MCP 服务时，用 `include_tools` 和 `exclude_tools` 裁剪注册范围。
+主面按已审核的固定能力包和直挂 MCP 服务分组准入，详情见[主面冻结与派发契约](tool-discovery.md)。
+严格白名单使用唯一注册的 MCP 别名，并显式列入需要的委派入口。
 
-若将 `settings.tools.enabled_mode` 设为严格的 `"replace"` 白名单，须同时列入 `tool_search`、`tool_list` 及所需 MCP 工具的生成别名。工具发现的完整契约与测试入口见 [`tool-discovery.md`](tool-discovery.md)。
-
----
 
 ## 7. 扩展与维护
 

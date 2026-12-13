@@ -14,6 +14,7 @@ from quickquip.llm.personas import (
     _read_personas as _personas_read,
 )
 from quickquip.llm.skills import MAX_SCRIPT_TIMEOUT_MS
+from quickquip.llm.config_document import parse_capability_packs
 from quickquip.llm.config_fields import check_provider_concurrency, check_value
 from quickquip.llm.config import (
     TriggerConfig,
@@ -463,6 +464,7 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
     tools_raw = expand_env_value(as_dict(data.get("tools")))
     skills_raw = expand_env_value(as_dict(data.get("skills")))
     group_history_raw = expand_env_value(as_dict(data.get("group_history")))
+    capability_packs_raw = expand_env_value(data.get("capability_packs", {}))
     mcp_raw = expand_env_value(as_dict(data.get("mcp")))
     daily_summary_raw = expand_env_value(as_dict(data.get("daily_summary")))
     daily_briefing_raw = expand_env_value(as_dict(data.get("daily_briefing")))
@@ -619,20 +621,9 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
         tools=ToolsConfig(
             enabled=_enabled_tools,
             enabled_mode=_enabled_mode,
-            discovery_mode=str(tools_raw.get("discovery_mode", "auto")).strip().lower() or "auto",
-            discovery_min_tools=max(1, int(tools_raw.get("discovery_min_tools", 6))),
-            discovery_min_schema_tokens=max(
-                0, int(tools_raw.get("discovery_min_schema_tokens", 2000))
-            ),
-            discovery_search_limit=max(1, min(int(tools_raw.get("discovery_search_limit", 5)), 20)),
-            discovery_max_loaded_tools=max(
-                1, min(int(tools_raw.get("discovery_max_loaded_tools", 12)), 64)
-            ),
-            always_loaded=[
-                str(item).strip()
-                for item in tools_raw.get("always_loaded", [])
-                if str(item).strip()
-            ],
+            pinned_packs=list(tools_raw.get("pinned_packs", [])),
+            max_main_tools=int(tools_raw.get("max_main_tools", 48)),
+            max_main_schema_tokens=int(tools_raw.get("max_main_schema_tokens", 12000)),
         ),
         group_history=GroupHistoryConfig(
             enabled=as_bool(group_history_raw.get("enabled", False), default=False),
@@ -650,6 +641,7 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
                 1, min(int(group_history_raw.get("investigation_tool_calls", 30)), 128)
             ),
         ),
+        capability_packs=parse_capability_packs(capability_packs_raw),
         skills=SkillsConfig(
             enabled=as_bool(skills_raw.get("enabled", True), default=True),
             catalog_dir=str(skills_raw.get("catalog_dir", "")).strip(),
@@ -834,8 +826,6 @@ def _validate_and_fix_config(config: LLMConfig) -> None:
         config.runtime.default_persona = fallback
 
     # -- tools --
-    if config.tools.discovery_mode not in {"off", "on", "auto"}:
-        config.tools.discovery_mode = "auto"
 
     # -- per-provider validation: collect and prune --
     bad_providers: list[str] = []

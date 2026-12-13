@@ -9,7 +9,6 @@ from quickquip.llm.tools import LLMToolCall
 
 async def test_service_memory_write_preserves_loop_prefix(llm_service, patch_provider_builder):
     mid = llm_service.remember_memory("10001", "旧安排：周六八点联机")
-    llm_service.config.tools.discovery_mode = "off"
     requests = []
 
     class Client:

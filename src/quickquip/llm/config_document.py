@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit, parse_qsl
 
 from quickquip.common.config_utils import expand_env_value
@@ -38,6 +38,7 @@ from quickquip.llm.config_fields import (
     metadata,
 )
 from quickquip.llm.personas import load_personas
+from quickquip.llm.skills.parser import MAX_NAME_LENGTH, SKILL_NAME_PATTERN
 from quickquip.llm.client_fingerprints.catalog import (
     PROTOCOLS, get_catalog, FingerprintRuntime, header_value, resolve_profile,
     validate_provider_headers,
@@ -58,9 +59,10 @@ __all__ = [
     "environment_name_occurrence",
     "environment_references",
 ]
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 ROUTES = ("daily_summary", "daily_briefing", "weekly_report", "monthly_report")
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_CAPABILITY_PACK_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _OCCURRENCE_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _SECRET_KEY = re.compile(
@@ -93,26 +95,86 @@ def restore_runtime_defaults(document: dict) -> None:
     """Restore fields introduced after existing managed snapshots were written."""
     runtime = document["settings"]["runtime"]
     runtime.setdefault("group_max_concurrency", c.RuntimeConfig().group_max_concurrency)
+    document["settings"].setdefault("capability_packs", asdict(c.CapabilityPacksConfig()))
 
 
-def upgrade_document(document: Any) -> tuple[Any, list[dict]]:
-    """Deterministically lift a format-1 exchange document to the current format.
+RETIRED_TOOL_FIELDS = (
+    "discovery_mode", "discovery_min_tools", "discovery_min_schema_tokens",
+    "discovery_search_limit", "discovery_max_loaded_tools", "always_loaded",
+)
+RETIRED_TOOL_NAMES = ("tool_search", "tool_list")
 
-    Format 2 bills only by ``(provider_id, model)``. Format-1 catch-all prices
-    (``provider_id`` null) become provider prices when they name exactly one
-    owner; every other catch-all is dropped. Malformed input is returned as-is
-    for ``validate_document`` to reject.
-    """
+
+class DocumentUpgradeChange(TypedDict):
+    kind: Literal[
+        "converted", "unknown_provider_dropped", "ambiguous_dropped", "superseded_dropped",
+        "unmatched_dropped", "duplicate_dropped", "retired_field_dropped", "retired_tool_dropped",
+        "empty_replace_lifted_to_append",
+    ]
+    field_path: str
+    model: NotRequired[str]
+    provider_id: NotRequired[str]
+    target_model: NotRequired[str]
+    tool: NotRequired[str]
+    candidates: NotRequired[list[str]]
+
+
+TOOL_UPGRADE_KINDS = frozenset({
+    "retired_field_dropped", "retired_tool_dropped", "empty_replace_lifted_to_append",
+})
+
+
+def upgrade_document(document: Any) -> tuple[Any, list[DocumentUpgradeChange]]:
+    """Upgrade historical documents without changing their stored representation."""
     if not isinstance(document, dict) or type(document.get("format_version")) is not int:
         return document, []
-    if document["format_version"] != 1:
+    if document["format_version"] not in (1, 2):
         return document, []
     doc = deepcopy(document)
+    changes = _upgrade_pricing(doc) if doc["format_version"] == 1 else []
+    settings = doc.setdefault("settings", {})
+    if isinstance(settings, dict):
+        tools = settings.setdefault("tools", {})
+        if isinstance(tools, dict):
+            for key in RETIRED_TOOL_FIELDS:
+                if key in tools:
+                    del tools[key]
+                    changes.append({
+                        "kind": "retired_field_dropped", "field_path": f"settings.tools.{key}",
+                    })
+            enabled = tools.get("enabled", [])
+            if tools.get("enabled_mode") == "replace" and enabled == []:
+                tools["enabled_mode"] = "append"
+                changes.append({
+                    "kind": "empty_replace_lifted_to_append",
+                    "field_path": "settings.tools.enabled_mode",
+                })
+            if isinstance(enabled, list):
+                tools["enabled"] = [name for name in enabled if name not in RETIRED_TOOL_NAMES]
+                changes.extend(
+                    {"kind": "retired_tool_dropped", "field_path": "settings.tools.enabled",
+                     "tool": name}
+                    for name in enabled if name in RETIRED_TOOL_NAMES
+                )
+            for key, value in asdict(c.ToolsConfig()).items():
+                tools.setdefault(key, value)
+        packs = settings.setdefault("capability_packs", asdict(c.CapabilityPacksConfig()))
+        if isinstance(packs, dict) and isinstance(packs.get("packs"), list):
+            for pack in packs["packs"]:
+                if isinstance(pack, dict):
+                    pack.setdefault("instructions", "")
+                    pack.setdefault("skills", [])
     doc["format_version"] = FORMAT_VERSION
+    return doc, changes
+
+
+def _upgrade_pricing(doc: dict) -> list[DocumentUpgradeChange]:
+    """Assign historical catch-all prices to a unique provider where possible."""
+    doc["format_version"] = 2
     prices = doc.get("pricing", [])
     providers = doc.get("providers", [])
     if not isinstance(prices, list) or not isinstance(providers, list):
-        return doc, []
+        return []
     configured: dict[str, set] = {}
     for provider in providers:
         if isinstance(provider, dict) and isinstance(provider.get("id"), str):
@@ -172,7 +234,7 @@ def upgrade_document(document: Any) -> tuple[Any, list[dict]]:
                 changes.append({**base, "kind": "converted", "provider_id": target[0],
                                 "target_model": target[1]})
     doc["pricing"] = kept
-    return doc, changes
+    return changes
 
 
 def _object(value: Any, path: str, allowed: set[str] | None = None) -> dict:
@@ -318,6 +380,43 @@ def _validate_mcp(raw: dict) -> dict:
                 reject(path, "auto/modern 协商需要 HTTP 与支持的协议版本")
         result["servers"].append(item)
     return result
+
+
+def parse_capability_packs(raw: Any) -> c.CapabilityPacksConfig:
+    path = "settings.capability_packs"
+    _object(raw, path)
+    options = {key: value for key, value in raw.items() if key != "packs"}
+    check_fields(options, c.CapabilityPacksConfig, path)
+    packs = []
+    seen = set()
+    claimed: set[tuple[str, str]] = set()
+    for i, entry in enumerate(_list(raw.get("packs", []), f"{path}.packs")):
+        location = f"{path}.packs[{i}]"
+        check_fields(entry, c.CapabilityPackConfig, location)
+        pack = c.CapabilityPackConfig(**entry)
+        if not _CAPABILITY_PACK_ID.fullmatch(pack.id) or pack.id in seen:
+            reject(location + ".id", "能力包 ID 须唯一且符合 [a-z0-9][a-z0-9_-]{0,31}")
+        seen.add(pack.id)
+        _text(pack.mcp_server_id, location + ".mcp_server_id", nonempty=True)
+        check_value(pack.max_tools, int, location + ".max_tools", "capability_packs.pack.max_tools")
+        allowed = pack.allowed_tools
+        if (pack.enabled and not allowed) or any(not name.strip() for name in allowed):
+            reject(location + ".allowed_tools", "启用的能力包须配置只读工具白名单，名单不得含空项")
+        if len(allowed) > pack.max_tools:
+            reject(location + ".allowed_tools", "工具白名单超出 max_tools")
+        selectors = {(pack.mcp_server_id, name.strip()) for name in allowed}
+        if claimed & selectors:
+            reject(location + ".allowed_tools", "同一 MCP 工具只能归属一个能力包")
+        claimed.update(selectors)
+        if len(pack.instructions) > 4000:
+            reject(location + ".instructions", "说明最多 4000 字符")
+        if len(pack.skills) > 64 or len(set(pack.skills)) != len(pack.skills) or any(
+            len(name) > MAX_NAME_LENGTH or not SKILL_NAME_PATTERN.fullmatch(name)
+            for name in pack.skills
+        ):
+            reject(location + ".skills", "技能名须有效且唯一，最多 64 项")
+        packs.append(pack)
+    return c.CapabilityPacksConfig(**options, packs=packs)
 
 
 def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
@@ -470,6 +569,8 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
         raw = raw_settings.get(name, {})
         if name == "mcp":
             output["settings"][name] = _validate_mcp(raw)
+        elif name == "capability_packs":
+            output["settings"][name] = asdict(parse_capability_packs(raw))
         else:
             check_fields(raw, cls, "settings." + name, exclude=("model_cascade",))
             output["settings"][name].update(raw)
@@ -522,6 +623,28 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
                 "settings.group_history",
                 allow_default=True,
             )
+    capabilities = output["settings"]["capability_packs"]
+    pinned = output["settings"]["tools"]["pinned_packs"]
+    if len(set(pinned)) != len(pinned) or set(pinned) - {p["id"] for p in capabilities["packs"]}:
+        reject("settings.tools.pinned_packs", "固定到主面的能力包须存在且不能重复")
+    if set(output["settings"]["tools"]["enabled"]) & set(RETIRED_TOOL_NAMES):
+        reject("settings.tools.enabled", "工具列表包含已退役的工具")
+    if capabilities["provider_id"]:
+        _reference(
+            {key: capabilities[key] for key in ("provider_id", "model")},
+            models,
+            "settings.capability_packs",
+            allow_default=True,
+        )
+    if capabilities["enabled"]:
+        server_ids = {server["id"] for server in output["settings"]["mcp"]["servers"]}
+        for i, pack in enumerate(capabilities["packs"]):
+            if pack["enabled"] and pack["mcp_server_id"] not in server_ids:
+                reject(
+                    f"settings.capability_packs.packs[{i}].mcp_server_id",
+                    "能力包引用的 MCP 服务器不存在",
+                    "dependency_conflict",
+                )
     seen_prices = set()
     for i, entry in enumerate(_list(doc.get("pricing", []), "pricing")):
         location = f"pricing[{i}]"
@@ -607,6 +730,9 @@ def dependencies(document: dict) -> list[dict]:
             history["investigation_provider_id"],
             history["investigation_model"] or None,
         )
+    capabilities = document["settings"].get("capability_packs", {})
+    if capabilities.get("provider_id"):
+        edge("settings.capability_packs", capabilities["provider_id"], capabilities.get("model"))
     for provider in document["providers"]:
         pid = provider["id"]
         edge(f"providers.{pid}.default_model", pid, provider["default_model"])
@@ -643,6 +769,10 @@ def compile_document(
                 enabled=mcp["enabled"],
                 servers=[c.MCPServerConfig(**expand_env_value(s)) for s in mcp["servers"]],
             )
+        elif name == "capability_packs":
+            raw = doc["settings"][name].copy()
+            packs = [c.CapabilityPackConfig(**pack) for pack in raw.pop("packs")]
+            config.capability_packs = c.CapabilityPacksConfig(**raw, packs=packs)
         else:
             setattr(config, name, cls(**deepcopy(doc["settings"][name])))
     config.personas = load_personas(directory / "personas")

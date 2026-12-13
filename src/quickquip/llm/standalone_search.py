@@ -181,7 +181,6 @@ def register_web_tool(registry) -> None:
         execute_web,
         category="search",
         keywords=["搜索", "网页", "find", "web"],
-        always_loaded=True,
     )
 
 

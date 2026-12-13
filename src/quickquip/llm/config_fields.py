@@ -19,6 +19,7 @@ SETTINGS = {
     "tools": c.ToolsConfig,
     "skills": c.SkillsConfig,
     "group_history": c.GroupHistoryConfig,
+    "capability_packs": c.CapabilityPacksConfig,
     "mcp": c.MCPConfig,
     "daily_summary": c.DailySummaryConfig,
     "daily_briefing": c.DailyBriefingConfig,
@@ -95,13 +96,20 @@ RANGES = {
     "auto_search.search_max_calls_per_round": (1, 32),
     "quick_judge.timeout": (0.5, None),
     "quick_judge.max_tokens": (8, None),
-    "tools.discovery_min_tools": (1, None),
-    "tools.discovery_min_schema_tokens": (0, None),
-    "tools.discovery_search_limit": (1, 20),
-    "tools.discovery_max_loaded_tools": (1, 64),
     "group_history.investigation_timeout_seconds": (1, 3600),
     "group_history.investigation_max_calls": (1, 32),
     "group_history.investigation_tool_calls": (1, 128),
+    "capability_packs.timeout_seconds": (1, 600),
+    "capability_packs.max_model_calls": (1, 24),
+    "capability_packs.max_tool_calls": (1, 64),
+    "capability_packs.max_input_tokens": (1024, 262_144),
+    "capability_packs.max_total_tokens": (2048, 2_000_000),
+    "capability_packs.max_concurrent_global": (1, 32),
+    "capability_packs.max_concurrent_per_scope": (1, 16),
+    "capability_packs.report_max_tokens": (128, 8192),
+    "tools.max_main_tools": (8, 128),
+    "tools.max_main_schema_tokens": (1000, 64000),
+    "capability_packs.pack.max_tools": (1, 64),
     "skills.script_timeout_ms": (1, MAX_SCRIPT_TIMEOUT_MS),
     "image_preprocessing.max_tokens": (80, c.MAX_IMAGE_PREPROCESSING_TOKENS),
     "daily_summary.summary_length_hint": (100, None),
@@ -119,7 +127,6 @@ ENUMS = {
     "cache_ttl": ("", "5m", "1h"),
     "persona_few_shot": ("auto", "on", "off"),
     "tools.enabled_mode": ("append", "replace"),
-    "tools.discovery_mode": ("off", "on", "auto"),
     "mcp.transport": ("stdio", "http", "sse", "docker"),
     "mcp.negotiation": ("legacy", "auto", "modern"),
     "mcp.pull_policy": ("always", "missing", "never"),
@@ -202,6 +209,9 @@ def parameters(raw: Any, path: str) -> dict:
         if key not in PARAMETER_TYPES:
             reject(f"{path}.{key}", "渠道固定字段不能作为请求参数覆盖")
         check_value(value, PARAMETER_TYPES[key], f"{path}.{key}", key, inherit=True)
+    managed = {"tools", "tool_choice", "functions", "function_call", "toolConfig", "tool_config"}
+    for key in sorted(managed & (raw.get("extra_body") or {}).keys()):
+        reject(f"{path}.extra_body.{key}", "工具字段由运行时管理")
     return raw
 
 
@@ -235,6 +245,8 @@ def field_metadata(annotation: Any, rule: str, *, default: Any = None, inherit=F
 
 def field_registry() -> dict:
     """Static field constraints, independent of deployment assets."""
+    from quickquip.llm.config_document import FORMAT_VERSION
+
     settings = {}
     for name, cls in SETTINGS.items():
         defaults = asdict(cls())
@@ -250,7 +262,7 @@ def field_registry() -> dict:
         elif f.default_factory is not MISSING:
             parameter_defaults[f.name] = f.default_factory()
     return {
-        "format_version": 2,
+        "format_version": FORMAT_VERSION,
         "provider_fields": {
             "max_concurrency": field_metadata(PROVIDER_CONCURRENCY_TYPE, "max_concurrency"),
         },

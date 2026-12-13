@@ -338,7 +338,7 @@ async def test_skill_directory_change_keeps_old_task_bindings(llm_service, tmp_p
     results = []
     async def old_task():
         async with runtime.configuration_lease():
-            runtime.prepare_skill_catalog_for_turn(provider=None, model="gpt-test")
+            runtime.prepare_surface_skills(provider=None, model="gpt-test")
             runtime._tool_activate_skill({"name": "demo"}, context)
             entered.set()
             await release.wait()
@@ -353,7 +353,7 @@ async def test_skill_directory_change_keeps_old_task_bindings(llm_service, tmp_p
     enqueue(runtime, lambda doc: doc["settings"]["skills"].update(catalog_dir=str(new_dir)))
     await ConfigRuntimeWorker(runtime.config_service, runtime).tick()
     async with runtime.configuration_lease():
-        runtime.prepare_skill_catalog_for_turn(provider=None, model="gpt-test")
+        runtime.prepare_surface_skills(provider=None, model="gpt-test")
         runtime._tool_activate_skill({"name": "demo"}, context)
         new_result = runtime._tool_read_skill_resource(
             {"skill": "demo", "path": "references/a.md"}, context

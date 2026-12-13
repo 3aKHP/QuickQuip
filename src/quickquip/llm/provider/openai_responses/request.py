@@ -102,8 +102,8 @@ def _append_hosted_tools(
     return [*tools, *appended]
 
 
-def _serialize_tools(
-    request: LLMRequest, profile: ResponsesProfile
+def serialize_responses_tools(
+    specs, profile: ResponsesProfile, *, builtin_search: bool, allow_hosted_tools: bool,
 ) -> list[dict[str, Any]]:
     """function specs 序列化 + profile.hosted_tools 的 hosted 工具声明。"""
     tools: list[dict[str, Any]] = [
@@ -115,16 +115,18 @@ def _serialize_tools(
             # 保留工具的可选参数，避免上游自动转为严格模式。
             "strict": False,
         }
-        for spec in request.tools
+        for spec in specs
     ]
+    if not allow_hosted_tools:
+        return tools
     hosted = profile.hosted_tools
-    if not request.builtin_search:
+    if not builtin_search:
         hosted = hosted - {"web_search"}
     from quickquip.search.responses_web import PROFILE_ID, TOOL_NAME, namespace_spec
 
     if profile.profile_id == PROFILE_ID:
         tools = [namespace_spec() if spec.name == TOOL_NAME else tool
-                 for spec, tool in zip(request.tools, tools, strict=True)]
+                 for spec, tool in zip(specs, tools, strict=True)]
     return _append_hosted_tools(tools, hosted)
 
 
@@ -163,7 +165,10 @@ def build_responses_payload(
     if request.system_prompt:
         payload["instructions"] = request.system_prompt
     if request.allow_tool_calls:
-        tools = _serialize_tools(request, profile)
+        tools = serialize_responses_tools(
+            request.tools, profile, builtin_search=request.builtin_search,
+            allow_hosted_tools=request.allow_hosted_tools,
+        )
         if tools:
             payload["tools"] = tools
             # tool_choice/parallel 仅在 function specs 存在时发送；裸请求的

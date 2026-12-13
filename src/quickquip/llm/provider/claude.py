@@ -97,6 +97,22 @@ def _valid_claude_citations(citations: Any) -> bool:
     return True
 
 
+def claude_cache_control(config):
+    return {"type": "ephemeral", **({"ttl": config.cache_ttl} if config.cache_ttl else {})}
+
+
+def serialize_claude_tools(specs, config, builtin_search):
+    tools = [
+        {"name": spec.name, "description": spec.description, "input_schema": spec.input_schema}
+        for spec in specs
+    ]
+    if builtin_search:
+        tools.append(build_claude_web_search_tool())
+    if tools and config.prompt_caching:
+        tools[-1]["cache_control"] = claude_cache_control(config)
+    return tools
+
+
 class ClaudeProviderClient(BaseProviderClient):
     def _serialize_user_message(
         self, message: LLMConversationMessage, image_inputs: list[LLMImageInput]
@@ -233,9 +249,7 @@ class ClaudeProviderClient(BaseProviderClient):
         # cache_control 块：默认 ephemeral=5min；cache_ttl="1h" 启用 1h 扩展缓存。
         # 1h write 2× input（vs 5min 1.25×），仅当请求间隔 >5min 才更划算（如群聊）。
         # 注意第三方中转对 1h TTL 的支持因上游而异，套餐制 provider 无意义——默认空（5min）。
-        cache_control: dict[str, str] = {"type": "ephemeral"}
-        if self.config.cache_ttl:
-            cache_control["ttl"] = self.config.cache_ttl
+        cache_control = claude_cache_control(self.config)
 
         # System prompt: match Claude Code wire format — array of text blocks
         # with cache_control on the final block.
@@ -305,22 +319,10 @@ class ClaudeProviderClient(BaseProviderClient):
                 )
         if self.config.extra_body:
             payload.update(self.config.extra_body)
-        tools: list[dict[str, Any]] = []
-        if request.allow_tool_calls and request.tools:
-            tools.extend(
-                {
-                    "name": spec.name,
-                    "description": spec.description,
-                    "input_schema": spec.input_schema,
-                }
-                for spec in request.tools
-            )
-        if request.builtin_search:
-            tools.append(build_claude_web_search_tool())
+        tools = serialize_claude_tools(
+            request.tools if request.allow_tool_calls else (), self.config, request.builtin_search,
+        )
         if tools:
-            # Match Claude Code: cache_control on the final tool definition.
-            if use_cache:
-                tools[-1]["cache_control"] = dict(cache_control)
             payload["tools"] = tools
         return url, headers, self._project_body(request, payload)
 
