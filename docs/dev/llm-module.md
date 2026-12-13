@@ -99,6 +99,10 @@ Claude 与 OpenAI Responses 同样按各自协议边界维护工具循环与历�
 
 Responses 适配器支持五档 `responses_profile`（`openai-public`、`responses-plaintext-reasoning`、`codex-http-relay`、`codex-relay-hosted-tools`、`codex-relay-standalone-search`），均对未知流式事件类型与新增 JSON 扩展字段保持前向兼容（遵循 OpenAI 将新增流式事件视为非破坏性扩展的[兼容约定](https://developers.openai.com/api/reference/overview#backwards-compatibility)）：未知事件在通过序号与终态顺序校验后跳过，每条流最多记录 8 种未知事件名（截断至 128 字符并转义）；中转档位对 `response.metadata`、`codex.response.metadata` 等已知附加事件静默忽略。`responses-plaintext-reasoning` 不下发 `service_tier`，接受合法的明文 `reasoning.content`（`type="reasoning_text"`）及 `response.reasoning_text.{delta,done}`、`response.reasoning.{delta,done}` 流式事件，不带 `encrypted_content` 的明文推理在跨轮历史中自动转为通用文本投影；其余四档拒绝非空明文 `reasoning.content`。对于已消费的标准事件，客户端严格校验必填字段、流式增量与终态正文／工具参数的一致性及输出条目类型，遇到未声明的工具条目或非法内容块立即报错终止。`codex-relay-hosted-tools` 与 `codex-relay-standalone-search` 两档除提供对话内生图声明外，分别接入托管搜索与独立搜索管线，完整契约见[第 6.7 节](#67-联网搜索路由契约)。
 
+`responses_system_prompt_placement` 独立于端点档位。默认 `instructions` 将系统提示词写入顶层。[OpenAI 的缓存规则](https://developers.openai.com/api/docs/guides/prompt-caching)（2026-12-14 核对）说明 GPT-6.2 起会把顶层指令追加在可缓存前缀之后。`developer_input` 在历史序列化完成后把非空系统提示词作为首条 developer 消息前置，顶层 `instructions` 发送空字符串。系统提示词为空时两者均省略。逐轮变化的上下文留在当轮用户消息中。
+
+前置消息只存在于出站请求中。新模式在配置校验和请求构建时拒绝 `extra_body` 覆盖这两个字段。原生回放归属指纹仅在新模式下增加放置参数，切换模式时不匹配的 Responses 历史走结构化回放。
+
 思考强度统一使用 `low`、`medium`、`high`、`xhigh`、`max`、`ultra` 六档词表：OpenAI Chat 按模型家族钳制可用档位；Claude 按模型代际映射为自适应 `effort` 或固定 `budget_tokens`（最低 `1024`）；Gemini 按代际映射为 `thinkingLevel` 或 `thinkingBudget`；Responses 按所选 `responses_profile` 的支持集合下发。发生自动钳制或原样透传未知模型档位时均输出节流日志，上游不支持的参数由服务端返回 HTTP `400` 暴露。
 
 插件入口与持久化目录约定：

@@ -79,6 +79,7 @@ export const PARAM_LABELS: Record<string, FieldLabel> = {
   builtin_search: { label: '内置搜索', hint: '仅 Gemini 与 Claude 协议在请求级生效。' },
   gemini_empty_response_recovery: { label: 'Gemini 空回复补正', hint: '达到输出上限且无正文、工具调用或图片时，凭续接 token 最多补正一次；输出额度最多翻倍。默认关闭。' },
   gemini_empty_response_recovery_max_output_tokens: { label: 'Gemini 补正输出额度上限', unit: 'token', hint: '补正请求中推理与回答的合计额度上限；仅开启空回复补正时生效。' },
+  responses_system_prompt_placement: { label: 'Responses 系统指令位置', hint: 'GPT-6.2 起可将稳定指令放在首条 developer 消息中以复用前缀缓存。端点须接受空 instructions，且 extra_body 不能覆盖 input 或 instructions。不兼容时切回顶层 instructions。' },
   responses_profile: { label: 'Responses 端点形态', hint: '仅 OpenAI Responses 协议使用；standalone-search 提供客户端执行的 web.run，要求渠道支持 alpha/search。' },
   retry_max_attempts: { label: '最大重试次数', hint: '失败后的额外尝试次数，0 表示不重试。' },
   retry_base_delay: { label: '重试基础延迟', unit: '秒' },
@@ -100,7 +101,7 @@ export const PARAM_GROUP_LABELS: Record<string, string> = {
 }
 
 export const PARAM_GROUPS: Record<string, string[]> = {
-  generation: ['temperature', 'max_output_tokens', 'style_profile', 'style_overrides', 'persona_few_shot', 'reasoning_effort', 'prompt_caching', 'cache_ttl', 'builtin_search', 'gemini_empty_response_recovery', 'gemini_empty_response_recovery_max_output_tokens', 'responses_profile'],
+  generation: ['temperature', 'max_output_tokens', 'style_profile', 'style_overrides', 'persona_few_shot', 'reasoning_effort', 'prompt_caching', 'cache_ttl', 'builtin_search', 'gemini_empty_response_recovery', 'gemini_empty_response_recovery_max_output_tokens', 'responses_profile', 'responses_system_prompt_placement'],
   connection: ['timeout_seconds', 'stream_enabled', 'user_agent', 'extra_body'],
   retry: ['retry_max_attempts', 'retry_base_delay', 'retry_jitter', 'moderation_rejection_patterns'],
   epoch: ['epoch_context_tokens', 'epoch_cold_idle_seconds', 'epoch_cold_target_tokens', 'epoch_cold_trigger_tokens', 'epoch_hot_target_tokens', 'epoch_cap_tokens'],

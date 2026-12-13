@@ -37,3 +37,27 @@ it('edits moderation patterns as lines and distinguishes disabled from inherited
   expect(editor.find('textarea').exists()).toBe(false)
   editor.unmount()
 })
+
+it.each(['provider', 'model'] as const)('sets and clears Responses placement at %s level', async (level) => {
+  const key = 'responses_system_prompt_placement'
+  const editor = mount(ParamsEditor, {
+    props: {
+      level, protocol: 'openai_responses', modelValue: {},
+      metadata: { [key]: { type: 'string', default: 'instructions', enum: ['instructions', 'developer_input'] } },
+    },
+  })
+  const update = async (expected: string | null) => {
+    const value = editor.emitted<[JsonObject]>('update:modelValue')?.at(-1)?.[0]
+    expect(value).toEqual({ [key]: expected })
+    await editor.setProps({ modelValue: value })
+  }
+  expect(editor.text()).toContain('Responses 系统指令位置')
+  await editor.get('.param-row__inherited button').trigger('click')
+  await update('instructions')
+  await editor.get('select').setValue('developer_input')
+  await update('developer_input')
+  await editor.get('.param-row__reset').trigger('click')
+  await update(null)
+  expect(editor.find('select').exists()).toBe(false)
+  editor.unmount()
+})
