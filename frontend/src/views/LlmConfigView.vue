@@ -170,6 +170,7 @@
           </template>
           <template v-else-if="section === 'tools'">
             <McpPanel v-show="activeSubTab === 'all' || activeSubTab === 'mcp'" />
+            <CapabilityPacksPanel v-show="activeSubTab === 'all' || activeSubTab === 'tools'" />
             <SettingsGroup v-show="activeSubTab === 'all' || activeSubTab === 'tools'" :blocks="SETTINGS_BLOCKS.tools" />
             <UiCard v-show="activeSubTab === 'all' || activeSubTab === 'tools'" padding="lg" class="group-history-card">
               <h3 class="group-history-card__title">
@@ -271,6 +272,7 @@ import StylesPanel from '../components/llm-config/StylesPanel.vue'
 import SettingsGroup, { type SettingsBlock } from '../components/llm-config/SettingsGroup.vue'
 import EpochPanel from '../components/llm-config/EpochPanel.vue'
 import McpPanel from '../components/llm-config/McpPanel.vue'
+import CapabilityPacksPanel from '../components/llm-config/CapabilityPacksPanel.vue'
 import ReportsPanel from '../components/llm-config/ReportsPanel.vue'
 import PublishPanel from '../components/llm-config/PublishPanel.vue'
 import ExchangePanel from '../components/llm-config/ExchangePanel.vue'
@@ -439,7 +441,7 @@ const SETTINGS_BLOCKS: Record<string, SettingsBlock[]> = {
   ],
   tools: [
     { title: '工具调用轮次与上限', section: 'runtime', fields: ['tool_calling_enabled', 'tool_max_rounds', 'tool_max_calls_per_round'] },
-    { title: '内置工具白名单与发现', section: 'tools' },
+    { title: '主面白名单与预算', section: 'tools' },
     { title: '自动联网搜索', section: 'auto_search' },
   ],
   skills: [

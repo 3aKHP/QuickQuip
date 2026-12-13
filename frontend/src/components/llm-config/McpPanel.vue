@@ -4,6 +4,14 @@
       <div class="mcp-panel__top">
         <div class="mcp-panel__top-form">
           <SettingsForm section="mcp" :fields="['enabled']" />
+          <p v-if="liveSurface" class="mcp-panel__note">
+            最近主面 · 修订 {{ liveSurface.revision }} · {{ liveSurface.chat_type === 'private' ? '私聊' : '群聊' }}
+            · {{ liveSurface.provider }}/{{ liveSurface.model }} · 准入 {{ liveSurface.admitted_count }} 个工具
+            · 约 {{ liveSurface.estimated_schema_tokens }} schema token
+          </p>
+          <p v-if="liveSurface?.skipped_groups.length" class="mcp-panel__note">
+            预算跳过 {{ liveSurface.skipped_groups.join('、') }}
+          </p>
           <p class="mcp-panel__note">MCP 服务为机器人提供外部工具。修改后点击顶部「保存草稿 → 应用到 Bot」触发重连。</p>
         </div>
         <div class="mcp-panel__top-actions">
@@ -32,7 +40,11 @@
           </span>
           <UiTag v-if="liveFor(server)!.era_tag" size="sm" variant="info">{{ liveFor(server)!.era_tag }}</UiTag>
           <span v-if="liveFor(server)!.negotiated_protocol_version" class="live-meta mono">v{{ liveFor(server)!.negotiated_protocol_version }}</span>
-          <span class="live-meta">{{ liveFor(server)!.tool_count }} 个工具</span>
+          <span class="live-meta">发现 {{ liveFor(server)!.discovered_count ?? liveFor(server)!.tool_count }}
+            · 注册 {{ liveFor(server)!.registered_count ?? liveFor(server)!.tool_count }}
+            <template v-if="liveFor(server)!.main_admitted_count != null">
+              · 主面 {{ liveFor(server)!.main_admitted_count }}
+            </template></span>
         </template>
         <UiToggle size="sm" :model-value="server.enabled !== false" @update:model-value="patch(index, { enabled: $event })" />
         <button type="button" class="server-remove" title="删除该服务" @click="remove(index)"><UiIcon name="Trash2" :size="14" /></button>
@@ -43,11 +55,15 @@
         <span>{{ liveFor(server)!.error }}</span>
       </div>
 
+      <p v-if="liveFor(server)?.unmatched_exclude_tools?.length" class="mcp-panel__note">
+        未命中的排除项 {{ liveFor(server)!.unmatched_exclude_tools!.join('、') }}
+      </p>
+      <p v-if="liveFor(server)?.bindings_pending" class="mcp-panel__note">正在等待重新列举工具。</p>
       <details v-if="liveFor(server)?.tools?.length" class="server-live-tools">
-        <summary>已装载工具清单（{{ liveFor(server)!.tools.length }}）</summary>
+        <summary>已注册工具（{{ liveFor(server)!.tools.length }}）</summary>
         <div class="server-live-tools__list">
           <div v-for="tool in liveFor(server)!.tools" :key="tool.name" class="server-live-tool">
-            <span class="server-live-tool__name mono">{{ tool.name }}</span>
+            <span class="server-live-tool__name mono">{{ tool.alias || tool.name }}</span>
             <span class="server-live-tool__desc">{{ tool.description }}</span>
           </div>
         </div>
@@ -143,7 +159,7 @@ import SettingField from './SettingField.vue'
 import StringListEditor from './StringListEditor.vue'
 import KeyValueEditor from './KeyValueEditor.vue'
 import SettingsForm from './SettingsForm.vue'
-import { fetchMcpDashboard, type McpServer } from '../../api/mcpDashboard'
+import { fetchMcpDashboard, type McpDashboardResponse, type McpServer } from '../../api/mcpDashboard'
 import { injectLlmConfigStore } from '../../composables/useLlmConfigStore'
 import { toast } from '../../toast'
 import { MCP_NEGOTIATION_OPTIONS, MCP_PULL_POLICY_OPTIONS, MCP_TRANSPORT_OPTIONS, fieldTemplate, isObject, type JsonObject, type JsonValue } from '../../lib/llmConfig'
@@ -151,6 +167,7 @@ import { MCP_NEGOTIATION_OPTIONS, MCP_PULL_POLICY_OPTIONS, MCP_TRANSPORT_OPTIONS
 const store = injectLlmConfigStore()
 
 const liveServers = ref<McpServer[]>([])
+const liveSurface = ref<McpDashboardResponse['surface']>(null)
 const loadingLive = ref(false)
 const liveError = ref('')
 
@@ -160,6 +177,7 @@ async function loadLiveStatus(manual = false) {
   try {
     const data = await fetchMcpDashboard()
     liveServers.value = data.servers || []
+    liveSurface.value = data.surface
     liveError.value = ''
   } catch (e: unknown) {
     const message = (e as Error).message || '读取 MCP 运行状态失败'
