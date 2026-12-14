@@ -141,6 +141,7 @@ def register_private_message_matcher(on_message):
                 send=matcher.send,
                 Message=Message,
                 MessageSegment=MessageSegment,
+                interval_ms=reply_interval_ms(svc),
             )
             return
 

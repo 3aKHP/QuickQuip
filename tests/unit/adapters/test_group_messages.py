@@ -649,8 +649,10 @@ async def test_explicit_llm_rate_limit_isolates_groups_and_notifies_with_cooldow
     from quickquip.common.rate_limit import KeyedRateLimiter
 
     llm_reply_module.reset_rate_limit_notice_cooldowns()
+    llm_reply_module.reset_delivery_throttle()
     try:
         h = harness_factory(_llm_settings(allow_prefix=True))
+        h.svc.config.runtime.reply_send_interval_ms = 0
         limiter = KeyedRateLimiter(
             rule_limits={
                 "llm_chat": {"global_limit": 2, "user_limit": 1, "scope": "group", "window": 60},
@@ -710,6 +712,7 @@ async def test_explicit_llm_rate_limit_isolates_groups_and_notifies_with_cooldow
         assert h.svc.generate_reply.await_count == 3
     finally:
         llm_reply_module.reset_rate_limit_notice_cooldowns()
+        llm_reply_module.reset_delivery_throttle()
 
 
 async def test_private_explicit_llm_rate_limit_isolates_users_and_notifies(monkeypatch, caplog):
@@ -718,9 +721,11 @@ async def test_private_explicit_llm_rate_limit_isolates_users_and_notifies(monke
     from quickquip.common.rate_limit import KeyedRateLimiter
 
     llm_reply_module.reset_rate_limit_notice_cooldowns()
+    llm_reply_module.reset_delivery_throttle()
     try:
         recorder = RecordingMatcher()
         svc = _make_svc(_llm_settings(allow_prefix=True))
+        svc.config.runtime.reply_send_interval_ms = 0
         svc.build_chat_scope_key = lambda cid, chat_type="private": f"private:{cid}"
         svc.get_chat_settings = lambda cid, chat_type="private": _llm_settings(enabled=True)
         svc.generate_private_reply = AsyncMock(
@@ -786,3 +791,63 @@ async def test_private_explicit_llm_rate_limit_isolates_users_and_notifies(monke
         assert svc.generate_private_reply.await_count == 2
     finally:
         llm_reply_module.reset_rate_limit_notice_cooldowns()
+        llm_reply_module.reset_delivery_throttle()
+
+
+async def test_rate_limit_notice_serializes_with_scope_send_lock(monkeypatch):
+    import asyncio
+    import quickquip.adapters.nonebot._llm_reply as llm_reply_module
+    from quickquip.common.rate_limit import RateLimitDecision
+
+    llm_reply_module.reset_rate_limit_notice_cooldowns()
+    llm_reply_module.reset_delivery_throttle()
+    try:
+        monkeypatch.setattr(llm_reply_module, "log_bot_action_trace", lambda **kwargs: {})
+        events: list[str] = []
+        notice_entered = asyncio.Event()
+
+        async def send_notice(message):
+            events.append("notice")
+            notice_entered.set()
+            return {"message_id": "n1"}
+
+        decision = RateLimitDecision(
+            allowed=False,
+            reason="user_limit",
+            retry_after_seconds=12.0,
+            user_used=4,
+            user_limit=4,
+            window_seconds=60,
+        )
+
+        # Hold the scope send lock as an active chunked reply would.
+        async with llm_reply_module._scope_send_lock("100"):
+            events.append("batch_start")
+            task = asyncio.create_task(
+                llm_reply_module.notify_llm_chat_rate_limited(
+                    decision,
+                    chat_type="group",
+                    scope_key="100",
+                    group_id=100,
+                    user_id=7,
+                    incoming_message_id="m7",
+                    incoming_preview="/ai hi",
+                    trigger_source="prefix",
+                    source="group_message.explicit_llm",
+                    send=send_notice,
+                    Message=DummyMessage,
+                    MessageSegment=DummySegment,
+                    interval_ms=0,
+                )
+            )
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not notice_entered.is_set()
+            events.append("batch_end")
+
+        sent = await task
+        assert sent is True
+        assert events == ["batch_start", "batch_end", "notice"]
+    finally:
+        llm_reply_module.reset_rate_limit_notice_cooldowns()
+        llm_reply_module.reset_delivery_throttle()

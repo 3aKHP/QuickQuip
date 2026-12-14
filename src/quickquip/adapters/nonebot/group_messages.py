@@ -338,6 +338,7 @@ def register_message_matcher(on_message, Message, MessageSegment):
                     Message=Message,
                     MessageSegment=MessageSegment,
                     reply_to_message_id=reply_to,
+                    interval_ms=reply_interval_ms(svc),
                 )
                 return
             from quickquip.llm.agent_records import TriggerKind

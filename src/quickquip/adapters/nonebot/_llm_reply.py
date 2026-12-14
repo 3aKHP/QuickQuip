@@ -397,6 +397,7 @@ async def notify_llm_chat_rate_limited(
     Message: type[OneBotMessage],
     MessageSegment: type[OneBotMessageSegment],
     reply_to_message_id: Any = None,
+    interval_ms: int = _DEFAULT_INTERVAL_MS,
     cooldown_seconds: float = _RATE_LIMIT_NOTICE_COOLDOWN_SECONDS,
     clock: Callable[[], float] = time.monotonic,
 ) -> bool:
@@ -464,27 +465,30 @@ async def notify_llm_chat_rate_limited(
     notice_text = format_llm_rate_limit_notice(decision, chat_type=chat_type)
     notice_message = Message([MessageSegment.text(notice_text)])
     try:
-        with bot_action_trace(
-            trigger_kind="explicit_llm",
-            reason_code="llm_chat.rate_limit_notice",
-            reason_detail=reason_detail,
-            rule_name="llm_chat",
-            chat_type=chat_type,
-            group_id=group_id,
-            user_id=user_id,
-            incoming_message_id=incoming_message_id,
-            incoming_preview=incoming_preview,
-            reply_preview=notice_text,
-            llm_used=False,
-            source=source,
-        ):
-            await send_with_reply_fallback(
-                send,
-                notice_message,
-                reply_to_message_id=reply_to_message_id,
-                Message=Message,
-                MessageSegment=MessageSegment,
-            )
+        async with _scope_send_lock(scope_key):
+            await _wait_for_send(scope_key, max(0, int(interval_ms)))
+            _LAST_SEND_AT[scope_key] = time.monotonic()
+            with bot_action_trace(
+                trigger_kind="explicit_llm",
+                reason_code="llm_chat.rate_limit_notice",
+                reason_detail=reason_detail,
+                rule_name="llm_chat",
+                chat_type=chat_type,
+                group_id=group_id,
+                user_id=user_id,
+                incoming_message_id=incoming_message_id,
+                incoming_preview=incoming_preview,
+                reply_preview=notice_text,
+                llm_used=False,
+                source=source,
+            ):
+                await send_with_reply_fallback(
+                    send,
+                    notice_message,
+                    reply_to_message_id=reply_to_message_id,
+                    Message=Message,
+                    MessageSegment=MessageSegment,
+                )
     except Exception:
         logger.warning("llm_chat 限流提示发送失败 scope=%s", scope_key, exc_info=True)
         return False

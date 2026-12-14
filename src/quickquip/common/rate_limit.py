@@ -123,13 +123,14 @@ class KeyedRateLimiter:
 
     Each rule config can set scope = "global" or "group" (default "group").
     - scope = "global": one bucket per rule, shared across every group and
-      private chat. Use for rules that protect external APIs or shared pools
-      (LLM calls, web search, crawler) where the cost is per-caller regardless
-      of which chat surface triggered it.
+      private chat. Use for rules that protect globally shared external pools
+      (web search, crawler, media generation, passive triggers) where quota
+      must be capped across all chat surfaces combined.
     - scope = "group": one bucket per (rule, group_id), so group A's usage
-      doesn't eat into group B's budget. Falls back to the empty bucket key
-      when no group_id is supplied (private chat / command handlers with no
-      chat context).
+      doesn't eat into group B's budget (explicit ``llm_chat`` uses this with
+      per-group / ``private:<uid>`` buckets, while upstream concurrency is
+      bounded by ScopeGate and per-provider schedulers). Falls back to the
+      empty bucket key when no group_id is supplied.
     """
 
     _PRIVATE_BUCKET = ""  # bucket key used when group_id is not applicable
