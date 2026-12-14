@@ -2106,6 +2106,19 @@ def test_search_action_null_queries_and_sources_accepted():
     assert response.web_search.sources == []
     assert blocks_replay_valid(response.native_blocks) is True
 
+    replay = LLMConversationMessage(
+        role="assistant", content=response.text, native_content=response.native_blocks
+    )
+    payload = _payload(
+        _request([replay], allow_tool_calls=True, builtin_search=True),
+        _config(responses_profile="codex-relay-hosted-tools"),
+    )
+    replayed_action = payload["input"][0]["action"]
+    assert replayed_action == {"type": "search", "query": "天气"}
+    # 发送副本裁剪不影响原始 native_blocks
+    assert response.native_blocks[0]["action"]["queries"] is None
+    assert response.native_blocks[0]["action"]["sources"] is None
+
 
 def test_relay_search_and_function_call_reconcile_and_pair_replay():
     items = [_search_item(), {"type": "function_call", "call_id": "call_1",

@@ -302,8 +302,14 @@ def serialize_input_items(
 
 def _prepare_native_input_item(item: dict[str, Any]) -> dict[str, Any]:
     copied = deepcopy(item)
-    # Responses API 输入契约中 web_search_call.action 为可选而非显式 nullable：
-    # 发送副本省略 action=None，避免上游拒绝显式 null。
-    if copied.get("type") == "web_search_call" and "action" in copied and copied["action"] is None:
-        del copied["action"]
+    # Responses API 输入契约中 web_search_call.action 及其可选列表字段均为
+    # 可选而非显式 nullable：发送副本省略显式 None，避免上游拒绝 null。
+    if copied.get("type") == "web_search_call":
+        action = copied.get("action")
+        if "action" in copied and action is None:
+            del copied["action"]
+        elif isinstance(action, dict):
+            for key in ("queries", "sources"):
+                if key in action and action[key] is None:
+                    del action[key]
     return copied
