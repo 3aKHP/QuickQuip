@@ -94,9 +94,15 @@ def empty_document() -> dict:
 
 def restore_runtime_defaults(document: dict) -> None:
     """Restore fields introduced after existing managed snapshots were written."""
-    runtime = document["settings"]["runtime"]
-    runtime.setdefault("group_max_concurrency", c.RuntimeConfig().group_max_concurrency)
-    document["settings"].setdefault("capability_packs", asdict(c.CapabilityPacksConfig()))
+    if not isinstance(document, dict):
+        return
+    settings = document.get("settings")
+    if not isinstance(settings, dict):
+        return
+    runtime = settings.get("runtime")
+    if isinstance(runtime, dict):
+        runtime.setdefault("group_max_concurrency", c.RuntimeConfig().group_max_concurrency)
+    settings.setdefault("capability_packs", asdict(c.CapabilityPacksConfig()))
 
 
 RETIRED_TOOL_FIELDS = (
