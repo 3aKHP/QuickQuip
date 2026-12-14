@@ -20,7 +20,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from io import BytesIO
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError, features
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,8 @@ _COMPRESS_QUALITY_STEPS = (85, 70)
 _COMPRESS_LONG_EDGE_STEPS = (2560, 2048, 1600, 1280, 1024, 768)
 _COMPRESS_TARGET_FLOOR_BYTES = 96 * 1024
 _COMPRESS_CACHE_MAX = 32
-_compress_cache: OrderedDict[tuple[str, int], tuple[bytes, str]] = OrderedDict()
+_CompressCacheKey = tuple[str, int, tuple[int, ...], bool]
+_compress_cache: OrderedDict[_CompressCacheKey, tuple[bytes, str]] = OrderedDict()
 
 # guard 主体经 asyncio.to_thread 下沉到工作线程执行（Pillow 解码/重编码
 # 病态路径可达秒级，不能占住事件循环）；两个模块级 LRU 的复合操作
@@ -121,7 +122,7 @@ def _sniff_media_type(raw: bytes) -> str | None:
         return None
 
 
-def _compress_cache_get(key: tuple[str, int]) -> tuple[bytes, str] | None:
+def _compress_cache_get(key: _CompressCacheKey) -> tuple[bytes, str] | None:
     with _CACHE_LOCK:
         hit = _compress_cache.get(key)
         if hit is not None:
@@ -129,7 +130,7 @@ def _compress_cache_get(key: tuple[str, int]) -> tuple[bytes, str] | None:
         return hit
 
 
-def _compress_cache_put(key: tuple[str, int], value: tuple[bytes, str]) -> None:
+def _compress_cache_put(key: _CompressCacheKey, value: tuple[bytes, str]) -> None:
     with _CACHE_LOCK:
         _compress_cache[key] = value
         _compress_cache.move_to_end(key)
@@ -137,13 +138,55 @@ def _compress_cache_put(key: tuple[str, int], value: tuple[bytes, str]) -> None:
             _compress_cache.popitem(last=False)
 
 
-def _compress_bytes(raw: bytes, media_type: str, target_bytes: int) -> tuple[bytes, str] | None:
+def _encode_ladder(
+    base: Image.Image,
+    target_bytes: int,
+    *,
+    fmt: str,
+    mime: str,
+    quality_steps: tuple[int, ...],
+    save_kwargs: dict[str, int] | None = None,
+) -> tuple[bytes, str] | None:
+    long_edge = max(base.size)
+    extra = save_kwargs or {}
+    for edge in (None, *_COMPRESS_LONG_EDGE_STEPS):
+        if edge is not None and edge >= long_edge:
+            continue
+        if edge is None:
+            frame = base
+        else:
+            # 极端长宽比下短边按比例会取整到 0，钳制为 1 保住有效位图。
+            scale = edge / long_edge
+            frame = base.resize(
+                (
+                    max(1, round(base.width * scale)),
+                    max(1, round(base.height * scale)),
+                ),
+                Image.Resampling.LANCZOS,
+            )
+        for quality in quality_steps:
+            buf = BytesIO()
+            frame.save(buf, format=fmt, quality=quality, **extra)
+            if buf.tell() <= target_bytes:
+                return buf.getvalue(), mime
+    return None
+
+
+def _compress_bytes(
+    raw: bytes,
+    media_type: str,
+    target_bytes: int,
+    *,
+    quality_steps: tuple[int, ...] = _COMPRESS_QUALITY_STEPS,
+    preserve_alpha_webp: bool = False,
+) -> tuple[bytes, str] | None:
     """把超限媒体压进目标额度；无法达成时返回 ``None``。
 
-    EXIF 方向先校正（手机照片普遍依赖 EXIF 旋转），透明通道平铺到白底
-    （内联图仅供模型查看，不回传用户，JPEG 无损透明无必要）。解码、缩放
-    与重编码全程在同一异常口径内：任一环节失败按「压缩未达标」走丢弃，
-    不得让单张病态图（如极端长宽比）炸掉整个请求组装。
+    EXIF 方向先校正（手机照片普遍依赖 EXIF 旋转）。当 ``preserve_alpha_webp``
+    为真且图像存在实际半透明/透明像素（alpha 最小值 < 255）且运行环境支持
+    WebP 时，优先输出 WebP 保留透明通道；其余情形将透明通道平铺到白底并
+    编码为 JPEG。解码、缩放与重编码全程在同一异常口径内：任一环节失败按
+    「压缩未达标」走丢弃，不得让单张病态图（如极端长宽比）炸掉整次请求。
     """
     try:
         with warnings.catch_warnings():
@@ -152,32 +195,33 @@ def _compress_bytes(raw: bytes, media_type: str, target_bytes: int) -> tuple[byt
                 img.load()
                 has_alpha = img.mode in ("RGBA", "LA") or img.info.get("transparency") is not None
                 base = ImageOps.exif_transpose(img).convert("RGBA" if has_alpha else "RGB")
+        if (
+            preserve_alpha_webp
+            and base.mode == "RGBA"
+            and base.getchannel("A").getextrema()[0] < 255
+            and features.check("webp")
+        ):
+            webp_result = _encode_ladder(
+                base,
+                target_bytes,
+                fmt="WEBP",
+                mime="image/webp",
+                quality_steps=quality_steps,
+                save_kwargs={"method": 4},
+            )
+            if webp_result is not None:
+                return webp_result
         if base.mode == "RGBA":
             background = Image.new("RGB", base.size, (255, 255, 255))
             background.paste(base, mask=base.getchannel("A"))
             base = background
-        long_edge = max(base.size)
-        for edge in (None, *_COMPRESS_LONG_EDGE_STEPS):
-            if edge is not None and edge >= long_edge:
-                continue
-            if edge is None:
-                frame = base
-            else:
-                # 极端长宽比下短边按比例会取整到 0，钳制为 1 保住有效位图。
-                scale = edge / long_edge
-                frame = base.resize(
-                    (
-                        max(1, round(base.width * scale)),
-                        max(1, round(base.height * scale)),
-                    ),
-                    Image.Resampling.LANCZOS,
-                )
-            for quality in _COMPRESS_QUALITY_STEPS:
-                buf = BytesIO()
-                frame.save(buf, format="JPEG", quality=quality)
-                if buf.tell() <= target_bytes:
-                    return buf.getvalue(), "image/jpeg"
-        return None
+        return _encode_ladder(
+            base,
+            target_bytes,
+            fmt="JPEG",
+            mime="image/jpeg",
+            quality_steps=quality_steps,
+        )
     except (
         Image.DecompressionBombError,
         Image.DecompressionBombWarning,
@@ -194,18 +238,51 @@ def _compress_bytes(raw: bytes, media_type: str, target_bytes: int) -> tuple[byt
         return None
 
 
-def _compress_to_fit(raw: bytes, media_type: str, target_bytes: int) -> tuple[bytes, str] | None:
-    """缓存版超限适配入口；额度低于压缩下限时直接放弃。"""
+def compress_image_to_fit(
+    raw: bytes,
+    media_type: str,
+    target_bytes: int,
+    *,
+    quality_steps: tuple[int, ...] = _COMPRESS_QUALITY_STEPS,
+    preserve_alpha_webp: bool = False,
+) -> tuple[bytes, str] | None:
+    """缓存版超限图片压缩入口；额度低于压缩下限时直接放弃。
+
+    Pillow 编解码在病态大图上可能耗秒级，事件循环调用方应经
+    ``asyncio.to_thread`` 在工作线程执行本函数。
+    """
     if target_bytes < _COMPRESS_TARGET_FLOOR_BYTES:
         return None
-    key = (hashlib.sha256(raw).hexdigest(), target_bytes)
+    normalized_steps = tuple(quality_steps)
+    if not normalized_steps:
+        return None
+    key: _CompressCacheKey = (
+        hashlib.sha256(raw).hexdigest(),
+        target_bytes,
+        normalized_steps,
+        bool(preserve_alpha_webp),
+    )
     cached = _compress_cache_get(key)
     if cached is not None:
         return cached
-    result = _compress_bytes(raw, media_type, target_bytes)
+    if normalized_steps == _COMPRESS_QUALITY_STEPS and not preserve_alpha_webp:
+        result = _compress_bytes(raw, media_type, target_bytes)
+    else:
+        result = _compress_bytes(
+            raw,
+            media_type,
+            target_bytes,
+            quality_steps=normalized_steps,
+            preserve_alpha_webp=preserve_alpha_webp,
+        )
     if result is not None:
         _compress_cache_put(key, result)
     return result
+
+
+def _compress_to_fit(raw: bytes, media_type: str, target_bytes: int) -> tuple[bytes, str] | None:
+    """内部输入侧超限适配别名，兼容既有调用与单测。"""
+    return compress_image_to_fit(raw, media_type, target_bytes)
 
 
 def _normalize(label: str, raw: bytes, declared: str) -> tuple[bytes, str] | None:

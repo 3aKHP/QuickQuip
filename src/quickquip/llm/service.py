@@ -124,6 +124,7 @@ from quickquip.llm.reply_chain import (
     image_caption_blob,
     normalize_turn_input,
     reply_result,
+    resolve_empty_reply_placeholder,
 )
 from quickquip.llm.reply_types import ChatTurnRequest, ReplyFence, ReplyResult
 from quickquip.llm.session import SessionIdentity, SessionInvalidated, SessionStoreError
@@ -1763,16 +1764,20 @@ class LLMService(
                 images=outbound_images_payload(tool_context),
             )
 
+        final_prepared = recorder.prepared_for(response) if recorder is not None else None
         prepared_reply = finalize_reply(
             response,
             provider_id=provider.id,
             model=llm_request.model,
             sensitive=sensitive,
             scope_key=scope_key,
-            # 纯图响应不补占位文本；以外发通道实际存活图片为准——图片
-            # 被限流/上限丢弃时回落占位提示，避免用户既无图又无说明。
+            # 纯图响应不补占位文本；以外发通道实际存活图片为准——图片全部
+            # 被超限/限流过滤时按丢弃原因返回明确提示，避免用户既无图又误报空文本。
             allow_empty=bool(tool_context.outbound_images),
-            prepared=recorder.prepared_for(response) if recorder is not None else None,
+            empty_placeholder=resolve_empty_reply_placeholder(
+                tool_context.generated_image_drops,
+            ),
+            prepared=final_prepared,
         )
 
         # ── persistence + auto-memory dispatch + reply assembly ──────
@@ -1825,11 +1830,10 @@ class LLMService(
                     result_payload["agent_turn_row_id"] = row_id
         if recorder is not None and settings.agent_delivery_final_enabled:
             # 最终轮分段模式：最终正文已由 sink 交付，reply 不再二次发送
-            # （§5.1）。中间轮单开（最终轮关）时最终正文仍走旧单发路径，
-            # reply 必须保留；无记录路径（同 scope 并发触发 / store 不可用）
-            # 没有任何 sink 交付，reply 仍是唯一出口，置空会把整条回复静默
-            # 吞掉。
-            result_payload["reply"] = ""
+            # （§5.1）。若最终轮原本无正文（sink 未投递任何文字）且
+            # finalize_reply 补出了兜底提示，则必须保留 reply 作为唯一出口。
+            if final_prepared is None or bool(final_prepared.text):
+                result_payload["reply"] = ""
         result_payload["delivery_fence"] = fence
         if ambient_snapshot is not None and buffer is not None and (
             recorder is None or recorder.terminal_reason is None
