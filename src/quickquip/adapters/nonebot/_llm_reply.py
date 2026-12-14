@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from contextlib import asynccontextmanager
@@ -15,6 +16,8 @@ from weakref import WeakValueDictionary
 
 from nonebot.exception import ActionFailed
 
+from quickquip.common.bot_action_trace import bot_action_trace, log_bot_action_trace
+from quickquip.common.rate_limit import RateLimitDecision
 from quickquip.llm.agent_records import DeliveryReceipt, DeliveryStatus
 from quickquip.llm.session import SessionInvalidated
 
@@ -331,6 +334,161 @@ async def send_final_reply(
 def reset_delivery_throttle() -> None:
     """测试隔离用：清空节流表。"""
     _LAST_SEND_AT.clear()
+
+
+_RATE_LIMIT_NOTICE_COOLDOWN_SECONDS = 30.0
+_RATE_LIMIT_NOTICE_MAX_KEYS = 4096
+_LAST_RATE_LIMIT_NOTICE_AT: dict[tuple[str, str], float] = {}
+
+
+def _prune_rate_limit_notice_cooldowns(now: float, cooldown_seconds: float) -> None:
+    if len(_LAST_RATE_LIMIT_NOTICE_AT) <= _RATE_LIMIT_NOTICE_MAX_KEYS:
+        return
+    for key, ts in list(_LAST_RATE_LIMIT_NOTICE_AT.items()):
+        if now - ts >= cooldown_seconds:
+            del _LAST_RATE_LIMIT_NOTICE_AT[key]
+    while len(_LAST_RATE_LIMIT_NOTICE_AT) > _RATE_LIMIT_NOTICE_MAX_KEYS:
+        oldest = min(_LAST_RATE_LIMIT_NOTICE_AT, key=lambda k: _LAST_RATE_LIMIT_NOTICE_AT[k])
+        del _LAST_RATE_LIMIT_NOTICE_AT[oldest]
+
+
+def reset_rate_limit_notice_cooldowns() -> None:
+    """测试隔离用：清空显式 LLM 限流提示冷却表。"""
+    _LAST_RATE_LIMIT_NOTICE_AT.clear()
+
+
+def check_llm_chat_rate_limit(
+    limiter: Any,
+    user_id: int | str,
+    *,
+    group_id: int | str | None = None,
+) -> RateLimitDecision:
+    """检查显式 LLM 限流并返回结构化决策；兼容仅实现 allow() 的测试替身。"""
+    check_fn = getattr(limiter, "check_and_allow", None)
+    if callable(check_fn):
+        return check_fn("llm_chat", user_id, group_id=group_id)
+    allowed = bool(limiter.allow("llm_chat", user_id, group_id=group_id))
+    return RateLimitDecision(allowed=allowed, reason="" if allowed else "rate_limited")
+
+
+def format_llm_rate_limit_notice(decision: RateLimitDecision, *, chat_type: str) -> str:
+    wait_s = math.ceil(decision.retry_after_seconds) if decision.retry_after_seconds > 0 else 0
+    if decision.reason == "global_limit":
+        prefix = "当前群内提问太密集啦" if chat_type == "group" else "当前提问太密集啦"
+    else:
+        prefix = "提问太频繁啦"
+    if wait_s > 0:
+        return f"{prefix}，稍等约 {wait_s} 秒再试吧。"
+    return f"{prefix}，稍等片刻再试吧。"
+
+
+async def notify_llm_chat_rate_limited(
+    decision: RateLimitDecision,
+    *,
+    chat_type: str,
+    scope_key: str,
+    group_id: int | str | None,
+    user_id: int | str,
+    incoming_message_id: str,
+    incoming_preview: str,
+    trigger_source: str,
+    source: str,
+    send: Callable[[Any], Awaitable[Any]],
+    Message: type[OneBotMessage],
+    MessageSegment: type[OneBotMessageSegment],
+    reply_to_message_id: Any = None,
+    cooldown_seconds: float = _RATE_LIMIT_NOTICE_COOLDOWN_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> bool:
+    """显式 LLM 命中限流时的可观测性记录与带冷却轻量提示。"""
+    reason = decision.reason or "rate_limited"
+    logger.warning(
+        "llm_chat rate limited: chat_type=%s scope=%s user_id=%s incoming_message_id=%s "
+        "reason=%s global=%d/%d user=%d/%d window=%ds retry_after=%.1fs",
+        chat_type,
+        scope_key,
+        user_id,
+        incoming_message_id,
+        reason,
+        decision.global_used,
+        decision.global_limit,
+        decision.user_used,
+        decision.user_limit,
+        decision.window_seconds,
+        decision.retry_after_seconds,
+    )
+    reason_code = (
+        f"llm_chat.rate_limited.{decision.reason}"
+        if decision.reason and decision.reason != "rate_limited"
+        else "llm_chat.rate_limited"
+    )
+    reason_detail = (
+        f"显式 LLM 触发（{trigger_source}）命中限流：{reason}"
+        f"（global={decision.global_used}/{decision.global_limit}, "
+        f"user={decision.user_used}/{decision.user_limit}, "
+        f"window={decision.window_seconds}s）"
+    )
+    with bot_action_trace(
+        trigger_kind="explicit_llm",
+        reason_code=reason_code,
+        reason_detail=reason_detail,
+        rule_name="llm_chat",
+        chat_type=chat_type,
+        group_id=group_id,
+        user_id=user_id,
+        incoming_message_id=incoming_message_id,
+        incoming_preview=incoming_preview,
+        llm_used=False,
+        source=source,
+    ):
+        log_bot_action_trace(
+            api="rate_limit",
+            data={
+                "group_id": group_id,
+                "user_id": user_id,
+                "message_type": chat_type,
+            },
+            outcome="rate_limited",
+        )
+
+    cooldown_target = "__global__" if decision.reason == "global_limit" else str(user_id)
+    cooldown_key = (scope_key, cooldown_target)
+    now = clock()
+    last = _LAST_RATE_LIMIT_NOTICE_AT.get(cooldown_key)
+    if cooldown_seconds > 0 and last is not None and now - last < cooldown_seconds:
+        return False
+    if cooldown_seconds > 0:
+        _LAST_RATE_LIMIT_NOTICE_AT[cooldown_key] = now
+        _prune_rate_limit_notice_cooldowns(now, cooldown_seconds)
+
+    notice_text = format_llm_rate_limit_notice(decision, chat_type=chat_type)
+    notice_message = Message([MessageSegment.text(notice_text)])
+    try:
+        with bot_action_trace(
+            trigger_kind="explicit_llm",
+            reason_code="llm_chat.rate_limit_notice",
+            reason_detail=reason_detail,
+            rule_name="llm_chat",
+            chat_type=chat_type,
+            group_id=group_id,
+            user_id=user_id,
+            incoming_message_id=incoming_message_id,
+            incoming_preview=incoming_preview,
+            reply_preview=notice_text,
+            llm_used=False,
+            source=source,
+        ):
+            await send_with_reply_fallback(
+                send,
+                notice_message,
+                reply_to_message_id=reply_to_message_id,
+                Message=Message,
+                MessageSegment=MessageSegment,
+            )
+    except Exception:
+        logger.warning("llm_chat 限流提示发送失败 scope=%s", scope_key, exc_info=True)
+        return False
+    return True
 
 
 class OneBotDeliverySink:

@@ -14,10 +14,12 @@ from quickquip.llm.rendering import render_message_for_llm
 from quickquip.adapters.nonebot._forward import extract_forward_content
 from quickquip.adapters.nonebot._llm_reply import (
     build_llm_reply_message,
+    check_llm_chat_rate_limit,
     commit_mentions,
     make_matcher_sink,
     make_mention_resolver,
     mention_cooldown_seconds,
+    notify_llm_chat_rate_limited,
     record_final_receipt,
     reply_interval_ms,
     send_final_reply,
@@ -310,14 +312,36 @@ def register_message_matcher(on_message, Message, MessageSegment):
         )
         if llm_input is not None and rule_switch.is_enabled(group_id, "llm_chat"):
             remember_current_message()
-            if (
-                not roll_reply("llm_chat", group_id=group_id)
-                or not rate_limiter.allow("llm_chat", user_id)
-            ):
+            if not roll_reply("llm_chat", group_id=group_id):
+                logger.info(
+                    "llm_chat skipped by probability roll: "
+                    "group=%s user_id=%s incoming_message_id=%s",
+                    group_id, user_id, message_id,
+                )
+                return
+            reply_to = _quote_reply_target(group_id, message_id)
+            rate_decision = check_llm_chat_rate_limit(
+                rate_limiter, user_id, group_id=group_id
+            )
+            if not rate_decision.allowed:
+                await notify_llm_chat_rate_limited(
+                    rate_decision,
+                    chat_type="group",
+                    scope_key=str(group_id),
+                    group_id=group_id,
+                    user_id=user_id,
+                    incoming_message_id=message_id,
+                    incoming_preview=rendered_text,
+                    trigger_source=llm_input.trigger_source or "explicit",
+                    source="group_message.explicit_llm",
+                    send=matcher.send,
+                    Message=Message,
+                    MessageSegment=MessageSegment,
+                    reply_to_message_id=reply_to,
+                )
                 return
             from quickquip.llm.agent_records import TriggerKind
 
-            reply_to = _quote_reply_target(group_id, message_id)
             mention_resolver = build_outbound_mention_resolver(group_id, event.self_id, svc)
             delivery_sink = make_matcher_sink(
                 matcher, Message, MessageSegment,

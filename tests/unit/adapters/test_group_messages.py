@@ -637,3 +637,152 @@ async def test_at_mention_switch_off_keeps_name_as_text(harness_factory, monkeyp
     assert all(seg.type != "at" for seg in sent)
     text = "".join(seg.data.get("text", "") for seg in sent)
     assert "@镜子 说得对" in text
+
+
+# ── 显式 LLM 限流：按群隔离、可观测性（日志 + BOT_ACTION_TRACE）与冷却提示 ──
+
+
+async def test_explicit_llm_rate_limit_isolates_groups_and_notifies_with_cooldown(
+    harness_factory, monkeypatch, caplog,
+):
+    import quickquip.adapters.nonebot._llm_reply as llm_reply_module
+    from quickquip.common.rate_limit import KeyedRateLimiter
+
+    llm_reply_module.reset_rate_limit_notice_cooldowns()
+    try:
+        h = harness_factory(_llm_settings(allow_prefix=True))
+        limiter = KeyedRateLimiter(
+            rule_limits={
+                "llm_chat": {"global_limit": 2, "user_limit": 1, "scope": "group", "window": 60},
+            },
+            window_seconds=60,
+        )
+        monkeypatch.setattr(gm, "rate_limiter", limiter)
+        traces: list[dict] = []
+        monkeypatch.setattr(
+            llm_reply_module,
+            "log_bot_action_trace",
+            lambda **kwargs: traces.append(kwargs) or {},
+        )
+
+        # Group 100: u1 and u2 fill global_limit=2.
+        await h.handle(
+            DummyGroupEvent(
+                DummyMessage([text_seg("/ai 一")]), group_id=100, user_id=1, message_id="101",
+            )
+        )
+        await h.handle(
+            DummyGroupEvent(
+                DummyMessage([text_seg("/ai 二")]), group_id=100, user_id=2, message_id="102",
+            )
+        )
+        assert h.svc.generate_reply.await_count == 2
+        sent_before = len(h.recorder.sent)
+
+        # Group 100: u3 hits global_limit -> blocked, logged, traced, and sends one notice.
+        with caplog.at_level("WARNING", logger=llm_reply_module.__name__):
+            await h.handle(
+                DummyGroupEvent(
+                    DummyMessage([text_seg("/ai 三")]), group_id=100, user_id=3, message_id="103",
+                )
+            )
+            # u4 also hits global_limit within cooldown -> blocked & traced, no duplicate notice.
+            await h.handle(
+                DummyGroupEvent(
+                    DummyMessage([text_seg("/ai 四")]), group_id=100, user_id=4, message_id="104",
+                )
+            )
+
+        assert h.svc.generate_reply.await_count == 2
+        assert len(h.recorder.sent) == sent_before + 1
+        notice_text = "".join(seg.data.get("text", "") for seg in h.recorder.sent[-1])
+        assert "群内提问太密集" in notice_text
+        assert len(traces) == 2
+        assert all(t["outcome"] == "rate_limited" for t in traces)
+        assert "reason=global_limit" in caplog.text
+
+        # Group 200 stays unaffected by Group 100's saturation.
+        await h.handle(
+            DummyGroupEvent(
+                DummyMessage([text_seg("/ai 别群")]), group_id=200, user_id=3, message_id="201",
+            )
+        )
+        assert h.svc.generate_reply.await_count == 3
+    finally:
+        llm_reply_module.reset_rate_limit_notice_cooldowns()
+
+
+async def test_private_explicit_llm_rate_limit_isolates_users_and_notifies(monkeypatch, caplog):
+    import quickquip.adapters.nonebot._llm_reply as llm_reply_module
+    import quickquip.adapters.nonebot.private_messages as pm
+    from quickquip.common.rate_limit import KeyedRateLimiter
+
+    llm_reply_module.reset_rate_limit_notice_cooldowns()
+    try:
+        recorder = RecordingMatcher()
+        svc = _make_svc(_llm_settings(allow_prefix=True))
+        svc.build_chat_scope_key = lambda cid, chat_type="private": f"private:{cid}"
+        svc.get_chat_settings = lambda cid, chat_type="private": _llm_settings(enabled=True)
+        svc.generate_private_reply = AsyncMock(
+            return_value={
+                "reply": "私聊回复",
+                "llm_used": True,
+                "provider_id": "prov",
+                "model": "test-model",
+            }
+        )
+        limiter = KeyedRateLimiter(
+            rule_limits={
+                "llm_chat": {"global_limit": 24, "user_limit": 1, "scope": "group", "window": 60},
+            },
+            window_seconds=60,
+        )
+        monkeypatch.setattr(pm, "_ensure_llm_bindings", lambda: None)
+        monkeypatch.setattr(pm, "get_llm_service", lambda: svc)
+        monkeypatch.setattr(pm, "message_deduper", FakeDedup())
+        monkeypatch.setattr(pm, "rate_limiter", limiter)
+        monkeypatch.setattr(pm, "recent_messages", RecentMessageBuffer())
+        monkeypatch.setattr(pm, "get_sender_name", lambda event: "Alice")
+        traces: list[dict] = []
+        monkeypatch.setattr(
+            llm_reply_module,
+            "log_bot_action_trace",
+            lambda **kwargs: traces.append(kwargs) or {},
+        )
+
+        pm.register_private_message_matcher(lambda **kwargs: recorder)
+        handler = recorder.handlers[0]
+
+        class DummyPrivateEvent:
+            def __init__(self, text, user_id, message_id):
+                self._msg = Message([MessageSegment.text(text)])
+                self.group_id = None
+                self.message_type = "private"
+                self.user_id = user_id
+                self.self_id = 999
+                self.message_id = message_id
+                self.reply = None
+
+            def get_message(self):
+                return self._msg
+
+        await handler(None, DummyPrivateEvent("你好", user_id=11, message_id="p1"))
+        assert svc.generate_private_reply.await_count == 1
+        sent_before = len(recorder.sent)
+
+        # Second hit by user 11 trips user_limit -> blocked, traced, sends notice once.
+        with caplog.at_level("WARNING", logger=llm_reply_module.__name__):
+            await handler(None, DummyPrivateEvent("再问一次", user_id=11, message_id="p2"))
+            await handler(None, DummyPrivateEvent("第三次", user_id=11, message_id="p3"))
+
+        assert svc.generate_private_reply.await_count == 1
+        assert len(recorder.sent) == sent_before + 1
+        assert len(traces) == 2
+        assert all(t["outcome"] == "rate_limited" for t in traces)
+        assert "reason=user_limit" in caplog.text
+
+        # Another private user is unaffected.
+        await handler(None, DummyPrivateEvent("换人问", user_id=22, message_id="p4"))
+        assert svc.generate_private_reply.await_count == 2
+    finally:
+        llm_reply_module.reset_rate_limit_notice_cooldowns()

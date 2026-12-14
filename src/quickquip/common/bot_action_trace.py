@@ -119,6 +119,7 @@ def build_bot_action_trace_payload(
     result: Any = None,
     exception: Exception | None = None,
     trace: BotActionTrace | None = None,
+    outcome: str | None = None,
 ) -> dict[str, Any]:
     active = trace or current_bot_action_trace()
     coverage_gap = active is None
@@ -133,6 +134,7 @@ def build_bot_action_trace_payload(
     message = data.get("message")
     messages = data.get("messages")
     chat_type, group_id, user_id = _infer_chat_fields(api, data, active)
+    resolved_outcome = outcome if outcome is not None else ("failed" if exception else "sent")
 
     return {
         "trace_id": active.trace_id,
@@ -146,11 +148,13 @@ def build_bot_action_trace_payload(
         "incoming_message_id": active.incoming_message_id,
         "incoming_preview": "",
         "api": api,
-        "outcome": "failed" if exception else "sent",
+        "outcome": resolved_outcome,
         "error": (
             "" if exception is None else f"{type(exception).__name__}: {_preview(exception, 240)}"
         ),
-        "sent_message_id": "" if exception else _sent_message_id(result),
+        "sent_message_id": (
+            "" if (exception or resolved_outcome != "sent") else _sent_message_id(result)
+        ),
         "message_types": _message_types(message) or _message_types(messages),
         "reply_preview": "",
         "content_redacted": True,
@@ -170,6 +174,7 @@ def log_bot_action_trace(
     result: Any = None,
     exception: Exception | None = None,
     trace: BotActionTrace | None = None,
+    outcome: str | None = None,
 ) -> dict[str, Any]:
     payload = build_bot_action_trace_payload(
         api=api,
@@ -177,6 +182,7 @@ def log_bot_action_trace(
         result=result,
         exception=exception,
         trace=trace,
+        outcome=outcome,
     )
     _logger.info(f"{_TRACE_MARK} {json.dumps(payload, ensure_ascii=False, sort_keys=True)}")
     return payload
