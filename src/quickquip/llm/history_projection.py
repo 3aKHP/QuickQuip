@@ -67,6 +67,8 @@ _ARCHIVE_TAG = "[历史档案]"
 _ORPHAN_TRIGGER_NOTE = "[系统说明] 该段历史的原始触发消息未保留。"
 # 剥空轮（纯 thinking、零正文零工具）的占位正文：空 text 块会被 Claude 拒 400。
 _STRIPPED_TURN_PLACEHOLDER = "…[历史推理内容已按预算精简]…"
+# 无正文、无工具、无思考块且无搜索摘要的通用投影占位正文（如纯生图降级轮）。
+_EMPTY_STRUCTURED_TURN_PLACEHOLDER = "（无普通正文）"
 
 
 class HistoryProjectionError(RuntimeError):
@@ -383,6 +385,8 @@ def _project_turn_structured(
         note = format_search_summary_line(missing_q, missing_s)
         if note:
             assistant_content = f"{assistant_content}\n{note}" if assistant_content else note
+    if not assistant_content.strip() and not tool_calls and not thinking_blocks:
+        assistant_content = _EMPTY_STRUCTURED_TURN_PLACEHOLDER
     messages = [
         LLMConversationMessage(
             role="assistant",

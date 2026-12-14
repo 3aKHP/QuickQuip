@@ -9,6 +9,8 @@ from quickquip.llm.provider.base import LLMProviderError, LLMWebSearchReport, LL
 # Interpret it only inside a url_citation annotation's character range.
 CITATION_MARK = "\ue200"
 
+KNOWN_SEARCH_ACTION_TYPES = frozenset({"search", "open_page", "find_in_page"})
+
 
 def validate_search_item(item: dict, provider_id: str) -> None:
     action = item.get("action")
@@ -16,22 +18,35 @@ def validate_search_item(item: dict, provider_id: str) -> None:
         isinstance(item.get("id"), str) and bool(item["id"])
         and isinstance(item.get("status"), str)
         and item["status"] in {"in_progress", "searching", "completed", "failed", "incomplete"}
-        and isinstance(action, dict)
-        and isinstance(action.get("type"), str)
-        and action["type"] in {"search", "open_page", "find_in_page"}
     )
-    if valid and action["type"] in {"open_page", "find_in_page"}:
-        valid = action.get("url") is None or isinstance(action["url"], str)
-        if action["type"] == "find_in_page":
-            valid = valid and isinstance(action.get("pattern"), str)
-    if valid and action["type"] == "search":
-        for key in ("queries", "sources"):
-            if key in action and not isinstance(action[key], list):
-                valid = False
-        if "queries" in action and isinstance(action["queries"], list):
-            valid = valid and all(isinstance(q, str) for q in action["queries"])
+    if valid and action is not None:
+        action_type = action.get("type") if isinstance(action, dict) else None
+        valid = isinstance(action, dict) and isinstance(action_type, str) and bool(
+            action_type.strip()
+        )
+        if valid and action_type in {"open_page", "find_in_page"}:
+            valid = action.get("url") is None or isinstance(action["url"], str)
+            if action_type == "find_in_page":
+                valid = valid and isinstance(action.get("pattern"), str)
+        if valid and action_type == "search":
+            for key in ("queries", "sources"):
+                if key in action and action[key] is not None and not isinstance(action[key], list):
+                    valid = False
+            if valid and isinstance(action.get("queries"), list):
+                valid = all(isinstance(q, str) for q in action["queries"])
     if not valid:
         raise LLMProviderError(f"[{provider_id}] Provider 响应包含畸形 web_search_call item。")
+
+
+def search_item_replay_valid(item: dict) -> bool:
+    """Whether a validated web_search_call item is eligible for cross-turn native replay.
+
+    Action-less or unknown-action items remain accepted on response parsing and
+    intra-loop continuation, while cross-turn replay demotes to structured
+    projection until relay input compatibility is verified.
+    """
+    action = item.get("action")
+    return isinstance(action, dict) and action.get("type") in KNOWN_SEARCH_ACTION_TYPES
 
 
 def _url(value) -> str:
@@ -45,6 +60,9 @@ def _url(value) -> str:
 
 
 def _action_metadata(action: dict) -> dict:
+    action_type = action.get("type")
+    if action_type not in KNOWN_SEARCH_ACTION_TYPES:
+        return {"type": action_type} if isinstance(action_type, str) else {}
     result = {key: value for key, value in action.items()
               if key in {"type", "query", "url", "pattern"} and isinstance(value, str)}
     if isinstance(action.get("queries"), list):
@@ -57,6 +75,13 @@ def _action_metadata(action: dict) -> dict:
             if isinstance(source, dict) and _url(source.get("url"))
         ]
     return result
+
+
+def _call_metadata(item: dict) -> dict:
+    action = item.get("action")
+    if not isinstance(action, dict):
+        return {"type": "web_search_call"}
+    return {"type": "web_search_call", "action": _action_metadata(action)}
 
 
 def _citation_metadata(part: dict) -> list[dict]:
@@ -75,18 +100,22 @@ def search_report(items: list[dict]) -> LLMWebSearchReport | None:
     for item in items:
         if item.get("type") == "web_search_call":
             found = True
-            action = item["action"]
-            if action["type"] == "search":
+            action = item.get("action")
+            if isinstance(action, dict) and action.get("type") == "search":
                 candidates = ([action["query"]] if isinstance(action.get("query"), str) else [])
-                candidates.extend(action.get("queries", []))
-                queries.extend(q for q in candidates if q and q not in queries)
-            source_items = action.get("sources", []) if action["type"] == "search" else []
-            for source in source_items:
-                if isinstance(source, dict) and (url := _url(source.get("url"))):
-                    title = str(source.get("title") or "").strip()
-                    existing = sources.get(url)
-                    if existing is None or (not existing.title and title):
-                        sources[url] = LLMWebSearchSource(title=title, url=url)
+                if isinstance(action.get("queries"), list):
+                    candidates.extend(action["queries"])
+                queries.extend(
+                    q for q in candidates if isinstance(q, str) and q and q not in queries
+                )
+                source_items = action.get("sources")
+                if isinstance(source_items, list):
+                    for source in source_items:
+                        if isinstance(source, dict) and (url := _url(source.get("url"))):
+                            title = str(source.get("title") or "").strip()
+                            existing = sources.get(url)
+                            if existing is None or (not existing.title and title):
+                                sources[url] = LLMWebSearchSource(title=title, url=url)
         if item.get("type") == "message":
             for part in item.get("content", []):
                 for annotation in citations(part):
@@ -103,7 +132,7 @@ def search_report(items: list[dict]) -> LLMWebSearchReport | None:
         # Native state (including opaque ciphers) has its own retention/size policy.
         # Keep source/action metadata here without creating a second native copy.
         "calls": [
-            {"type": "web_search_call", "action": _action_metadata(item["action"])}
+            _call_metadata(item)
             for item in items if item.get("type") == "web_search_call"
         ],
         "citations": [
