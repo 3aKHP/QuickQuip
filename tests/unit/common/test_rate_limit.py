@@ -130,3 +130,47 @@ def test_keyed_rate_limiter_reload_drops_changed_buckets():
     # brand_new: new rule honoured.
     assert limiter.allow("brand_new", "u1", now_ts=1) is True
     assert limiter.allow("brand_new", "u1", now_ts=2) is False
+
+
+def test_check_and_allow_reports_reason_retry_after_and_group_isolation():
+    limiter = KeyedRateLimiter(
+        rule_limits={
+            "llm_chat": {"global_limit": 2, "user_limit": 1, "scope": "group", "window": 60},
+        },
+        window_seconds=60,
+    )
+
+    first = limiter.check_and_allow("llm_chat", "u1", now_ts=10.0, group_id="g1")
+    assert first.allowed is True
+    assert first.bucket_key == "g1"
+    assert first.global_used == 1
+    assert first.user_used == 1
+
+    # Same user in same group hits user_limit.
+    user_blocked = limiter.check_and_allow("llm_chat", "u1", now_ts=25.0, group_id="g1")
+    assert user_blocked.allowed is False
+    assert user_blocked.reason == "user_limit"
+    assert user_blocked.retry_after_seconds == 45.0
+    assert user_blocked.user_used == 1
+    assert user_blocked.user_limit == 1
+
+    # Second user in g1 succeeds and fills group global_limit=2.
+    second = limiter.check_and_allow("llm_chat", "u2", now_ts=30.0, group_id="g1")
+    assert second.allowed is True
+    assert second.global_used == 2
+
+    # Third user in g1 hits global_limit (retry_after counts down from oldest hit at t=10).
+    group_blocked = limiter.check_and_allow("llm_chat", "u3", now_ts=40.0, group_id="g1")
+    assert group_blocked.allowed is False
+    assert group_blocked.reason == "global_limit"
+    assert group_blocked.retry_after_seconds == 30.0
+    assert group_blocked.global_used == 2
+    assert group_blocked.global_limit == 2
+
+    # Another group and private scope stay completely isolated.
+    other_group = limiter.check_and_allow("llm_chat", "u3", now_ts=40.0, group_id="g2")
+    assert other_group.allowed is True
+    assert other_group.bucket_key == "g2"
+    private_chat = limiter.check_and_allow("llm_chat", "u1", now_ts=40.0, group_id="private:u1")
+    assert private_chat.allowed is True
+    assert private_chat.bucket_key == "private:u1"

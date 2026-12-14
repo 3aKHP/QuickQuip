@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import logging
+
 from quickquip.common.admins import message_actor_role
 
 from quickquip.adapters.nonebot._llm_reply import (
     build_llm_reply_message,
+    check_llm_chat_rate_limit,
     make_matcher_sink,
+    notify_llm_chat_rate_limited,
     record_final_receipt,
     send_final_reply,
     reply_interval_ms,
@@ -24,6 +28,8 @@ from quickquip.app.message_pipeline import (
     recent_messages,
 )
 from quickquip.app.message_pipeline import is_self_message as _is_self_message
+
+logger = logging.getLogger(__name__)
 
 
 def _remember_recent_message(
@@ -111,11 +117,32 @@ def register_private_message_matcher(on_message):
             scope_key, user_id, sender_name, canonical_name, rendered_text, message_id,
             sender_role=message_actor_role(event).name,
         )
-        # 私聊掷骰状态按用户隔离，避免 suppress/pity 跨私聊用户串扰
-        if (
-            not roll_reply("llm_chat", group_id=f"private:{user_id}")
-            or not rate_limiter.allow("llm_chat", user_id)
-        ):
+        # 私聊掷骰状态与限流桶按用户隔离，避免跨私聊用户串扰
+        if not roll_reply("llm_chat", group_id=f"private:{user_id}"):
+            logger.info(
+                "llm_chat skipped by probability roll: scope=%s user_id=%s incoming_message_id=%s",
+                scope_key, user_id, message_id,
+            )
+            return
+        rate_decision = check_llm_chat_rate_limit(
+            rate_limiter, user_id, group_id=scope_key
+        )
+        if not rate_decision.allowed:
+            await notify_llm_chat_rate_limited(
+                rate_decision,
+                chat_type="private",
+                scope_key=scope_key,
+                group_id=None,
+                user_id=user_id,
+                incoming_message_id=message_id,
+                incoming_preview=rendered_text,
+                trigger_source=llm_input.trigger_source or "private_message",
+                source="private_message.llm",
+                send=matcher.send,
+                Message=Message,
+                MessageSegment=MessageSegment,
+                interval_ms=reply_interval_ms(svc),
+            )
             return
 
         from quickquip.llm.agent_records import TriggerKind

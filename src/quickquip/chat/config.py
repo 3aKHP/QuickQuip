@@ -250,7 +250,9 @@ RATE_LIMIT_WINDOW_SECONDS = 60
 _BUILTIN_RATE_LIMIT_RULES: dict[str, dict] = {
     "timezone_wake": {"global_limit": 3, "user_limit": 1},
     "timezone_sleep": {"global_limit": 3, "user_limit": 1},
-    "llm_chat": {"global_limit": 6, "user_limit": 3, "scope": "global"},
+    # 显式 LLM 对话按群独立分桶（私聊按 private:{uid} 分桶），并发削峰由 ScopeGate
+    # 与 Provider 并发调度器承担，此处保留群级防洪与单人防刷上限。
+    "llm_chat": {"global_limit": 24, "user_limit": 4, "scope": "group"},
     "sts_turmfluch": {"global_limit": 6, "user_limit": 3, "scope": "global"},
     "sts_defectify": {"global_limit": 6, "user_limit": 3, "scope": "global"},
     # 被动「xxx了」：按群分桶、强限频，保持"偶发荒诞乱入"而非刷屏

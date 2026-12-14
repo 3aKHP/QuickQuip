@@ -141,3 +141,28 @@ def test_log_bot_action_trace_returns_payload(monkeypatch):
     assert messages
     assert messages[0][0].startswith("BOT_ACTION_TRACE ")
     assert current_bot_action_trace() is None
+
+
+def test_bot_action_trace_supports_non_send_outcome():
+    with bot_action_trace(
+        trigger_kind="explicit_llm",
+        reason_code="llm_chat.rate_limited.global_limit",
+        reason_detail="显式 LLM 触发命中限流",
+        rule_name="llm_chat",
+        chat_type="group",
+        group_id=100,
+        user_id=42,
+        incoming_message_id="m9",
+        source="group_message.explicit_llm",
+    ):
+        payload = build_bot_action_trace_payload(
+            api="rate_limit",
+            data={"group_id": 100, "user_id": 42, "message_type": "group"},
+            outcome="rate_limited",
+        )
+
+    assert payload["coverage_gap"] is False
+    assert payload["outcome"] == "rate_limited"
+    assert payload["sent_message_id"] == ""
+    assert payload["reason_code"] == "llm_chat.rate_limited.global_limit"
+    assert payload["incoming_message_id"] == "m9"
