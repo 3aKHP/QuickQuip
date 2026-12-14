@@ -5,7 +5,7 @@ import sqlite3
 
 from quickquip.configuration import images, snapshot
 from quickquip.configuration.errors import ConfigError
-from quickquip.llm.config_document import upgrade_document
+from quickquip.llm.config_document import restore_runtime_defaults, upgrade_document
 
 
 def read(layout, source="draft"):
@@ -30,6 +30,7 @@ def read(layout, source="draft"):
         raise ConfigError("database_corrupt", "Published configuration is missing")
     draft = result["document"]
     document = upgrade_document(json.loads(published["document"]))[0]
+    restore_runtime_defaults(document)
     if source == "published":
         result["document"] = document
     # Detect file editors and completed DB edits racing the paired read.

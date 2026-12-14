@@ -1,16 +1,18 @@
 """Receiver transactions preserve drafts, stopped state and unrelated runtime progress."""
 
 from copy import deepcopy
+import json
 import uuid
 
 import pytest
 
 from quickquip.config_sync.capture import read
 from quickquip.config_sync.installation import Installation
-from quickquip.configuration.activity import service_guard
+from quickquip.configuration.activity import service_guard, stopped_service
 from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.inventory import entry
 from quickquip.llm.config_service import ConfigService
+from quickquip.llm.config_store import project_document
 
 
 @pytest.fixture
@@ -176,3 +178,88 @@ def test_preparation_establishes_ownership_before_receipt_can_be_interrupted(rec
     install.install(operation)
     install.verify(operation)
     install.confirm(operation)
+
+
+@pytest.mark.parametrize("publish", [False, True])
+def test_install_and_restore_handle_legacy_snapshot_missing_runtime_defaults(receiver, publish):
+    install, service = receiver
+    doc = service.read()["document"]
+    doc["providers"] = [
+        {
+            "id": "demo",
+            "protocol": "openai",
+            "enabled": True,
+            "base_url": "https://example.test/v1",
+            "api_key_env": "DEMO_KEY",
+            "default_model": "gpt-demo",
+            "fallback_urls": [],
+            "headers": {},
+            "client_fingerprint": "default",
+            "parameters": {},
+            "models": [{"model": "gpt-demo", "enabled": True, "parameters": {}}],
+            "aliases": [],
+        }
+    ]
+
+    prepared = service.prepare_deployment(doc, 1)
+    with stopped_service(install.root, "bot") as stopped:
+        service.publish_offline(prepared["revision"], "seed", stopped)
+
+    legacy = service.read()["document"]
+    legacy["settings"]["runtime"].pop("group_max_concurrency", None)
+    legacy["providers"][0].pop("max_concurrency", None)
+    raw = json.dumps(legacy, ensure_ascii=False)
+
+    with service.store.connect(write=True) as conn:
+        conn.execute("UPDATE config_meta SET document=? WHERE singleton=1", (raw,))
+        project_document(conn, legacy)
+    with service.execution.connect(write=True) as conn:
+        conn.execute(
+            "INSERT INTO execution_snapshots(revision, document, created_at) VALUES(99, ?, 1.0)",
+            (raw,),
+        )
+        conn.execute("UPDATE publication SET published_revision=99 WHERE singleton=1")
+
+    raw_stored = service.read()["document"]
+    assert "group_max_concurrency" not in raw_stored["settings"]["runtime"]
+    assert "max_concurrency" not in raw_stored["providers"][0]
+    source = "published" if publish else "draft"
+    before = read(install.layout, source)
+    assert "group_max_concurrency" in before["draft"]["settings"]["runtime"]
+    assert "group_max_concurrency" in before["published"]["settings"]["runtime"]
+    assert "max_concurrency" not in before["snapshot"]["document"]["providers"][0]
+
+    target = deepcopy(before["snapshot"])
+    target["document"]["settings"]["runtime"]["history_limit"] = 25
+    operation = uuid.uuid4().hex
+    install.prepare(operation, before, target, publish=publish)
+    install.install(operation)
+    install.verify(operation)
+    install.restore(operation)
+    install.recovered(operation)
+    assert not (install.root / "data/config-sync/maintenance.json").exists()
+    assert service.read()["document"]["providers"][0]["max_concurrency"] is None
+
+    op2 = uuid.uuid4().hex
+    before2 = read(install.layout, source)
+    install.prepare(op2, before2, target, publish=publish)
+    install.install(op2)
+    install.verify(op2)
+    install.confirm(op2)
+    assert service.read()["document"]["settings"]["runtime"]["history_limit"] == 25
+
+    # 绕过维护锁的真实外部草稿修改仍应被 install 拒绝。
+    op3 = uuid.uuid4().hex
+    before3 = read(install.layout, source)
+    target3 = deepcopy(before3["snapshot"])
+    target3["document"]["settings"]["runtime"]["history_limit"] = 30
+    install.prepare(op3, before3, target3, publish=publish)
+    edited = service.read()["document"]
+    edited["settings"]["runtime"]["memory_limit"] = 42
+    edited_raw = json.dumps(edited, ensure_ascii=False)
+    with service.store.connect(write=True) as conn:
+        conn.execute("UPDATE config_meta SET document=? WHERE singleton=1", (edited_raw,))
+        project_document(conn, edited)
+    with pytest.raises(ConfigError) as exc:
+        install.install(op3)
+    assert exc.value.code == "revision_conflict"
