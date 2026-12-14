@@ -291,7 +291,7 @@ def test_responses_reasoning_without_ciphertext_degrades_to_structured():
 def test_responses_unknown_item_type_invalid():
     blocks = [
         dict(RESPONSES_OUTPUT_ITEMS[0]),
-        {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+        {"type": "custom_tool_call", "id": "ct_1", "status": "completed"},
     ]
     loop = _loop(
         "loop_1",
@@ -302,6 +302,57 @@ def test_responses_unknown_item_type_invalid():
     )
     assert result.decisions[0].path == PATH_STRUCTURED
     assert result.decisions[0].reason == "native_structure_invalid"
+
+
+@pytest.mark.parametrize(
+    "search_block",
+    [
+        {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+        {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": None},
+        {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {"type": "other"},
+        },
+    ],
+)
+def test_responses_optional_or_opaque_search_action_demotes_to_structured(search_block):
+    blocks = [dict(RESPONSES_OUTPUT_ITEMS[0]), search_block]
+    summary = {
+        "version": 1,
+        "queries": ["夜君临"],
+        "sources": [{"title": "图库", "url": "https://example.test/gallery"}],
+    }
+    turn = replace(
+        _responses_turn("turn_0", items=blocks, text="", owner=RESPONSES_OWNER),
+        search_summary=summary,
+    )
+    loop = _loop("loop_1", (turn,))
+    result = project_loops(
+        [loop], target=RESPONSES_OWNER, protocol="openai_responses"
+    )
+    assert result.decisions[0].path == PATH_STRUCTURED
+    assert result.decisions[0].reason == "native_structure_invalid"
+    assistant = [m for m in result.messages if m.role == "assistant"][0]
+    assert "夜君临" in assistant.content
+    assert "https://example.test/gallery" in assistant.content
+
+
+def test_responses_demoted_empty_turn_without_summary_uses_neutral_placeholder():
+    blocks = [
+        dict(RESPONSES_OUTPUT_ITEMS[0]),
+        {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+    ]
+    turn = _responses_turn("turn_0", items=blocks, text="", owner=RESPONSES_OWNER)
+    loop = _loop("loop_1", (turn,))
+    result = project_loops(
+        [loop], target=RESPONSES_OWNER, protocol="openai_responses"
+    )
+    assert result.decisions[0].path == PATH_STRUCTURED
+    assert result.decisions[0].reason == "native_structure_invalid"
+    assistant = [m for m in result.messages if m.role == "assistant"][0]
+    assert assistant.content == "（无普通正文）"
 
 
 def test_responses_cross_loop_call_id_collision_demotes_later_loop():

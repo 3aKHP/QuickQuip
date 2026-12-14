@@ -37,7 +37,10 @@ from quickquip.llm.provider.openai_responses.request import (
     reasoning_control,
     serialize_input_items,
 )
-from quickquip.llm.provider.openai_responses.response import parse_responses_body
+from quickquip.llm.provider.openai_responses.response import (
+    blocks_replay_valid,
+    parse_responses_body,
+)
 from quickquip.llm.provider.openai_responses.stream import fold_stream_events
 from quickquip.llm.token_estimate import (
     NATIVE_ENCRYPTED_TOKENS_DEFAULT,
@@ -519,7 +522,14 @@ def test_parse_body_requires_completion():
 @pytest.mark.parametrize(
     "output",
     [
-        [{"type": "web_search_call", "id": "ws_1", "status": "completed"}],  # 缺少 action
+        [
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {}},
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok"}],
+            },
+        ],  # action 缺少 type
         [{"type": "message", "role": "user", "content": []}],  # 非 assistant
         [{"type": "function_call", "call_id": "", "name": "t", "arguments": "{}"}],
         [
@@ -1882,11 +1892,219 @@ def test_hosted_profile_drops_web_search_and_rejects_replay_when_builtin_search_
         _payload(_request([replay], allow_tool_calls=True, builtin_search=False), cfg)
 
 
-@pytest.mark.parametrize("action", [{"type": "unknown"}, {"type": "search", "queries": "bad"}])
-def test_search_rejects_unknown_or_malformed_actions(action):
-    with pytest.raises(LLMProviderError):
-        parse_responses_body(_completed_body([_search_item(action)]),
-                             provider_id="fake", fallback_model="test")
+@pytest.mark.parametrize(
+    "action",
+    [
+        {},
+        "bad",
+        123,
+        {"type": ""},
+        {"type": "   "},
+        {"type": "search", "queries": "bad"},
+        {"type": "search", "queries": [123]},
+        {"type": "search", "sources": "bad"},
+        {"type": "open_page", "url": 123},
+        {"type": "find_in_page", "url": "https://example.test/weather"},
+    ],
+)
+def test_search_rejects_malformed_actions(action):
+    item = {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": action}
+    message = {
+        "type": "message", "role": "assistant",
+        "content": [{"type": "output_text", "text": "正文"}],
+    }
+    with pytest.raises(LLMProviderError, match="畸形 web_search_call"):
+        parse_responses_body(
+            _completed_body([item, message]), provider_id="fake", fallback_model="test"
+        )
+
+
+@pytest.mark.parametrize(
+    ("search_item", "expected_call_meta"),
+    [
+        (
+            {"type": "web_search_call", "id": "ws_missing", "status": "completed"},
+            {"type": "web_search_call"},
+        ),
+        (
+            {"type": "web_search_call", "id": "ws_null", "status": "completed", "action": None},
+            {"type": "web_search_call"},
+        ),
+        (
+            {
+                "type": "web_search_call",
+                "id": "ws_opaque",
+                "status": "completed",
+                "action": {"type": "other", "extra_secret": "do-not-copy"},
+            },
+            {"type": "web_search_call", "action": {"type": "other"}},
+        ),
+    ],
+)
+def test_search_accepts_optional_and_opaque_actions_and_demotes_cross_turn(
+    search_item, expected_call_meta, caplog
+):
+    message = {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "完成"}],
+    }
+    body = _completed_body([deepcopy(search_item), message])
+    with caplog.at_level("WARNING"):
+        response = parse_responses_body(body, provider_id="fake", fallback_model="test")
+    assert response.text == "完成"
+    assert response.web_search is not None
+    assert response.web_search.queries == []
+    assert response.web_search.sources == []
+    assert response.web_search.raw_metadata["calls"] == [expected_call_meta]
+    assert blocks_replay_valid(response.native_blocks) is False
+    if isinstance(search_item.get("action"), dict):
+        assert any("opaque web_search_call action type" in r.message for r in caplog.records)
+
+    events = [
+        {"type": "response.output_item.done", "output_index": 0, "item": deepcopy(search_item)},
+        {"type": "response.output_text.delta", "delta": "完成"},
+        {"type": "response.output_item.done", "output_index": 1, "item": deepcopy(message)},
+        {"type": "response.completed", "response": deepcopy(body)},
+    ]
+    streamed = fold_stream_events(
+        events,
+        provider_id="fake",
+        fallback_model="test",
+        profile=resolve_profile("codex-relay-hosted-tools"),
+    )
+    assert streamed.text == "完成"
+    assert streamed.web_search == response.web_search
+
+    # 循环内续接（含 reasoning 与本地 function_call）：保留原序，显式 action=None 发包时省略。
+    reasoning = {"type": "reasoning", "summary": [], "encrypted_content": "enc_1"}
+    fn_call = {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "get_identity",
+        "arguments": "{}",
+    }
+    native_batch = [reasoning, deepcopy(search_item), fn_call]
+    messages = [
+        LLMConversationMessage(role="assistant", content="", native_content=native_batch),
+        LLMConversationMessage(role="tool", content="ok", tool_call_id="call_1"),
+    ]
+    payload = _payload(
+        _request(messages, allow_tool_calls=True, builtin_search=True),
+        _config(responses_profile="codex-relay-hosted-tools"),
+    )
+    replayed_ws = payload["input"][1]
+    assert replayed_ws["id"] == search_item["id"]
+    if search_item.get("action") is None:
+        assert "action" not in replayed_ws
+    else:
+        assert replayed_ws["action"] == search_item["action"]
+    # 发送副本裁剪不影响原始 native_content
+    assert ("action" in native_batch[1]) == ("action" in search_item)
+
+
+def test_search_optional_action_with_generated_image_and_empty_text():
+    items = [
+        {
+            "type": "web_search_call", "id": "ws_0", "status": "completed",
+            "action": {"type": "search", "query": "ref query", "queries": ["ref query"]},
+        },
+        {
+            "type": "web_search_call", "id": "ws_1", "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "details",
+                "queries": ["details"],
+                "sources": [{"type": "url", "url": "https://example.test/gallery"}],
+            },
+        },
+        {
+            "type": "web_search_call", "id": "ws_2", "status": "completed",
+            "action": {"type": "open_page", "url": "https://example.test/gallery"},
+        },
+        {"type": "web_search_call", "id": "ws_3", "status": "completed"},
+        {"type": "web_search_call", "id": "ws_4", "status": "completed"},
+        {**_IMAGE_CALL_ITEM, "action": "edit"},
+        {
+            "type": "message", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": "", "annotations": []}],
+        },
+    ]
+    body = _completed_body(items)
+    parsed = parse_responses_body(body, provider_id="fake", fallback_model="test")
+    assert parsed.text == ""
+    assert len(parsed.generated_images) == 1
+    assert sum(b.get("type") == "web_search_call" for b in parsed.native_blocks) == 5
+    assert parsed.web_search is not None
+    assert parsed.web_search.queries == ["ref query", "details"]
+    assert [s.url for s in parsed.web_search.sources] == ["https://example.test/gallery"]
+    assert len(parsed.web_search.raw_metadata["calls"]) == 5
+    assert parsed.web_search.raw_metadata["calls"][3] == {"type": "web_search_call"}
+    assert blocks_replay_valid(parsed.native_blocks) is False
+
+    def _done(seq: int, idx: int) -> dict:
+        return {
+            "type": "response.output_item.done",
+            "sequence_number": seq,
+            "output_index": idx,
+            "item": items[idx],
+        }
+
+    events = [
+        {"type": "response.created", "sequence_number": 0, "response": {"status": "in_progress"}},
+        _done(1, 0),
+        _done(2, 1),
+        _done(3, 2),
+        {
+            "type": "response.web_search_call.in_progress",
+            "sequence_number": 4, "item_id": "ws_3", "output_index": 3,
+        },
+        {
+            "type": "response.web_search_call.searching",
+            "sequence_number": 5, "item_id": "ws_3", "output_index": 3,
+        },
+        {
+            "type": "response.web_search_call.completed",
+            "sequence_number": 6, "item_id": "ws_3", "output_index": 3,
+        },
+        _done(7, 3),
+        _done(8, 4),
+        {"type": "keepalive", "sequence_number": 9},
+        _done(10, 5),
+        _done(11, 6),
+        {"type": "response.completed", "sequence_number": 12, "response": body},
+    ]
+    streamed = fold_stream_events(
+        events,
+        provider_id="fake",
+        fallback_model="test",
+        profile=resolve_profile("codex-relay-hosted-tools"),
+    )
+    assert len(streamed.generated_images) == 1
+    assert streamed.text == ""
+    assert streamed.web_search == parsed.web_search
+
+
+def test_search_action_null_queries_and_sources_accepted():
+    item = {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "action": {"type": "search", "query": "天气", "queries": None, "sources": None},
+    }
+    message = {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "晴"}],
+    }
+    response = parse_responses_body(
+        _completed_body([item, message]), provider_id="fake", fallback_model="test"
+    )
+    assert response.text == "晴"
+    assert response.web_search is not None
+    assert response.web_search.queries == ["天气"]
+    assert response.web_search.sources == []
+    assert blocks_replay_valid(response.native_blocks) is True
 
 
 def test_relay_search_and_function_call_reconcile_and_pair_replay():

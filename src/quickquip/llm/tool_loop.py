@@ -98,13 +98,16 @@ async def run_tool_call_loop(
                         if item.get("type") == "web_search_call"]
         hosted_search_count += len(search_items)
         for item in search_items:
-            action = item.get("action", {})
+            raw_action = item.get("action")
+            action = raw_action if isinstance(raw_action, dict) else {}
+            sources = action.get("sources")
+            sources_count = len(sources) if isinstance(sources, list) else 0
             logger.info(
                 "LLM hosted search: loop=%s round=%s call=%s action=%s status=%s "
                 "sources=%s encrypted=%s",
                 getattr(getattr(turn_recorder, "handle", None), "loop_id", None),
                 round_index, item.get("id"),
-                action.get("type"), item.get("status"), len(action.get("sources", [])),
+                action.get("type"), item.get("status"), sources_count,
                 bool(item.get("encrypted_content")),
             )
         # R03：触达检测先于任何记录分支——首个响应声明 ephemeral 工具但
