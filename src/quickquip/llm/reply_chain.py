@@ -8,11 +8,16 @@ messages 拼装等运行时依赖由 service 调用点以绑定可调用现取�
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from quickquip.common.sensitive_filter import SensitiveFilter
+from quickquip.llm.generated_images import (
+    DROP_REASON_OUTBOUND_CAP,
+    DROP_REASON_OVERSIZE,
+    DROP_REASON_RATE_LIMITED,
+)
 from quickquip.llm.image_preprocessor import ImageDescription
 from quickquip.llm.image_routing import RECENT_IMAGE_CONTEXT_PREFIX
 from quickquip.llm.persona_compiler import match_persona_lore
@@ -423,6 +428,29 @@ class TurnRequestAssembler:
 
 # 空正文且未放宽 allow_empty 时的兜底占位（用户可见，单一事实来源）。
 EMPTY_REPLY_PLACEHOLDER = "模型没有返回可显示的文本。"
+GENERATED_IMAGE_OVERSIZE_PLACEHOLDER = (
+    "模型生成的图片体积过大且无法压缩到可发送大小，未能送达。"
+)
+GENERATED_IMAGE_RATE_LIMITED_PLACEHOLDER = "触发生图频率限制，本次未发送图片。"
+GENERATED_IMAGE_CAP_PLACEHOLDER = "本次生成的图片数量已达上限，未能继续发送。"
+
+_GENERATED_IMAGE_DROP_PLACEHOLDERS = (
+    (DROP_REASON_OVERSIZE, GENERATED_IMAGE_OVERSIZE_PLACEHOLDER),
+    (DROP_REASON_RATE_LIMITED, GENERATED_IMAGE_RATE_LIMITED_PLACEHOLDER),
+    (DROP_REASON_OUTBOUND_CAP, GENERATED_IMAGE_CAP_PLACEHOLDER),
+)
+
+
+def resolve_empty_reply_placeholder(
+    generated_image_drops: Sequence[str] = (),
+) -> str:
+    """无正文且无外发图片时，按生图丢弃原因选择用户可见兜底文案。"""
+    if generated_image_drops:
+        drop_set = set(generated_image_drops)
+        for reason, placeholder in _GENERATED_IMAGE_DROP_PLACEHOLDERS:
+            if reason in drop_set:
+                return placeholder
+    return EMPTY_REPLY_PLACEHOLDER
 
 
 def finalize_reply(
@@ -433,6 +461,7 @@ def finalize_reply(
     sensitive: SensitiveFilter,
     scope_key: str,
     allow_empty: bool = False,
+    empty_placeholder: str = EMPTY_REPLY_PLACEHOLDER,
     prepared: PreparedReply | None = None,
 ) -> PreparedReply:
     """Finalize the prepared output, reusing the recorded projection when available."""
@@ -452,14 +481,27 @@ def finalize_reply(
             [source.url for source in report.sources],
         )
     if not prepared.text and not allow_empty:
-        return plain_reply(EMPTY_REPLY_PLACEHOLDER)
+        return plain_reply(empty_placeholder or EMPTY_REPLY_PLACEHOLDER)
     return prepared
 
 
 def finalize_reply_text(
-    response: "LLMResponse", *, provider_id: str, model: str,
-    sensitive: SensitiveFilter, scope_key: str, allow_empty: bool = False,
+    response: "LLMResponse",
+    *,
+    provider_id: str,
+    model: str,
+    sensitive: SensitiveFilter,
+    scope_key: str,
+    allow_empty: bool = False,
+    empty_placeholder: str = EMPTY_REPLY_PLACEHOLDER,
 ) -> str:
     """Canonical saved reply, including citations; display projection is separate."""
-    return finalize_reply(response, provider_id=provider_id, model=model, sensitive=sensitive,
-                          scope_key=scope_key, allow_empty=allow_empty).text
+    return finalize_reply(
+        response,
+        provider_id=provider_id,
+        model=model,
+        sensitive=sensitive,
+        scope_key=scope_key,
+        allow_empty=allow_empty,
+        empty_placeholder=empty_placeholder,
+    ).text

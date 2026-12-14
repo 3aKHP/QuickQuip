@@ -93,7 +93,7 @@ async def run_tool_call_loop(
             on_round_complete(round_index)
         # 模型产出图片（Responses 内置生图 / Gemini inlineData）收进外发
         # 通道：与工具路径同上限同语义，后续调用失败不丢弃已产出图片。
-        collect_generated_images(response, context)
+        await collect_generated_images(response, context)
         search_items = [item for item in (response.native_blocks or [])
                         if item.get("type") == "web_search_call"]
         hosted_search_count += len(search_items)

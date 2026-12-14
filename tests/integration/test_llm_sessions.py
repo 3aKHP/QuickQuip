@@ -280,3 +280,126 @@ async def test_archive_during_tool_processing_drops_late_results(
         row = conn.execute("SELECT status, result_json FROM agent_tool_executions").fetchone()
     assert row["status"] == "indeterminate"
     assert row["result_json"] is None
+
+
+@pytest.mark.parametrize("final_delivery_enabled", [False, True])
+async def test_dropped_oversize_generated_image_returns_specific_notice_without_polluting_history(
+    llm_service, patch_provider_builder, monkeypatch, final_delivery_enabled,
+):
+    from quickquip.llm import generated_images
+    from quickquip.llm.reply_chain import (
+        EMPTY_REPLY_PLACEHOLDER,
+        GENERATED_IMAGE_OVERSIZE_PLACEHOLDER,
+    )
+    from tests.fixtures.agent_loop import CollectingSink
+
+    monkeypatch.setattr(generated_images, "generated_image_allowed", lambda *args: True)
+    monkeypatch.setattr(generated_images, "MAX_GENERATED_IMAGE_BYTES", 8)
+    llm_service.config.runtime.agent_delivery_final_enabled = final_delivery_enabled
+    if final_delivery_enabled:
+        llm_service.bind_delivery_sink(CollectingSink())
+
+    class Client:
+        async def complete(self, request):
+            return LLMResponse(
+                text="",
+                model=request.model,
+                generated_images=[
+                    LLMGeneratedImage(
+                        data=b"not-a-valid-image-payload",
+                        media_type="image/png",
+                        source="responses.image_generation",
+                    )
+                ],
+            )
+
+    patch_provider_builder(lambda provider: Client())
+    result = await _reply(llm_service)
+    assert result["reply"] == GENERATED_IMAGE_OVERSIZE_PLACEHOLDER
+    assert result["reply"] != EMPTY_REPLY_PLACEHOLDER
+    assert result.get("images") == []
+
+    # 兜底提示文案不污染 Agent Loop 落库历史（助手行正文保持空串）
+    with llm_service.store._connect() as conn:
+        turn_row = conn.execute(
+            "SELECT message_row_id, output_status FROM agent_turns ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        assistant_rows = conn.execute(
+            "SELECT content FROM conversation_messages WHERE role = 'assistant'"
+        ).fetchall()
+    assert turn_row["output_status"] == "no_visible_output"
+    assert [row["content"] for row in assistant_rows] == [""]
+
+
+async def test_rate_limited_generated_image_returns_rate_limit_notice(
+    llm_service, patch_provider_builder, monkeypatch,
+):
+    from quickquip.llm import generated_images
+    from quickquip.llm.reply_chain import GENERATED_IMAGE_RATE_LIMITED_PLACEHOLDER
+
+    monkeypatch.setattr(generated_images, "generated_image_allowed", lambda *args: False)
+
+    class Client:
+        async def complete(self, request):
+            return LLMResponse(
+                text="",
+                model=request.model,
+                generated_images=[
+                    LLMGeneratedImage(
+                        data=b"small",
+                        media_type="image/png",
+                        source="responses.image_generation",
+                    )
+                ],
+            )
+
+    patch_provider_builder(lambda provider: Client())
+    result = await _reply(llm_service)
+    assert result["reply"] == GENERATED_IMAGE_RATE_LIMITED_PLACEHOLDER
+    assert result.get("images") == []
+
+
+async def test_oversize_generated_image_compresses_and_delivers_without_placeholder(
+    llm_service, patch_provider_builder, monkeypatch,
+):
+    import base64
+    from io import BytesIO
+    import random
+
+    from PIL import Image
+
+    from quickquip.llm import generated_images
+
+    rng = random.Random(31)
+    img = Image.frombytes("RGB", (480, 480), rng.randbytes(480 * 480 * 3))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    raw_png = buf.getvalue()
+    cap = 220_000
+    assert len(raw_png) > cap
+
+    monkeypatch.setattr(generated_images, "generated_image_allowed", lambda *args: True)
+    monkeypatch.setattr(generated_images, "MAX_GENERATED_IMAGE_BYTES", cap)
+
+    class Client:
+        async def complete(self, request):
+            return LLMResponse(
+                text="",
+                model=request.model,
+                generated_images=[
+                    LLMGeneratedImage(
+                        data=raw_png,
+                        media_type="image/png",
+                        source="responses.image_generation",
+                    )
+                ],
+            )
+
+    patch_provider_builder(lambda provider: Client())
+    result = await _reply(llm_service)
+    assert result["reply"] == ""
+    assert len(result["images"]) == 1
+    decoded = base64.b64decode(result["images"][0])
+    assert len(decoded) <= cap
+    with Image.open(BytesIO(decoded)) as out:
+        assert out.format == "JPEG"

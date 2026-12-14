@@ -382,3 +382,65 @@ async def test_prepare_image_inputs_applies_configured_budget(monkeypatch):
         [], [LLMInlineImage(data=b"ab", media_type="image/png", source_label="ok")]
     )
     assert [item.source_url for item in result] == ["ok"]
+
+
+def test_compress_image_to_fit_preserves_visible_alpha_as_webp():
+    from PIL import features
+
+    from quickquip.llm.provider.media_guard import compress_image_to_fit
+
+    if not features.check("webp"):
+        return
+    buf = BytesIO()
+    img = Image.new("RGBA", (32, 32), (20, 120, 220, 0))
+    img.putpixel((16, 16), (255, 40, 40, 255))
+    img.save(buf, format="PNG")
+
+    fitted = compress_image_to_fit(
+        buf.getvalue(),
+        "image/png",
+        96 * 1024,
+        quality_steps=(92, 85, 75),
+        preserve_alpha_webp=True,
+    )
+    assert fitted is not None
+    data, media_type = fitted
+    assert media_type == "image/webp"
+    with Image.open(BytesIO(data)) as result:
+        assert result.format == "WEBP"
+        assert result.mode == "RGBA"
+        assert result.getpixel((0, 0))[3] == 0
+
+
+def test_compress_image_to_fit_opaque_rgba_uses_jpeg_and_isolates_cache():
+    from quickquip.llm.provider import media_guard
+
+    media_guard._compress_cache.clear()
+    buf = BytesIO()
+    Image.new("RGBA", (32, 32), (40, 80, 120, 255)).save(buf, format="PNG")
+    raw = buf.getvalue()
+
+    fitted = media_guard.compress_image_to_fit(
+        raw,
+        "image/png",
+        96 * 1024,
+        quality_steps=(92, 85, 75),
+        preserve_alpha_webp=True,
+    )
+    assert fitted is not None
+    data, media_type = fitted
+    assert media_type == "image/jpeg"
+    with Image.open(BytesIO(data)) as result:
+        assert result.format == "JPEG"
+        assert result.mode == "RGB"
+
+    # 带可见透明通道的同图在不同 preserve_alpha_webp 模式下缓存隔离
+    alpha_buf = BytesIO()
+    Image.new("RGBA", (16, 16), (255, 0, 0, 0)).save(alpha_buf, format="PNG")
+    alpha_raw = alpha_buf.getvalue()
+    jpeg_result = media_guard.compress_image_to_fit(alpha_raw, "image/png", 96 * 1024)
+    webp_result = media_guard.compress_image_to_fit(
+        alpha_raw, "image/png", 96 * 1024, preserve_alpha_webp=True
+    )
+    assert jpeg_result is not None and jpeg_result[1] == "image/jpeg"
+    assert webp_result is not None and webp_result[1] == "image/webp"

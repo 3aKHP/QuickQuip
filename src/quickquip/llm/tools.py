@@ -104,6 +104,9 @@ class ToolExecutionContext:
     # 工具产出、需要直接发给用户的外发图片（与回喂模型的 images 语义相反）。
     # 每次请求新建的 context 即累加器，service 在工具循环结束后统一收进回复结果。
     outbound_images: list[LLMInlineImage] = field(default_factory=list)
+    # 模型产出图片被超限 / 限流 / 数量上限丢弃的原因码记录，供回复收尾区分
+    # 「模型未产出正文」与「图片全部被过滤」。
+    generated_image_drops: list[str] = field(default_factory=list)
     trigger_kind: object | None = None
     parent_cancel_check: Callable[[], None] | None = None
     persona_id: str | None = None
