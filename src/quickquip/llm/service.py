@@ -41,6 +41,7 @@ from quickquip.llm.config import (
     ProviderConfig,
     provider_builtin_search_active,
 )
+from quickquip.llm.responses_capabilities import RESPONSES_STANDALONE_SEARCH
 from quickquip.llm.history_projection import HistoryProjectionError
 from quickquip.llm.epoch_history import select_history, window_start
 from quickquip.llm.history_safety import prepare_safe_history
@@ -829,15 +830,18 @@ class LLMService(
             tool_registry=self.tool_registry,
             runtime_config=self.config.runtime,
             logger=logger,
-            search_tool_name=("web_run" if provider.responses_profile ==
-                              "codex-relay-standalone-search" else SEARCH_TOOL_NAME),
+            search_tool_name=(
+                "web_run" if provider.responses_profile in RESPONSES_STANDALONE_SEARCH
+                else SEARCH_TOOL_NAME
+            ),
             search_failsafe_max_rounds=SEARCH_TOOL_FAILSAFE_MAX_ROUNDS,
             search_failsafe_max_calls_per_round=SEARCH_TOOL_FAILSAFE_MAX_CALLS_PER_ROUND,
             search_max_calls_per_round=self.config.auto_search.search_max_calls_per_round,
             image_preprocessor=self.image_preprocessor,
             result_space_probe=(
-                _result_space_probe if (history_enabled or provider.responses_profile
-                                        == "codex-relay-standalone-search") else None
+                _result_space_probe
+                if (history_enabled or provider.responses_profile in RESPONSES_STANDALONE_SEARCH)
+                else None
             ),
         )
 

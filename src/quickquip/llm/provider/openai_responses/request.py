@@ -103,7 +103,12 @@ def _append_hosted_tools(
 
 
 def serialize_responses_tools(
-    specs, profile: ResponsesProfile, *, builtin_search: bool, allow_hosted_tools: bool,
+    specs,
+    profile: ResponsesProfile,
+    *,
+    builtin_search: bool,
+    allow_hosted_tools: bool,
+    wire_model: str = "",
 ) -> list[dict[str, Any]]:
     """function specs 序列化 + profile.hosted_tools 的 hosted 工具声明。"""
     tools: list[dict[str, Any]] = [
@@ -122,10 +127,12 @@ def serialize_responses_tools(
     hosted = profile.hosted_tools
     if not builtin_search:
         hosted = hosted - {"web_search"}
-    from quickquip.search.responses_web import PROFILE_ID, TOOL_NAME, namespace_spec
+    from quickquip.llm.responses_capabilities import RESPONSES_STANDALONE_SEARCH
+    from quickquip.search.responses_web import TOOL_NAME, namespace_spec
 
-    if profile.profile_id == PROFILE_ID:
-        tools = [namespace_spec() if spec.name == TOOL_NAME else tool
+    if profile.profile_id in RESPONSES_STANDALONE_SEARCH:
+        web_ns = namespace_spec(wire_model=wire_model, profile_id=profile.profile_id)
+        tools = [web_ns if spec.name == TOOL_NAME else tool
                  for spec, tool in zip(specs, tools, strict=True)]
     return _append_hosted_tools(tools, hosted)
 
@@ -172,6 +179,7 @@ def build_responses_payload(
         tools = serialize_responses_tools(
             request.tools, profile, builtin_search=request.builtin_search,
             allow_hosted_tools=request.allow_hosted_tools,
+            wire_model=request.model,
         )
         if tools:
             payload["tools"] = tools
@@ -265,14 +273,17 @@ def serialize_input_items(
         if message.role == "assistant" and message.tool_calls:
             if message.content:
                 input_items.append({"role": "assistant", "content": message.content})
+            from quickquip.llm.responses_capabilities import RESPONSES_STANDALONE_SEARCH
+
             for call in message.tool_calls:
                 input_items.append(
                     {
                         "type": "function_call",
                         "call_id": _declare(call.id),
                         **({"name": "run", "namespace": "web"}
-                           if call.name == "web_run" and profile_id ==
-                           "codex-relay-standalone-search" else {"name": call.name}),
+                           if call.name == "web_run"
+                           and profile_id in RESPONSES_STANDALONE_SEARCH
+                           else {"name": call.name}),
                         "arguments": call.arguments_json or "{}",
                     }
                 )

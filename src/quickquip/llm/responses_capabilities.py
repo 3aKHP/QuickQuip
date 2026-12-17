@@ -3,13 +3,21 @@ from types import MappingProxyType
 
 RESPONSES_HOSTED_TOOLS = MappingProxyType({
     "codex-relay-standalone-search": frozenset({"image_generation"}),
+    "codex-relay-hosted-tools-with-webrun": frozenset({"image_generation"}),
     "openai-public": frozenset(),
     "responses-plaintext-reasoning": frozenset(),
     "codex-http-relay": frozenset(),
     "codex-relay-hosted-tools": frozenset({"image_generation", "web_search"}),
 })
 
-RESPONSES_STANDALONE_SEARCH = frozenset({"codex-relay-standalone-search"})
+RESPONSES_STANDALONE_SEARCH = frozenset({
+    "codex-relay-standalone-search",
+    "codex-relay-hosted-tools-with-webrun",
+})
+
+RESPONSES_WEBRUN_DIRECTED_PROFILES = frozenset({
+    "codex-relay-hosted-tools-with-webrun",
+})
 
 
 def prompt_override_conflict(placement: str, extra_body: dict) -> str | None:

@@ -191,6 +191,7 @@ def measure_protocol_tools(
                 resolve_profile(provider.responses_profile),
                 builtin_search=builtin,
                 allow_hosted_tools=True,
+                wire_model=model or provider.default_model,
             )
         functions = sum(
             len(tool["tools"]) if tool["type"] == "namespace" else int(tool["type"] == "function")
