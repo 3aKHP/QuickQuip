@@ -340,6 +340,7 @@ class ProviderConfig:
     style_append: str | None = None
     persona_few_shot: str = "auto"  # "auto" | "on" | "off"
     max_concurrency: int | None = None
+    responses_capability_pack_cache: bool = False
 
 
 def provider_builtin_search_active(provider: ProviderConfig) -> bool:

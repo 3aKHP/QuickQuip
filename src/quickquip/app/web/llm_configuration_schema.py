@@ -67,6 +67,7 @@ def document_schema():
             "headers": {"type": "object", "additionalProperties": {"type": "string"}},
             "client_fingerprint": {"type": "string", "default": "default"},
             "fallback_urls": {"type": "array", "items": {"type": "string"}},
+            "responses_capability_pack_cache": {"type": "boolean", "default": False},
             "max_concurrency": {**_field(registry["provider_fields"]["max_concurrency"]),
                                 "default": None},
             "proxy": {"type": "string"},
