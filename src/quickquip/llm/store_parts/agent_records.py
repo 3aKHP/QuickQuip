@@ -1366,7 +1366,10 @@ class AgentRecordsStoreMixin:
             "media_descriptions": list(result.media_descriptions),
         }
         if result.search_metadata is not None:
-            metadata = _dumps(result.search_metadata)
+            from quickquip.llm.search_observability import bound_search_metadata
+
+            bounded = bound_search_metadata(result.search_metadata, max_bytes=4096)
+            metadata = _dumps(bounded)
             if _utf8_bytes(metadata) <= 4096:
                 payload["search"] = json.loads(metadata)
         return _dumps(payload)

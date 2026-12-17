@@ -67,6 +67,7 @@ class WebRun:
         }
         body = await self.post(payload)
         text, sources, failed = read_result(body)
+        raw_failed = failed
         # Preserve source DTOs with the returned text; both follow tool retention,
         # filtering and frozen replay. Opaque ciphertext lives only in HTTP audit.
         safe_sources = [
@@ -78,14 +79,16 @@ class WebRun:
             for row in sources[:5]
         ]
         sources_text = json.dumps(safe_sources, ensure_ascii=False)
-        content = bound_output(text)
+        byte_truncated = len(text.encode("utf-8")) > 24_576
+        bounded_text = bound_output(text)
+        content = bounded_text
         if sources and len(sources_text.encode()) < 4096:
             content += "\n[搜索来源元数据]\n" + sources_text
         metadata = {
             "version": 1,
             "mode": "responses_standalone",
             "requires_image": "screenshot" in commands,
-            "truncated": len(text.encode()) > 24_576,
+            "truncated": byte_truncated,
             "operations": count,
             "sources": safe_sources,
         }
@@ -107,6 +110,7 @@ class WebRun:
         from quickquip.llm.token_estimate import estimate_tokens
 
         budget = max(0, self.token_budget - len(images) * 1200)
+        budget_truncated = False
         if estimate_tokens(content) > budget:
             low, high = 0, len(content)
             suffix = "\n[搜索材料已按上下文预算截断]"
@@ -118,7 +122,24 @@ class WebRun:
                     high = middle - 1
             content = content[:low] + suffix
             metadata["truncated"] = True
+            budget_truncated = True
         metadata["status"] = "failed" if failed else "completed"
+        from quickquip.llm.search_observability import (
+            bound_search_metadata,
+            build_web_run_telemetry,
+        )
+
+        metadata["telemetry"] = build_web_run_telemetry(
+            raw_text=text,
+            raw_failed=raw_failed,
+            bounded_text=bounded_text,
+            byte_truncated=byte_truncated,
+            final_text=content,
+            budget_truncated=budget_truncated,
+            final_status=metadata["status"],
+            commands=commands,
+        )
+        metadata = bound_search_metadata(metadata)
         return LLMToolOutput(content, images=images, is_error=failed, search_metadata=metadata)
 
 

@@ -759,6 +759,10 @@
                 "responses_capability_pack_cache": {
                   "default": false,
                   "type": "boolean"
+                },
+                "responses_hosted_search": {
+                  "default": true,
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -2276,6 +2280,10 @@
                     },
                     "responses_capability_pack_cache": {
                       "default": false,
+                      "type": "boolean"
+                    },
+                    "responses_hosted_search": {
+                      "default": true,
                       "type": "boolean"
                     }
                   },
@@ -3838,6 +3846,10 @@
               "responses_capability_pack_cache": {
                 "default": false,
                 "type": "boolean"
+              },
+              "responses_hosted_search": {
+                "default": true,
+                "type": "boolean"
               }
             },
             "required": [
@@ -4458,6 +4470,10 @@
                 },
                 "responses_capability_pack_cache": {
                   "default": false,
+                  "type": "boolean"
+                },
+                "responses_hosted_search": {
+                  "default": true,
                   "type": "boolean"
                 }
               },

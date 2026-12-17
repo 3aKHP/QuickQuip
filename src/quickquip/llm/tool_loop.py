@@ -67,6 +67,7 @@ async def run_tool_call_loop(
     )
 
     hosted_search_count = 0
+    pending_search_continuation_call_ids: list[str] = []
     for round_index in range(search_failsafe_max_rounds + 1):
         if budget is not None:
             budget.check_model_available()
@@ -94,21 +95,75 @@ async def run_tool_call_loop(
         # 模型产出图片（Responses 内置生图 / Gemini inlineData）收进外发
         # 通道：与工具路径同上限同语义，后续调用失败不丢弃已产出图片。
         await collect_generated_images(response, context)
+        from quickquip.llm.search_observability import (
+            ACTION_DETAIL_UNKNOWN,
+            build_continuation_stage,
+            summarize_round_search_activity,
+        )
+
+        loop_id = getattr(getattr(turn_recorder, "handle", None), "loop_id", None)
+        if pending_search_continuation_call_ids:
+            cont = build_continuation_stage(
+                call_ids=pending_search_continuation_call_ids,
+                response=response,
+            )
+            logger.info(
+                "LLM search continuation: loop=%s round=%s call_ids=%s input_tokens=%s "
+                "cached_tokens=%s uncached_tokens=%s output_tokens=%s finish_reason=%s",
+                loop_id,
+                round_index,
+                cont["call_ids"],
+                cont["input_tokens"],
+                cont["cached_tokens"],
+                cont["uncached_tokens"],
+                cont["output_tokens"],
+                cont["finish_reason"],
+            )
+            pending_search_continuation_call_ids = []
         search_items = [item for item in (response.native_blocks or [])
                         if item.get("type") == "web_search_call"]
         hosted_search_count += len(search_items)
         for item in search_items:
             raw_action = item.get("action")
             action = raw_action if isinstance(raw_action, dict) else {}
+            action_type = (
+                action.get("type")
+                if isinstance(action.get("type"), str) and action.get("type").strip()
+                else ACTION_DETAIL_UNKNOWN
+            )
             sources = action.get("sources")
             sources_count = len(sources) if isinstance(sources, list) else 0
             logger.info(
                 "LLM hosted search: loop=%s round=%s call=%s action=%s status=%s "
                 "sources=%s encrypted=%s",
-                getattr(getattr(turn_recorder, "handle", None), "loop_id", None),
+                loop_id,
                 round_index, item.get("id"),
-                action.get("type"), item.get("status"), sources_count,
+                action_type, item.get("status"), sources_count,
                 bool(item.get("encrypted_content")),
+            )
+        activity = summarize_round_search_activity(
+            request=current_request,
+            response=response,
+            protocol=provider.protocol,
+            responses_profile=getattr(provider, "responses_profile", ""),
+            search_tool_name=search_tool_name,
+        )
+        if (
+            activity["declared"]["hosted_web_search"]
+            or activity["declared"]["standalone_web_run"]
+            or activity["declared"]["local_search_web"]
+            or any(activity["history"].values())
+            or activity["actual"]["hosted_web_search_calls"]
+            or activity["actual"]["standalone_web_run_calls"]
+            or activity["actual"]["local_search_web_calls"]
+        ):
+            logger.info(
+                "LLM search accounting: loop=%s round=%s declared=%s history=%s actual=%s",
+                loop_id,
+                round_index,
+                activity["declared"],
+                activity["history"],
+                activity["actual"],
             )
         # R03：触达检测先于任何记录分支——首个响应声明 ephemeral 工具但
         # 被整批拒绝/提前结束时，原生副本同样必须省略
@@ -437,6 +492,11 @@ async def run_tool_call_loop(
                     execution_id, result,
                     retention=tool_registry.retention_of(call.name),
                 )
+        pending_search_continuation_call_ids = [
+            item.call_id
+            for item in tool_results
+            if item.search_metadata is not None or item.name in {search_tool_name, "search_web"}
+        ]
         tool_messages = [
             LLMConversationMessage(
                 role="tool",
