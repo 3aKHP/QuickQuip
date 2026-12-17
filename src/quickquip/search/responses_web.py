@@ -242,16 +242,17 @@ def _slice_long_open_line(
     estimate_tokens_fn: Callable[[str], int],
 ) -> str | None:
     prefix_tag = f"L{line_num}: "
-    suffix = "…[该行超长，已分段省略]"
-    if estimate_tokens_fn(prefix_tag + suffix) > budget:
+    marker = "…[中间省略]…"
+    if estimate_tokens_fn(prefix_tag + marker) > budget:
         return None
-    clipped, _ = _clip_tokens(
-        prefix_tag + body,
-        budget,
-        estimate_tokens_fn,
-        suffix=suffix,
-    )
-    return clipped if clipped else None
+    lo, hi = 0, len(body) // 2
+    while lo < hi:
+        size = (lo + hi + 1) // 2
+        if estimate_tokens_fn(prefix_tag + body[:size] + marker + body[-size:]) <= budget:
+            lo = size
+        else:
+            hi = size - 1
+    return prefix_tag + body[:lo] + marker + body[-lo:] if lo else None
 
 
 def select_directed_output(
