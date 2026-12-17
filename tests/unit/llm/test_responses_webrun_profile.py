@@ -119,6 +119,14 @@ def test_model_matched_web_description_and_preserved_schema_operations(monkeypat
     _, _, guarded = asyncio.run(client._build_request_parts(request))
     assert guarded["tools"] == payload["tools"]
 
+    # extra_body model override crossing compact/full family boundary must stay consistent.
+    override_provider = _webrun_provider(extra_body={"model": "cpa/gpt-6.3-astra"})
+    terra_req = replace(request, model="cpa/gpt-6.1-terra")
+    override_client = OpenAIResponsesProviderClient(override_provider)
+    _, _, override_payload = asyncio.run(override_client._build_request_parts(terra_req))
+    override_ns = next(t for t in override_payload["tools"] if t["type"] == "namespace")
+    assert override_ns["tools"][0]["description"] == COMPACT_DESCRIPTION
+
     # SurfacePlan measures the compact tool for Astra on new profile.
     cfg = LLMConfig(
         providers={"p1": provider},
@@ -210,6 +218,27 @@ def test_directed_reading_distinguishes_missing_nomatch_and_noncontiguous_gaps()
     assert any(u["reason"] == "no_match" for u in res_nomatch.unmet_operations)
     assert "未找到指定命中行" in res_nomatch.text
 
+    # When final_clipped drops a trailing section, retained_ranges must not claim it.
+    big_title = "T" * 500
+    two_pages = (
+        f"{big_title} (https://example.org/p0)\n\ue200cite\ue202turn0view0\ue201\nL10: hit0\n"
+        f"{big_title} (https://example.org/p1)\n\ue200cite\ue202turn0view1\ue201\nL11: hit1\n"
+    )
+    res_clipped = select_directed_output(
+        two_pages,
+        {
+            "find": [
+                {"ref_id": "turn0view0", "pattern": "hit0"},
+                {"ref_id": "turn0view1", "pattern": "hit1"},
+            ]
+        },
+        [],
+        token_budget=180,
+        estimate_tokens_fn=estimate_tokens,
+    )
+    if "hit1" not in res_clipped.text:
+        assert "turn0view1" not in res_clipped.retained_ranges
+
 
 def test_web_run_directed_mode_budget_split_and_repeat_guard():
     seen_payloads: list[dict] = []
@@ -259,9 +288,19 @@ def test_web_run_directed_mode_budget_split_and_repeat_guard():
     assert estimate_tokens(out1.content) <= 500
     assert "连续重复" not in out1.content
 
-    # Second consecutive identical call with no new evidence emits repeat notice.
+    # Second consecutive identical call with no new evidence emits full repeat notice.
     out2 = asyncio.run(run.execute(cmd))
     assert "连续重复" in out2.content
+    assert "请更换定位位置、来源，或直接说明未核实项。" in out2.content
+    assert estimate_tokens(out2.content) <= 500
+
+    # Consecutive no_match repeats (empty retained_ranges) must also trigger repeat notice.
+    nomatch_cmd = {"find": [{"ref_id": "turn0view0", "pattern": "does_not_exist_anywhere"}]}
+    out_nm1 = asyncio.run(run.execute(nomatch_cmd))
+    assert "连续重复" not in out_nm1.content
+    out_nm2 = asyncio.run(run.execute(nomatch_cmd))
+    assert "连续重复" in out_nm2.content
+    assert "无新增命中行" in out_nm2.content
 
     # Legacy standalone profile keeps directed_reading=False.
     legacy_provider = _webrun_provider(responses_profile=PROFILE_ID)

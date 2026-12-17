@@ -452,11 +452,12 @@ def select_directed_output(
                 sliced = _slice_long_find_line(lnum, lbody, patterns, avail, estimate_tokens_fn)
             else:
                 sliced = _slice_long_open_line(lnum, lbody, avail, estimate_tokens_fn)
-                unmet_ops.append({"op": "open", "reason": "local_omission"})
             if sliced is not None:
                 trial_sliced = {**picked_map, line_idx: (lnum, sliced)}
                 if estimate_tokens_fn(_render_picked(trial_sliced)) <= content_budget:
                     picked_map = trial_sliced
+                    if kind == "open":
+                        unmet_ops.append({"op": "open", "reason": "local_omission"})
                 else:
                     unmet_ops.append({"op": kind, "reason": "local_omission"})
             else:
@@ -489,6 +490,24 @@ def select_directed_output(
         estimate_tokens_fn,
         suffix="\n[搜索材料已按上下文预算截断]",
     )
+    if final_clipped:
+        reconciled: dict[str, list[tuple[int, int]]] = {}
+        final_starts = list(_SECTION_HEADER_RE.finditer(final_text))
+        for s_idx, s_match in enumerate(final_starts):
+            s_end = (
+                final_starts[s_idx + 1].start()
+                if s_idx + 1 < len(final_starts)
+                else len(final_text)
+            )
+            s_body = final_text[s_match.end():s_end]
+            s_nums = [
+                int(lm.group(1))
+                for ln in s_body.splitlines()
+                if (lm := _NUMBERED_LINE_RE.match(ln))
+            ]
+            if s_nums:
+                reconciled[s_match.group(2)] = _merge_line_ranges(s_nums)
+        retained_ranges = reconciled
     return DirectedReadingResult(
         text=final_text,
         truncated=bool(any_truncated or final_clipped),

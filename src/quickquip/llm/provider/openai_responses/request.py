@@ -176,10 +176,12 @@ def build_responses_payload(
         else:
             payload["instructions"] = request.system_prompt
     if request.allow_tool_calls:
+        from quickquip.llm.provider.owner import resolve_wire_model
+
         tools = serialize_responses_tools(
             request.tools, profile, builtin_search=request.builtin_search,
             allow_hosted_tools=request.allow_hosted_tools,
-            wire_model=request.model,
+            wire_model=resolve_wire_model(config, request.model),
         )
         if tools:
             payload["tools"] = tools

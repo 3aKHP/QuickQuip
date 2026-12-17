@@ -169,24 +169,38 @@ class WebRun:
 
             # Track consecutive repeated single-target reads without new evidence.
             target_key = _single_read_target_key(commands)
+            repeat_notice = ""
             current_ranges: set[tuple[int, int]] = {
                 rng for ranges in reading.retained_ranges.values() for rng in ranges
             }
             if target_key is not None:
+                seen_before = target_key in self._read_history
                 prev_ranges = self._read_history.get(target_key, set())
-                has_new_evidence = bool(current_ranges - prev_ranges) or not prev_ranges
+                has_new_evidence = (not seen_before) or bool(current_ranges - prev_ranges)
                 if self._last_read_key == target_key and not has_new_evidence:
                     delivered_desc = (
                         ", ".join(f"L{a}-L{b}" for a, b in sorted(prev_ranges))
                         if prev_ranges
                         else "无新增命中行"
                     )
-                    content += (
+                    repeat_notice = (
                         f"\n[提示：与上次连续重复相同检索目标且无新增证据（已读范围：{delivered_desc}），"
                         "请更换定位位置、来源，或直接说明未核实项。]"
                     )
                 self._read_history[target_key] = prev_ranges | current_ranges
             self._last_read_key = target_key
+            if repeat_notice:
+                notice_tokens = estimate_tokens(repeat_notice)
+                trimmed_budget = max(32, client_budget - reserved - notice_tokens)
+                if estimate_tokens(reading.text) > trimmed_budget:
+                    from quickquip.search.responses_web import _clip_tokens
+
+                    clipped_body, _ = _clip_tokens(
+                        reading.text, trimmed_budget, estimate_tokens,
+                    )
+                    content = clipped_body + repeat_notice + sources_suffix + media_suffix
+                else:
+                    content = reading.text + repeat_notice + sources_suffix + media_suffix
             effective_budget = client_budget
         else:
             effective_budget = budget
