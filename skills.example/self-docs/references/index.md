@@ -124,6 +124,7 @@
 - `docs/dev/adr/0030-citation-display-projection.md` → `references/docs-dev-adr-0030-citation-display-projection.md` — ADR-0030：独立生成来源引用的显示投影 ｜ 状态：Accepted ｜ 关键词：llm.db
 - `docs/dev/adr/0031-standalone-search-evidence.md` → `references/docs-dev-adr-0031-standalone-search-evidence.md` — ADR-0031：由客户端执行搜索并保存可回放材料 ｜ 状态：Accepted ｜ 关键词：store: false、web_search、codex-relay-standalone-search、web.run、alpha/search、web_run、previous_response_id
 - `docs/dev/adr/0032-swappable-onebot-backend.md` → `references/docs-dev-adr-0032-swappable-onebot-backend.md` — ADR-0032：协议端作为可替换的部署变量 ｜ 状态：Accepted ｜ 关键词：.env、ONEBOT_WS_URLS
+- `docs/dev/adr/0033-pack-cache-affinity.md` → `references/docs-dev-adr-0033-pack-cache-affinity.md` — ADR-0033：Responses 能力包独立投影缓存标识 ｜ 状态：Accepted ｜ 关键词：session-id、prompt_cache_key、thread-id、x-client-request-id
 - `docs/dev/adr/README.md` → `references/docs-dev-adr-readme.md` — 架构决策记录 ｜ 关键词：NNNN-short-title.md、Proposed、Accepted、Rejected、Superseded、status、superseded_by
 - `docs/dev/adr/template.md` → `references/docs-dev-adr-template.md` — ADR 模板 ｜ 关键词：NNNN-short-title.md
 

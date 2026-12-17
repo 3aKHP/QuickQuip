@@ -34,7 +34,7 @@ QuickQuip 的 LLM 模块在规则机器人之上提供多轮对话、知识检�
 
 身份传递链路上，`LLMRequest.session` 携带不可变的业务会话快照 `SessionIdentity`，`epoch_id` 携带当前上下文纪元 UUID。常规对话由 `EpochManager` 维护纪元窗口 UUID，经 `TurnRequestAssembler` 在加载历史与预算裁剪后注入请求；定时报告、人物志等独立后台任务在操作开始时生成单次临时纪元，前置识图与工具子调用沿调用链继承父级会话与纪元身份。自有 `quickquip` Profile 要求底层请求提供合法 UUIDv4。动态投影生成的身份请求头不参与 Responses 历史原生回放的归属指纹计算。模板语法与运维说明见[请求指纹 Profile](../admin/client-fingerprints.md)，四大内置模板的协议细节见[请求指纹与协议转换实现](client-fingerprints.md)。
 
-各模板的会话派生规则相互独立：OpenCode 的 `ses_...` 标识由业务 Session 纯函数派生，跨纪元推进与存档恢复保持恒定；Codex 的 `session-id`、`thread-id`、`x-client-request-id` 与 `prompt_cache_key` 同源绑定业务 Session UUID，受 Profile 独占保护，禁止在渠道或模型的 `headers`／`extra_body` 中手工覆盖。请求级 `ContextVar` 保存当前冻结请求与父级追踪 Span，每次底层 HTTP 尝试（含退避重试与备用 URL 切换）在写入 Trace 前派生独立子 Span，并在结束、异常或取消时自动还原外层上下文。网络鉴权、代理、超时控制、SSE 流解析与用量记账仍由 `llm/provider/` 承担，Profile 层不读写业务数据库，也不介入人格与工具权限判定。
+各模板的会话派生规则相互独立：OpenCode 的 `ses_...` 标识由业务 Session 纯函数派生，跨纪元推进与存档恢复保持恒定；Codex 默认将 `session-id`、`thread-id`、`x-client-request-id` 与 `prompt_cache_key` 绑定到业务 Session UUID。[能力包跨任务缓存复用](adr/0033-pack-cache-affinity.md)可单独投影会话头和缓存键。上述字段受 Profile 独占保护，禁止在渠道或模型的 `headers`／`extra_body` 中手工覆盖。请求级 `ContextVar` 保存当前冻结请求与父级追踪 Span，每次底层 HTTP 尝试（含退避重试与备用 URL 切换）在写入 Trace 前派生独立子 Span，并在结束、异常或取消时自动还原外层上下文。网络鉴权、代理、超时控制、SSE 流解析与用量记账仍由 `llm/provider/` 承担，Profile 层不读写业务数据库，也不介入人格与工具权限判定。
 
 ## 2. 当前代码结构
 
