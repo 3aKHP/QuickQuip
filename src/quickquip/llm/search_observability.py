@@ -92,6 +92,7 @@ def bound_search_metadata(
     trimmed = dict(search_metadata)
     sources = trimmed.get("sources")
     if isinstance(sources, list):
+        trimmed["sources_truncated"] = True
         kept = [dict(row) for row in sources if isinstance(row, dict)]
         # Drop trailing sources until we fit or run out.
         while kept and _size({**trimmed, "sources": kept}) > max_bytes:
@@ -106,7 +107,6 @@ def bound_search_metadata(
             if short and _size({**trimmed, "sources": [short]}) <= max_bytes:
                 kept = [short]
         trimmed["sources"] = kept
-        trimmed["sources_truncated"] = True
     return trimmed
 
 

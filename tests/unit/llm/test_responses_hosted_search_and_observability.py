@@ -482,3 +482,21 @@ def test_web_run_populates_three_stage_telemetry_and_pipeline_finalizes():
     assert len(serialized.encode("utf-8")) <= 4096
     assert "telemetry" in out_big.search_metadata
     assert out_big.search_metadata.get("sources_truncated") is True
+
+    # Boundary check: adding sources_truncated flag must not push past max_bytes.
+    from quickquip.llm.search_observability import bound_search_metadata
+
+    boundary = bound_search_metadata(
+        {
+            "version": 1,
+            "sources": [
+                {"ref_id": "1", "url": "https://e.co/" + "a" * 80},
+                {"ref_id": "2", "url": "https://e.co/" + "b" * 80},
+            ],
+        },
+        max_bytes=150,
+    )
+    boundary_bytes = len(
+        json.dumps(boundary, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    assert boundary_bytes <= 150
