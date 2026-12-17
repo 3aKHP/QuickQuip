@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 
 import httpx
 from typing import Awaitable, Callable
@@ -20,6 +21,7 @@ from quickquip.search.responses_web import (
     DEFAULT_DIRECTED_TOKEN_BUDGET,
     DESCRIPTION,
     MAX_OPERATIONS,
+    MAX_RESULT_BYTES,
     TOOL_NAME,
     bound_output,
     command_schema,
@@ -107,7 +109,7 @@ class WebRun:
             for row in sources[:5]
         ]
         sources_text = json.dumps(safe_sources, ensure_ascii=False)
-        byte_truncated = len(text.encode("utf-8")) > 24_576
+        byte_truncated = len(text.encode("utf-8")) > MAX_RESULT_BYTES
         bounded_text = bound_output(text)
         content = bounded_text
         if sources and len(sources_text.encode()) < 4096:
@@ -154,14 +156,21 @@ class WebRun:
             media_suffix = content[len(bounded_text) + len(sources_suffix):]
             reserved = estimate_tokens(sources_suffix + media_suffix) + 16
             reading_budget = max(32, client_budget - reserved) if client_budget > 0 else 0
+
+            def reading_cost(excerpt: str) -> int:
+                # Scale bytes to the same budget so selection respects both limits.
+                byte_cost = math.ceil(len(excerpt.encode()) * reading_budget / MAX_RESULT_BYTES)
+                return max(estimate_tokens(excerpt), byte_cost)
+
             reading = select_directed_output(
-                bounded_text,
+                text,
                 commands,
                 sources,
                 token_budget=reading_budget,
-                estimate_tokens_fn=estimate_tokens,
+                estimate_tokens_fn=reading_cost,
             )
-            content = reading.text + sources_suffix + media_suffix
+            bounded_text = reading.text
+            content = bounded_text + sources_suffix + media_suffix
             unmet_operations = reading.unmet_operations
             if reading.truncated:
                 metadata["truncated"] = True

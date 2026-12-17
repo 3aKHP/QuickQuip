@@ -240,6 +240,29 @@ def test_directed_reading_distinguishes_missing_nomatch_and_noncontiguous_gaps()
         assert "turn0view1" not in res_clipped.retained_ranges
 
 
+def test_web_run_selects_late_evidence_before_byte_limit():
+    text = (
+        "Doc (https://example.org/d)\n\ue200cite\ue202turn0view0\ue201\n"
+        "L1: head " + "正文" * 5000 + " tail\nL2: late_hit"
+    )
+
+    async def post(payload):
+        return {"output": text}
+
+    run = WebRun(post, "session", "model", [], directed_reading=True, token_budget=32768)
+    found = asyncio.run(run.execute({"find": [{"ref_id": "turn0view0", "pattern": "late_hit"}]}))
+    assert "late_hit" in found.content
+    assert len(found.content.encode()) <= 24_576
+    assert found.search_metadata["truncated"]
+    assert "no_match" not in found.search_metadata["telemetry"].get("unmet_reasons", [])
+
+    run.soft_token_budget = 500
+    opened = asyncio.run(run.execute({"open": [{"ref_id": "turn0view0", "lineno": 1}]}))
+    assert "head" in opened.content and "tail" in opened.content
+    assert "省略" in opened.content
+    assert estimate_tokens(opened.content) <= 500
+
+
 def test_web_run_directed_mode_budget_split_and_repeat_guard():
     seen_payloads: list[dict] = []
     lines = [f"L{k}: " + ("match_target" if k == 15 else "filler " * 25) for k in range(80)]
