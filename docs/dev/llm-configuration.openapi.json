@@ -404,6 +404,7 @@
                             "enum": [
                               "codex-http-relay",
                               "codex-relay-hosted-tools",
+                              "codex-relay-hosted-tools-with-webrun",
                               "codex-relay-standalone-search",
                               "openai-public",
                               "responses-plaintext-reasoning",
@@ -658,6 +659,7 @@
                       "enum": [
                         "codex-http-relay",
                         "codex-relay-hosted-tools",
+                        "codex-relay-hosted-tools-with-webrun",
                         "codex-relay-standalone-search",
                         "openai-public",
                         "responses-plaintext-reasoning",
@@ -763,6 +765,15 @@
                 "responses_hosted_search": {
                   "default": true,
                   "type": "boolean"
+                },
+                "responses_web_run_token_budget": {
+                  "default": null,
+                  "maximum": 32768,
+                  "minimum": 256,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -1926,6 +1937,7 @@
                                 "enum": [
                                   "codex-http-relay",
                                   "codex-relay-hosted-tools",
+                                  "codex-relay-hosted-tools-with-webrun",
                                   "codex-relay-standalone-search",
                                   "openai-public",
                                   "responses-plaintext-reasoning",
@@ -2180,6 +2192,7 @@
                           "enum": [
                             "codex-http-relay",
                             "codex-relay-hosted-tools",
+                            "codex-relay-hosted-tools-with-webrun",
                             "codex-relay-standalone-search",
                             "openai-public",
                             "responses-plaintext-reasoning",
@@ -2285,6 +2298,15 @@
                     "responses_hosted_search": {
                       "default": true,
                       "type": "boolean"
+                    },
+                    "responses_web_run_token_budget": {
+                      "default": null,
+                      "maximum": 32768,
+                      "minimum": 256,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
@@ -3491,6 +3513,7 @@
                           "enum": [
                             "codex-http-relay",
                             "codex-relay-hosted-tools",
+                            "codex-relay-hosted-tools-with-webrun",
                             "codex-relay-standalone-search",
                             "openai-public",
                             "responses-plaintext-reasoning",
@@ -3745,6 +3768,7 @@
                     "enum": [
                       "codex-http-relay",
                       "codex-relay-hosted-tools",
+                      "codex-relay-hosted-tools-with-webrun",
                       "codex-relay-standalone-search",
                       "openai-public",
                       "responses-plaintext-reasoning",
@@ -3850,6 +3874,15 @@
               "responses_hosted_search": {
                 "default": true,
                 "type": "boolean"
+              },
+              "responses_web_run_token_budget": {
+                "default": null,
+                "maximum": 32768,
+                "minimum": 256,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -4116,6 +4149,7 @@
                             "enum": [
                               "codex-http-relay",
                               "codex-relay-hosted-tools",
+                              "codex-relay-hosted-tools-with-webrun",
                               "codex-relay-standalone-search",
                               "openai-public",
                               "responses-plaintext-reasoning",
@@ -4370,6 +4404,7 @@
                       "enum": [
                         "codex-http-relay",
                         "codex-relay-hosted-tools",
+                        "codex-relay-hosted-tools-with-webrun",
                         "codex-relay-standalone-search",
                         "openai-public",
                         "responses-plaintext-reasoning",
@@ -4475,6 +4510,15 @@
                 "responses_hosted_search": {
                   "default": true,
                   "type": "boolean"
+                },
+                "responses_web_run_token_budget": {
+                  "default": null,
+                  "maximum": 32768,
+                  "minimum": 256,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
                 }
               },
               "required": [

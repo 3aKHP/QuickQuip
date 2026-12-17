@@ -186,11 +186,16 @@ def measure_protocol_tools(
         hosted = len(wire) - functions
     elif protocol == "openai_responses":
         if tools_allowed:
+            from quickquip.llm.provider.owner import resolve_wire_model
+
+            raw_model = model or provider.default_model
+            effective_model = provider.aliases.get(raw_model, raw_model)
             wire = serialize_responses_tools(
                 specs,
                 resolve_profile(provider.responses_profile),
                 builtin_search=builtin,
                 allow_hosted_tools=True,
+                wire_model=resolve_wire_model(provider, effective_model),
             )
         functions = sum(
             len(tool["tools"]) if tool["type"] == "namespace" else int(tool["type"] == "function")

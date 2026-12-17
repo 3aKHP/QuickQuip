@@ -61,9 +61,10 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
     ) -> dict[str, Any]:
         """One bounded auxiliary HTTP attempt, with normal trace and credentials."""
         import asyncio
-        from quickquip.search.responses_web import PROFILE_ID
+        from quickquip.llm.responses_capabilities import RESPONSES_STANDALONE_SEARCH
 
-        if (self.config.responses_profile != PROFILE_ID or not request.allow_tool_calls
+        if (self.config.responses_profile not in RESPONSES_STANDALONE_SEARCH
+                or not request.allow_tool_calls
                 or not request.builtin_search
                 or not any(t.name == "web_run" for t in request.tools)):
             raise LLMProviderError("当前 Profile 未提供独立搜索。")
@@ -144,15 +145,25 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
             raise LLMProviderError("请求覆盖参数与原生搜索许可不一致。")
         if not request.allow_tool_calls and payload.get("tools"):
             raise LLMProviderError("本次工具已禁用，请求覆盖参数不能声明工具。")
-        from quickquip.search.responses_web import PROFILE_ID, TOOL_NAME, namespace_spec
+        from quickquip.llm.responses_capabilities import RESPONSES_STANDALONE_SEARCH
+        from quickquip.search.responses_web import TOOL_NAME, namespace_spec
 
         namespaces = [t for t in tools if t.get("type") == "namespace"]
-        expects_web = (self.config.responses_profile == PROFILE_ID and request.allow_tool_calls
-                       and request.builtin_search
-                       and any(t.name == TOOL_NAME for t in request.tools))
+        expects_web = (
+            self.config.responses_profile in RESPONSES_STANDALONE_SEARCH
+            and request.allow_tool_calls
+            and request.builtin_search
+            and any(t.name == TOOL_NAME for t in request.tools)
+        )
         if not expects_web and any(i.get("namespace") == "web" for i in items):
             raise LLMProviderError("独立搜索未启用，不能回放原生 namespace 状态。")
-        if namespaces != ([namespace_spec()] if expects_web else []):
+        expected_ns = [
+            namespace_spec(
+                wire_model=str(payload.get("model") or request.model),
+                profile_id=self.config.responses_profile,
+            )
+        ] if expects_web else []
+        if namespaces != expected_ns:
             raise LLMProviderError("请求覆盖参数与 namespace 工具许可不一致。")
         return url, headers, payload
 
