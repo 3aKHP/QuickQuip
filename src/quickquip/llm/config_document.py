@@ -486,6 +486,7 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
                 "headers",
                 "fallback_urls",
                 "max_concurrency",
+                "responses_capability_pack_cache",
                 "proxy",
                 "auth_method",
                 "parameters",
@@ -522,6 +523,13 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
         _text(base["client_fingerprint"], path + ".client_fingerprint", nonempty=True)
         profile = resolve_profile(base["client_fingerprint"], base["protocol"],
                                   Path(config_dir) if config_dir is not None else CONFIG_DIR)
+        cache = base.get("responses_capability_pack_cache", False)
+        cache_path = path + ".responses_capability_pack_cache"
+        check_value(cache, bool, cache_path, "responses_capability_pack_cache")
+        if cache and (base["protocol"] != "openai_responses" or not profile.supports_pack_cache):
+            reject(cache_path, "能力包缓存复用需要 Responses 和内置 Codex 或协议默认指纹")
+        if not cache:
+            base.pop("responses_capability_pack_cache", None)
         validate_provider_headers(base["headers"], path + ".headers", profile=profile,
                                   protocol=base["protocol"])
         check_value(base["fallback_urls"], list[str], path + ".fallback_urls", "fallback_urls")
@@ -827,6 +835,7 @@ def compile_document(
         values = {k: expand_env_value(v) for k, v in raw["parameters"].items() if v is not None}
         profile = values.pop("style_profile", "")
         append = values.get("style_overrides", "")
+        fixed["responses_capability_pack_cache"] = raw.get("responses_capability_pack_cache", False)
         fixed.update(values)
         provider = c.ProviderConfig(**fixed, models=[m["model"] for m in raw["models"]])
         provider.header_templates = deepcopy(raw["headers"])

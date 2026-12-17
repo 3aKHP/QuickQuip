@@ -755,6 +755,10 @@
                 },
                 "proxy": {
                   "type": "string"
+                },
+                "responses_capability_pack_cache": {
+                  "default": false,
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -2269,6 +2273,10 @@
                     },
                     "proxy": {
                       "type": "string"
+                    },
+                    "responses_capability_pack_cache": {
+                      "default": false,
+                      "type": "boolean"
                     }
                   },
                   "required": [
@@ -3079,6 +3087,9 @@
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "supports_pack_cache": {
+                  "type": "boolean"
                 }
               },
               "required": [],
@@ -3823,6 +3834,10 @@
               },
               "proxy": {
                 "type": "string"
+              },
+              "responses_capability_pack_cache": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -4440,6 +4455,10 @@
                 },
                 "proxy": {
                   "type": "string"
+                },
+                "responses_capability_pack_cache": {
+                  "default": false,
+                  "type": "boolean"
                 }
               },
               "required": [

@@ -795,3 +795,17 @@ def test_responses_placement_roundtrip_and_override(tmp_path):
         projection_consistent(conn)
         for table in ("provider_parameters", "model_parameters"):
             assert field not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def test_legacy_pack_cache_preserves_explicit_codex_without_unknown_field_warning(tmp_path):
+    source = tmp_path / "llm.toml"
+    legacy = MIN_LLM_CONFIG_TOML.replace('protocol = "openai"', 'protocol = "openai_responses"')
+    source.write_text(
+        legacy + '\nresponses_capability_pack_cache = true\nclient_fingerprint = "codex"\n',
+        encoding="utf-8",
+    )
+    doc, report = migrate_legacy(source)
+    provider = compile_document(doc, tmp_path).providers["openai-main"]
+    assert provider.responses_capability_pack_cache and provider.client_fingerprint == "codex"
+    assert not any(w.get("field_path", "").endswith(".client_fingerprint")
+                   for w in report["warnings"])

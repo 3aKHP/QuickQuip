@@ -140,6 +140,14 @@ def _parse_single_provider(
             continue
         aliases[k] = v
 
+    cache = entry.get("responses_capability_pack_cache", False)
+    if not isinstance(cache, bool) or (
+        cache and str(entry.get("protocol", "")).strip().lower() != "openai_responses"
+    ):
+        raise ValueError(f"providers.{provider_id}.responses_capability_pack_cache 配置无效")
+    fingerprint = entry.get("client_fingerprint", "default") if cache else "default"
+    if fingerprint not in ("codex", "default"):
+        raise ValueError(f"providers.{provider_id}.client_fingerprint 不支持能力包缓存复用")
     max_concurrency = entry.get("max_concurrency")
     check_provider_concurrency(max_concurrency, f"providers.{provider_id}.max_concurrency")
     return ProviderConfig(
@@ -150,6 +158,8 @@ def _parse_single_provider(
         default_model=str(entry.get("default_model", "")).strip(),
         models=models,
         max_concurrency=max_concurrency,
+        responses_capability_pack_cache=cache,
+        client_fingerprint=fingerprint,
         enabled=as_bool(entry.get("enabled", True), default=True),
         non_vision_models=[
             str(item).strip() for item in entry.get("non_vision_models", []) if str(item).strip()

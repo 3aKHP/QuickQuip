@@ -325,7 +325,7 @@ function providersPanel(store) {
     PROTOCOL_RECOMMENDED_PARAMS: library.PROTOCOL_RECOMMENDED_PARAMS,
     fieldTemplate: library.fieldTemplate,
     isObject: library.isObject, providerEnvVars: library.providerEnvVars,
-  }, 'selected,addProvider,removeProvider,onIdInput,onProtocolChange,formatValue,current,patch,fingerprintOptions')
+  }, 'selected,addProvider,removeProvider,onIdInput,onProtocolChange,formatValue,current,patch,fingerprintOptions,supportsPackCache')
 }
 
 test('new provider identity survives panel remount and index shifts, then locks after save', async () => {
@@ -910,4 +910,31 @@ test('ParamsEditor uses 1 as initial override value when temperature default is 
   editor.overrideParam('temperature')
   assert.equal(editor.props.modelValue.temperature, 1)
   assert.equal(editor.isOverridden('temperature'), true)
+})
+
+
+test('Responses pack caching follows the effective fingerprint and clears on opt-out', async () => {
+  let sent
+  const store = createStore({
+    saveLlmConfiguration: async document => { sent = structuredClone(document); return { revision: 6, document } },
+    fetchLlmConfigStatus: async () => status,
+  })
+  const document = structuredClone(initial.document)
+  document.providers = [{ id: 'test', protocol: 'openai_responses', models: [] }]
+  store.accept({ revision: 5, document })
+  store.metadata.value = { client_fingerprints: [
+    { id: 'default', protocols: ['openai_responses'], supports_pack_cache: true },
+    { id: 'custom', protocols: ['openai_responses'] },
+  ] }
+  const panel = providersPanel(store)
+  assert.equal(panel.supportsPackCache(panel.current.value), true)
+  panel.patch({ responses_capability_pack_cache: true })
+  await store.save()
+  assert.equal(sent.providers[0].responses_capability_pack_cache, true)
+  for (const fields of [{responses_capability_pack_cache: false}, {client_fingerprint: 'custom'}, {protocol: 'openai'}]) {
+    panel.patch({ protocol: 'openai_responses', client_fingerprint: 'default', responses_capability_pack_cache: true })
+    panel.patch(fields)
+    assert.equal('responses_capability_pack_cache' in panel.current.value, false)
+  }
+  assert.equal(panel.supportsPackCache(panel.current.value), false)
 })

@@ -350,3 +350,118 @@ label = "Custom"
 [protocols.openai.body_bindings]
 prompt_cache_key = "business_session_id"
 ''', "custom")
+
+
+@pytest.mark.parametrize("profile", ["codex", "default"])
+def test_pack_cache_requires_bundled_profile_chain(tmp_path, profile):
+    doc = document()
+    provider = doc["providers"][0]
+    provider.update(client_fingerprint=profile, responses_capability_pack_cache=True)
+    assert (
+        compile_document(doc, config_dir=tmp_path).providers["test"].responses_capability_pack_cache
+    )
+    for override in {profile, "codex"}:
+        root = tmp_path / override
+        directory = root / "client_profiles"
+        directory.mkdir(parents=True)
+        source = files("quickquip.llm.client_fingerprints").joinpath("defaults", override + ".toml")
+        (directory / source.name).write_bytes(source.read_bytes())
+        with pytest.raises(ConfigError, match="能力包缓存"):
+            compile_document(doc, config_dir=root)
+    provider["responses_capability_pack_cache"] = False
+    assert (
+        not compile_document(doc, config_dir=root).providers["test"].responses_capability_pack_cache
+    )
+
+
+def test_pack_cache_channel_only(tmp_path):
+    doc = document()
+    provider = doc["providers"][0]
+    provider.update(
+        protocol="openai", client_fingerprint="default", responses_capability_pack_cache=True
+    )
+    with pytest.raises(ConfigError, match="能力包缓存"):
+        compile_document(doc, config_dir=tmp_path)
+    provider.update(protocol="openai_responses", responses_capability_pack_cache=1)
+    with pytest.raises(ConfigError):
+        compile_document(doc, config_dir=tmp_path)
+    provider.pop("responses_capability_pack_cache")
+    provider["models"][0]["parameters"] = {"responses_capability_pack_cache": True}
+    with pytest.raises(ConfigError):
+        compile_document(doc, config_dir=tmp_path)
+
+
+@pytest.mark.parametrize("placement", ["instructions", "developer_input"])
+async def test_pack_identity_through_http(tmp_path, capture, placement):
+    from uuid import UUID
+    from quickquip.llm.capability_pack import run_capability_pack
+    from quickquip.llm.config import CapabilityPackConfig, LLMConfig
+    from quickquip.llm.mcp import MCPClientManager, MCPToolBinding
+    from quickquip.llm.tools import ToolExecutionContext
+
+    seen, _ = capture
+    cfg = config(
+        tmp_path, responses_capability_pack_cache=True, responses_system_prompt_placement=placement
+    )
+    tool = MCPToolBinding("mcp_wiki_read", "wiki", "read", "lookup", {"type": "object"})
+    other = replace(tool, alias="mcp_wiki_more", tool_name="more")
+    setup = dict(
+        config=LLMConfig(),
+        pack=CapabilityPackConfig("wiki", "lookup", "wiki", ["read", "more"]),
+        mcp_manager=MCPClientManager(),
+        bindings=[tool, other],
+        provider=cfg,
+        model="gpt-test",
+        parent_context=ToolExecutionContext(101, 102, "tester", "test", "gpt-test"),
+        scope_key="101",
+        task="alpha",
+    )
+
+    async def run(**changes):
+        result = await run_capability_pack(**{**setup, **changes})
+        assert result.status == "completed"
+
+    await asyncio.gather(run(), run(task="beta", context_note="background"))
+    await run(scope_key="102")
+    await run(bindings=[replace(tool, generation=1), other])
+    await run(bindings=[other, tool])
+    await run(bindings=[replace(tool, input_schema={"type": "object", "properties": {}}), other])
+    await run(bindings=[replace(tool, description="new"), other])
+    await run(provider=replace(cfg, id="second"))
+    await run(model="another-model")
+    await run(pack=replace(setup["pack"], id="second"))
+    keys = [r.headers["session-id"] for r in seen]
+    assert len(keys) == 10 and keys[0] == keys[1] and len(set(keys)) == 9
+    assert len({r.headers["thread-id"] for r in seen}) == len(seen)
+    for r, key in zip(seen, keys, strict=True):
+        assert UUID(key).version == 8
+        assert json.loads(r.content)["prompt_cache_key"] == key
+        assert r.headers["thread-id"] == r.headers["x-client-request-id"] != key
+
+    await run(provider=replace(cfg, responses_capability_pack_cache=False))
+    assert_identity(seen[-1], seen[-1].headers["thread-id"])
+    normal = request()
+    await build_provider_client(cfg).complete(normal)
+    assert_identity(seen[-1], normal.session.id)
+
+
+async def test_pack_retry_and_followup_only_rekey_on_static_changes(tmp_path, capture):
+    seen, replies = capture
+    replies.extend([httpx.Response(503), httpx.Response(503)])
+    cfg = config(
+        tmp_path, responses_capability_pack_cache=True, fallback_urls=["https://backup.test/v1"]
+    )
+    client = build_provider_client(cfg, retry_policy=RetryPolicy(2, 0, 0))
+    req = request(
+        pack_cache_scope="scope",
+        tools=[LLMToolSpec("lookup", "desc", {"type": "object"})],
+        allow_tool_calls=True,
+    )
+    await client.complete(req)
+    await client.complete(
+        replace(req, messages=[*req.messages, LLMConversationMessage("user", "next")])
+    )
+    await client.complete(replace(req, system_prompt="clipped SOP"))
+    first, backup, retry, followup, clipped = [r.headers["session-id"] for r in seen]
+    assert first == retry == followup
+    assert len({first, backup, clipped}) == 3

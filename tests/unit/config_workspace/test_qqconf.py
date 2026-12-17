@@ -387,3 +387,16 @@ def test_format_two_workspace_merges_unpacked_edits_and_can_publish(workspace, p
     assert params["temperature"] == 0.6 and params["timeout_seconds"] == 42
     assert merged["settings"]["tools"]["enabled_mode"] == "append"
     assert "discovery_mode" not in merged["settings"]["tools"]
+
+
+def test_pack_cache_roundtrip_and_removal(workspace, project):
+    _, service = project
+    path = provider(workspace)
+    edit(
+        path, lambda p: p.update(protocol="openai_responses", responses_capability_pack_cache=True)
+    )
+    workspace.pack()
+    assert service.read()["document"]["providers"][0]["responses_capability_pack_cache"] is True
+    edit(path, lambda p: p.pop("responses_capability_pack_cache"))
+    workspace.pack()
+    assert "responses_capability_pack_cache" not in service.read()["document"]["providers"][0]

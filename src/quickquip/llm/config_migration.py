@@ -268,6 +268,7 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                 "headers",
                 "fallback_urls",
                 "max_concurrency",
+                "responses_capability_pack_cache",
                 "proxy",
                 "auth_method",
                 "models",
@@ -275,6 +276,8 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                 "non_vision_models",
                 "model_context_windows",
             }
+            if provider.responses_capability_pack_cache:
+                known.add("client_fingerprint")
             for key in original_provider.keys() - known:
                 report["warnings"].append(
                     {"field_path": f"providers.{pid}.{key}", "code": "unrecognized_legacy_field"}
@@ -290,6 +293,9 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                     "headers": provider.headers,
                     "fallback_urls": provider.fallback_urls,
                     "max_concurrency": provider.max_concurrency,
+                    **({"responses_capability_pack_cache": True,
+                        "client_fingerprint": provider.client_fingerprint}
+                       if provider.responses_capability_pack_cache else {}),
                     "proxy": provider.proxy,
                     "auth_method": provider.auth_method,
                     "parameters": request,

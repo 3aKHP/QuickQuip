@@ -161,9 +161,17 @@ Anthropic 协议默认使用 `claude-code`。全局设置 `settings.runtime.clau
 
 OpenAI Responses 协议默认使用 `codex`，其 UA 与客户端环境描述采用模板内置的 Linux 预设。如需改为其他系统特征，可编辑本地 `codex.toml` 后重启服务；若只需要替换 UA，直接在渠道或模型的 `parameters.user_agent` 中填写即可优先生效。
 
-该模板的 Session 请求头与请求体中的 `prompt_cache_key` 共用同一个业务 Session UUID：切换思考档位、经历冷场缩窗或恢复历史存档时都会沿用原标识，新建或清空会话时则会生成新标识。
+默认情况下，该模板的 Session 请求头与请求体中的 `prompt_cache_key` 共用同一个业务 Session UUID：切换思考档位、经历冷场缩窗或恢复历史存档时都会沿用原标识，新建或清空会话时则会生成新标识。
 
 只要模板声明了 `prompt_cache_key` 动态绑定，渠道或模型的 `extra_body` 中就不能再填写该字段（含 `null`）。如需手工指定缓存键，请先从本地 `codex.toml` 中删去 `[protocols.openai_responses.body_bindings]` 段并重启服务，再在 `extra_body` 中配置所需的值。
+
+### 能力包跨任务缓存复用
+
+在“LLM 配置 → 渠道与模型”选择 Responses 渠道，使用内置 Codex 或协议默认指纹时可开启“能力包跨任务缓存复用”（`responses_capability_pack_cache`）。默认关闭。保存并应用后，本渠道所有模型的新能力包任务使用该设置。自定义指纹和同名文件覆盖不支持此选项。
+
+开启前请确认上游允许不同线程共享会话头，并能维持任务隔离。同一会话范围内，渠道、端点、模型、能力包、权限和实际静态前缀一致时，独立任务共用 `session-id` 和 `prompt_cache_key`。线程、消息、工具结果和预算仍按任务独立管理。普通聊天沿用原有规则。
+
+用同一能力包连续查询不同资料，查看首轮输入中缓存读取量和完整任务费用。若上游拒绝请求、混用上下文或没有收益，关闭开关并重新应用。
 
 <a id="gemini-cli-profile"></a>
 <a id="gemini-cli-profilegemini-cli--gemini-默认"></a>

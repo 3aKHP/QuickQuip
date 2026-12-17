@@ -79,6 +79,11 @@
             <SettingField label="渠道 ID" :model-value="String(current.id ?? '')" :hint="L.id.hint" :disabled="!store.canEditProviderId(current)" placeholder="my-provider" @update:model-value="onIdInput" />
             <SettingField label="协议" :model-value="String(current.protocol ?? 'openai')" :options="protocolOptions" @update:model-value="onProtocolChange(String($event))" />
             <SettingField label="请求指纹 Profile" :model-value="String(current.client_fingerprint ?? 'default')" :options="fingerprintOptions" hint="QuickQuip Profile 会发送品牌 UA 和专有请求头；显式 UA 设置优先生效。" @update:model-value="patch({ client_fingerprint: String($event) })" />
+            <label v-if="supportsPackCache(current)" class="form-grid__wide">
+              能力包跨任务缓存复用
+              <UiToggle :model-value="current.responses_capability_pack_cache === true" @update:model-value="patch({ responses_capability_pack_cache: $event })" />
+              <small>默认关闭。开启后，本渠道所有模型的能力包可在同一会话范围内复用静态前缀。请先确认上游支持独立线程。</small>
+            </label>
             <SettingField label="认证方式" :model-value="String(current.auth_method ?? 'api_key')" :options="authOptions" @update:model-value="patch({ auth_method: String($event) })" />
             <SettingField class="form-grid__wide" label="API 地址" :model-value="String(current.base_url ?? '')" :hint="L.base_url.hint" :placeholder="L.base_url.placeholder" @update:model-value="patch({ base_url: String($event) })" />
             <div class="form-grid__wide api-key-row">
@@ -319,7 +324,19 @@ const keyEnvState = computed(() => {
 })
 
 function commit(next: JsonObject[]) { selfProviderCommit = true; store.updateSection('providers', next) }
-function patch(fields: JsonObject) { if (current.value) commit(providers.value.map((provider, i) => i === selected.value ? { ...provider, ...fields } : provider)) }
+function supportsPackCache(provider: JsonObject) {
+  return provider.protocol === 'openai_responses' && (store.metadata.value.client_fingerprints || [])
+    .some(profile => profile.id === (provider.client_fingerprint ?? 'default') && profile.supports_pack_cache)
+}
+function patch(fields: JsonObject) {
+  if (!current.value) return
+  const next = { ...current.value, ...fields }
+  if (fields.responses_capability_pack_cache === false ||
+      (('protocol' in fields || 'client_fingerprint' in fields) && !supportsPackCache(next))) {
+    delete next.responses_capability_pack_cache
+  }
+  commit(providers.value.map((provider, i) => i === selected.value ? next : provider))
+}
 function onProtocolChange(protocol: string) {
   if (!current.value) return
   const fields: JsonObject = { protocol }
