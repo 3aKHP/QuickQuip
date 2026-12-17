@@ -305,6 +305,7 @@ class LLMRequest:
     session: SessionIdentity | None = None
     epoch_id: str | None = None
     allow_hosted_tools: bool = True
+    pack_cache_scope: str | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)

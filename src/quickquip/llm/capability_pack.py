@@ -375,11 +375,14 @@ async def run_capability_pack(
             state.evidence.append(f"- {excerpt} [{output.name}]" if excerpt else f"- {output.name}")
             state.images.extend(output.images[:_MAX_EVIDENCE_IMAGES - len(state.images)])
 
+    from quickquip.llm.client_fingerprints.pack_cache import pack_scope
     from quickquip.llm.surface_plan import MCPBindingFingerprint
 
+    grants = []
     registry = ToolRegistry()
     for binding in bindings:
         fingerprint = MCPBindingFingerprint.from_binding(binding)
+        grants.append(fingerprint)
 
         async def handler(arguments, sub_context, *, alias=binding.alias, frozen=fingerprint):
             if live_auth_checker is not None and not live_auth_checker(frozen):
@@ -427,6 +430,10 @@ async def run_capability_pack(
         ),
         messages=[LLMConversationMessage(role="user", content=user_prompt)],
         temperature=provider.temperature, max_output_tokens=provider.max_output_tokens,
+        pack_cache_scope=(
+            pack_scope(parent_context.chat_type, scope_key, pack.id, grants)
+            if provider.responses_capability_pack_cache else None
+        ),
         tools=registry.list_specs(), allow_tool_calls=True, allow_hosted_tools=False,
     )
     if pack_snapshot is not None:

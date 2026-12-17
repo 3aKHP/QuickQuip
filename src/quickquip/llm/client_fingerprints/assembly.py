@@ -177,11 +177,21 @@ def prepare_http_attempt(config, url, headers, payload, *, stream) -> PreparedAt
             resolve_context_window(config.model_context_windows, str(result_body.get("model", ""))),
         ))
     if entry.body_bindings:
+        request = current_request()
         runtime = config.fingerprint_runtime
         result_body = project_body_bindings(
-            entry.body_bindings, current_request(), result_body,
+            entry.body_bindings, request, result_body,
             data_dir=runtime.data_dir if runtime else DATA_DIR, overrides=config.extra_body,
         )
+        if (config.protocol == "openai_responses" and config.responses_capability_pack_cache
+                and profile.supports_pack_cache and request.pack_cache_scope):
+            from quickquip.llm.client_fingerprints.pack_cache import cache_uuid
+
+            key = cache_uuid(request.pack_cache_scope, config.id, url,
+                             config.responses_system_prompt_placement, result_body)
+            if key:
+                _set_header(result_headers, "session-id", key)
+                result_body["prompt_cache_key"] = key
     if stream and (entry.stream_accept == "event-stream"
                    or (not entry.stream_accept and entry.body is None)):
         result_headers = {**result_headers, "accept": "text/event-stream"}
