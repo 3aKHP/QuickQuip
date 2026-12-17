@@ -41,6 +41,7 @@ PROVIDER_FIXED = {
     "fallback_urls",
     "max_concurrency",
     "responses_capability_pack_cache",
+    "responses_hosted_search",
     "proxy",
     "auth_method",
     "models",
@@ -268,6 +269,9 @@ def field_registry() -> dict:
         "provider_fields": {
             "responses_capability_pack_cache": field_metadata(
                 bool, "responses_capability_pack_cache", default=False,
+            ),
+            "responses_hosted_search": field_metadata(
+                bool, "responses_hosted_search", default=True,
             ),
             "max_concurrency": field_metadata(PROVIDER_CONCURRENCY_TYPE, "max_concurrency"),
         },

@@ -252,15 +252,30 @@ async def build_health_report(
     search_env = os.getenv("SEARXNG_BASE_URL", "").strip()
     # 与同一报告区分 enabled/disabled 的口径一致：被禁用的 provider 不能
     # 提供内置搜索覆盖，否则 SearXNG 缺失时误判 ok。
+    from quickquip.llm.responses_capabilities import RESPONSES_HOSTED_TOOLS
+
+    hosted_search_disabled = bool(
+        provider is not None
+        and provider.enabled
+        and provider.protocol == "openai_responses"
+        and "web_search" in RESPONSES_HOSTED_TOOLS.get(provider.responses_profile, ())
+        and not provider.responses_hosted_search
+    )
     search_mode = (resolve_search_mode(
         provider, tools_allowed=config.runtime.tool_calling_enabled,
         local_search_enabled=config.auto_search.enabled,
     ) if provider is not None and provider.enabled else "none")
     builtin_covered = search_mode in BUILTIN_SEARCH_MODES
-    search_needed = config.auto_search.enabled or "search_web" in tool_names
+    search_needed = (
+        (config.auto_search.enabled and not hosted_search_disabled)
+        or "search_web" in tool_names
+    )
     if search_mode == "responses_standalone":
         search_status = "warn"
         search_summary = "已选择独立搜索；推理探测不验证 alpha/search，请单独验收搜索端点"
+    elif hosted_search_disabled:
+        search_status = "ok"
+        search_summary = "当前 provider 已显式关闭 Responses 托管搜索"
     elif search_env:
         search_status = "ok"
         search_summary = "搜索后端已配置"
@@ -285,6 +300,7 @@ async def build_health_report(
                 "needed": search_needed,
                 "base_url_configured": bool(search_env),
                 "builtin_search_covered": builtin_covered,
+                "hosted_search_disabled": hosted_search_disabled,
                 **({"endpoint_probe": "not_run", "requires_namespace": True}
                    if search_mode == "responses_standalone" else {}),
             },

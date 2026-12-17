@@ -269,6 +269,7 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                 "fallback_urls",
                 "max_concurrency",
                 "responses_capability_pack_cache",
+                "responses_hosted_search",
                 "proxy",
                 "auth_method",
                 "models",
@@ -296,6 +297,8 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                     **({"responses_capability_pack_cache": True,
                         "client_fingerprint": provider.client_fingerprint}
                        if provider.responses_capability_pack_cache else {}),
+                    **({"responses_hosted_search": False}
+                       if not provider.responses_hosted_search else {}),
                     "proxy": provider.proxy,
                     "auth_method": provider.auth_method,
                     "parameters": request,

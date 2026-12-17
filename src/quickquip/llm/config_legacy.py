@@ -145,6 +145,11 @@ def _parse_single_provider(
         cache and str(entry.get("protocol", "")).strip().lower() != "openai_responses"
     ):
         raise ValueError(f"providers.{provider_id}.responses_capability_pack_cache 配置无效")
+    hosted_search = entry.get("responses_hosted_search", True)
+    if not isinstance(hosted_search, bool) or (
+        not hosted_search and str(entry.get("protocol", "")).strip().lower() != "openai_responses"
+    ):
+        raise ValueError(f"providers.{provider_id}.responses_hosted_search 配置无效")
     fingerprint = entry.get("client_fingerprint", "default") if cache else "default"
     if fingerprint not in ("codex", "default"):
         raise ValueError(f"providers.{provider_id}.client_fingerprint 不支持能力包缓存复用")
@@ -159,6 +164,7 @@ def _parse_single_provider(
         models=models,
         max_concurrency=max_concurrency,
         responses_capability_pack_cache=cache,
+        responses_hosted_search=hosted_search,
         client_fingerprint=fingerprint,
         enabled=as_bool(entry.get("enabled", True), default=True),
         non_vision_models=[

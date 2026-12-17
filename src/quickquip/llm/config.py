@@ -341,6 +341,7 @@ class ProviderConfig:
     persona_few_shot: str = "auto"  # "auto" | "on" | "off"
     max_concurrency: int | None = None
     responses_capability_pack_cache: bool = False
+    responses_hosted_search: bool = True
 
 
 def provider_builtin_search_active(provider: ProviderConfig) -> bool:
@@ -351,8 +352,13 @@ def provider_builtin_search_active(provider: ProviderConfig) -> bool:
     """
     return (provider.builtin_search and provider.protocol in {"gemini", "claude"}) or (
         provider.protocol == "openai_responses"
-        and ("web_search" in RESPONSES_HOSTED_TOOLS.get(provider.responses_profile, ())
-             or provider.responses_profile in RESPONSES_STANDALONE_SEARCH)
+        and (
+            (
+                provider.responses_hosted_search
+                and "web_search" in RESPONSES_HOSTED_TOOLS.get(provider.responses_profile, ())
+            )
+            or provider.responses_profile in RESPONSES_STANDALONE_SEARCH
+        )
     )
 
 

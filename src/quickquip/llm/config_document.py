@@ -487,6 +487,7 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
                 "fallback_urls",
                 "max_concurrency",
                 "responses_capability_pack_cache",
+                "responses_hosted_search",
                 "proxy",
                 "auth_method",
                 "parameters",
@@ -530,6 +531,13 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
             reject(cache_path, "能力包缓存复用需要 Responses 和内置 Codex 或协议默认指纹")
         if not cache:
             base.pop("responses_capability_pack_cache", None)
+        hosted_search = base.get("responses_hosted_search", True)
+        hosted_path = path + ".responses_hosted_search"
+        check_value(hosted_search, bool, hosted_path, "responses_hosted_search")
+        if not hosted_search and base["protocol"] != "openai_responses":
+            reject(hosted_path, "关闭 Responses 托管搜索仅适用于 openai_responses 协议")
+        if hosted_search:
+            base.pop("responses_hosted_search", None)
         validate_provider_headers(base["headers"], path + ".headers", profile=profile,
                                   protocol=base["protocol"])
         check_value(base["fallback_urls"], list[str], path + ".fallback_urls", "fallback_urls")
@@ -836,6 +844,7 @@ def compile_document(
         profile = values.pop("style_profile", "")
         append = values.get("style_overrides", "")
         fixed["responses_capability_pack_cache"] = raw.get("responses_capability_pack_cache", False)
+        fixed["responses_hosted_search"] = raw.get("responses_hosted_search", True)
         fixed.update(values)
         provider = c.ProviderConfig(**fixed, models=[m["model"] for m in raw["models"]])
         provider.header_templates = deepcopy(raw["headers"])
