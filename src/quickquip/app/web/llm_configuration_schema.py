@@ -319,6 +319,7 @@ def enrich_openapi(schema):
             "settings": {"type": "object"},
             "client_fingerprints": array(object_schema({
                 "id": string, "label": string, "protocols": array(string),
+                "supports_pack_cache": {"type": "boolean"},
             })),
         }
     )

@@ -3087,6 +3087,9 @@
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "supports_pack_cache": {
+                  "type": "boolean"
                 }
               },
               "required": [],

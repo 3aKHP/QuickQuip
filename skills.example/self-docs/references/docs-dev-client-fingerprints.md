@@ -83,7 +83,8 @@ Profile 仅负责塑造出站 HTTP 请求的客户端特征；人格、模型选
 ### 1. 客户端基线与四处同源 Session 绑定
 
 - **默认客户端标识**：`openai_responses` 协议使用 `default` 或显式选择 `codex` 时，User-Agent 默认为 `codex-tui/0.162.1 (Ubuntu 24.04; x86_64) unknown (codex-tui; 0.162.1)`，`originator` 头为 `codex-tui`，压缩声明为 `gzip, deflate`（需要调整操作系统标识时可复制编辑本地 `codex.toml` 后重启服务）。
-- **请求头与缓存键四处同源绑定**：请求头中的 **`session-id`**、**`thread-id`**、**`x-client-request-id`** 以及请求体中的 **`prompt_cache_key`** 全部绑定为同一个业务 Session UUIDv4；在退避重试、工具续轮、冷场缩窗、历史裁剪、纪元推进与存档恢复期间均保持不变，仅在新建或清空会话时轮换。
+- **默认绑定**：`session-id`、`thread-id`、`x-client-request-id` 和 `prompt_cache_key` 使用同一个业务 Session UUIDv4。重试、工具续轮、冷场缩窗、历史裁剪、纪元推进与存档恢复沿用该标识，新建或清空会话时轮换。
+- **能力包跨任务缓存复用**：渠道启用[独立缓存投影](adr/0033-pack-cache-affinity.md)后，能力包请求的 `session-id` 和 `prompt_cache_key` 使用同一个派生 UUIDv8。切换备用端点时重新派生。`thread-id` 和 `x-client-request-id` 保留每个任务的业务 UUIDv4。
 
 ### 2. `body_bindings` 与 `prompt_cache_key` 覆盖保护
 

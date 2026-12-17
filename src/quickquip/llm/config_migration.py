@@ -276,6 +276,8 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                 "non_vision_models",
                 "model_context_windows",
             }
+            if provider.responses_capability_pack_cache:
+                known.add("client_fingerprint")
             for key in original_provider.keys() - known:
                 report["warnings"].append(
                     {"field_path": f"providers.{pid}.{key}", "code": "unrecognized_legacy_field"}
