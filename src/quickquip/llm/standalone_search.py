@@ -124,7 +124,10 @@ class WebRun:
             metadata["truncated"] = True
             budget_truncated = True
         metadata["status"] = "failed" if failed else "completed"
-        from quickquip.llm.search_observability import build_web_run_telemetry
+        from quickquip.llm.search_observability import (
+            bound_search_metadata,
+            build_web_run_telemetry,
+        )
 
         metadata["telemetry"] = build_web_run_telemetry(
             raw_text=text,
@@ -136,6 +139,7 @@ class WebRun:
             final_status=metadata["status"],
             commands=commands,
         )
+        metadata = bound_search_metadata(metadata)
         return LLMToolOutput(content, images=images, is_error=failed, search_metadata=metadata)
 
 

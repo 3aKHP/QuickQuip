@@ -72,6 +72,44 @@ def build_web_run_telemetry(
     }
 
 
+def bound_search_metadata(
+    search_metadata: dict[str, Any],
+    *,
+    max_bytes: int = 4096,
+) -> dict[str, Any]:
+    """Ensure ``search_metadata`` serializes within ``max_bytes`` UTF-8.
+
+    When oversized, progressively trims ``sources`` (trailing entries first,
+    then shortening ``title``/``url``) so core keys (``version``, ``mode``,
+    ``status``, ``truncated``, ``operations``, ``telemetry``) are never
+    silently dropped at persistence time.
+    """
+    def _size(obj: Mapping[str, Any]) -> int:
+        return utf8_bytes(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+
+    if _size(search_metadata) <= max_bytes:
+        return search_metadata
+    trimmed = dict(search_metadata)
+    sources = trimmed.get("sources")
+    if isinstance(sources, list):
+        kept = [dict(row) for row in sources if isinstance(row, dict)]
+        # Drop trailing sources until we fit or run out.
+        while kept and _size({**trimmed, "sources": kept}) > max_bytes:
+            kept.pop()
+        if not kept and sources:
+            # Try keeping at least one shortened source entry if room allows.
+            first = dict(sources[0]) if isinstance(sources[0], dict) else {}
+            short = {
+                k: (v[:128] if isinstance(v, str) else v)
+                for k, v in first.items()
+            }
+            if short and _size({**trimmed, "sources": [short]}) <= max_bytes:
+                kept = [short]
+        trimmed["sources"] = kept
+        trimmed["sources_truncated"] = True
+    return trimmed
+
+
 def finalize_filtered_telemetry(
     search_metadata: dict[str, Any] | None,
     *,
@@ -88,20 +126,22 @@ def finalize_filtered_telemetry(
     prev_truncated = bool(prev.get("truncated")) if isinstance(prev, dict) else bool(
         search_metadata.get("truncated")
     )
-    status = str(search_metadata.get("status") or ("failed" if is_error else "completed"))
+    status = "failed" if is_error else str(search_metadata.get("status") or "completed")
     updated_stage = {
         "bytes": utf8_bytes(content),
         "tokens": estimate_tokens(content),
         "truncated": prev_truncated,
         "status": status,
     }
-    return {
+    updated = {
         **search_metadata,
+        "status": status,
         "telemetry": {
             **telemetry,
             "filtered_budgeted": updated_stage,
         },
     }
+    return bound_search_metadata(updated)
 
 
 def _count_history_search_actions(messages: Sequence[Any]) -> dict[str, int]:

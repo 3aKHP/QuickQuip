@@ -454,7 +454,31 @@ def test_web_run_populates_three_stage_telemetry_and_pipeline_finalizes():
     updated = finalize_filtered_telemetry(
         out.search_metadata, content="[已过滤]", is_error=True,
     )
+    assert updated["status"] == "failed"
+    assert updated["telemetry"]["filtered_budgeted"]["status"] == "failed"
     assert updated["telemetry"]["filtered_budgeted"]["bytes"] == len("[已过滤]".encode("utf-8"))
     # Old metadata without telemetry remains untouched.
     legacy = {"version": 1, "mode": "responses_standalone", "status": "completed"}
     assert finalize_filtered_telemetry(legacy, content="x", is_error=False) == legacy
+
+    # Oversized sources + telemetry still fits within the 4096-byte persistence cap.
+    async def fake_post_big_sources(payload):
+        return {
+            "output": "【1†标题†example.com】\nL1: body",
+            "results": [
+                {
+                    "type": "webpage",
+                    "ref_id": str(i),
+                    "title": "中" * 400,
+                    "url": f"https://example.com/{i}/" + ("a" * 300),
+                }
+                for i in range(5)
+            ],
+        }
+
+    run_big = WebRun(fake_post_big_sources, "sess", "gpt-6.3-astra", [], token_budget=2048)
+    out_big = asyncio.run(run_big.execute({"search_query": [{"q": "big"}]}))
+    serialized = json.dumps(out_big.search_metadata, ensure_ascii=False, separators=(",", ":"))
+    assert len(serialized.encode("utf-8")) <= 4096
+    assert "telemetry" in out_big.search_metadata
+    assert out_big.search_metadata.get("sources_truncated") is True
