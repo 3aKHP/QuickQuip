@@ -183,6 +183,17 @@ class ToolResultPipeline:
                 and metadata.get("media_state") != "described"):
             result = replace(result, is_error=True,
                              search_metadata={**metadata, "status": "failed"})
+        if result.search_metadata is not None:
+            from quickquip.llm.search_observability import finalize_filtered_telemetry
+
+            result = replace(
+                result,
+                search_metadata=finalize_filtered_telemetry(
+                    result.search_metadata,
+                    content=result.content,
+                    is_error=result.is_error,
+                ),
+            )
         return result
 
     def _enforce_sensitive_result(self, call, result: LLMToolResult) -> LLMToolResult:
