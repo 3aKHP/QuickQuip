@@ -89,6 +89,16 @@
               <UiToggle :model-value="current.responses_hosted_search !== false" @update:model-value="patch({ responses_hosted_search: $event })" />
               <small>默认开启。关闭后仅移除托管 web_search 声明与来源回传，保留原生生图及其他工具，且不会回落到本地搜索。</small>
             </label>
+            <SettingField
+              v-if="supportsWebRunBudget(current)"
+              class="form-grid__wide"
+              :label="PROVIDER_FIELD_LABELS.responses_web_run_token_budget.label"
+              :hint="PROVIDER_FIELD_LABELS.responses_web_run_token_budget.hint"
+              :meta="store.metadata.value.provider_fields?.responses_web_run_token_budget"
+              :model-value="current.responses_web_run_token_budget ?? null"
+              placeholder="2400"
+              @update:model-value="patch({ responses_web_run_token_budget: $event })"
+            />
             <SettingField label="认证方式" :model-value="String(current.auth_method ?? 'api_key')" :options="authOptions" @update:model-value="patch({ auth_method: String($event) })" />
             <SettingField class="form-grid__wide" label="API 地址" :model-value="String(current.base_url ?? '')" :hint="L.base_url.hint" :placeholder="L.base_url.placeholder" @update:model-value="patch({ base_url: String($event) })" />
             <div class="form-grid__wide api-key-row">
@@ -337,6 +347,10 @@ function supportsHostedSearch(provider: JsonObject) {
   const params = provider.parameters as JsonObject | undefined
   return provider.protocol === 'openai_responses' && params?.responses_profile === 'codex-relay-hosted-tools'
 }
+function supportsWebRunBudget(provider: JsonObject) {
+  const params = provider.parameters as JsonObject | undefined
+  return provider.protocol === 'openai_responses' && params?.responses_profile === 'codex-relay-hosted-tools-with-webrun'
+}
 function patch(fields: JsonObject) {
   if (!current.value) return
   const next = { ...current.value, ...fields }
@@ -347,6 +361,10 @@ function patch(fields: JsonObject) {
   if (fields.responses_hosted_search === true ||
       ('protocol' in fields && next.protocol !== 'openai_responses')) {
     delete next.responses_hosted_search
+  }
+  if (fields.responses_web_run_token_budget === null ||
+      ('protocol' in fields && next.protocol !== 'openai_responses')) {
+    delete next.responses_web_run_token_budget
   }
   commit(providers.value.map((provider, i) => i === selected.value ? next : provider))
 }

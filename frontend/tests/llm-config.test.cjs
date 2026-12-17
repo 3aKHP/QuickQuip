@@ -325,7 +325,7 @@ function providersPanel(store) {
     PROTOCOL_RECOMMENDED_PARAMS: library.PROTOCOL_RECOMMENDED_PARAMS,
     fieldTemplate: library.fieldTemplate,
     isObject: library.isObject, providerEnvVars: library.providerEnvVars,
-  }, 'selected,addProvider,removeProvider,onIdInput,onProtocolChange,formatValue,current,patch,fingerprintOptions,supportsPackCache,supportsHostedSearch')
+  }, 'selected,addProvider,removeProvider,onIdInput,onProtocolChange,formatValue,current,patch,fingerprintOptions,supportsPackCache,supportsHostedSearch,supportsWebRunBudget')
 }
 
 test('new provider identity survives panel remount and index shifts, then locks after save', async () => {
@@ -966,4 +966,31 @@ test('Responses hosted search toggle only shows on hosted profile and clears on 
   panel.patch({ protocol: 'openai' })
   assert.equal('responses_hosted_search' in panel.current.value, false)
   assert.equal(panel.supportsHostedSearch(panel.current.value), false)
+})
+
+test('Responses web.run token budget only shows on with-webrun profile and clears on null or protocol change', async () => {
+  let sent
+  const store = createStore({
+    saveLlmConfiguration: async document => { sent = structuredClone(document); return { revision: 7, document } },
+    fetchLlmConfigStatus: async () => status,
+  })
+  const document = structuredClone(initial.document)
+  document.providers = [{
+    id: 'test',
+    protocol: 'openai_responses',
+    parameters: { responses_profile: 'codex-relay-hosted-tools-with-webrun' },
+    models: [],
+  }]
+  store.accept({ revision: 6, document })
+  const panel = providersPanel(store)
+  assert.equal(panel.supportsWebRunBudget(panel.current.value), true)
+  panel.patch({ responses_web_run_token_budget: 3200 })
+  await store.save()
+  assert.equal(sent.providers[0].responses_web_run_token_budget, 3200)
+  panel.patch({ responses_web_run_token_budget: null })
+  assert.equal('responses_web_run_token_budget' in panel.current.value, false)
+  panel.patch({ responses_web_run_token_budget: 1600 })
+  panel.patch({ protocol: 'openai' })
+  assert.equal('responses_web_run_token_budget' in panel.current.value, false)
+  assert.equal(panel.supportsWebRunBudget(panel.current.value), false)
 })

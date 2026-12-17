@@ -342,6 +342,7 @@ class ProviderConfig:
     max_concurrency: int | None = None
     responses_capability_pack_cache: bool = False
     responses_hosted_search: bool = True
+    responses_web_run_token_budget: int | None = None
 
 
 def provider_builtin_search_active(provider: ProviderConfig) -> bool:

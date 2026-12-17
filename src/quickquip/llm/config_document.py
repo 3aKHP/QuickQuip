@@ -488,6 +488,7 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
                 "max_concurrency",
                 "responses_capability_pack_cache",
                 "responses_hosted_search",
+                "responses_web_run_token_budget",
                 "proxy",
                 "auth_method",
                 "parameters",
@@ -538,6 +539,15 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
             reject(hosted_path, "关闭 Responses 托管搜索仅适用于 openai_responses 协议")
         if hosted_search:
             base.pop("responses_hosted_search", None)
+        web_run_budget = base.get("responses_web_run_token_budget")
+        web_run_budget_path = path + ".responses_web_run_token_budget"
+        check_value(
+            web_run_budget, int | None, web_run_budget_path, "responses_web_run_token_budget",
+        )
+        if web_run_budget is not None and base["protocol"] != "openai_responses":
+            reject(web_run_budget_path, "web.run 回填预算仅适用于 openai_responses 协议")
+        if web_run_budget is None:
+            base.pop("responses_web_run_token_budget", None)
         validate_provider_headers(base["headers"], path + ".headers", profile=profile,
                                   protocol=base["protocol"])
         check_value(base["fallback_urls"], list[str], path + ".fallback_urls", "fallback_urls")
@@ -845,6 +855,7 @@ def compile_document(
         append = values.get("style_overrides", "")
         fixed["responses_capability_pack_cache"] = raw.get("responses_capability_pack_cache", False)
         fixed["responses_hosted_search"] = raw.get("responses_hosted_search", True)
+        fixed["responses_web_run_token_budget"] = raw.get("responses_web_run_token_budget")
         fixed.update(values)
         provider = c.ProviderConfig(**fixed, models=[m["model"] for m in raw["models"]])
         provider.header_templates = deepcopy(raw["headers"])

@@ -69,6 +69,10 @@ def document_schema():
             "fallback_urls": {"type": "array", "items": {"type": "string"}},
             "responses_capability_pack_cache": {"type": "boolean", "default": False},
             "responses_hosted_search": {"type": "boolean", "default": True},
+            "responses_web_run_token_budget": {
+                **_field(registry["provider_fields"]["responses_web_run_token_budget"]),
+                "default": None,
+            },
             "max_concurrency": {**_field(registry["provider_fields"]["max_concurrency"]),
                                 "default": None},
             "proxy": {"type": "string"},

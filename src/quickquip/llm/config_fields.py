@@ -42,6 +42,7 @@ PROVIDER_FIXED = {
     "max_concurrency",
     "responses_capability_pack_cache",
     "responses_hosted_search",
+    "responses_web_run_token_budget",
     "proxy",
     "auth_method",
     "models",
@@ -60,6 +61,7 @@ PARAMETER_TYPES["style_profile"] = str
 # Numeric minima from request guard and legacy parser; values are rejected on new writes.
 RANGES = {
     "max_concurrency": (1, 128),
+    "responses_web_run_token_budget": (256, 32_768),
     "timeout_seconds": (0.01, None),
     "temperature": (0, 2),
     "max_output_tokens": (1, None),
@@ -272,6 +274,9 @@ def field_registry() -> dict:
             ),
             "responses_hosted_search": field_metadata(
                 bool, "responses_hosted_search", default=True,
+            ),
+            "responses_web_run_token_budget": field_metadata(
+                int | None, "responses_web_run_token_budget", default=None,
             ),
             "max_concurrency": field_metadata(PROVIDER_CONCURRENCY_TYPE, "max_concurrency"),
         },
