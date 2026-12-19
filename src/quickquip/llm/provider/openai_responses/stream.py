@@ -142,36 +142,42 @@ def _text_part(event: dict[str, Any]) -> tuple[int, int, str] | None:
 
 
 def _verify_shared_text_sequences(
-    events: list[dict[str, Any]], shared: set[int], items: list[dict[str, Any]],
+    events: list[dict[str, Any]], items: list[dict[str, Any]],
     fail: Callable[[str], LLMProviderError],
 ) -> None:
     """仅在同号流上逐段复核，避免跨条目拼接的正文掩盖错位。"""
-    deltas: dict[tuple[int, int, str], list[str]] = {}
-    closed: set[tuple[int, int, str]] = set()
-    for position, event in enumerate(events):
+    deltas: dict[tuple[int, int], list[str]] = {}
+    closed: set[tuple[int, int]] = set()
+    current_output = 0
+    for event in events:
+        if event["type"] == "response.output_item.done":
+            current_output += 1
         if event["type"] not in ("response.output_text.delta", "response.output_text.done"):
             continue
         key = _text_part(event)
-        if key is None or key in closed:
-            raise fail("同号流正文位置无效或已结束。")
-        if event["type"] == "response.output_text.delta":
-            deltas.setdefault(key, []).append(event["delta"])
-            continue
-        closed.add(key)
-        if position not in shared:
-            continue
+        if key is None:
+            raise fail("同号流正文位置无效。")
         output, content, item_id = key
-        item = items[output] if output < len(items) else {}
+        position = (output, content)
+        if position in closed or output != current_output or output >= len(items):
+            raise fail("同号流正文位置无效或已结束。")
+        item = items[output]
         parts = item.get("content")
         if (item.get("type") != "message" or item.get("id") != item_id
                 or not isinstance(parts, list) or content >= len(parts)):
             raise fail("同号正文与完成条目位置不符。")
         part = parts[content]
-        text = event.get("text")
-        if (not isinstance(part, dict) or part.get("type") != "output_text"
-                or not isinstance(text, str) or not text or text != part.get("text")
-                or text != "".join(deltas.get(key, []))):
-            raise fail("同号正文与增量或完成条目不一致。")
+        if not isinstance(part, dict) or part.get("type") != "output_text":
+            raise fail("同号流正文类型与完成条目不符。")
+        if event["type"] == "response.output_text.delta":
+            deltas.setdefault(position, []).append(event["delta"])
+        else:
+            if position not in deltas or not event.get("text") or event["text"] != part.get("text"):
+                raise fail("同号正文与完成条目不一致。")
+            closed.add(position)
+    for (output, content), fragments in deltas.items():
+        if "".join(fragments) != items[output]["content"][content].get("text"):
+            raise fail("同号流正文增量与完成条目不一致。")
 
 
 def _fold_events(
@@ -188,7 +194,7 @@ def _fold_events(
     # 一旦出现无序号事件（中转剥除），序号校验退化为单调不减。
     saw_unnumbered = False
     implicit_index = False
-    shared_text_done: set[int] = set()
+    shared_text_done = False
     logged_unknown_event_types: set[str] = set()
 
     def _malformed(detail: str) -> LLMProviderError:
@@ -221,7 +227,7 @@ def _fold_events(
                 and key[0] == len(relay_done_items)
             ):
                 raise _malformed(f"事件序号从 {expected_sequence} 回跳到 {sequence}。")
-            shared_text_done.add(position)
+            shared_text_done = True
         else:
             # 延后裁决前向缺口，让后续 failed/error 保留真实错误和重试分类。
             if sequence > expected_sequence and not saw_unnumbered:
@@ -376,7 +382,7 @@ def _fold_events(
         if (event_type != "response.completed" or terminal.get("status") != "completed"
                 or implicit_index or terminal.get("output") != relay_done_items):
             raise _malformed("同号正文缺少可核验的完整终态。")
-        _verify_shared_text_sequences(events, shared_text_done, relay_done_items, _malformed)
+        _verify_shared_text_sequences(events, relay_done_items, _malformed)
     if gaps.count and not truncated_text and (
         not profile.reconcile_relay_items
         or implicit_index

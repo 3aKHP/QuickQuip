@@ -2667,3 +2667,19 @@ def test_unverified_shared_sequence_fails_closed(damage):
         del done["text"]
     with pytest.raises(LLMProviderError):
         _fold(chunks, "codex-relay-hosted-tools")
+
+
+@pytest.mark.parametrize(("item_id", "content_index"), [("other", 0), ("other", 1), ("msg_1", 1)])
+def test_shared_sequence_checks_later_parts_even_when_combined_text_matches(item_id, content_index):
+    chunks = _shared_text_sequence()
+    for message in (chunks[-2]["item"], chunks[-1]["response"]["output"][0]):
+        message["content"].append({"type": "output_text", "text": "！"})
+    chunks.insert(-2, dict(chunks[3], sequence_number=4, delta="！",
+                           item_id=item_id, content_index=content_index))
+    chunks[-2]["sequence_number"] = 5
+    chunks[-1]["sequence_number"] = 6
+    if item_id == "msg_1":
+        assert _fold(chunks, "codex-http-relay").text == "你好，世界！"
+    else:
+        with pytest.raises(LLMProviderError):
+            _fold(chunks, "codex-http-relay")
