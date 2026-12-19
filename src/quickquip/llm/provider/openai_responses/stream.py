@@ -6,6 +6,7 @@ Responses 流采用前向兼容的事件接收与严格的输出校验：
   显式处理；已知附加事件忽略；未知事件限量记录后跳过，继续等待终态。
 - ``sequence_number`` 连续性校验；个别事件被中转剥除序号后退化为
   单调递增校验（剥除事件消耗了全局序号位，严格等值会误报跳变）。
+- 中转正文末尾 delta 与 done 同号时，核对条目、内容位置和完整正文。
 - 中转流前向跳号时仅接受索引连续且与终态完全相符的完成条目。
 - 终态（response.completed）之后再收到任何事件即畸形。
 - 流式累计（正文/reasoning/function arguments）与终态 body 逐项交叉
@@ -130,6 +131,49 @@ def fold_stream_events(
             )
 
 
+def _text_part(event: dict[str, Any]) -> tuple[int, int, str] | None:
+    output, content, item_id = (
+        event.get("output_index"), event.get("content_index"), event.get("item_id")
+    )
+    if (type(output) is int and output >= 0 and type(content) is int and content >= 0
+            and isinstance(item_id, str) and item_id.strip()):
+        return output, content, item_id
+    return None
+
+
+def _verify_shared_text_sequences(
+    events: list[dict[str, Any]], shared: set[int], items: list[dict[str, Any]],
+    fail: Callable[[str], LLMProviderError],
+) -> None:
+    """仅在同号流上逐段复核，避免跨条目拼接的正文掩盖错位。"""
+    deltas: dict[tuple[int, int, str], list[str]] = {}
+    closed: set[tuple[int, int, str]] = set()
+    for position, event in enumerate(events):
+        if event["type"] not in ("response.output_text.delta", "response.output_text.done"):
+            continue
+        key = _text_part(event)
+        if key is None or key in closed:
+            raise fail("同号流正文位置无效或已结束。")
+        if event["type"] == "response.output_text.delta":
+            deltas.setdefault(key, []).append(event["delta"])
+            continue
+        closed.add(key)
+        if position not in shared:
+            continue
+        output, content, item_id = key
+        item = items[output] if output < len(items) else {}
+        parts = item.get("content")
+        if (item.get("type") != "message" or item.get("id") != item_id
+                or not isinstance(parts, list) or content >= len(parts)):
+            raise fail("同号正文与完成条目位置不符。")
+        part = parts[content]
+        text = event.get("text")
+        if (not isinstance(part, dict) or part.get("type") != "output_text"
+                or not isinstance(text, str) or not text or text != part.get("text")
+                or text != "".join(deltas.get(key, []))):
+            raise fail("同号正文与增量或完成条目不一致。")
+
+
 def _fold_events(
     events: list[dict[str, Any]], provider_id: str, fallback_model: str,
     profile: ResponsesProfile, gaps: _SequenceGaps,
@@ -144,12 +188,13 @@ def _fold_events(
     # 一旦出现无序号事件（中转剥除），序号校验退化为单调不减。
     saw_unnumbered = False
     implicit_index = False
+    shared_text_done: set[int] = set()
     logged_unknown_event_types: set[str] = set()
 
     def _malformed(detail: str) -> LLMProviderError:
         return LLMProviderError(f"[{provider_id}] Responses 流畸形：{detail}")
 
-    for event in events:
+    for position, event in enumerate(events):
         if not isinstance(event, dict):
             raise _malformed("事件不是 JSON 对象。")
         event_type = event.get("type")
@@ -165,7 +210,18 @@ def _fold_events(
                 f"事件序号从 {expected_sequence} 跳变到 {sequence}。"
             )
         elif sequence < expected_sequence:
-            raise _malformed(f"事件序号从 {expected_sequence} 回跳到 {sequence}。")
+            previous = events[position - 1] if position else {}
+            if not (
+                profile.reconcile_relay_items
+                and event_type == "response.output_text.done"
+                and previous.get("type") == "response.output_text.delta"
+                and previous.get("sequence_number") == sequence
+                and (key := _text_part(event)) is not None
+                and _text_part(previous) == key
+                and key[0] == len(relay_done_items)
+            ):
+                raise _malformed(f"事件序号从 {expected_sequence} 回跳到 {sequence}。")
+            shared_text_done.add(position)
         else:
             # 延后裁决前向缺口，让后续 failed/error 保留真实错误和重试分类。
             if sequence > expected_sequence and not saw_unnumbered:
@@ -316,6 +372,11 @@ def _fold_events(
         and all(isinstance(item, dict) and item.get("type") in ("message", "reasoning")
                 for item in terminal["output"])
     )
+    if shared_text_done:
+        if (event_type != "response.completed" or terminal.get("status") != "completed"
+                or implicit_index or terminal.get("output") != relay_done_items):
+            raise _malformed("同号正文缺少可核验的完整终态。")
+        _verify_shared_text_sequences(events, shared_text_done, relay_done_items, _malformed)
     if gaps.count and not truncated_text and (
         not profile.reconcile_relay_items
         or implicit_index

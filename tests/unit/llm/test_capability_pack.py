@@ -681,7 +681,10 @@ async def test_sop_respects_actual_small_model_budget_with_large_pack_limit(run_
     assert estimate_request_tokens(first) <= 3300 - 2048
 
 
-async def test_relay_gap_retries_failure_then_executes_verified_tool_once(run_setup, monkeypatch):
+@pytest.mark.parametrize("shared_sequence", [False, True])
+async def test_relay_gap_retries_failure_then_executes_verified_tool_once(
+    run_setup, monkeypatch, shared_sequence,
+):
     from quickquip.llm.provider.openai_responses.client import OpenAIResponsesProviderClient
 
     provider = run_setup["provider"]
@@ -691,7 +694,7 @@ async def test_relay_gap_retries_failure_then_executes_verified_tool_once(run_se
     provider.retry_max_attempts = 2
     provider.retry_base_delay = provider.retry_jitter = 0
     monkeypatch.setenv("TEST_KEY", "test")
-    message = {"type": "message", "role": "assistant", "phase": "commentary",
+    message = {"id": "msg", "type": "message", "role": "assistant", "phase": "commentary",
                "content": [{"type": "output_text", "text": "查询"}]}
     call = {"type": "function_call", "call_id": "call_read", "name": "mcp_wiki_read",
             "arguments": "{}"}
@@ -718,6 +721,11 @@ async def test_relay_gap_retries_failure_then_executes_verified_tool_once(run_se
                   {"type": "message", "role": "assistant",
                    "content": [{"type": "output_text", "text": "资料已取得"}]},
               ]}}]
+    if shared_sequence:
+        part = {"item_id": "msg", "output_index": 0, "content_index": 0}
+        tool_round[4].update(part)
+        tool_round.insert(5, {"type": "response.output_text.done", "sequence_number": 5,
+                              "text": "查询", **part})
     streams = iter([failure, tool_round, final])
     requests = []
 
