@@ -2566,3 +2566,26 @@ def test_relay_gap_requires_complete_matching_output(damage):
         chunks[-2]["sequence_number"] = {"bool": True, "duplicate": 7, "backwards": 3}[damage]
     with pytest.raises(LLMProviderError, match="流畸形"):
         _fold(chunks, "codex-http-relay")
+
+
+@pytest.mark.parametrize("sequence", [0, 2])
+@pytest.mark.parametrize("event", [
+    {"type": "response.incomplete", "response": {"status": "incomplete", "output": [{"type": []}]}},
+    {"type": "response.failed", "response": {"error": {"code": []}}},
+    {"type": "error", "error": {"code": {}}},
+])
+async def test_invalid_terminal_types_do_not_trigger_nonstream_retry(sequence, event):
+    class InvalidTerminalClient(OpenAIResponsesProviderClient):
+        fallback_calls = 0
+
+        async def _complete_stream(self, request):
+            return _fold([{**event, "sequence_number": sequence}], "codex-http-relay")
+
+        async def _complete_non_stream(self, request):
+            self.fallback_calls += 1
+            raise AssertionError("Malformed terminals must not cause a second request")
+
+    client = InvalidTerminalClient(_config(stream_enabled=True))
+    with pytest.raises(LLMProviderError):
+        await client.complete(_request([LLMConversationMessage("user", "test")]))
+    assert client.fallback_calls == 0

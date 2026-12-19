@@ -242,6 +242,8 @@ def _fold_events(
             else:
                 message = error.get("message") or "unknown"
             code = error.get("code")
+            if code is not None and not isinstance(code, str):
+                raise _malformed("错误事件的 code 类型无效。")
             # 有 error 对象且码不在致命表内才视为瞬态（对齐移植源
             # stream.ts：error != null && !fatal）；无 error 对象的 failed
             # 是终态失败，不做满额重发。
@@ -255,6 +257,8 @@ def _fold_events(
             if not isinstance(error, dict):
                 raise _malformed("error 事件载荷畸形。")
             code = error.get("code")
+            if code is not None and not isinstance(code, str):
+                raise _malformed("错误事件的 code 类型无效。")
             if code in _FATAL_FAILURE_CODES:
                 # 与 response.failed 共用致命码判据：重试必然徒劳的码
                 # 直接终态拒绝。
@@ -309,7 +313,7 @@ def _fold_events(
         and terminal.get("status") == "incomplete"
         and not relay_done_items
         and isinstance(terminal.get("output"), list)
-        and all(isinstance(item, dict) and item.get("type") in {"message", "reasoning"}
+        and all(isinstance(item, dict) and item.get("type") in ("message", "reasoning")
                 for item in terminal["output"])
     )
     if gaps.count and not truncated_text and (
