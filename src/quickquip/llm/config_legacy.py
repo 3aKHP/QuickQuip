@@ -150,6 +150,12 @@ def _parse_single_provider(
         not hosted_search and str(entry.get("protocol", "")).strip().lower() != "openai_responses"
     ):
         raise ValueError(f"providers.{provider_id}.responses_hosted_search 配置无效")
+    image_generation = entry.get("responses_image_generation", True)
+    if not isinstance(image_generation, bool) or (
+        not image_generation
+        and str(entry.get("protocol", "")).strip().lower() != "openai_responses"
+    ):
+        raise ValueError(f"providers.{provider_id}.responses_image_generation 配置无效")
     web_run_budget = entry.get("responses_web_run_token_budget")
     if web_run_budget is not None and (
         isinstance(web_run_budget, bool)
@@ -174,6 +180,7 @@ def _parse_single_provider(
         max_concurrency=max_concurrency,
         responses_capability_pack_cache=cache,
         responses_hosted_search=hosted_search,
+        responses_image_generation=image_generation,
         responses_web_run_token_budget=web_run_budget,
         client_fingerprint=fingerprint,
         enabled=as_bool(entry.get("enabled", True), default=True),

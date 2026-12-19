@@ -42,6 +42,7 @@ PROVIDER_FIXED = {
     "max_concurrency",
     "responses_capability_pack_cache",
     "responses_hosted_search",
+    "responses_image_generation",
     "responses_web_run_token_budget",
     "proxy",
     "auth_method",
@@ -274,6 +275,9 @@ def field_registry() -> dict:
             ),
             "responses_hosted_search": field_metadata(
                 bool, "responses_hosted_search", default=True,
+            ),
+            "responses_image_generation": field_metadata(
+                bool, "responses_image_generation", default=True,
             ),
             "responses_web_run_token_budget": field_metadata(
                 int | None, "responses_web_run_token_budget", default=None,

@@ -766,6 +766,10 @@
                   "default": true,
                   "type": "boolean"
                 },
+                "responses_image_generation": {
+                  "default": true,
+                  "type": "boolean"
+                },
                 "responses_web_run_token_budget": {
                   "default": null,
                   "maximum": 32768,
@@ -2296,6 +2300,10 @@
                       "type": "boolean"
                     },
                     "responses_hosted_search": {
+                      "default": true,
+                      "type": "boolean"
+                    },
+                    "responses_image_generation": {
                       "default": true,
                       "type": "boolean"
                     },
@@ -3875,6 +3883,10 @@
                 "default": true,
                 "type": "boolean"
               },
+              "responses_image_generation": {
+                "default": true,
+                "type": "boolean"
+              },
               "responses_web_run_token_budget": {
                 "default": null,
                 "maximum": 32768,
@@ -4508,6 +4520,10 @@
                   "type": "boolean"
                 },
                 "responses_hosted_search": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "responses_image_generation": {
                   "default": true,
                   "type": "boolean"
                 },

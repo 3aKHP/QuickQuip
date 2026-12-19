@@ -679,3 +679,56 @@ async def test_sop_respects_actual_small_model_budget_with_large_pack_limit(run_
     assert "<skill_sop" in first.system_prompt and "</skill_sop>" in first.system_prompt
     assert body not in first.system_prompt
     assert estimate_request_tokens(first) <= 3300 - 2048
+
+
+async def test_relay_gap_retries_failure_then_executes_verified_tool_once(run_setup, monkeypatch):
+    from quickquip.llm.provider.openai_responses.client import OpenAIResponsesProviderClient
+
+    provider = run_setup["provider"]
+    provider.protocol = "openai_responses"
+    provider.responses_profile = "codex-relay-hosted-tools"
+    provider.stream_enabled = True
+    provider.retry_max_attempts = 2
+    provider.retry_base_delay = provider.retry_jitter = 0
+    monkeypatch.setenv("TEST_KEY", "test")
+    message = {"type": "message", "role": "assistant", "phase": "commentary",
+               "content": [{"type": "output_text", "text": "查询"}]}
+    call = {"type": "function_call", "call_id": "call_read", "name": "mcp_wiki_read",
+            "arguments": "{}"}
+    failure = [{"type": "response.in_progress", "sequence_number": i} for i in range(8)]
+    failure.append({"type": "response.failed", "sequence_number": 9,
+                    "response": {"error": {"code": "server_error", "message": "busy"}}})
+    tool_round = [
+        {"type": "response.created", "sequence_number": 0},
+        {"type": "response.in_progress", "sequence_number": 1},
+        {"type": "response.output_item.added", "sequence_number": 2},
+        {"type": "response.content_part.added", "sequence_number": 3},
+        {"type": "response.output_text.delta", "sequence_number": 5, "delta": "查询"},
+        {"type": "response.output_item.done", "sequence_number": 6, "output_index": 0,
+         "item": message},
+        {"type": "response.function_call_arguments.delta", "sequence_number": 9,
+         "output_index": 1, "delta": "{}"},
+        {"type": "response.output_item.done", "sequence_number": 10, "output_index": 1,
+         "item": call},
+        {"type": "response.completed", "sequence_number": 11,
+         "response": {"status": "completed", "output": [message, call]}},
+    ]
+    final = [{"type": "response.completed", "sequence_number": 0,
+              "response": {"status": "completed", "output": [
+                  {"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text", "text": "资料已取得"}]},
+              ]}}]
+    streams = iter([failure, tool_round, final])
+    requests = []
+
+    async def post(client, url, headers, payload):
+        requests.append(payload)
+        return next(streams), url
+
+    monkeypatch.setattr(OpenAIResponsesProviderClient, "_post_stream_sse_candidate", post)
+    result = await run_capability_pack(**run_setup)
+    assert result.status == "completed"
+    assert result.model_calls == 2 and result.tool_calls == 1
+    assert len(requests) == 3
+    outputs = [i for i in requests[-1]["input"] if i.get("type") == "function_call_output"]
+    assert len(outputs) == 1 and "已取得第一条资料" in outputs[0]["output"]

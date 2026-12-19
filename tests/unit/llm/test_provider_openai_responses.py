@@ -804,7 +804,8 @@ def test_stream_failed_event_server_error_retryable():
     assert excinfo.value.status_code == 500  # 基座 _is_retryable 判可重试
 
 
-def test_stream_incomplete_event_folds_to_length_finish():
+@pytest.mark.parametrize("sequence", [1, 3])
+def test_stream_incomplete_event_folds_to_length_finish(sequence):
     """流式 incomplete 终态照常折叠：max_output_tokens 归一 length。"""
     chunks = [
         {
@@ -814,7 +815,7 @@ def test_stream_incomplete_event_folds_to_length_finish():
         },
         {
             "type": "response.incomplete",
-            "sequence_number": 1,
+            "sequence_number": sequence,
             "response": {
                 "id": "resp_4",
                 "model": "gpt-test",
@@ -2513,3 +2514,78 @@ def test_responses_optional_temperature_omitted_when_none():
 
     payload_zero = _payload(_request(messages, temperature=0.0))
     assert payload_zero["temperature"] == 0.0
+
+
+@pytest.mark.parametrize("event_type", ["error", "response.failed"])
+@pytest.mark.parametrize("code", ["server_error", "insufficient_quota"])
+def test_gap_before_error_preserves_classification(event_type, code):
+    error = {"code": code, "message": "provider detail"}
+    body = {"error": error}
+    event = body if event_type == "error" else {"response": body}
+    with pytest.raises(LLMProviderError, match=code) as exc:
+        _fold([{"type": "response.created", "sequence_number": 0},
+               {"type": "response.in_progress", "sequence_number": 2},
+               {"type": event_type, "sequence_number": 4, **event}], "codex-http-relay")
+    if code == "insufficient_quota":
+        assert exc.value.status_code == 400
+    elif event_type == "error":
+        assert exc.value.transport
+    else:
+        assert exc.value.status_code == 500
+
+
+@pytest.mark.parametrize("damage", ["missing_done", "partial", "text", "args", "duplicate",
+                                    "backwards", "bool", "missing_output", "missing_index"])
+def test_relay_gap_requires_complete_matching_output(damage):
+    chunks = deepcopy(RESPONSES_TEXT_CHUNKS)
+    terminal = chunks.pop()
+    output = terminal["response"]["output"]
+    output.append({"type": "function_call", "name": "read", "arguments": "{}", "call_id": "c"})
+    chunks.extend([
+        {"type": "response.output_item.done", "sequence_number": 6,
+         "output_index": 0, "item": deepcopy(output[0])},
+        {"type": "response.function_call_arguments.delta", "sequence_number": 7,
+         "output_index": 1, "delta": "{}"},
+        {"type": "response.output_item.done", "sequence_number": 8,
+         "output_index": 1, "item": deepcopy(output[1])},
+        {**terminal, "sequence_number": 9},
+    ])
+    if damage == "missing_done":
+        chunks.pop(-2)
+    elif damage == "partial":
+        del output[1]["arguments"]
+    elif damage == "missing_output":
+        output.clear()
+    elif damage == "text":
+        chunks[2]["delta"] = "错"
+    elif damage == "args":
+        chunks[-3]["delta"] = "{"
+    elif damage == "missing_index":
+        del chunks[-2]["output_index"]
+    else:
+        chunks[-2]["sequence_number"] = {"bool": True, "duplicate": 7, "backwards": 3}[damage]
+    with pytest.raises(LLMProviderError, match="流畸形"):
+        _fold(chunks, "codex-http-relay")
+
+
+@pytest.mark.parametrize("sequence", [0, 2])
+@pytest.mark.parametrize("event", [
+    {"type": "response.incomplete", "response": {"status": "incomplete", "output": [{"type": []}]}},
+    {"type": "response.failed", "response": {"error": {"code": []}}},
+    {"type": "error", "error": {"code": {}}},
+])
+async def test_invalid_terminal_types_do_not_trigger_nonstream_retry(sequence, event):
+    class InvalidTerminalClient(OpenAIResponsesProviderClient):
+        fallback_calls = 0
+
+        async def _complete_stream(self, request):
+            return _fold([{**event, "sequence_number": sequence}], "codex-http-relay")
+
+        async def _complete_non_stream(self, request):
+            self.fallback_calls += 1
+            raise AssertionError("Malformed terminals must not cause a second request")
+
+    client = InvalidTerminalClient(_config(stream_enabled=True))
+    with pytest.raises(LLMProviderError):
+        await client.complete(_request([LLMConversationMessage("user", "test")]))
+    assert client.fallback_calls == 0

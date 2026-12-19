@@ -325,7 +325,7 @@ function providersPanel(store) {
     PROTOCOL_RECOMMENDED_PARAMS: library.PROTOCOL_RECOMMENDED_PARAMS,
     fieldTemplate: library.fieldTemplate,
     isObject: library.isObject, providerEnvVars: library.providerEnvVars,
-  }, 'selected,addProvider,removeProvider,onIdInput,onProtocolChange,formatValue,current,patch,fingerprintOptions,supportsPackCache,supportsHostedSearch,supportsWebRunBudget')
+  }, 'selected,addProvider,removeProvider,onIdInput,onProtocolChange,formatValue,current,patch,fingerprintOptions,supportsPackCache,supportsImageGeneration,supportsHostedSearch,supportsWebRunBudget')
 }
 
 test('new provider identity survives panel remount and index shifts, then locks after save', async () => {
@@ -955,6 +955,18 @@ test('Responses hosted search toggle only shows on hosted profile and clears on 
   store.accept({ revision: 5, document })
   const panel = providersPanel(store)
   assert.equal(panel.supportsHostedSearch(panel.current.value), true)
+  assert.equal(panel.supportsImageGeneration(panel.current.value), true)
+  panel.patch({ responses_image_generation: false })
+  await store.save()
+  assert.equal(sent.providers[0].responses_image_generation, false)
+  assert.equal('responses_hosted_search' in sent.providers[0], false)
+  for (const profile of ['codex-relay-standalone-search', 'codex-relay-hosted-tools-with-webrun', 'codex-http-relay']) {
+    panel.patch({ parameters: { responses_profile: profile } })
+    assert.equal(panel.supportsImageGeneration(panel.current.value), profile !== 'codex-http-relay')
+    assert.equal(panel.current.value.responses_image_generation, false)
+  }
+  panel.patch({ parameters: { responses_profile: 'codex-relay-hosted-tools' }, responses_image_generation: true })
+  assert.equal('responses_image_generation' in panel.current.value, false)
   panel.patch({ responses_hosted_search: false })
   await store.save()
   assert.equal(sent.providers[0].responses_hosted_search, false)
@@ -962,8 +974,9 @@ test('Responses hosted search toggle only shows on hosted profile and clears on 
   panel.patch({ responses_hosted_search: true })
   assert.equal('responses_hosted_search' in panel.current.value, false)
   // Switching away from openai_responses clears explicit false
-  panel.patch({ responses_hosted_search: false })
+  panel.patch({ responses_hosted_search: false, responses_image_generation: false })
   panel.patch({ protocol: 'openai' })
+  assert.equal('responses_image_generation' in panel.current.value, false)
   assert.equal('responses_hosted_search' in panel.current.value, false)
   assert.equal(panel.supportsHostedSearch(panel.current.value), false)
 })

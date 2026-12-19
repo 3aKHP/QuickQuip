@@ -129,6 +129,10 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
             )
                 or not isinstance(items, list) or not all(isinstance(i, dict) for i in items)):
             raise LLMProviderError("请求覆盖参数包含畸形 tools 或 input。")
+        if not self.config.responses_image_generation and any(
+            tool["type"] == "image_generation" for tool in tools
+        ):
+            raise LLMProviderError("托管生图已关闭，覆盖参数不能声明 image_generation。")
         search_declarations = [t.get("type") for t in tools if t.get("type") in {
             "web_search", "web_search_preview", "web_search_preview_2025_03_11",
         }]
