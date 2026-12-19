@@ -120,13 +120,13 @@
               <SettingField
                 kind="text"
                 :label="PROVIDER_FIELD_LABELS.responses_instructions_placeholder.label"
-                :hint="instructionsPlaceholderHint(current)"
+                :hint="PROVIDER_FIELD_LABELS.responses_instructions_placeholder.hint"
                 :meta="store.metadata.value.provider_fields?.responses_instructions_placeholder"
                 :model-value="current.responses_instructions_placeholder ?? ''"
                 :placeholder="PROVIDER_FIELD_LABELS.responses_instructions_placeholder.placeholder"
                 @update:model-value="patch({ responses_instructions_placeholder: $event })"
               />
-              <p v-if="!hasDeveloperInputPlacement(current)" class="hint">
+              <p v-if="!hasDeveloperInputPlacement(current)" class="muted placeholder-inactive-note">
                 当前渠道及模型均使用顶层 instructions，此占位暂不生效（清空后收起）。
               </p>
             </div>
@@ -406,13 +406,6 @@ function supportsInstructionsPlaceholder(provider: JsonObject) {
   return provider.protocol === 'openai_responses' && (
     hasDeveloperInputPlacement(provider) || hasInstructionsPlaceholderValue(provider)
   )
-}
-function instructionsPlaceholderHint(provider: JsonObject) {
-  const base = PROVIDER_FIELD_LABELS.responses_instructions_placeholder.hint || ''
-  if (!hasDeveloperInputPlacement(provider) && hasInstructionsPlaceholderValue(provider)) {
-    return `当前渠道及模型均使用顶层 instructions，此占位暂不生效（清空后收起）。${base}`
-  }
-  return base
 }
 function patch(fields: JsonObject) {
   if (!current.value) return
@@ -827,6 +820,10 @@ onMounted(() => { if (!store.environment.value) void store.loadEnvironment() })
   margin: 0;
   color: var(--qq-text-muted);
   font-size: var(--qq-text-sm);
+}
+
+.placeholder-inactive-note {
+  margin-top: 6px;
 }
 
 .model-row {
