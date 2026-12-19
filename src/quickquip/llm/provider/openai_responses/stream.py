@@ -6,6 +6,7 @@ Responses 流采用前向兼容的事件接收与严格的输出校验：
   显式处理；已知附加事件忽略；未知事件限量记录后跳过，继续等待终态。
 - ``sequence_number`` 连续性校验；个别事件被中转剥除序号后退化为
   单调递增校验（剥除事件消耗了全局序号位，严格等值会误报跳变）。
+- 中转流前向跳号时仅接受索引连续且与终态完全相符的完成条目。
 - 终态（response.completed）之后再收到任何事件即畸形。
 - 流式累计（正文/reasoning/function arguments）与终态 body 逐项交叉
   验证，不一致判畸形——重试不得泄漏半截输出。
@@ -20,6 +21,7 @@ dict 列表并容忍无 ``[DONE]`` 终止（Responses 以 response.completed 收
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 import logging
 from typing import Any
 
@@ -99,6 +101,13 @@ _FATAL_FAILURE_CODES = frozenset(
 )
 
 
+@dataclass
+class _SequenceGaps:
+    first_expected: int = 0
+    first_received: int = 0
+    count: int = 0
+
+
 def fold_stream_events(
     events: list[dict[str, Any]],
     *,
@@ -107,6 +116,24 @@ def fold_stream_events(
     profile: ResponsesProfile,
 ) -> LLMResponse:
     """把一次 SSE 流的事件列表折叠为终态 ``LLMResponse``（含交叉验证）。"""
+    gaps = _SequenceGaps()
+    outcome = "rejected"
+    try:
+        response = _fold_events(events, provider_id, fallback_model, profile, gaps)
+        outcome = "verified"
+        return response
+    finally:
+        if gaps.count:
+            logger.warning(
+                "[%s] Responses sequence gaps=%d first_expected=%d first_received=%d outcome=%s",
+                provider_id, gaps.count, gaps.first_expected, gaps.first_received, outcome,
+            )
+
+
+def _fold_events(
+    events: list[dict[str, Any]], provider_id: str, fallback_model: str,
+    profile: ResponsesProfile, gaps: _SequenceGaps,
+) -> LLMResponse:
     streamed_content: list[str] = []
     streamed_reasoning: list[str] = []
     streamed_plaintext_reasoning: list[str] = []
@@ -116,6 +143,7 @@ def fold_stream_events(
     expected_sequence = 0
     # 一旦出现无序号事件（中转剥除），序号校验退化为单调不减。
     saw_unnumbered = False
+    implicit_index = False
     logged_unknown_event_types: set[str] = set()
 
     def _malformed(detail: str) -> LLMProviderError:
@@ -136,19 +164,16 @@ def fold_stream_events(
             raise _malformed(
                 f"事件序号从 {expected_sequence} 跳变到 {sequence}。"
             )
-        elif saw_unnumbered:
-            # 剥除事件消耗了全局序号位：只拒绝回跳，不要求严格等值。
-            if sequence < expected_sequence:
-                raise _malformed(
-                    f"事件序号从 {expected_sequence} 回跳到 {sequence}。"
-                )
-            expected_sequence = sequence + 1
-        elif sequence != expected_sequence:
-            raise _malformed(
-                f"事件序号从 {expected_sequence} 跳变到 {sequence}。"
-            )
+        elif sequence < expected_sequence:
+            raise _malformed(f"事件序号从 {expected_sequence} 回跳到 {sequence}。")
         else:
-            expected_sequence += 1
+            # 延后裁决前向缺口，让后续 failed/error 保留真实错误和重试分类。
+            if sequence > expected_sequence and not saw_unnumbered:
+                if not gaps.count:
+                    gaps.first_expected = expected_sequence
+                    gaps.first_received = sequence
+                gaps.count += 1
+            expected_sequence = sequence + 1
 
         if event_type in ("response.output_text.delta", "response.refusal.delta"):
             delta = event.get("delta")
@@ -180,6 +205,7 @@ def fold_stream_events(
             if profile.reconcile_relay_items:
                 if not isinstance(item, dict):
                     raise _malformed("中转完成的 output item 缺失。")
+                implicit_index |= "output_index" not in event
                 output_index = event.get(
                     "output_index", len(relay_done_items)
                 )
@@ -275,6 +301,26 @@ def fold_stream_events(
             # 连接干净关闭导致的截断按传输层失败归类，交基座退避重试；
             # 撕裂的 TCP/帧错误已在 base._post_stream_sse 捕获为 transport。
             transport=True,
+        )
+
+    # 截断可以只有部分正文或空输出。禁止从缺口流补出未核实的工具调用。
+    truncated_text = (
+        event_type == "response.incomplete"
+        and terminal.get("status") == "incomplete"
+        and not relay_done_items
+        and isinstance(terminal.get("output"), list)
+        and all(isinstance(item, dict) and item.get("type") in {"message", "reasoning"}
+                for item in terminal["output"])
+    )
+    if gaps.count and not truncated_text and (
+        not profile.reconcile_relay_items
+        or implicit_index
+        or not relay_done_items
+        or terminal.get("output") != relay_done_items
+    ):
+        raise _malformed(
+            f"事件序号缺口（预期 {gaps.first_expected}，收到 {gaps.first_received}），"
+            "无法确认流式输出完整。"
         )
 
     effective_terminal = _reconcile_relay_terminal(
