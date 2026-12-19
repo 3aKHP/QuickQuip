@@ -1,13 +1,17 @@
 <template>
   <div :class="['setting-field', { 'setting-field--row': kind === 'toggle', 'setting-field--disabled': disabled }]">
     <div class="setting-field__head">
-      <label :for="controlId" class="setting-field__label">
+      <span v-if="kind === 'toggle'" class="setting-field__label">
+        {{ label }}
+        <UiInfoTip v-if="hint" :text="hint" />
+      </span>
+      <label v-else :for="controlId" class="setting-field__label">
         {{ label }}
         <UiInfoTip v-if="hint" :text="hint" />
       </label>
       <span v-if="unit && kind !== 'toggle'" class="setting-field__unit">{{ unit }}</span>
     </div>
-    <UiToggle v-if="kind === 'toggle'" :model-value="modelValue === true" :disabled="disabled || readonly" size="sm" @update:model-value="emit('update:modelValue', $event)" />
+    <UiToggle v-if="kind === 'toggle'" :model-value="modelValue === true" :disabled="disabled || readonly" :aria-label="label" size="sm" @update:model-value="emit('update:modelValue', $event)" />
     <select
       v-else-if="kind === 'select'"
       :id="controlId"
