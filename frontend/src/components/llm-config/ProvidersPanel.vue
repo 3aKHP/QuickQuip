@@ -70,30 +70,42 @@
         <UiCard v-show="activeTab === 'all' || activeTab === 'connection'" padding="lg" class="detail-card">
           <header class="detail-card__head">
             <h3>连接与认证</h3>
-            <label class="toggle-inline">
+            <div class="toggle-inline">
               <span class="muted">{{ current.enabled !== false ? '已启用' : '已停用' }}</span>
-              <UiToggle :model-value="current.enabled !== false" @update:model-value="patch({ enabled: $event })" />
-            </label>
+              <UiToggle :model-value="current.enabled !== false" aria-label="启用该渠道" @update:model-value="patch({ enabled: $event })" />
+            </div>
           </header>
           <div class="form-grid">
             <SettingField label="渠道 ID" :model-value="String(current.id ?? '')" :hint="L.id.hint" :disabled="!store.canEditProviderId(current)" placeholder="my-provider" @update:model-value="onIdInput" />
             <SettingField label="协议" :model-value="String(current.protocol ?? 'openai')" :options="protocolOptions" @update:model-value="onProtocolChange(String($event))" />
             <SettingField label="请求指纹 Profile" :model-value="String(current.client_fingerprint ?? 'default')" :options="fingerprintOptions" hint="QuickQuip Profile 会发送品牌 UA 和专有请求头；显式 UA 设置优先生效。" @update:model-value="patch({ client_fingerprint: String($event) })" />
-            <label v-if="supportsPackCache(current)" class="form-grid__wide">
-              能力包跨任务缓存复用
-              <UiToggle :model-value="current.responses_capability_pack_cache === true" @update:model-value="patch({ responses_capability_pack_cache: $event })" />
-              <small>默认关闭。开启后，本渠道所有模型的能力包可在同一会话范围内复用静态前缀。请先确认上游支持独立线程。</small>
-            </label>
-            <label v-if="supportsImageGeneration(current)" class="form-grid__wide">
-              Responses 托管生图
-              <UiToggle :model-value="current.responses_image_generation !== false" @update:model-value="patch({ responses_image_generation: $event })" />
-              <small>关闭后不再声明 image_generation，联网搜索和图片输入保持原有设置。</small>
-            </label>
-            <label v-if="supportsHostedSearch(current)" class="form-grid__wide">
-              Responses 托管联网搜索
-              <UiToggle :model-value="current.responses_hosted_search !== false" @update:model-value="patch({ responses_hosted_search: $event })" />
-              <small>默认开启。关闭后仅移除托管 web_search 声明与来源回传，保留其他已启用工具，且不会回落到本地搜索。</small>
-            </label>
+            <SettingField label="认证方式" :model-value="String(current.auth_method ?? 'api_key')" :options="authOptions" @update:model-value="patch({ auth_method: String($event) })" />
+            <div v-if="hasResponsesToggles(current)" class="form-grid__wide toggle-list">
+              <SettingField
+                v-if="supportsPackCache(current)"
+                kind="toggle"
+                :label="PROVIDER_FIELD_LABELS.responses_capability_pack_cache.label"
+                :hint="PROVIDER_FIELD_LABELS.responses_capability_pack_cache.hint"
+                :model-value="current.responses_capability_pack_cache === true"
+                @update:model-value="patch({ responses_capability_pack_cache: Boolean($event) })"
+              />
+              <SettingField
+                v-if="supportsImageGeneration(current)"
+                kind="toggle"
+                :label="PROVIDER_FIELD_LABELS.responses_image_generation.label"
+                :hint="PROVIDER_FIELD_LABELS.responses_image_generation.hint"
+                :model-value="current.responses_image_generation !== false"
+                @update:model-value="patch({ responses_image_generation: Boolean($event) })"
+              />
+              <SettingField
+                v-if="supportsHostedSearch(current)"
+                kind="toggle"
+                :label="PROVIDER_FIELD_LABELS.responses_hosted_search.label"
+                :hint="PROVIDER_FIELD_LABELS.responses_hosted_search.hint"
+                :model-value="current.responses_hosted_search !== false"
+                @update:model-value="patch({ responses_hosted_search: Boolean($event) })"
+              />
+            </div>
             <SettingField
               v-if="supportsWebRunBudget(current)"
               class="form-grid__wide"
@@ -104,7 +116,6 @@
               placeholder="2400"
               @update:model-value="patch({ responses_web_run_token_budget: $event })"
             />
-            <SettingField label="认证方式" :model-value="String(current.auth_method ?? 'api_key')" :options="authOptions" @update:model-value="patch({ auth_method: String($event) })" />
             <SettingField class="form-grid__wide" label="API 地址" :model-value="String(current.base_url ?? '')" :hint="L.base_url.hint" :placeholder="L.base_url.placeholder" @update:model-value="patch({ base_url: String($event) })" />
             <div class="form-grid__wide api-key-row">
               <SettingField label="密钥环境变量" :model-value="String(current.api_key_env ?? '')" :hint="L.api_key_env.hint" :placeholder="L.api_key_env.placeholder" @update:model-value="patch({ api_key_env: String($event) })" />
@@ -357,6 +368,9 @@ function supportsImageGeneration(provider: JsonObject) {
 function supportsHostedSearch(provider: JsonObject) {
   const params = provider.parameters as JsonObject | undefined
   return provider.protocol === 'openai_responses' && params?.responses_profile === 'codex-relay-hosted-tools'
+}
+function hasResponsesToggles(provider: JsonObject) {
+  return supportsPackCache(provider) || supportsImageGeneration(provider) || supportsHostedSearch(provider)
 }
 function supportsWebRunBudget(provider: JsonObject) {
   const params = provider.parameters as JsonObject | undefined
@@ -709,6 +723,16 @@ onMounted(() => { if (!store.environment.value) void store.loadEnvironment() })
 
 .form-grid__wide {
   grid-column: 1 / -1;
+}
+
+.toggle-list {
+  display: grid;
+  border-top: 1px solid var(--qq-border-soft);
+}
+
+.toggle-list :deep(.setting-field--row) {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--qq-border-soft);
 }
 
 .sub-label {

@@ -119,8 +119,18 @@ export const PROVIDER_FIELD_LABELS: Record<string, FieldLabel> = {
   proxy: { label: '代理', placeholder: 'http://127.0.0.1:7890' },
   fallback_urls: { label: '备用地址', hint: '主地址失败时依次尝试。' },
   max_concurrency: { label: '并发请求上限', hint: '留空表示不限。该渠道的所有模型和地址共享此上限。' },
-  responses_image_generation: { label: 'Responses 托管生图', hint: '关闭后仅移除 image_generation 声明。' },
-  responses_hosted_search: { label: 'Responses 托管联网搜索', hint: '关闭后仅移除托管 web_search 声明与来源回传，保留其他已启用工具。' },
+  responses_capability_pack_cache: {
+    label: '能力包跨任务缓存复用',
+    hint: '默认关闭。开启后，本渠道所有模型的能力包可在同一会话范围内复用静态前缀。请先确认上游支持独立线程。',
+  },
+  responses_image_generation: {
+    label: 'Responses 托管生图',
+    hint: '默认开启。关闭后不再声明 image_generation，联网搜索和图片输入保持原有设置。',
+  },
+  responses_hosted_search: {
+    label: 'Responses 托管联网搜索',
+    hint: '默认开启。关闭后仅移除托管 web_search 声明与来源回传，保留其他已启用工具，且不会回落到本地搜索。',
+  },
   responses_web_run_token_budget: { label: 'web.run 定向回填预算', hint: '留空默认 2400 tokens，与真实剩余窗口取较小值（仅 codex-relay-hosted-tools-with-webrun 生效）。', unit: 'token' },
   headers: { label: '附加请求头', hint: '涉及密钥的值必须写成 ${变量名} 引用。' },
 }
