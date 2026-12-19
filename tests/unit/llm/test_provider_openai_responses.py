@@ -2589,3 +2589,97 @@ async def test_invalid_terminal_types_do_not_trigger_nonstream_retry(sequence, e
     with pytest.raises(LLMProviderError):
         await client.complete(_request([LLMConversationMessage("user", "test")]))
     assert client.fallback_calls == 0
+
+
+def _shared_text_sequence():
+    chunks = deepcopy(RESPONSES_TEXT_CHUNKS)
+    terminal = chunks.pop()
+    item = terminal["response"]["output"][0]
+    item["id"] = "msg_1"
+    chunks[-1].update(sequence_number=3, item_id="msg_1", output_index=0, content_index=0)
+    chunks.extend([
+        {"type": "response.output_item.done", "sequence_number": 4, "output_index": 0,
+         "item": deepcopy(item)},
+        terminal,
+    ])
+    return chunks
+
+
+def test_verified_text_done_can_share_sequence_only_on_relay():
+    chunks = _shared_text_sequence()
+    assert _fold(chunks, "codex-http-relay").text == "你好，世界"
+    with pytest.raises(LLMProviderError, match="序号"):
+        _fold(chunks, "openai-public")
+
+
+@pytest.mark.parametrize("damage", [
+    "item_id", "content_index", "output_index", "bool_index", "first_delta", "done_text",
+    "missing_index", "missing_done", "partial_terminal", "other_item", "backwards",
+    "not_adjacent", "duplicate_delta", "wrong_part", "empty_id", "missing_text",
+    "finished_item", "incomplete", "later_delta",
+])
+def test_unverified_shared_sequence_fails_closed(damage):
+    chunks = _shared_text_sequence()
+    done, item, terminal = chunks[-3:]
+    if damage in ("item_id", "content_index", "output_index"):
+        done[damage] = "other" if damage == "item_id" else 1
+    elif damage == "bool_index":
+        done["content_index"] = False
+    elif damage == "first_delta":
+        chunks[2]["item_id"] = "other"
+    elif damage == "done_text":
+        done["text"] = "，世界"
+    elif damage == "missing_index":
+        del item["output_index"]
+    elif damage == "missing_done":
+        chunks.pop(-2)
+    elif damage == "partial_terminal":
+        terminal["response"]["output"] = []
+    elif damage == "other_item":
+        item["item"]["id"] = terminal["response"]["output"][0]["id"] = "other"
+    elif damage == "backwards":
+        done["sequence_number"] = 2
+    elif damage == "not_adjacent":
+        chunks.insert(-3, {"type": "response.metadata"})
+    elif damage == "duplicate_delta":
+        chunks.insert(-3, dict(chunks[3], delta=""))
+    elif damage == "wrong_part":
+        for event in chunks[2:5]:
+            event["content_index"] = 1
+    elif damage == "empty_id":
+        for event in chunks[2:5]:
+            event["item_id"] = ""
+        item["item"]["id"] = terminal["response"]["output"][0]["id"] = ""
+    elif damage == "finished_item":
+        chunks.pop(-2)
+        chunks.insert(2, item)
+        for index, event in enumerate(chunks[:5]):
+            event["sequence_number"] = index
+        done["sequence_number"] = 4
+    elif damage == "incomplete":
+        terminal["type"] = "response.incomplete"
+        terminal["response"]["status"] = "incomplete"
+    elif damage == "later_delta":
+        chunks.insert(-2, dict(chunks[3], sequence_number=4, delta=""))
+        item["sequence_number"] = 5
+        terminal["sequence_number"] = 6
+    elif damage == "missing_text":
+        del done["text"]
+    with pytest.raises(LLMProviderError):
+        _fold(chunks, "codex-relay-hosted-tools")
+
+
+@pytest.mark.parametrize(("item_id", "content_index"), [("other", 0), ("other", 1), ("msg_1", 1)])
+def test_shared_sequence_checks_later_parts_even_when_combined_text_matches(item_id, content_index):
+    chunks = _shared_text_sequence()
+    for message in (chunks[-2]["item"], chunks[-1]["response"]["output"][0]):
+        message["content"].append({"type": "output_text", "text": "！"})
+    chunks.insert(-2, dict(chunks[3], sequence_number=4, delta="！",
+                           item_id=item_id, content_index=content_index))
+    chunks[-2]["sequence_number"] = 5
+    chunks[-1]["sequence_number"] = 6
+    if item_id == "msg_1":
+        assert _fold(chunks, "codex-http-relay").text == "你好，世界！"
+    else:
+        with pytest.raises(LLMProviderError):
+            _fold(chunks, "codex-http-relay")

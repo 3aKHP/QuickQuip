@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -151,7 +152,7 @@ async def test_empty_and_budget_exhausted_and_media_placeholder(tmp_path: Path):
     media = await run_group_quote_query({"seq": 1}, ctx, deps)
     assert "[图片]" in media.content
     assert "CQ:image" not in media.content
-    assert "-20" not in media.content and ":" in media.content
+    assert re.search(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]", media.content)
     assert ctx.quote_query_tokens_used > 0
 
     ctx.quote_query_tokens_used = QUOTE_LOOP_BUDGET_TOKENS
