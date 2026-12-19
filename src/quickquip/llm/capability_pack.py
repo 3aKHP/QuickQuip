@@ -147,12 +147,17 @@ def snapshot_pack_text(
 
 
 def _fit_pack_text(
-    request: LLMRequest, snapshot: PackSurfaceSnapshot, *, input_cap: int, effort: str,
+    request: LLMRequest,
+    snapshot: PackSurfaceSnapshot,
+    *,
+    input_cap: int,
+    effort: str,
+    provider: ProviderConfig | None = None,
 ) -> tuple[str, tuple[SkillSOPSnapshot, ...]]:
     """Fit the instruction and SOP fragments to the child request."""
     from quickquip.llm.surface_plan import text_digest
 
-    base = estimate_request_tokens(request, effort=effort)
+    base = estimate_request_tokens(request, effort=effort, provider=provider)
     reserve = max(2048, input_cap // 4)
     budget = max(0, min(4000, input_cap - base - reserve))
     instructions = _filter_pack_text(_clip_text(snapshot.instructions, max(0, budget - 2))) or ""
@@ -283,7 +288,9 @@ class _CountingClient:
         state = self._state
         limits = self._limits
         estimate = estimate_request_tokens(
-            request, effort=request.reasoning_effort or self._provider.reasoning_effort,
+            request,
+            effort=request.reasoning_effort or self._provider.reasoning_effort,
+            provider=self._provider,
         )
         remaining_output = limits.max_total_tokens - state.total_tokens - estimate
         if (state.model_calls >= limits.max_model_calls or estimate > self._input_cap
@@ -438,7 +445,11 @@ async def run_capability_pack(
     )
     if pack_snapshot is not None:
         instructions, bound_skills = _fit_pack_text(
-            request, pack_snapshot, input_cap=input_cap, effort=provider.reasoning_effort,
+            request,
+            pack_snapshot,
+            input_cap=input_cap,
+            effort=provider.reasoning_effort,
+            provider=provider,
         )
         if bound_skills:
             logger.debug("Capability pack %s injected Skill SOPs %s", pack.id, [

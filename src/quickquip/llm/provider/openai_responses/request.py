@@ -23,6 +23,9 @@ from copy import deepcopy
 from typing import Any
 
 from quickquip.llm.config import ProviderConfig
+from quickquip.llm.responses_capabilities import (
+    normalize_responses_instructions_placeholder,
+)
 from quickquip.llm.provider.base import (
     LLMImageInput,
     LLMProviderError,
@@ -146,7 +149,16 @@ def build_responses_payload(
     *,
     stream: bool,
     prepared_images: list[list[LLMImageInput]],
+    instructions_placeholder: str | None = None,
 ) -> dict[str, Any]:
+    if instructions_placeholder is None:
+        try:
+            instructions_placeholder = normalize_responses_instructions_placeholder(
+                config.responses_instructions_placeholder,
+                protocol=config.protocol,
+            )
+        except ValueError as exc:
+            raise LLMProviderError(str(exc)) from exc
     profile = resolve_profile(config.responses_profile)
     search_enabled = (request.allow_tool_calls and request.builtin_search
                       and "web_search" in profile.hosted_tools)
@@ -174,7 +186,7 @@ def build_responses_payload(
         payload["include"].append("web_search_call.action.sources")
     if request.system_prompt:
         if config.responses_system_prompt_placement == "developer_input":
-            payload["instructions"] = ""
+            payload["instructions"] = instructions_placeholder
             payload["input"].insert(0, {"role": "developer", "content": request.system_prompt})
         else:
             payload["instructions"] = request.system_prompt

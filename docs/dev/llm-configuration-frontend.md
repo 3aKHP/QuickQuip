@@ -80,6 +80,7 @@
 | `headers` | 自定义附加请求头键值表，涉密值须使用 `${ENV_VAR}` 引用 |
 | `fallback_urls` | 有序备用地址列表 |
 | `proxy` | 显式 HTTP 代理地址，空字符串 `""` 表示不走显式代理 |
+| `responses_instructions_placeholder` | Responses 渠道级单行顶层占位指令（最多 256 字符，不做 `${ENV}` 展开）；仅 `openai_responses` 且渠道或任一模型启用 `developer_input`（或已存在非空旧值）时在“连接与认证”中展示，清空或切换非 Responses 协议时从文档移除 |
 | `parameters` | 渠道级默认请求参数对象 |
 | `models`、`aliases` | 有序模型条目数组与有序模型别名数组 |
 

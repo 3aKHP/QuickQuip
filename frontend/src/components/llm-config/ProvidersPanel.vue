@@ -116,6 +116,20 @@
               placeholder="2400"
               @update:model-value="patch({ responses_web_run_token_budget: $event })"
             />
+            <div v-if="supportsInstructionsPlaceholder(current)" class="form-grid__wide">
+              <SettingField
+                kind="text"
+                :label="PROVIDER_FIELD_LABELS.responses_instructions_placeholder.label"
+                :hint="instructionsPlaceholderHint(current)"
+                :meta="store.metadata.value.provider_fields?.responses_instructions_placeholder"
+                :model-value="current.responses_instructions_placeholder ?? ''"
+                :placeholder="PROVIDER_FIELD_LABELS.responses_instructions_placeholder.placeholder"
+                @update:model-value="patch({ responses_instructions_placeholder: $event })"
+              />
+              <p v-if="!hasDeveloperInputPlacement(current)" class="hint">
+                当前渠道及模型均使用顶层 instructions，此占位暂不生效（清空后收起）。
+              </p>
+            </div>
             <SettingField class="form-grid__wide" label="API 地址" :model-value="String(current.base_url ?? '')" :hint="L.base_url.hint" :placeholder="L.base_url.placeholder" @update:model-value="patch({ base_url: String($event) })" />
             <div class="form-grid__wide api-key-row">
               <SettingField label="密钥环境变量" :model-value="String(current.api_key_env ?? '')" :hint="L.api_key_env.hint" :placeholder="L.api_key_env.placeholder" @update:model-value="patch({ api_key_env: String($event) })" />
@@ -376,6 +390,30 @@ function supportsWebRunBudget(provider: JsonObject) {
   const params = provider.parameters as JsonObject | undefined
   return provider.protocol === 'openai_responses' && params?.responses_profile === 'codex-relay-hosted-tools-with-webrun'
 }
+function hasDeveloperInputPlacement(provider: JsonObject) {
+  const params = provider.parameters as JsonObject | undefined
+  if (params?.responses_system_prompt_placement === 'developer_input') return true
+  const models = Array.isArray(provider.models) ? provider.models : []
+  return models.some((model) => {
+    const mParams = isObject(model) && isObject(model.parameters) ? model.parameters : undefined
+    return mParams?.responses_system_prompt_placement === 'developer_input'
+  })
+}
+function hasInstructionsPlaceholderValue(provider: JsonObject) {
+  return typeof provider.responses_instructions_placeholder === 'string' && provider.responses_instructions_placeholder.length > 0
+}
+function supportsInstructionsPlaceholder(provider: JsonObject) {
+  return provider.protocol === 'openai_responses' && (
+    hasDeveloperInputPlacement(provider) || hasInstructionsPlaceholderValue(provider)
+  )
+}
+function instructionsPlaceholderHint(provider: JsonObject) {
+  const base = PROVIDER_FIELD_LABELS.responses_instructions_placeholder.hint || ''
+  if (!hasDeveloperInputPlacement(provider) && hasInstructionsPlaceholderValue(provider)) {
+    return `当前渠道及模型均使用顶层 instructions，此占位暂不生效（清空后收起）。${base}`
+  }
+  return base
+}
 function patch(fields: JsonObject) {
   if (!current.value) return
   const next = { ...current.value, ...fields }
@@ -394,6 +432,11 @@ function patch(fields: JsonObject) {
   if (fields.responses_web_run_token_budget === null ||
       ('protocol' in fields && next.protocol !== 'openai_responses')) {
     delete next.responses_web_run_token_budget
+  }
+  if (('responses_instructions_placeholder' in fields &&
+       (fields.responses_instructions_placeholder === null || fields.responses_instructions_placeholder === '')) ||
+      ('protocol' in fields && next.protocol !== 'openai_responses')) {
+    delete next.responses_instructions_placeholder
   }
   commit(providers.value.map((provider, i) => i === selected.value ? next : provider))
 }

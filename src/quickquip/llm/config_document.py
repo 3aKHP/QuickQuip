@@ -38,7 +38,10 @@ from quickquip.llm.config_fields import (
     metadata,
 )
 from quickquip.llm.personas import load_personas
-from quickquip.llm.responses_capabilities import prompt_override_conflict
+from quickquip.llm.responses_capabilities import (
+    normalize_responses_instructions_placeholder,
+    prompt_override_conflict,
+)
 from quickquip.llm.skills.parser import MAX_NAME_LENGTH, SKILL_NAME_PATTERN
 from quickquip.llm.client_fingerprints.catalog import (
     PROTOCOLS, get_catalog, FingerprintRuntime, header_value, resolve_profile,
@@ -351,19 +354,25 @@ def environment_name_occurrence(value: Any, path: str) -> dict | None:
 def environment_references(doc: dict) -> list[str]:
     found = set()
 
-    def visit(value: Any) -> None:
+    def visit(value: Any, *, at_root: bool = False, in_provider: bool = False) -> None:
         if isinstance(value, dict):
             for key, child in value.items():
+                if in_provider and key == "responses_instructions_placeholder":
+                    continue
                 if key == "api_key_env" and child:
                     found.add(child)
-                visit(child)
+                if at_root and key == "providers" and isinstance(child, list):
+                    for provider in child:
+                        visit(provider, in_provider=True)
+                else:
+                    visit(child)
         elif isinstance(value, list):
             for child in value:
                 visit(child)
         elif isinstance(value, str):
             found.update(_REFERENCE.findall(value))
 
-    visit(doc)
+    visit(doc, at_root=True)
     return sorted(found)
 
 
@@ -490,6 +499,7 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
                 "responses_hosted_search",
                 "responses_image_generation",
                 "responses_web_run_token_budget",
+                "responses_instructions_placeholder",
                 "proxy",
                 "auth_method",
                 "parameters",
@@ -556,6 +566,18 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
             reject(web_run_budget_path, "web.run 回填预算仅适用于 openai_responses 协议")
         if web_run_budget is None:
             base.pop("responses_web_run_token_budget", None)
+        placeholder_path = path + ".responses_instructions_placeholder"
+        try:
+            placeholder = normalize_responses_instructions_placeholder(
+                base.get("responses_instructions_placeholder"),
+                protocol=base["protocol"],
+            )
+        except ValueError as exc:
+            reject(placeholder_path, str(exc))
+        if placeholder:
+            base["responses_instructions_placeholder"] = placeholder
+        else:
+            base.pop("responses_instructions_placeholder", None)
         validate_provider_headers(base["headers"], path + ".headers", profile=profile,
                                   protocol=base["protocol"])
         check_value(base["fallback_urls"], list[str], path + ".fallback_urls", "fallback_urls")
@@ -865,6 +887,9 @@ def compile_document(
         fixed["responses_hosted_search"] = raw.get("responses_hosted_search", True)
         fixed["responses_image_generation"] = raw.get("responses_image_generation", True)
         fixed["responses_web_run_token_budget"] = raw.get("responses_web_run_token_budget")
+        fixed["responses_instructions_placeholder"] = (
+            raw.get("responses_instructions_placeholder") or ""
+        )
         fixed.update(values)
         provider = c.ProviderConfig(**fixed, models=[m["model"] for m in raw["models"]])
         provider.header_templates = deepcopy(raw["headers"])

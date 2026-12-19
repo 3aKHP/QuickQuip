@@ -809,3 +809,108 @@ def test_legacy_pack_cache_preserves_explicit_codex_without_unknown_field_warnin
     assert provider.responses_capability_pack_cache and provider.client_fingerprint == "codex"
     assert not any(w.get("field_path", "").endswith(".client_fingerprint")
                    for w in report["warnings"])
+
+
+def test_responses_instructions_placeholder_validation_and_env_literal(tmp_path, monkeypatch):
+    from quickquip.llm.config_document import environment_references
+    from quickquip.llm.config_legacy import load_llm_config
+    from quickquip.llm.config_service import ConfigService
+    from quickquip.llm.config_store import projection_consistent
+
+    field = "responses_instructions_placeholder"
+
+    # Empty / None omit sparsely
+    for empty in ("", None):
+        doc = document()
+        doc["providers"][0]["protocol"] = "openai_responses"
+        doc["providers"][0][field] = empty
+        validated = validate_document(doc)
+        assert field not in validated["providers"][0]
+        compiled_p = compile_document(validated, tmp_path).providers["p"]
+        assert compiled_p.responses_instructions_placeholder == ""
+
+    # Valid trimming, exact 256 code points, and literal ${ENV} preservation
+    doc = document()
+    doc["providers"][0]["protocol"] = "openai_responses"
+    doc["providers"][0][field] = "  Follow ${DO_NOT_EXPAND} developer instructions.  "
+    validated = validate_document(doc)
+    assert validated["providers"][0][field] == "Follow ${DO_NOT_EXPAND} developer instructions."
+    assert "DO_NOT_EXPAND" not in environment_references(validated)
+    monkeypatch.setenv("DO_NOT_EXPAND", "SECRET_LEAK")
+    compiled = compile_document(validated, tmp_path)
+    assert compiled.providers["p"].responses_instructions_placeholder == (
+        "Follow ${DO_NOT_EXPAND} developer instructions."
+    )
+
+    doc256 = document()
+    doc256["providers"][0]["protocol"] = "openai_responses"
+    doc256["providers"][0][field] = "测" * 256
+    assert validate_document(doc256)["providers"][0][field] == "测" * 256
+
+    # Invalid inputs rejected (including trailing/leading newline BEFORE strip!)
+    bad_values = [
+        123,
+        True,
+        "   ",
+        "\u200b",
+        " \u200b ",
+        "hello\n",
+        "\rhello",
+        "line1\nline2",
+        "tab\there",
+        "null\x00byte",
+        "sep\u2028line",
+        "sep\u2029para",
+        "del\x7fchar",
+        "c1\x85char",
+        "测" * 257,
+    ]
+    for bad in bad_values:
+        bad_doc = document()
+        bad_doc["providers"][0]["protocol"] = "openai_responses"
+        bad_doc["providers"][0][field] = bad
+        with pytest.raises(ConfigError) as err:
+            validate_document(bad_doc)
+        assert err.value.field_path == f"providers[0].{field}"
+
+    # Non-openai_responses protocol rejects non-empty placeholder
+    non_resp = document()
+    non_resp["providers"][0]["protocol"] = "openai"
+    non_resp["providers"][0][field] = "Follow developer instructions."
+    with pytest.raises(ConfigError) as err:
+        validate_document(non_resp)
+    assert err.value.field_path == f"providers[0].{field}"
+
+    # Model-level developer_input inherits provider placeholder; SQLite unchanged
+    doc_model = document()
+    provider = doc_model["providers"][0]
+    provider["protocol"] = "openai_responses"
+    provider[field] = "Follow the developer instructions."
+    provider["parameters"]["responses_system_prompt_placement"] = "instructions"
+    provider["models"][0]["parameters"]["responses_system_prompt_placement"] = "developer_input"
+    service = ConfigService(tmp_path / "placeholder.db", config_dir=tmp_path)
+    service.initialize()
+    service.replace(doc_model, service.read()["revision"])
+    cfg = compile_document(service.read()["document"], tmp_path)
+    resolved = resolve_model_provider(cfg, "p", "short")
+    assert resolved.responses_system_prompt_placement == "developer_input"
+    assert resolved.responses_instructions_placeholder == "Follow the developer instructions."
+    with service.store.connect() as conn:
+        projection_consistent(conn)
+        for table in ("provider_parameters", "model_parameters"):
+            assert field not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+    # Legacy TOML loading and migration preserve literal ${ENV} without unknown field warnings
+    source = tmp_path / "llm.toml"
+    legacy = MIN_LLM_CONFIG_TOML.replace('protocol = "openai"', 'protocol = "openai_responses"')
+    source.write_text(
+        legacy + '\nresponses_instructions_placeholder = "Use ${DO_NOT_EXPAND} literally."\n',
+        encoding="utf-8",
+    )
+    loaded = load_llm_config(source)
+    assert loaded.providers["openai-main"].responses_instructions_placeholder == (
+        "Use ${DO_NOT_EXPAND} literally."
+    )
+    migrated, report = migrate_legacy(source)
+    assert migrated["providers"][0][field] == "Use ${DO_NOT_EXPAND} literally."
+    assert not any(w.get("field_path", "").endswith(f".{field}") for w in report["warnings"])

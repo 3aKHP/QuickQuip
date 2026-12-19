@@ -168,6 +168,109 @@ def test_developer_prompt_separates_owners_without_invalidating_old_history():
     assert owner_matches(asdict(new), owner("developer_input"))
     assert not owner_matches(asdict(old), new)
     assert not owner_matches(asdict(new), old)
+    with_placeholder = build_response_owner(
+        _config(
+            responses_system_prompt_placement="developer_input",
+            responses_instructions_placeholder="Follow the developer instructions.",
+        ),
+        _config().base_url + "/responses",
+        "gpt-test",
+    )
+    assert owner_matches(asdict(new), with_placeholder)
+
+
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+def test_developer_prompt_placeholder_matrix_across_profiles(profile):
+    placeholder = "Follow the developer instructions."
+    request = _history_replay_request()
+    request.system_prompt = "Stable system prompt."
+
+    # instructions mode ignores placeholder
+    inst_cfg = _config(
+        responses_profile=profile,
+        responses_system_prompt_placement="instructions",
+        responses_instructions_placeholder=placeholder,
+    )
+    inst_payload = _payload(request, inst_cfg)
+    assert inst_payload["instructions"] == request.system_prompt
+    assert not (inst_payload["input"] and inst_payload["input"][0].get("role") == "developer")
+
+    # developer_input + non-empty placeholder
+    dev_cfg = _config(
+        responses_profile=profile,
+        responses_system_prompt_placement="developer_input",
+        responses_instructions_placeholder=f"  {placeholder}  ",
+    )
+    dev_payload = _payload(request, dev_cfg)
+    assert dev_payload["instructions"] == placeholder
+    assert dev_payload["input"][0] == {"role": "developer", "content": request.system_prompt}
+    # Does not mutate ProviderConfig in place
+    assert dev_cfg.responses_instructions_placeholder == f"  {placeholder}  "
+
+    # empty system_prompt omits both instructions and developer item even when placeholder is set
+    request.system_prompt = ""
+    empty_payload = _payload(request, dev_cfg)
+    assert "instructions" not in empty_payload
+    assert empty_payload["input"] == inst_payload["input"]
+
+
+@pytest.mark.parametrize("bad", ["   ", "line1\nline2", "trailing\n", "a\tb", "x" * 257])
+async def test_developer_prompt_rejects_invalid_placeholder_before_key_and_image_io(
+    bad, monkeypatch,
+):
+    config = _config(
+        responses_system_prompt_placement="developer_input",
+        responses_instructions_placeholder=bad,
+    )
+    client = FakeOpenAIResponsesClient(config, [])
+    monkeypatch.setattr(client, "_get_api_key", lambda: pytest.fail("unexpected api key lookup"))
+    monkeypatch.setattr(client, "_download_image", lambda url: pytest.fail("unexpected image GET"))
+    message = LLMConversationMessage("user", "hi", image_urls=["https://example.test/img"])
+    with pytest.raises(LLMProviderError):
+        await client.complete(_request([message]))
+    assert not client.payloads
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_developer_prompt_placeholder_preserved_on_400_reasoning_downgrade(stream):
+    placeholder = "Follow the developer instructions."
+    cfg = _config(
+        stream_enabled=stream,
+        responses_system_prompt_placement="developer_input",
+        responses_instructions_placeholder=placeholder,
+    )
+    ok_body = _completed_body([
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}
+    ])
+
+    class _DowngradeFake(FakeOpenAIResponsesClient):
+        def __init__(self, config):
+            super().__init__(config, [ok_body])
+            self.failed_once = False
+            self.sent_payloads: list[dict] = []
+
+        async def _post_json(self, url, headers, payload):
+            self.sent_payloads.append(payload)
+            if not self.failed_once:
+                self.failed_once = True
+                raise LLMProviderError("HTTP 400 bad request", status_code=400, http_reject=True)
+            return self.response_bodies.pop(0)
+
+        async def _post_stream_sse(self, url, headers, payload):
+            self.sent_payloads.append(payload)
+            if not self.failed_once:
+                self.failed_once = True
+                raise LLMProviderError("HTTP 400 bad request", status_code=400, http_reject=True)
+            return [{"type": "response.completed", "response": self.response_bodies.pop(0)}]
+
+    client = _DowngradeFake(cfg)
+    result = await client.complete(_history_replay_request())
+    assert result.text == "ok"
+    assert len(client.sent_payloads) == 2
+    for sent in client.sent_payloads:
+        assert sent["instructions"] == placeholder
+        assert sent["input"][0]["role"] == "developer"
+        assert sum(item.get("role") == "developer" for item in sent["input"]) == 1
 
 
 @pytest.mark.parametrize("key,value", [("input", []), ("instructions", None)])

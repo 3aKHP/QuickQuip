@@ -24,6 +24,7 @@ from quickquip.llm.config import (
 )
 from quickquip.llm.context_windows import resolve_context_window
 from quickquip.llm.provider import LLMRequest
+from quickquip.llm.responses_capabilities import effective_developer_input_instructions
 from quickquip.llm.token_estimate import (
     NATIVE_MEDIA_FLAT_TOKENS,
     estimate_native_blocks_tokens,
@@ -147,7 +148,25 @@ def derive_replay_budget(
     )
 
 
-def estimate_request_tokens(request: LLMRequest, *, effort: str | None = None) -> int:
+def estimate_developer_input_placeholder_tokens(
+    provider: ProviderConfig, request: LLMRequest,
+) -> int:
+    """估算 developer_input 模式下生效的顶层占位指令开销（未启用时为 0）。"""
+    placeholder = effective_developer_input_instructions(
+        protocol=provider.protocol,
+        placement=provider.responses_system_prompt_placement,
+        system_prompt=request.system_prompt,
+        placeholder=provider.responses_instructions_placeholder,
+    )
+    return estimate_tokens(placeholder) if placeholder else 0
+
+
+def estimate_request_tokens(
+    request: LLMRequest,
+    *,
+    effort: str | None = None,
+    provider: ProviderConfig | None = None,
+) -> int:
     """最终实际 payload 的输入估算：system/tools/messages 全量计入。
 
     ``effort`` 为当前请求的生效思考档位（调用方完成 scope 覆盖解析），
@@ -155,6 +174,8 @@ def estimate_request_tokens(request: LLMRequest, *, effort: str | None = None) -
     None 且未标注按默认档画像。
     """
     total = estimate_tokens(request.system_prompt)
+    if provider is not None:
+        total += estimate_developer_input_placeholder_tokens(provider, request)
     for spec in request.tools:
         total += estimate_tokens(spec.name) + estimate_tokens(spec.description)
         total += estimate_tokens(str(spec.input_schema))
@@ -229,7 +250,9 @@ def check_request_budget(
     context_window = resolve_context_window(provider.model_context_windows, wire_model)
     output_reserve = (max_output_tokens or provider.max_output_tokens) + _RESERVE_TOKENS
     estimated = added_tokens + estimate_request_tokens(
-        request, effort=request.reasoning_effort or provider.reasoning_effort
+        request,
+        effort=request.reasoning_effort or provider.reasoning_effort,
+        provider=provider,
     )
     if context_window is None:
         effective_window = None

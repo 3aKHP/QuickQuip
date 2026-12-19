@@ -44,6 +44,7 @@ PROVIDER_FIXED = {
     "responses_hosted_search",
     "responses_image_generation",
     "responses_web_run_token_budget",
+    "responses_instructions_placeholder",
     "proxy",
     "auth_method",
     "models",
@@ -125,6 +126,9 @@ RANGES = {
     "monthly_report.input_char_budget": (8_000, None),
 }
 
+MAX_LENGTHS = {
+    "responses_instructions_placeholder": c.MAX_RESPONSES_INSTRUCTIONS_PLACEHOLDER_CHARS,
+}
 PROVIDER_CONCURRENCY_TYPE = get_type_hints(c.ProviderConfig)["max_concurrency"]
 ENUMS = {
     "reasoning_effort": ("", *c.REASONING_EFFORT_CHOICES),
@@ -246,6 +250,10 @@ def field_metadata(annotation: Any, rule: str, *, default: Any = None, inherit=F
         result["enum"] = ENUMS[rule]
     elif rule.rsplit(".", 1)[-1] in ENUMS:
         result["enum"] = ENUMS[rule.rsplit(".", 1)[-1]]
+    if rule in MAX_LENGTHS:
+        result["maxLength"] = MAX_LENGTHS[rule]
+    elif rule.rsplit(".", 1)[-1] in MAX_LENGTHS:
+        result["maxLength"] = MAX_LENGTHS[rule.rsplit(".", 1)[-1]]
     return result
 
 
@@ -281,6 +289,9 @@ def field_registry() -> dict:
             ),
             "responses_web_run_token_budget": field_metadata(
                 int | None, "responses_web_run_token_budget", default=None,
+            ),
+            "responses_instructions_placeholder": field_metadata(
+                str | None, "responses_instructions_placeholder", default="",
             ),
             "max_concurrency": field_metadata(PROVIDER_CONCURRENCY_TYPE, "max_concurrency"),
         },

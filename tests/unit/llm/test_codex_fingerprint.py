@@ -465,3 +465,45 @@ async def test_pack_retry_and_followup_only_rekey_on_static_changes(tmp_path, ca
     first, backup, retry, followup, clipped = [r.headers["session-id"] for r in seen]
     assert first == retry == followup
     assert len({first, backup, clipped}) == 3
+
+
+@pytest.mark.parametrize("fingerprint", ["default", "codex"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_placeholder_preserves_body_and_pack_cache_key(
+    tmp_path, capture, fingerprint, stream,
+):
+    seen, _ = capture
+    base_cfg = config(
+        tmp_path,
+        client_fingerprint=fingerprint,
+        fingerprint_runtime=FingerprintRuntime(
+            resolve_profile(fingerprint, "openai_responses"), "", tmp_path
+        ),
+        stream_enabled=stream,
+        responses_capability_pack_cache=True,
+        responses_system_prompt_placement="developer_input",
+    )
+    req = request(
+        pack_cache_scope="scope",
+        tools=[LLMToolSpec("lookup", "desc", {"type": "object"})],
+        allow_tool_calls=True,
+    )
+    await build_provider_client(base_cfg).complete(req)
+    with_ph = replace(
+        base_cfg, responses_instructions_placeholder="Follow the developer instructions.",
+    )
+    await build_provider_client(with_ph).complete(req)
+    changed_prefix = replace(req, system_prompt="Different developer prompt.")
+    await build_provider_client(with_ph).complete(changed_prefix)
+
+    r_empty, r_ph, r_prefix = seen[-3:]
+    body_empty = json.loads(r_empty.content)
+    body_ph = json.loads(r_ph.content)
+    body_prefix = json.loads(r_prefix.content)
+
+    assert body_empty["instructions"] == ""
+    assert body_ph["instructions"] == "Follow the developer instructions."
+    assert body_prefix["instructions"] == "Follow the developer instructions."
+    assert r_empty.headers["session-id"] == r_ph.headers["session-id"]
+    assert body_empty["prompt_cache_key"] == body_ph["prompt_cache_key"]
+    assert r_ph.headers["session-id"] != r_prefix.headers["session-id"]

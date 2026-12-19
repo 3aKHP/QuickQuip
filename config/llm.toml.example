@@ -502,8 +502,11 @@ style_profile = "openai_family"
 #     （需渠道同时支持 namespace 工具和独立搜索端点，受工具调用许可约束）。
 # responses_profile = "openai-public"
 # 系统指令默认放在顶层 instructions。GPT-6.2 起可选 developer_input 复用稳定指令前缀。
-# 启用前确认端点接受空 instructions，并移除 extra_body 中的 input 和 instructions。
+# 启用前确认端点接受空 instructions（或配置下方占位指令），并移除 extra_body 中的 input 和 instructions。
 # responses_system_prompt_placement = "instructions"
+# 渠道级单行短占位指令（最多 256 字符，默认留空发送 ""）。仅在 developer_input 模式下随非空系统指令
+# 一起下发；若中转在顶层 instructions 为空时注入默认提示词，可填写简短占位（不参与前缀缓存）。
+# responses_instructions_placeholder = "Follow the developer instructions."
 # 渠道级开关。确认上游支持会话头复用与独立线程后，可为本渠道所有模型的能力包开启。
 # responses_capability_pack_cache = false
 # reasoning_effort：思考档位（全协议通用）。可选六档 low / medium / high / xhigh / max / ultra；
