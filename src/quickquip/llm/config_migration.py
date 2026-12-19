@@ -272,6 +272,7 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                 "responses_hosted_search",
                 "responses_image_generation",
                 "responses_web_run_token_budget",
+                "responses_instructions_placeholder",
                 "proxy",
                 "auth_method",
                 "models",
@@ -305,6 +306,12 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                        if not provider.responses_image_generation else {}),
                     **({"responses_web_run_token_budget": provider.responses_web_run_token_budget}
                        if provider.responses_web_run_token_budget is not None else {}),
+                    **(
+                        {"responses_instructions_placeholder": (
+                            provider.responses_instructions_placeholder
+                        )}
+                        if provider.responses_instructions_placeholder else {}
+                    ),
                     "proxy": provider.proxy,
                     "auth_method": provider.auth_method,
                     "parameters": request,

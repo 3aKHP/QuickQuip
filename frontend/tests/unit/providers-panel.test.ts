@@ -95,3 +95,67 @@ it('hides the Responses toggle list for non-Responses providers', () => {
 
   wrapper.unmount()
 })
+
+it('renders Responses instructions placeholder outside toggle-list when developer_input is enabled', async () => {
+  const store = createTestStore([
+    {
+      id: 'openai-plain',
+      protocol: 'openai_responses',
+      client_fingerprint: 'custom',
+      parameters: { responses_profile: 'openai-public' },
+      models: [
+        {
+          model: 'gpt-6.3-astra',
+          enabled: true,
+          vision: true,
+          parameters: { responses_system_prompt_placement: 'developer_input' },
+        },
+      ],
+    },
+  ])
+  store.metadata.value.provider_fields = {
+    responses_instructions_placeholder: { type: 'string', nullable: true, default: '', maxLength: 256 },
+  }
+  const wrapper = mount(ProvidersPanel, {
+    global: { provide: { [LLM_CONFIG_STORE as symbol]: store } },
+  })
+
+  // Even without .toggle-list, the placeholder input renders cleanly
+  expect(wrapper.find('.toggle-list').exists()).toBe(false)
+  const input = wrapper.get<HTMLInputElement>('input[placeholder="Follow the developer instructions."]')
+  expect(input.element.value).toBe('')
+
+  await input.setValue('Follow the developer instructions.')
+  const provider = (store.document.value?.providers as JsonObject[])[0]!
+  expect(provider.responses_instructions_placeholder).toBe('Follow the developer instructions.')
+
+  await input.setValue('')
+  const cleared = (store.document.value?.providers as JsonObject[])[0]!
+  expect('responses_instructions_placeholder' in cleared).toBe(false)
+
+  wrapper.unmount()
+})
+
+it('keeps existing placeholder editable with inactive hint when switched back to top-level instructions', async () => {
+  const store = createTestStore([
+    {
+      id: 'openai-fallback',
+      protocol: 'openai_responses',
+      responses_instructions_placeholder: 'Follow the developer instructions.',
+      parameters: { responses_system_prompt_placement: 'instructions' },
+      models: [{ model: 'gpt-6.3-astra', enabled: true, vision: true, parameters: {} }],
+    },
+  ])
+  const wrapper = mount(ProvidersPanel, {
+    global: { provide: { [LLM_CONFIG_STORE as symbol]: store } },
+  })
+
+  const input = wrapper.get<HTMLInputElement>('input[placeholder="Follow the developer instructions."]')
+  expect(input.element.value).toBe('Follow the developer instructions.')
+  expect(wrapper.text()).toContain('当前渠道及模型均使用顶层 instructions，此占位暂不生效')
+
+  await input.setValue('')
+  expect(wrapper.find('input[placeholder="Follow the developer instructions."]').exists()).toBe(false)
+
+  wrapper.unmount()
+})

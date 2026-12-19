@@ -237,3 +237,34 @@ async def test_probe_provider_forwards_provider_temperature_and_relaxed_budget(m
     assert captured[0].temperature is None
     assert captured[0].max_output_tokens == 16
     assert captured[1].temperature == 0.7
+
+
+async def test_probe_provider_uses_short_system_prompt_when_placeholder_active(monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setenv("TEST_PROBE_KEY", "fake-key")
+    captured = []
+
+    class _CaptureClient:
+        async def complete(self, request):
+            captured.append(request)
+            return object()
+
+    _patch_client(monkeypatch, lambda provider: _CaptureClient())
+    base = replace(_make_provider(), protocol="openai_responses")
+    # Default instructions mode / empty placeholder keep empty system_prompt
+    await probe_provider(base)
+    await probe_provider(replace(base, responses_system_prompt_placement="developer_input"))
+    await probe_provider(
+        replace(base, responses_instructions_placeholder="Follow the developer instructions.")
+    )
+    # Active developer_input + non-empty placeholder exercises the developer + placeholder path
+    await probe_provider(
+        replace(
+            base,
+            responses_system_prompt_placement="developer_input",
+            responses_instructions_placeholder="Follow the developer instructions.",
+        )
+    )
+
+    assert [req.system_prompt for req in captured] == ["", "", "", "Reply briefly."]

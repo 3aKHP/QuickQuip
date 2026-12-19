@@ -321,11 +321,12 @@ function providersPanel(store) {
     computed, ref, watch, onMounted() {}, structuredClone, toast() {}, confirm: () => true,
     injectLlmConfigStore: () => store,
     PARAM_LABELS: library.PARAM_LABELS, PARAM_SOURCE_LABELS: library.PARAM_SOURCE_LABELS,
+    PROVIDER_FIELD_LABELS: library.PROVIDER_FIELD_LABELS,
     PROTOCOL_LABELS: library.PROTOCOL_LABELS,
     PROTOCOL_RECOMMENDED_PARAMS: library.PROTOCOL_RECOMMENDED_PARAMS,
     fieldTemplate: library.fieldTemplate,
     isObject: library.isObject, providerEnvVars: library.providerEnvVars,
-  }, 'selected,addProvider,removeProvider,onIdInput,onProtocolChange,formatValue,current,patch,fingerprintOptions,supportsPackCache,supportsImageGeneration,supportsHostedSearch,supportsWebRunBudget')
+  }, 'selected,addProvider,removeProvider,onIdInput,onProtocolChange,formatValue,current,patch,fingerprintOptions,supportsPackCache,supportsImageGeneration,supportsHostedSearch,supportsWebRunBudget,supportsInstructionsPlaceholder,hasDeveloperInputPlacement')
 }
 
 test('new provider identity survives panel remount and index shifts, then locks after save', async () => {
@@ -1006,4 +1007,53 @@ test('Responses web.run token budget only shows on with-webrun profile and clear
   panel.patch({ protocol: 'openai' })
   assert.equal('responses_web_run_token_budget' in panel.current.value, false)
   assert.equal(panel.supportsWebRunBudget(panel.current.value), false)
+})
+
+test('Responses instructions placeholder shows with developer_input or existing value and clears on empty or protocol change', async () => {
+  let sent
+  const store = createStore({
+    saveLlmConfiguration: async document => { sent = structuredClone(document); return { revision: 8, document } },
+    fetchLlmConfigStatus: async () => status,
+  })
+  const document = structuredClone(initial.document)
+  document.providers = [{
+    id: 'test',
+    protocol: 'openai_responses',
+    parameters: { responses_system_prompt_placement: 'instructions' },
+    models: [{ model: 'gpt-6.3-astra', enabled: true, vision: true, parameters: {} }],
+  }]
+  store.accept({ revision: 7, document })
+  const panel = providersPanel(store)
+  // Hidden when neither provider nor model enables developer_input and value is empty
+  assert.equal(panel.supportsInstructionsPlaceholder(panel.current.value), false)
+  // Shows when a model overrides developer_input even if provider defaults to instructions
+  panel.patch({
+    models: [{ model: 'gpt-6.3-astra', enabled: true, vision: true, parameters: { responses_system_prompt_placement: 'developer_input' } }],
+  })
+  assert.equal(panel.supportsInstructionsPlaceholder(panel.current.value), true)
+  panel.patch({ responses_instructions_placeholder: 'Follow the developer instructions.' })
+  await store.save()
+  assert.equal(sent.providers[0].responses_instructions_placeholder, 'Follow the developer instructions.')
+  // Remains visible with inactive hint if placement switches back while value is retained
+  panel.patch({ models: [{ model: 'gpt-6.3-astra', enabled: true, vision: true, parameters: {} }] })
+  assert.equal(panel.supportsInstructionsPlaceholder(panel.current.value), true)
+  assert.equal(panel.hasDeveloperInputPlacement(panel.current.value), false)
+  // Unrelated field patch must not drop the placeholder
+  panel.patch({ proxy: 'http://127.0.0.1:7890' })
+  assert.equal(panel.current.value.responses_instructions_placeholder, 'Follow the developer instructions.')
+  // Explicit clear (empty string or null) deletes the key and collapses the field
+  panel.patch({ responses_instructions_placeholder: '' })
+  assert.equal('responses_instructions_placeholder' in panel.current.value, false)
+  assert.equal(panel.supportsInstructionsPlaceholder(panel.current.value), false)
+  panel.patch({
+    parameters: { responses_system_prompt_placement: 'developer_input' },
+    responses_instructions_placeholder: 'Follow developer instructions.',
+  })
+  panel.patch({ responses_instructions_placeholder: null })
+  assert.equal('responses_instructions_placeholder' in panel.current.value, false)
+  // Switching away from openai_responses clears the field
+  panel.patch({ responses_instructions_placeholder: 'Follow developer instructions.' })
+  panel.patch({ protocol: 'openai' })
+  assert.equal('responses_instructions_placeholder' in panel.current.value, false)
+  assert.equal(panel.supportsInstructionsPlaceholder(panel.current.value), false)
 })

@@ -40,6 +40,7 @@ from quickquip.chat.history_query import (
     HistoryQueryService,
     HistorySession,
 )
+from quickquip.llm.config import ProviderConfig
 from quickquip.llm.loop_budget import LoopBudgetExceeded, current_loop_budget
 from quickquip.llm.provider import LLMRequest
 from quickquip.llm.provider.base import LLMConversationMessage
@@ -513,10 +514,18 @@ class _CountingClient:
     """包装子任务 provider client：模型调用计数、请求输入帽与累计估算、
     会话快照（修复调用需要带完整上下文重问）。"""
 
-    def __init__(self, inner, state: _RunnerState, input_token_cap: int | None = None):
+    def __init__(
+        self,
+        inner,
+        state: _RunnerState,
+        input_token_cap: int | None = None,
+        *,
+        provider: ProviderConfig | None = None,
+    ):
         self._inner = inner
         self._state = state
         self._input_cap = input_token_cap or SUB_INPUT_TOKEN_CAP
+        self._provider = provider
         self.last_messages: list[LLMConversationMessage] = []
 
     async def complete(self, request: LLMRequest):
@@ -529,7 +538,9 @@ class _CountingClient:
         # R04：权威估算器口径（system/tools/正文/工具参数/thinking/原生块
         # 全计），并与渠道输入预算取小后执行
         estimate = estimate_request_tokens(
-            request, effort=getattr(request, "reasoning_effort", None)
+            request,
+            effort=getattr(request, "reasoning_effort", None),
+            provider=self._provider,
         )
         state.cumulative_tokens += estimate
         if estimate > self._input_cap:
@@ -768,9 +779,12 @@ async def run_history_investigation(
             allow_tool_calls=True,
         )
 
-        counting_client = _CountingClient(None, state, input_token_cap)  # inner 由工厂闭包注入
+        counting_client = _CountingClient(
+            None, state, input_token_cap, provider=provider,
+        )  # inner 由工厂闭包注入
 
         def _sub_build_client(prov):
+            counting_client._provider = prov
             counting_client._inner = build_provider_client(prov)
             return counting_client
 

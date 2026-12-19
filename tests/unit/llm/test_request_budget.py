@@ -333,3 +333,48 @@ def test_builtin_table_conservative_entries():
     assert lookup_builtin_context_window("kimi-k2-thinking") == 256_000
     assert lookup_builtin_context_window("qwen3-235b-a22b") == 32_768
     assert lookup_builtin_context_window("qwen3-2507") == 262_144
+
+
+def test_request_budget_counts_developer_input_placeholder_only_when_active():
+    placeholder = "Follow the developer instructions."
+    msg = LLMConversationMessage(role="user", content="hello")
+    req_with_sys = LLMRequest(
+        model="custom-model-x",
+        system_prompt="System prompt.",
+        messages=[msg],
+        temperature=None,
+        max_output_tokens=800,
+    )
+    req_empty_sys = _request([msg])
+
+    base_provider = _provider(
+        protocol="openai_responses",
+        responses_system_prompt_placement="developer_input",
+        responses_instructions_placeholder="",
+    )
+    active_provider = _provider(
+        protocol="openai_responses",
+        responses_system_prompt_placement="developer_input",
+        responses_instructions_placeholder=placeholder,
+    )
+    inst_provider = _provider(
+        protocol="openai_responses",
+        responses_system_prompt_placement="instructions",
+        responses_instructions_placeholder=placeholder,
+    )
+
+    base_est = estimate_request_tokens(req_with_sys, provider=base_provider)
+    active_est = estimate_request_tokens(req_with_sys, provider=active_provider)
+    assert active_est == base_est + estimate_tokens(placeholder)
+    # Inactive when placement is instructions or system_prompt is empty
+    assert estimate_request_tokens(req_with_sys, provider=inst_provider) == base_est
+    assert estimate_request_tokens(req_empty_sys, provider=active_provider) == (
+        estimate_request_tokens(req_empty_sys, provider=base_provider)
+    )
+    # Propagates into check_request_budget
+    base_check = check_request_budget(LLMConfig(), base_provider, req_with_sys)
+    active_check = check_request_budget(LLMConfig(), active_provider, req_with_sys)
+    expected_delta = estimate_tokens(placeholder)
+    assert active_check.estimated_input_tokens == (
+        base_check.estimated_input_tokens + expected_delta
+    )

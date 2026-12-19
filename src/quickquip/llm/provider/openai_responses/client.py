@@ -20,7 +20,10 @@ from dataclasses import replace
 from typing import Any
 
 from quickquip.llm.config import RESPONSES_PROMPT_PLACEMENTS
-from quickquip.llm.responses_capabilities import prompt_override_conflict
+from quickquip.llm.responses_capabilities import (
+    normalize_responses_instructions_placeholder,
+    prompt_override_conflict,
+)
 from quickquip.llm.provider.base import (
     BaseProviderClient,
     LLMProviderError,
@@ -97,6 +100,13 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
             raise LLMProviderError("非法 responses_system_prompt_placement")
         if key := prompt_override_conflict(placement, self.config.extra_body):
             raise LLMProviderError(f"developer_input 模式禁止覆盖 extra_body.{key}")
+        try:
+            instructions_placeholder = normalize_responses_instructions_placeholder(
+                self.config.responses_instructions_placeholder,
+                protocol=self.config.protocol,
+            )
+        except ValueError as exc:
+            raise LLMProviderError(str(exc)) from exc
         url = self.config.base_url.rstrip("/") + "/responses"
         headers = {
             **self.config.headers,
@@ -109,6 +119,7 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
             self.config,
             stream=False,
             prepared_images=prepared_images,
+            instructions_placeholder=instructions_placeholder,
         )
         if self.config.extra_body:
             payload.update(self.config.extra_body)

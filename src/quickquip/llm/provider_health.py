@@ -76,11 +76,20 @@ async def probe_provider(
     if not _api_key_set(provider):
         return ProviderHealth(provider.id, probe_model, "skipped", error="api_key_missing")
 
+    probe_system_prompt = (
+        "Reply briefly."
+        if (
+            provider.protocol == "openai_responses"
+            and provider.responses_system_prompt_placement == "developer_input"
+            and provider.responses_instructions_placeholder
+        )
+        else ""
+    )
     request = LLMRequest(
         session=create_session_identity(),
         epoch_id=create_epoch_id(),
         model=probe_model,
-        system_prompt="",
+        system_prompt=probe_system_prompt,
         messages=[LLMConversationMessage(role="user", content="hi")],
         temperature=provider.temperature,
         max_output_tokens=_PROBE_MAX_TOKENS,

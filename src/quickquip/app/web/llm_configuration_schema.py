@@ -17,7 +17,7 @@ def _field(spec):
     result = {
         key: deepcopy(value)
         for key, value in spec.items()
-        if key in ("type", "enum", "minimum", "maximum") and value is not None
+        if key in ("type", "enum", "minimum", "maximum", "maxLength") and value is not None
     }
     if spec.get("nullable"):
         result["type"] = [result["type"], "null"]
@@ -73,6 +73,10 @@ def document_schema():
             "responses_web_run_token_budget": {
                 **_field(registry["provider_fields"]["responses_web_run_token_budget"]),
                 "default": None,
+            },
+            "responses_instructions_placeholder": {
+                **_field(registry["provider_fields"]["responses_instructions_placeholder"]),
+                "default": "",
             },
             "max_concurrency": {**_field(registry["provider_fields"]["max_concurrency"]),
                                 "default": None},

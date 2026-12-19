@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from quickquip.llm.responses_capabilities import (
-    RESPONSES_HOSTED_TOOLS, RESPONSES_STANDALONE_SEARCH,
+    MAX_RESPONSES_INSTRUCTIONS_PLACEHOLDER_CHARS as MAX_RESPONSES_INSTRUCTIONS_PLACEHOLDER_CHARS,
+    RESPONSES_HOSTED_TOOLS,
+    RESPONSES_STANDALONE_SEARCH,
 )
 
 from quickquip.llm.client_fingerprints.catalog import FingerprintRuntime
@@ -344,6 +346,7 @@ class ProviderConfig:
     responses_hosted_search: bool = True
     responses_image_generation: bool = True
     responses_web_run_token_budget: int | None = None
+    responses_instructions_placeholder: str = ""
 
 
 def provider_builtin_search_active(provider: ProviderConfig) -> bool:

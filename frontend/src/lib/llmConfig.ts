@@ -1,6 +1,6 @@
 export type JsonValue = null | boolean | number | string | JsonValue[] | JsonObject
 export interface JsonObject { [key: string]: JsonValue }
-export interface FieldMetadata { type?: string; minimum?: number; maximum?: number | null; default?: JsonValue; inherit?: boolean; enum?: JsonValue[]; nullable?: boolean; description?: string }
+export interface FieldMetadata { type?: string; minimum?: number; maximum?: number | null; maxLength?: number; default?: JsonValue; inherit?: boolean; enum?: JsonValue[]; nullable?: boolean; description?: string }
 export function isObject(value: unknown): value is JsonObject { return typeof value === 'object' && value !== null && !Array.isArray(value) }
 export function fieldTemplate(key: string): JsonObject {
   const templates: Record<string, JsonObject> = {
@@ -79,7 +79,7 @@ export const PARAM_LABELS: Record<string, FieldLabel> = {
   builtin_search: { label: '内置搜索', hint: '仅 Gemini 与 Claude 协议在请求级生效。' },
   gemini_empty_response_recovery: { label: 'Gemini 空回复补正', hint: '达到输出上限且无正文、工具调用或图片时，凭续接 token 最多补正一次；输出额度最多翻倍。默认关闭。' },
   gemini_empty_response_recovery_max_output_tokens: { label: 'Gemini 补正输出额度上限', unit: 'token', hint: '补正请求中推理与回答的合计额度上限；仅开启空回复补正时生效。' },
-  responses_system_prompt_placement: { label: 'Responses 系统指令位置', hint: 'GPT-6.2 起可将稳定指令放在首条 developer 消息中以复用前缀缓存。端点须接受空 instructions，且 extra_body 不能覆盖 input 或 instructions。不兼容时切回顶层 instructions。' },
+  responses_system_prompt_placement: { label: 'Responses 系统指令位置', hint: 'GPT-6.2 起可将稳定指令放在首条 developer 消息中以复用前缀缓存。端点默认须接受空 instructions（若中转会在空 instructions 时注入默认提示词，可在渠道设置“Responses 顶层占位指令”），且 extra_body 不能覆盖 input 或 instructions。不兼容时切回顶层 instructions。' },
   responses_profile: { label: 'Responses 端点形态', hint: '仅 OpenAI Responses 协议使用；standalone-search 提供客户端执行的 web.run，要求渠道支持 alpha/search。' },
   retry_max_attempts: { label: '最大重试次数', hint: '失败后的额外尝试次数，0 表示不重试。' },
   retry_base_delay: { label: '重试基础延迟', unit: '秒' },
@@ -132,6 +132,11 @@ export const PROVIDER_FIELD_LABELS: Record<string, FieldLabel> = {
     hint: '默认开启。关闭后仅移除托管 web_search 声明与来源回传，保留其他已启用工具，且不会回落到本地搜索。',
   },
   responses_web_run_token_budget: { label: 'web.run 定向回填预算', hint: '留空默认 2400 tokens，与真实剩余窗口取较小值（仅 codex-relay-hosted-tools-with-webrun 生效）。', unit: 'token' },
+  responses_instructions_placeholder: {
+    label: 'Responses 顶层占位指令',
+    hint: '仅 developer_input 模式生效；留空默认发送空字符串。部分中转在空 instructions 时会注入默认提示词，填写简短单行占位可避免。该字段不参与前缀缓存，最多 256 字符。',
+    placeholder: 'Follow the developer instructions.',
+  },
   headers: { label: '附加请求头', hint: '涉及密钥的值必须写成 ${变量名} 引用。' },
 }
 
