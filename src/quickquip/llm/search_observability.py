@@ -14,6 +14,7 @@ from typing import Any, Mapping, Sequence
 from quickquip.llm.responses_capabilities import (
     RESPONSES_HOSTED_TOOLS,
     RESPONSES_STANDALONE_SEARCH,
+    effective_hosted_tools,
 )
 from quickquip.llm.token_estimate import estimate_tokens
 from quickquip.search.responses_web import TOOL_NAME as WEB_RUN_TOOL_NAME
@@ -200,6 +201,7 @@ def summarize_round_search_activity(
     protocol: str,
     responses_profile: str,
     search_tool_name: str,
+    responses_image_generation: bool = True,
 ) -> dict[str, Any]:
     """Separate declared, historical, and current-turn actual search activity.
 
@@ -212,7 +214,10 @@ def summarize_round_search_activity(
     builtin_search = bool(getattr(request, "builtin_search", False))
     allow_hosted = bool(getattr(request, "allow_hosted_tools", True))
     hosted_set = (
-        RESPONSES_HOSTED_TOOLS.get(responses_profile, frozenset())
+        effective_hosted_tools(
+            RESPONSES_HOSTED_TOOLS.get(responses_profile, frozenset()),
+            builtin_search=builtin_search, image_generation=responses_image_generation,
+        )
         if protocol == "openai_responses" and allow_tools and allow_hosted
         else frozenset()
     )

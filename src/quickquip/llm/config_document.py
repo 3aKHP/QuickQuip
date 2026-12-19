@@ -488,6 +488,7 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
                 "max_concurrency",
                 "responses_capability_pack_cache",
                 "responses_hosted_search",
+                "responses_image_generation",
                 "responses_web_run_token_budget",
                 "proxy",
                 "auth_method",
@@ -539,6 +540,13 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
             reject(hosted_path, "关闭 Responses 托管搜索仅适用于 openai_responses 协议")
         if hosted_search:
             base.pop("responses_hosted_search", None)
+        image_generation = base.get("responses_image_generation", True)
+        image_path = path + ".responses_image_generation"
+        check_value(image_generation, bool, image_path, "responses_image_generation")
+        if not image_generation and base["protocol"] != "openai_responses":
+            reject(image_path, "关闭 Responses 托管生图仅适用于 openai_responses 协议")
+        if image_generation:
+            base.pop("responses_image_generation", None)
         web_run_budget = base.get("responses_web_run_token_budget")
         web_run_budget_path = path + ".responses_web_run_token_budget"
         check_value(
@@ -855,6 +863,7 @@ def compile_document(
         append = values.get("style_overrides", "")
         fixed["responses_capability_pack_cache"] = raw.get("responses_capability_pack_cache", False)
         fixed["responses_hosted_search"] = raw.get("responses_hosted_search", True)
+        fixed["responses_image_generation"] = raw.get("responses_image_generation", True)
         fixed["responses_web_run_token_budget"] = raw.get("responses_web_run_token_budget")
         fixed.update(values)
         provider = c.ProviderConfig(**fixed, models=[m["model"] for m in raw["models"]])

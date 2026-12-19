@@ -270,6 +270,7 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                 "max_concurrency",
                 "responses_capability_pack_cache",
                 "responses_hosted_search",
+                "responses_image_generation",
                 "responses_web_run_token_budget",
                 "proxy",
                 "auth_method",
@@ -300,6 +301,8 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                        if provider.responses_capability_pack_cache else {}),
                     **({"responses_hosted_search": False}
                        if not provider.responses_hosted_search else {}),
+                    **({"responses_image_generation": False}
+                       if not provider.responses_image_generation else {}),
                     **({"responses_web_run_token_budget": provider.responses_web_run_token_budget}
                        if provider.responses_web_run_token_budget is not None else {}),
                     "proxy": provider.proxy,

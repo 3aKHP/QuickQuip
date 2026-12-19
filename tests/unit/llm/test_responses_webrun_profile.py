@@ -119,6 +119,12 @@ def test_model_matched_web_description_and_preserved_schema_operations(monkeypat
     _, _, guarded = asyncio.run(client._build_request_parts(request))
     assert guarded["tools"] == payload["tools"]
 
+    for profile in (PROFILE_ID, WEBRUN_PROFILE_ID):
+        disabled = _webrun_provider(responses_profile=profile, responses_image_generation=False)
+        client = OpenAIResponsesProviderClient(disabled)
+        _, _, body = asyncio.run(client._build_request_parts(request))
+        assert body["tools"] == [namespace_spec(wire_model=request.model, profile_id=profile)]
+
     # extra_body model override crossing compact/full family boundary must stay consistent.
     override_provider = _webrun_provider(extra_body={"model": "cpa/gpt-6.3-astra"})
     terra_req = replace(request, model="cpa/gpt-6.1-terra")

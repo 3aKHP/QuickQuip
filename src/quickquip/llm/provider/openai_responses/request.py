@@ -108,6 +108,7 @@ def serialize_responses_tools(
     *,
     builtin_search: bool,
     allow_hosted_tools: bool,
+    image_generation: bool = True,
     wire_model: str = "",
 ) -> list[dict[str, Any]]:
     """function specs 序列化 + profile.hosted_tools 的 hosted 工具声明。"""
@@ -124,12 +125,14 @@ def serialize_responses_tools(
     ]
     if not allow_hosted_tools:
         return tools
-    hosted = profile.hosted_tools
-    if not builtin_search:
-        hosted = hosted - {"web_search"}
-    from quickquip.llm.responses_capabilities import RESPONSES_STANDALONE_SEARCH
+    from quickquip.llm.responses_capabilities import (
+        RESPONSES_STANDALONE_SEARCH, effective_hosted_tools,
+    )
     from quickquip.search.responses_web import TOOL_NAME, namespace_spec
 
+    hosted = effective_hosted_tools(
+        profile.hosted_tools, builtin_search=builtin_search, image_generation=image_generation,
+    )
     if profile.profile_id in RESPONSES_STANDALONE_SEARCH:
         web_ns = namespace_spec(wire_model=wire_model, profile_id=profile.profile_id)
         tools = [web_ns if spec.name == TOOL_NAME else tool
@@ -181,6 +184,7 @@ def build_responses_payload(
         tools = serialize_responses_tools(
             request.tools, profile, builtin_search=request.builtin_search,
             allow_hosted_tools=request.allow_hosted_tools,
+            image_generation=config.responses_image_generation,
             wire_model=resolve_wire_model(config, request.model),
         )
         if tools:

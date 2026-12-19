@@ -84,10 +84,15 @@
               <UiToggle :model-value="current.responses_capability_pack_cache === true" @update:model-value="patch({ responses_capability_pack_cache: $event })" />
               <small>默认关闭。开启后，本渠道所有模型的能力包可在同一会话范围内复用静态前缀。请先确认上游支持独立线程。</small>
             </label>
+            <label v-if="supportsImageGeneration(current)" class="form-grid__wide">
+              Responses 托管生图
+              <UiToggle :model-value="current.responses_image_generation !== false" @update:model-value="patch({ responses_image_generation: $event })" />
+              <small>关闭后不再声明 image_generation，联网搜索和图片输入保持原有设置。</small>
+            </label>
             <label v-if="supportsHostedSearch(current)" class="form-grid__wide">
               Responses 托管联网搜索
               <UiToggle :model-value="current.responses_hosted_search !== false" @update:model-value="patch({ responses_hosted_search: $event })" />
-              <small>默认开启。关闭后仅移除托管 web_search 声明与来源回传，保留原生生图及其他工具，且不会回落到本地搜索。</small>
+              <small>默认开启。关闭后仅移除托管 web_search 声明与来源回传，保留其他已启用工具，且不会回落到本地搜索。</small>
             </label>
             <SettingField
               v-if="supportsWebRunBudget(current)"
@@ -343,6 +348,12 @@ function supportsPackCache(provider: JsonObject) {
   return provider.protocol === 'openai_responses' && (store.metadata.value.client_fingerprints || [])
     .some(profile => profile.id === (provider.client_fingerprint ?? 'default') && profile.supports_pack_cache)
 }
+function supportsImageGeneration(provider: JsonObject) {
+  const params = provider.parameters as JsonObject | undefined
+  return provider.protocol === 'openai_responses' && [
+    'codex-relay-hosted-tools', 'codex-relay-standalone-search', 'codex-relay-hosted-tools-with-webrun',
+  ].includes(String(params?.responses_profile))
+}
 function supportsHostedSearch(provider: JsonObject) {
   const params = provider.parameters as JsonObject | undefined
   return provider.protocol === 'openai_responses' && params?.responses_profile === 'codex-relay-hosted-tools'
@@ -361,6 +372,10 @@ function patch(fields: JsonObject) {
   if (fields.responses_hosted_search === true ||
       ('protocol' in fields && next.protocol !== 'openai_responses')) {
     delete next.responses_hosted_search
+  }
+  if (fields.responses_image_generation === true ||
+      ('protocol' in fields && next.protocol !== 'openai_responses')) {
+    delete next.responses_image_generation
   }
   if (fields.responses_web_run_token_budget === null ||
       ('protocol' in fields && next.protocol !== 'openai_responses')) {

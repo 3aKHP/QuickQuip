@@ -146,6 +146,7 @@ async def run_tool_call_loop(
             response=response,
             protocol=provider.protocol,
             responses_profile=getattr(provider, "responses_profile", ""),
+            responses_image_generation=getattr(provider, "responses_image_generation", True),
             search_tool_name=search_tool_name,
         )
         if (

@@ -195,6 +195,7 @@ def measure_protocol_tools(
                 resolve_profile(provider.responses_profile),
                 builtin_search=builtin,
                 allow_hosted_tools=True,
+                image_generation=provider.responses_image_generation,
                 wire_model=resolve_wire_model(provider, effective_model),
             )
         functions = sum(

@@ -24,12 +24,12 @@ from quickquip.llm.config_migration import migrate_legacy
 from quickquip.llm.health import build_health_report
 from quickquip.llm.history_projection import PATH_STRUCTURED, project_loops
 from quickquip.llm.provider.base import (
+    LLMProviderError,
     LLMRequest,
     LLMResponse,
     SessionIdentity,
 )
 from quickquip.llm.provider.openai_responses.client import OpenAIResponsesProviderClient
-from quickquip.llm.provider.openai_responses.request import build_responses_payload
 from quickquip.llm.search_observability import (
     ACTION_DETAIL_UNKNOWN,
     build_continuation_stage,
@@ -101,9 +101,11 @@ def test_policy_matrix_for_responses_hosted_search():
                     assert mode == expected
 
 
-def test_disabling_hosted_search_keeps_image_generation_and_strips_web_search(monkeypatch):
+@pytest.mark.parametrize("search", [False, True])
+@pytest.mark.parametrize("image", [False, True])
+def test_independent_hosted_tools(monkeypatch, search, image):
     monkeypatch.setenv("TEST_API_KEY", "sk-test")
-    provider = _hosted_provider(responses_hosted_search=False)
+    provider = _hosted_provider(responses_hosted_search=search, responses_image_generation=image)
     request = LLMRequest(
         model="gpt-6.3-astra",
         system_prompt="",
@@ -118,36 +120,43 @@ def test_disabling_hosted_search_keeps_image_generation_and_strips_web_search(mo
             created_at="2026-12-17T00:00:00Z",
         ),
     )
-    payload = build_responses_payload(request, provider, stream=False, prepared_images=[[]])
-    tool_types = [t["type"] for t in payload.get("tools", [])]
-    assert "image_generation" in tool_types
-    assert "web_search" not in tool_types
-    assert "function" in tool_types
-    assert "web_search_call.action.sources" not in payload.get("include", [])
-
-    # Client guard must also accept this payload without error.
     client = OpenAIResponsesProviderClient(provider)
-    _, _, guarded_payload = asyncio.run(client._build_request_parts(request))
-    assert "web_search" not in [t["type"] for t in guarded_payload.get("tools", [])]
-    assert "image_generation" in [t["type"] for t in guarded_payload.get("tools", [])]
+    _, _, payload = asyncio.run(client._build_request_parts(request))
+    types = [tool["type"] for tool in payload["tools"]]
+    assert types.count("web_search") == int(search)
+    assert types.count("image_generation") == int(image)
+    assert "function" in types
+    assert ("web_search_call.action.sources" in payload["include"]) is search
+    activity = summarize_round_search_activity(
+        request=request, response=LLMResponse("ok", request.model), protocol=provider.protocol,
+        responses_profile=provider.responses_profile, search_tool_name="search_web",
+        responses_image_generation=image,
+    )
+    assert activity["declared"]["hosted_image_generation"] is image
+    assert activity["declared"]["hosted_web_search"] is search
+    if not image:
+        provider.extra_body = {"tools": [*payload["tools"], {"type": "image_generation"}]}
+        with pytest.raises(LLMProviderError, match="image_generation"):
+            asyncio.run(client._build_request_parts(request))
 
 
-def test_config_document_and_legacy_validation_for_responses_hosted_search(tmp_path):
+@pytest.mark.parametrize("field", ["responses_hosted_search", "responses_image_generation"])
+def test_config_document_and_legacy_validation_for_hosted_tools(tmp_path, field):
     # Default True is omitted on validation and compiles to True.
     validated = validate_document(
-        _minimal_doc({"responses_hosted_search": True}), config_dir=tmp_path,
+        _minimal_doc({field: True}), config_dir=tmp_path,
     )
-    assert "responses_hosted_search" not in validated["providers"][0]
+    assert field not in validated["providers"][0]
     compiled = compile_document(validated, config_dir=tmp_path)
-    assert compiled.providers["p1"].responses_hosted_search is True
+    assert getattr(compiled.providers["p1"], field) is True
 
     # Explicit False on openai_responses persists and compiles to False.
     validated_false = validate_document(
-        _minimal_doc({"responses_hosted_search": False}), config_dir=tmp_path,
+        _minimal_doc({field: False}), config_dir=tmp_path,
     )
-    assert validated_false["providers"][0]["responses_hosted_search"] is False
+    assert validated_false["providers"][0][field] is False
     compiled_false = compile_document(validated_false, config_dir=tmp_path)
-    assert compiled_false.providers["p1"].responses_hosted_search is False
+    assert getattr(compiled_false.providers["p1"], field) is False
 
     # Explicit False on non-Responses protocol is rejected.
     with pytest.raises(ConfigError):
@@ -155,7 +164,7 @@ def test_config_document_and_legacy_validation_for_responses_hosted_search(tmp_p
             _minimal_doc({
                 "protocol": "openai",
                 "parameters": {},
-                "responses_hosted_search": False,
+                field: False,
             }),
             config_dir=tmp_path,
         )
@@ -164,19 +173,19 @@ def test_config_document_and_legacy_validation_for_responses_hosted_search(tmp_p
     for bad in ("false", 0, None):
         with pytest.raises(ConfigError):
             validate_document(
-                _minimal_doc({"responses_hosted_search": bad}), config_dir=tmp_path,
+                _minimal_doc({field: bad}), config_dir=tmp_path,
             )
 
     # Model-level override is rejected.
     doc_model_override = _minimal_doc()
     doc_model_override["providers"][0]["models"][0]["parameters"] = {
-        "responses_hosted_search": False
+        field: False
     }
     with pytest.raises(ConfigError):
         validate_document(doc_model_override, config_dir=tmp_path)
 
     # Legacy TOML parse & migration round-trip.
-    legacy_toml = """
+    legacy_toml = f"""
 [runtime]
 default_provider = "p1"
 
@@ -188,16 +197,16 @@ api_key_env = "TEST_API_KEY"
 default_model = "gpt-6.3-astra"
 models = ["gpt-6.3-astra"]
 responses_profile = "codex-relay-hosted-tools"
-responses_hosted_search = false
+{field} = false
 """
     source = tmp_path / "llm.toml"
     source.write_text(legacy_toml, encoding="utf-8")
     parsed = load_llm_config(source)
-    assert parsed.providers["p1"].responses_hosted_search is False
+    assert getattr(parsed.providers["p1"], field) is False
     migrated, report = migrate_legacy(source)
-    assert migrated["providers"][0]["responses_hosted_search"] is False
+    assert migrated["providers"][0][field] is False
     hosted_warnings = [
-        w for w in report["warnings"] if "responses_hosted_search" in w.get("field_path", "")
+        w for w in report["warnings"] if field in w.get("field_path", "")
     ]
     assert not hosted_warnings
 
