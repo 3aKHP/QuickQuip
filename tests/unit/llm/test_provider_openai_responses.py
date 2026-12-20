@@ -2828,16 +2828,10 @@ def test_shared_text_sequence_after_a_completed_reasoning_item():
     assert response.native_blocks == chunks[-1]["response"]["output"]
 
 
-@pytest.mark.parametrize(
-    ("sequence_gap", "repeated_summary", "reason"),
-    [
-        (False, False, None),
-        (True, False, None),
-        (False, True, "terminal_conflict"),
-        (True, True, "sequence_gap"),
-    ],
-)
-def test_relay_summary_conflict_status_quo(sequence_gap, repeated_summary, reason, caplog):
+@pytest.mark.parametrize("sequence_gap", [False, True])
+@pytest.mark.parametrize("repeated_summary", [False, True])
+def test_relay_summary_reconciliation_four_cell_matrix(sequence_gap, repeated_summary, caplog):
+    caplog.set_level(logging.WARNING, logger="quickquip.llm.provider.openai_responses.stream")
     summary = [{"type": "summary_text", "text": "Checked sources"}]
     items = [
         {"type": "reasoning", "id": "rs_a", "summary": [], "encrypted_content": "opaque-a"},
@@ -2857,28 +2851,34 @@ def test_relay_summary_conflict_status_quo(sequence_gap, repeated_summary, reaso
         events.append({"type": "response.output_item.done", "output_index": position, "item": item})
     terminal_items = deepcopy(items)
     if repeated_summary:
-        terminal_items[0]["summary"] = deepcopy(summary)
+        terminal_items[0]["summary"] = [{"text": "Checked sources", "type": "summary_text"}]
     events.append({"type": "response.completed", "response": _completed_body(terminal_items)})
     for sequence, event in enumerate(events):
         event["sequence_number"] = sequence + int(sequence_gap and sequence > 0)
 
-    if reason is None:
-        response = _fold(events, "codex-http-relay")
-        assert response.text == "Here is the result."
-        assert response.native_blocks == items
-        assert response.tool_calls == []
+    snapshot = deepcopy(events)
+    response = _fold(events, "codex-http-relay")
+    assert events == snapshot  # Original trace payload stays untouched.
+    assert response.text == "Here is the result."
+    assert response.native_blocks == items
+    assert response.thinking_blocks == [
+        {"type": "reasoning", "reasoning_content": "Checked sources"}
+    ]
+    assert response.tool_calls == []
+    if sequence_gap or repeated_summary:
+        (record,) = caplog.records
+        assert record.levelno == logging.WARNING
+        assert "outcome=verified reason=verified" in record.getMessage()
+        assert f"reconciled_duplicate_summary={repeated_summary}" in record.getMessage()
         if sequence_gap:
-            (record,) = caplog.records
-            assert record.levelno == logging.WARNING
-            assert "outcome=verified reason=verified" in record.getMessage()
             assert "gaps=1 first_expected=1 first_received=2" in record.getMessage()
-    else:
-        with pytest.raises(LLMProviderError) as exc:
-            _fold(events, "codex-http-relay")
-        assert not exc.value.transport
-        assert f"outcome=rejected reason={reason}" in caplog.text
         for private_value in ("Checked sources", "Here is the result.", "opaque-a", "rs_b"):
-            assert private_value not in caplog.text
+            assert private_value not in record.getMessage()
+
+    if repeated_summary:
+        for non_relay in ("openai-public", "responses-plaintext-reasoning"):
+            with pytest.raises(LLMProviderError):
+                _fold(deepcopy(events), non_relay)
 
 
 @pytest.mark.parametrize("damage", [
@@ -3487,3 +3487,224 @@ def test_coordinate_less_done_guards_non_iterable_terminal_content():
         ]
         with pytest.raises(LLMProviderError):
             _fold(events, "responses-plaintext-reasoning")
+
+
+# ── PR 3b: 重复 reasoning 摘要最小证明与负例边界 ─────────────────────────────
+
+
+def _duplicated_summary_stream(
+    *, with_gap: bool = True, with_shared_text_done: bool = False
+) -> list[dict]:
+    summary = [{"type": "summary_text", "text": "**核验结果**"}]
+    r0_done = {"type": "reasoning", "id": "rs_0", "summary": [], "encrypted_content": "enc_0"}
+    r1_done = {"type": "reasoning", "id": "rs_1", "summary": summary, "encrypted_content": "enc_1"}
+    msg = {
+        "type": "message",
+        "id": "msg_2",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "最终回复"}],
+    }
+    r0_term = {**deepcopy(r0_done), "summary": [{"text": "**核验结果**", "type": "summary_text"}]}
+    events: list[dict] = [
+        {"type": "response.created"},
+        {"type": "response.output_item.added", "output_index": 0, "item": deepcopy(r0_done)},
+        {"type": "response.output_item.done", "output_index": 0, "item": deepcopy(r0_done)},
+        {"type": "response.output_item.added", "output_index": 1, "item": deepcopy(r1_done)},
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": 1,
+            "summary_index": 0,
+            "item_id": "rs_1",
+            "delta": "**核验结果**",
+        },
+        {
+            "type": "response.reasoning_summary_text.done",
+            "output_index": 1,
+            "summary_index": 0,
+            "item_id": "rs_1",
+            "text": "**核验结果**",
+        },
+        {"type": "response.output_item.done", "output_index": 1, "item": deepcopy(r1_done)},
+        {"type": "response.output_item.added", "output_index": 2, "item": deepcopy(msg)},
+        {
+            "type": "response.output_text.delta",
+            "output_index": 2,
+            "content_index": 0,
+            "item_id": "msg_2",
+            "delta": "最终回复",
+        },
+        {
+            "type": "response.output_text.done",
+            "output_index": 2,
+            "content_index": 0,
+            "item_id": "msg_2",
+            "text": "最终回复",
+        },
+        {"type": "response.output_item.done", "output_index": 2, "item": deepcopy(msg)},
+        {
+            "type": "response.completed",
+            "response": _completed_body([r0_term, deepcopy(r1_done), deepcopy(msg)]),
+        },
+    ]
+    seq = 0
+    for idx, ev in enumerate(events):
+        if with_gap and idx == 8:
+            seq += 4
+        if with_shared_text_done and ev["type"] == "response.output_text.done":
+            seq -= 1
+        ev["sequence_number"] = seq
+        seq += 1
+    return events
+
+
+def test_independent_identical_reasoning_summaries_are_both_preserved():
+    summary = [{"type": "summary_text", "text": "**同文独立摘要**"}]
+    r0 = {
+        "type": "reasoning", "id": "rs_0", "summary": deepcopy(summary), "encrypted_content": "e0",
+    }
+    r1 = {
+        "type": "reasoning", "id": "rs_1", "summary": deepcopy(summary), "encrypted_content": "e1",
+    }
+    msg = {
+        "type": "message",
+        "id": "msg_2",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "ok"}],
+    }
+    events = [
+        {"type": "response.created", "sequence_number": 0},
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "sequence_number": 1,
+            "output_index": 0,
+            "summary_index": 0,
+            "item_id": "rs_0",
+            "delta": "**同文独立摘要**",
+        },
+        {"type": "response.output_item.done", "sequence_number": 2, "output_index": 0, "item": r0},
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "sequence_number": 3,
+            "output_index": 1,
+            "summary_index": 0,
+            "item_id": "rs_1",
+            "delta": "**同文独立摘要**",
+        },
+        {"type": "response.output_item.done", "sequence_number": 4, "output_index": 1, "item": r1},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 5,
+            "output_index": 2,
+            "content_index": 0,
+            "item_id": "msg_2",
+            "delta": "ok",
+        },
+        {"type": "response.output_item.done", "sequence_number": 6, "output_index": 2, "item": msg},
+        {
+            "type": "response.completed",
+            "sequence_number": 7,
+            "response": _completed_body([deepcopy(r0), deepcopy(r1), deepcopy(msg)]),
+        },
+    ]
+    response = _fold(events, "codex-relay-hosted-tools")
+    assert response.native_blocks[0]["summary"] == summary
+    assert response.native_blocks[1]["summary"] == summary
+    assert response.thinking_blocks == [
+        {"type": "reasoning", "reasoning_content": "**同文独立摘要****同文独立摘要**"}
+    ]
+
+
+def test_duplicated_summary_with_shared_text_done_and_gap():
+    events = _duplicated_summary_stream(with_gap=True, with_shared_text_done=True)
+    response = _fold(deepcopy(events), "codex-relay-hosted-tools")
+    assert response.text == "最终回复"
+    assert len(response.native_blocks) == 3
+    assert response.native_blocks[0]["summary"] == []
+    assert response.thinking_blocks == [{"type": "reasoning", "reasoning_content": "**核验结果**"}]
+
+    # Broken shared text done combined with duplicated summary must still reject.
+    broken = deepcopy(events)
+    broken[9]["text"] = "被篡改"
+    with pytest.raises(LLMProviderError):
+        _fold(broken, "codex-relay-hosted-tools")
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "cipher_changed_r0",
+        "cipher_changed_r1",
+        "wrong_attribution_item_id",
+        "wrong_attribution_output_index",
+        "summary_done_conflict",
+        "missing_summary_delta",
+        "accompanied_by_tool",
+        "accompanied_by_image",
+        "missing_done0_summary_key",
+        "multi_part_summary",
+        "same_reasoning_ids",
+    ],
+)
+def test_duplicated_summary_minimal_proof_rejects_boundary_violations(damage):
+    events = _duplicated_summary_stream(with_gap=True)
+    if damage == "cipher_changed_r0":
+        events[-1]["response"]["output"][0]["encrypted_content"] = "enc_tampered"
+    elif damage == "cipher_changed_r1":
+        events[-1]["response"]["output"][1]["encrypted_content"] = "enc_tampered"
+    elif damage == "wrong_attribution_item_id":
+        events[4]["item_id"] = "rs_0"
+    elif damage == "wrong_attribution_output_index":
+        events[4]["output_index"] = 0
+    elif damage == "summary_done_conflict":
+        events[5]["text"] = "**冲突摘要**"
+    elif damage == "missing_summary_delta":
+        events.pop(4)
+    elif damage == "accompanied_by_tool":
+        fc = {
+            "type": "function_call",
+            "id": "fc_3",
+            "call_id": "call_3",
+            "name": "read",
+            "arguments": "{}",
+            "status": "completed",
+        }
+        events.insert(
+            -1,
+            {
+                "type": "response.output_item.done",
+                "sequence_number": 99,
+                "output_index": 3,
+                "item": fc,
+            },
+        )
+        events[-1]["sequence_number"] = 100
+        events[-1]["response"]["output"].append(deepcopy(fc))
+    elif damage == "accompanied_by_image":
+        img = {
+            "type": "image_generation_call", "id": "ig_3", "status": "completed", "result": "aGk=",
+        }
+        events.insert(
+            -1,
+            {
+                "type": "response.output_item.done",
+                "sequence_number": 99,
+                "output_index": 3,
+                "item": img,
+            },
+        )
+        events[-1]["sequence_number"] = 100
+        events[-1]["response"]["output"].append(deepcopy(img))
+    elif damage == "missing_done0_summary_key":
+        events[2]["item"].pop("summary")
+    elif damage == "multi_part_summary":
+        extra = {"type": "summary_text", "text": "**第二段**"}
+        events[6]["item"]["summary"].append(deepcopy(extra))
+        events[-1]["response"]["output"][1]["summary"].append(deepcopy(extra))
+        events[-1]["response"]["output"][0]["summary"].append(deepcopy(extra))
+    elif damage == "same_reasoning_ids":
+        events[2]["item"]["id"] = events[-1]["response"]["output"][0]["id"] = "rs_1"
+
+    with pytest.raises(LLMProviderError):
+        _fold(events, "codex-relay-hosted-tools")
