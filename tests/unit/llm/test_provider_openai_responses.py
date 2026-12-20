@@ -679,6 +679,28 @@ def test_stream_fold_tool_round_cross_validated():
     assert response.thinking_blocks[0]["reasoning_content"] == "需要先查询身份。"
 
 
+def test_stream_fold_preserves_parameters_and_order_for_interleaved_calls():
+    items = [
+        {"type": "function_call", "call_id": "call_a", "name": "alpha", "arguments": '{"n":17}'},
+        {"type": "function_call", "call_id": "call_b", "name": "beta", "arguments": '{"n":29}'},
+    ]
+    fragments = [(1, '{"n":'), (0, '{"n":1'), (1, '29}'), (0, '7}')]
+    events = [
+        {"type": "response.function_call_arguments.delta", "sequence_number": number,
+         "output_index": index, "delta": delta}
+        for number, (index, delta) in enumerate(fragments)
+    ]
+    events.append({
+        "type": "response.completed", "sequence_number": len(events),
+        "response": _completed_body(items),
+    })
+
+    response = _fold(events)
+    assert [(c.id, c.name, c.arguments_json) for c in response.tool_calls] == [
+        (item["call_id"], item["name"], item["arguments"]) for item in items
+    ]
+
+
 def test_stream_fold_relay_reconciliation():
     response = _fold(RESPONSES_RELAY_TOOL_CHUNKS, profile_id="codex-http-relay")
     # 终态缺省可选字段：以流式完整 item 为准（summary: [] 保留）

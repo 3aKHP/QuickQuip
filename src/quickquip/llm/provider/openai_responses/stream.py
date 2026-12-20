@@ -22,7 +22,7 @@ dict 列表并容忍无 ``[DONE]`` 终止（Responses 以 response.completed 收
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import partial
 import logging
@@ -128,6 +128,27 @@ class _StreamDiagnostics:
     first_received: int = 0
     gap_count: int = 0
 
+    def malformed(
+        self, provider_id: str, detail: str, *, reason: _StreamReason = _StreamReason.INVALID_EVENT
+    ) -> LLMProviderError:
+        self.reason = reason
+        return LLMProviderError(f"[{provider_id}] Responses 流畸形：{detail}")
+
+
+@dataclass(slots=True)
+class _StreamEvidence:
+    text_deltas: list[str] = field(default_factory=list)
+    summary_deltas: list[str] = field(default_factory=list)
+    plaintext_reasoning_deltas: list[str] = field(default_factory=list)
+    argument_deltas: dict[int, list[str]] = field(default_factory=dict)
+    relay_done_items: list[dict[str, Any]] = field(default_factory=list)
+    # The ordinal is the number of completed items when the text event arrived.
+    # Keep event references so that validation can use identity and segment coordinates.
+    relay_text_events: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
+    terminal: dict[str, Any] | None = None
+    terminal_event: str | None = None
+    implicit_index: bool = False
+
 
 def fold_stream_events(
     events: list[dict[str, Any]],
@@ -175,18 +196,13 @@ def _text_part(event: dict[str, Any]) -> tuple[int, int, str] | None:
 
 
 def _verify_shared_text_sequences(
-    events: list[dict[str, Any]], items: list[dict[str, Any]],
+    text_events: list[tuple[int, dict[str, Any]]], items: list[dict[str, Any]],
     fail: Callable[[str], LLMProviderError],
 ) -> None:
     """仅在同号流上逐段复核，避免跨条目拼接的正文掩盖错位。"""
     deltas: dict[tuple[int, int], list[str]] = {}
     closed: set[tuple[int, int]] = set()
-    current_output = 0
-    for event in events:
-        if event["type"] == "response.output_item.done":
-            current_output += 1
-        if event["type"] not in ("response.output_text.delta", "response.output_text.done"):
-            continue
+    for current_output, event in text_events:
         key = _text_part(event)
         if key is None:
             raise fail("同号流正文位置无效。")
@@ -213,27 +229,16 @@ def _verify_shared_text_sequences(
             raise fail("同号流正文增量与完成条目不一致。")
 
 
-def _fold_events(
-    events: list[dict[str, Any]], provider_id: str, fallback_model: str,
+def _collect_evidence(
+    events: list[dict[str, Any]], provider_id: str,
     profile: ResponsesProfile, diagnostics: _StreamDiagnostics,
-) -> LLMResponse:
-    streamed_content: list[str] = []
-    streamed_reasoning: list[str] = []
-    streamed_plaintext_reasoning: list[str] = []
-    streamed_arguments: dict[int, str] = {}
-    relay_done_items: list[dict[str, Any]] = []
-    terminal: dict[str, Any] | None = None
+) -> _StreamEvidence:
+    evidence = _StreamEvidence()
     expected_sequence = 0
     # 一旦出现无序号事件（中转剥除），序号校验退化为单调不减。
     saw_unnumbered = False
-    implicit_index = False
     logged_unknown_event_types: set[str] = set()
-
-    def _malformed(
-        detail: str, *, reason: _StreamReason = _StreamReason.INVALID_EVENT
-    ) -> LLMProviderError:
-        diagnostics.reason = reason
-        return LLMProviderError(f"[{provider_id}] Responses 流畸形：{detail}")
+    _malformed = partial(diagnostics.malformed, provider_id)
 
     for position, event in enumerate(events):
         if not isinstance(event, dict):
@@ -241,7 +246,7 @@ def _fold_events(
         event_type = event.get("type")
         if not isinstance(event_type, str) or not event_type:
             raise _malformed("事件缺少 type。")
-        if terminal is not None:
+        if evidence.terminal is not None:
             raise _malformed(f"终态事件后又收到 {event_type}。")
         sequence = event.get("sequence_number")
         if sequence is None:
@@ -260,7 +265,7 @@ def _fold_events(
                 and previous.get("sequence_number") == sequence
                 and (key := _text_part(event)) is not None
                 and _text_part(previous) == key
-                and key[0] == len(relay_done_items)
+                and key[0] == len(evidence.relay_done_items)
             ):
                 raise _malformed(
                     f"事件序号从 {expected_sequence} 回跳到 {sequence}。",
@@ -276,57 +281,61 @@ def _fold_events(
                 diagnostics.gap_count += 1
             expected_sequence = sequence + 1
 
+        if profile.reconcile_relay_items and event_type in (
+            "response.output_text.delta", "response.output_text.done"
+        ):
+            evidence.relay_text_events.append((len(evidence.relay_done_items), event))
+
         if event_type in ("response.output_text.delta", "response.refusal.delta"):
             delta = event.get("delta")
             if not isinstance(delta, str):
                 raise _malformed("正文 delta 畸形。")
-            streamed_content.append(delta)
+            evidence.text_deltas.append(delta)
         elif event_type == "response.reasoning_summary_text.delta":
             delta = event.get("delta")
             if not isinstance(delta, str):
                 raise _malformed("reasoning delta 畸形。")
-            streamed_reasoning.append(delta)
+            evidence.summary_deltas.append(delta)
         elif event_type == "response.reasoning_text.delta" or (
             profile.allow_plaintext_reasoning and event_type == "response.reasoning.delta"
         ):
             delta = event.get("delta")
             if not isinstance(delta, str):
                 raise _malformed("reasoning text delta 畸形。")
-            streamed_plaintext_reasoning.append(delta)
+            evidence.plaintext_reasoning_deltas.append(delta)
         elif event_type == "response.function_call_arguments.delta":
             output_index = event.get("output_index")
             delta = event.get("delta")
             if not isinstance(output_index, int) or not isinstance(delta, str):
                 raise _malformed("function arguments delta 畸形。")
-            streamed_arguments[output_index] = (
-                streamed_arguments.get(output_index, "") + delta
-            )
+            evidence.argument_deltas.setdefault(output_index, []).append(delta)
         elif event_type == "response.output_item.done":
             item = event.get("item")
             if profile.reconcile_relay_items:
                 if not isinstance(item, dict):
                     raise _malformed("中转完成的 output item 缺失。")
-                implicit_index |= "output_index" not in event
+                evidence.implicit_index |= "output_index" not in event
                 output_index = event.get(
-                    "output_index", len(relay_done_items)
+                    "output_index", len(evidence.relay_done_items)
                 )
                 if (
                     not isinstance(output_index, int)
                     or isinstance(output_index, bool)
-                    or output_index != len(relay_done_items)
+                    or output_index != len(evidence.relay_done_items)
                 ):
                     raise _malformed(
                         f"中转完成的 output item 索引 {output_index} 与预期 "
-                        f"{len(relay_done_items)} 不符。"
+                        f"{len(evidence.relay_done_items)} 不符。"
                     )
-                relay_done_items.append(item)
+                evidence.relay_done_items.append(item)
         elif event_type == "response.completed":
             response_body = event.get("response")
             if not isinstance(response_body, dict):
                 raise _malformed(
                     "completed 事件缺少终态 response。", reason=_StreamReason.INVALID_TERMINAL
                 )
-            terminal = response_body
+            evidence.terminal = response_body
+            evidence.terminal_event = event_type
         elif event_type == "response.incomplete":
             # incomplete 是正常截断终态（reasoning 计入输出上限时常见）：
             # 折叠进终态由 parse_responses_body 归一为 length/原因终值。
@@ -335,7 +344,8 @@ def _fold_events(
                 raise _malformed(
                     "incomplete 事件缺少终态 response。", reason=_StreamReason.INVALID_TERMINAL
                 )
-            terminal = response_body
+            evidence.terminal = response_body
+            evidence.terminal_event = event_type
         elif event_type == "response.failed":
             # 载荷形状先守卫再取字段：畸形载荷以 malformed 终止，不允许
             # AttributeError 逃逸成 complete() 的非流式 fallback。
@@ -406,6 +416,17 @@ def _fold_events(
                     event_type[:_MAX_LOGGED_EVENT_TYPE_LENGTH],
                 )
 
+    return evidence
+
+
+def _fold_events(
+    events: list[dict[str, Any]], provider_id: str, fallback_model: str,
+    profile: ResponsesProfile, diagnostics: _StreamDiagnostics,
+) -> LLMResponse:
+    evidence = _collect_evidence(events, provider_id, profile, diagnostics)
+    _malformed = partial(diagnostics.malformed, provider_id)
+    terminal = evidence.terminal
+    relay_done_items = evidence.relay_done_items
     if terminal is None:
         diagnostics.reason = _StreamReason.MISSING_TERMINAL
         raise LLMProviderError(
@@ -417,7 +438,7 @@ def _fold_events(
 
     # 截断可以只有部分正文或空输出。禁止从缺口流补出未核实的工具调用。
     truncated_text = (
-        event_type == "response.incomplete"
+        evidence.terminal_event == "response.incomplete"
         and terminal.get("status") == "incomplete"
         and not relay_done_items
         and isinstance(terminal.get("output"), list)
@@ -425,17 +446,18 @@ def _fold_events(
                 for item in terminal["output"])
     )
     if diagnostics.shared_text_done:
-        if (event_type != "response.completed" or terminal.get("status") != "completed"
-                or implicit_index or terminal.get("output") != relay_done_items):
+        if (evidence.terminal_event != "response.completed" or terminal.get("status") != "completed"
+                or evidence.implicit_index or terminal.get("output") != relay_done_items):
             raise _malformed(
                 "同号正文缺少可核验的完整终态。", reason=_StreamReason.SHARED_TEXT_CONFLICT
             )
         _verify_shared_text_sequences(
-            events, relay_done_items, partial(_malformed, reason=_StreamReason.SHARED_TEXT_CONFLICT)
+            evidence.relay_text_events, relay_done_items,
+            partial(_malformed, reason=_StreamReason.SHARED_TEXT_CONFLICT),
         )
     if diagnostics.gap_count and not truncated_text and (
         not profile.reconcile_relay_items
-        or implicit_index
+        or evidence.implicit_index
         or not relay_done_items
         or terminal.get("output") != relay_done_items
     ):
@@ -460,16 +482,16 @@ def _fold_events(
         diagnostics.reason = _StreamReason.INVALID_TERMINAL
         raise
 
-    content = "".join(streamed_content)
+    content = "".join(evidence.text_deltas)
     raw_text = _message_text(response.native_blocks, render_citations=False)
     if content and content != raw_text:
         raise _malformed("流式正文与终态 items 不一致。", reason=_StreamReason.TEXT_CONFLICT)
-    reasoning = "".join(streamed_reasoning)
+    reasoning = "".join(evidence.summary_deltas)
     if reasoning and reasoning != _summary_text(response.native_blocks or []):
         raise _malformed(
             "流式 reasoning 与终态 items 不一致。", reason=_StreamReason.REASONING_CONFLICT
         )
-    plaintext_reasoning = "".join(streamed_plaintext_reasoning)
+    plaintext_reasoning = "".join(evidence.plaintext_reasoning_deltas)
     if plaintext_reasoning and plaintext_reasoning != _plaintext_reasoning_text(
         response.native_blocks or []
     ):
@@ -477,7 +499,7 @@ def _fold_events(
             "流式明文 reasoning 与终态 items 不一致。", reason=_StreamReason.REASONING_CONFLICT
         )
     output_items = effective_terminal.get("output") or []
-    for output_index, arguments_text in streamed_arguments.items():
+    for output_index, fragments in evidence.argument_deltas.items():
         item = (
             output_items[output_index]
             if isinstance(output_index, int) and 0 <= output_index < len(output_items)
@@ -489,7 +511,7 @@ def _fold_events(
                 "在终态没有对应的 function_call item。",
                 reason=_StreamReason.ARGUMENTS_CONFLICT,
             )
-        if item.get("arguments") != arguments_text:
+        if item.get("arguments") != "".join(fragments):
             raise _malformed(
                 f"流式 function arguments（output index {output_index}）"
                 "与终态 item 不一致。",
