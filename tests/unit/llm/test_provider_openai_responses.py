@@ -2621,7 +2621,7 @@ def test_responses_optional_temperature_omitted_when_none():
 
 @pytest.mark.parametrize("event_type", ["error", "response.failed"])
 @pytest.mark.parametrize("code", ["server_error", "insufficient_quota"])
-def test_gap_before_error_preserves_classification(event_type, code):
+def test_gap_before_error_preserves_classification(event_type, code, caplog):
     error = {"code": code, "message": "provider detail"}
     body = {"error": error}
     event = body if event_type == "error" else {"response": body}
@@ -2635,6 +2635,10 @@ def test_gap_before_error_preserves_classification(event_type, code):
         assert exc.value.transport
     else:
         assert exc.value.status_code == 500
+    assert "outcome=rejected reason=upstream_failure" in caplog.text
+    assert "gaps=2 first_expected=1 first_received=2" in caplog.text
+    assert code not in caplog.text
+    assert error["message"] not in caplog.text
 
 
 @pytest.mark.parametrize("damage", ["missing_done", "partial", "text", "args", "duplicate",
@@ -2708,11 +2712,80 @@ def _shared_text_sequence():
     return chunks
 
 
-def test_verified_text_done_can_share_sequence_only_on_relay():
+def test_verified_text_done_can_share_sequence_only_on_relay(caplog):
+    caplog.set_level("DEBUG", logger=fold_stream_events.__module__)
     chunks = _shared_text_sequence()
     assert _fold(chunks, "codex-http-relay").text == "你好，世界"
     with pytest.raises(LLMProviderError, match="序号"):
         _fold(chunks, "openai-public")
+    fold_logs = [r.getMessage() for r in caplog.records if r.name == fold_stream_events.__module__]
+    verified, rejected = fold_logs
+    assert "outcome=verified reason=verified" in verified
+    assert "shared_text_done=True" in verified
+    assert "outcome=rejected reason=invalid_sequence" in rejected
+    for value in ("你好，世界", "msg_1", "fake", "gpt-test"):
+        assert all(value not in message for message in fold_logs)
+
+
+def test_stream_fold_log_failure_preserves_business_result(monkeypatch):
+    def fail_log(*args, **kwargs):
+        raise RuntimeError("sink unavailable")
+
+    monkeypatch.setattr(
+        f"{fold_stream_events.__module__}.logger.log", fail_log,
+    )
+    assert _fold(RESPONSES_TEXT_CHUNKS).text == "你好，世界"
+    with pytest.raises(LLMProviderError) as exc:
+        _fold([])
+    assert exc.value.transport
+
+
+@pytest.mark.parametrize(
+    ("sequence_gap", "repeated_summary", "reason"),
+    [
+        (False, False, None),
+        (True, False, None),
+        (False, True, "terminal_conflict"),
+        (True, True, "sequence_gap"),
+    ],
+)
+def test_relay_summary_conflict_status_quo(sequence_gap, repeated_summary, reason, caplog):
+    summary = [{"type": "summary_text", "text": "Checked sources"}]
+    items = [
+        {"type": "reasoning", "id": "rs_a", "summary": [], "encrypted_content": "opaque-a"},
+        {"type": "reasoning", "id": "rs_b", "summary": summary, "encrypted_content": "opaque-b"},
+        {"type": "message", "id": "msg_a", "role": "assistant", "content": [
+            {"type": "output_text", "text": "Here is the result."},
+        ]},
+    ]
+    events = [
+        {"type": "response.created"},
+        {"type": "response.reasoning_summary_text.delta", "item_id": "rs_b", "output_index": 1,
+         "summary_index": 0, "delta": "Checked sources"},
+        {"type": "response.output_text.delta", "item_id": "msg_a", "output_index": 2,
+         "content_index": 0, "delta": "Here is the result."},
+    ]
+    for position, item in enumerate(items):
+        events.append({"type": "response.output_item.done", "output_index": position, "item": item})
+    terminal_items = deepcopy(items)
+    if repeated_summary:
+        terminal_items[0]["summary"] = deepcopy(summary)
+    events.append({"type": "response.completed", "response": _completed_body(terminal_items)})
+    for sequence, event in enumerate(events):
+        event["sequence_number"] = sequence + int(sequence_gap and sequence > 0)
+
+    if reason is None:
+        response = _fold(events, "codex-http-relay")
+        assert response.text == "Here is the result."
+        assert response.native_blocks == items
+        assert response.tool_calls == []
+    else:
+        with pytest.raises(LLMProviderError) as exc:
+            _fold(events, "codex-http-relay")
+        assert not exc.value.transport
+        assert f"outcome=rejected reason={reason}" in caplog.text
+        for private_value in ("Checked sources", "Here is the result.", "opaque-a", "rs_b"):
+            assert private_value not in caplog.text
 
 
 @pytest.mark.parametrize("damage", [
