@@ -37,6 +37,8 @@ from quickquip.llm.provider.openai_responses.response import (
     parse_responses_body,
 )
 
+from quickquip.llm.provider.openai_responses.tool_integrity import validate_stream_tool_evidence
+
 logger = logging.getLogger(__name__)
 
 # 每条流最多记录八种未知事件，每种一次；载荷由现有 HTTP Trace 保存。
@@ -116,7 +118,7 @@ class _StreamReason(StrEnum):
     INVALID_TERMINAL = "invalid_terminal"
     TEXT_CONFLICT = "text_conflict"
     REASONING_CONFLICT = "reasoning_conflict"
-    ARGUMENTS_CONFLICT = "arguments_conflict"
+    TOOL_EVIDENCE_CONFLICT = "tool_evidence_conflict"
     UNEXPECTED_ERROR = "unexpected_error"
 
 
@@ -140,7 +142,8 @@ class _StreamEvidence:
     text_deltas: list[str] = field(default_factory=list)
     summary_deltas: list[str] = field(default_factory=list)
     plaintext_reasoning_deltas: list[str] = field(default_factory=list)
-    argument_deltas: dict[int, list[str]] = field(default_factory=dict)
+    argument_events: list[dict[str, Any]] = field(default_factory=list)
+    item_events: list[dict[str, Any]] = field(default_factory=list)
     relay_done_items: list[dict[str, Any]] = field(default_factory=list)
     # The ordinal is the number of completed items when the text event arrived.
     # Keep event references so that validation can use identity and segment coordinates.
@@ -304,12 +307,19 @@ def _collect_evidence(
                 raise _malformed("reasoning text delta 畸形。")
             evidence.plaintext_reasoning_deltas.append(delta)
         elif event_type == "response.function_call_arguments.delta":
-            output_index = event.get("output_index")
-            delta = event.get("delta")
-            if not isinstance(output_index, int) or not isinstance(delta, str):
-                raise _malformed("function arguments delta 畸形。")
-            evidence.argument_deltas.setdefault(output_index, []).append(delta)
+            index = event.get("output_index")
+            if type(index) is not int or index < 0 or not isinstance(event.get("delta"), str):
+                raise _malformed(
+                    "function arguments delta 畸形。", reason=_StreamReason.TOOL_EVIDENCE_CONFLICT
+                )
+            evidence.argument_events.append(event)
+        elif event_type == "response.function_call_arguments.done":
+            if any(key in event for key in ("output_index", "item_id", "arguments")):
+                evidence.argument_events.append(event)
+        elif event_type == "response.output_item.added":
+            evidence.item_events.append(event)
         elif event_type == "response.output_item.done":
+            evidence.item_events.append(event)
             item = event.get("item")
             if profile.reconcile_relay_items:
                 if not isinstance(item, dict):
@@ -436,6 +446,15 @@ def _fold_events(
             transport=True,
         )
 
+    terminal_status = terminal.get("status")
+    expected_status = (
+        "completed" if evidence.terminal_event == "response.completed" else "incomplete"
+    )
+    if terminal_status != expected_status:
+        raise _malformed(
+            "Responses 流的结束事件与响应状态不一致。", reason=_StreamReason.INVALID_TERMINAL
+        )
+
     # 截断可以只有部分正文或空输出。禁止从缺口流补出未核实的工具调用。
     truncated_text = (
         evidence.terminal_event == "response.incomplete"
@@ -467,6 +486,13 @@ def _fold_events(
             reason=_StreamReason.SEQUENCE_GAP,
         )
 
+    validate_stream_tool_evidence(
+        terminal.get("output"),
+        expected_status,
+        evidence.item_events,
+        evidence.argument_events,
+        partial(_malformed, reason=_StreamReason.TOOL_EVIDENCE_CONFLICT),
+    )
     effective_terminal = _reconcile_relay_terminal(
         terminal, relay_done_items, profile=profile,
         fail=partial(_malformed, reason=_StreamReason.TERMINAL_CONFLICT),
@@ -498,25 +524,6 @@ def _fold_events(
         raise _malformed(
             "流式明文 reasoning 与终态 items 不一致。", reason=_StreamReason.REASONING_CONFLICT
         )
-    output_items = effective_terminal.get("output") or []
-    for output_index, fragments in evidence.argument_deltas.items():
-        item = (
-            output_items[output_index]
-            if isinstance(output_index, int) and 0 <= output_index < len(output_items)
-            else None
-        )
-        if not isinstance(item, dict) or item.get("type") != "function_call":
-            raise _malformed(
-                f"流式 function arguments（output index {output_index}）"
-                "在终态没有对应的 function_call item。",
-                reason=_StreamReason.ARGUMENTS_CONFLICT,
-            )
-        if item.get("arguments") != "".join(fragments):
-            raise _malformed(
-                f"流式 function arguments（output index {output_index}）"
-                "与终态 item 不一致。",
-                reason=_StreamReason.ARGUMENTS_CONFLICT,
-            )
     return response
 
 

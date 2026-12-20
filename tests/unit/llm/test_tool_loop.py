@@ -8,7 +8,7 @@ import pytest
 
 from quickquip.llm.config import ProviderConfig, RuntimeConfig
 from quickquip.llm.loop_budget import LoopBudget, LoopBudgetExceeded, loop_budget_scope
-from quickquip.llm.provider import LLMRequest, LLMResponse
+from quickquip.llm.provider import LLMProviderError, LLMRequest, LLMResponse
 from quickquip.llm.tool_loop import run_tool_call_loop
 from quickquip.llm.tool_registry import ToolRegistry
 from quickquip.llm.tools import (
@@ -17,6 +17,45 @@ from quickquip.llm.tools import (
     LLMToolSpec,
     ToolExecutionContext,
 )
+
+
+async def test_provider_rejection_stops_before_any_registered_handler():
+    registry = ToolRegistry()
+    handlers = [AsyncMock(), AsyncMock()]
+    specs = [
+        LLMToolSpec(name=name, description="Synthetic tool", input_schema={"type": "object"})
+        for name in ("alpha", "beta")
+    ]
+    for spec, handler in zip(specs, handlers, strict=True):
+        registry.register(spec, handler)
+    client = AsyncMock()
+    client.complete.side_effect = LLMProviderError("Response was rejected")
+    request = LLMRequest(
+        model="test", system_prompt="", messages=[LLMConversationMessage("user", "Question")],
+        tools=specs, allow_tool_calls=True, temperature=0.2, max_output_tokens=128,
+    )
+
+    with pytest.raises(LLMProviderError, match="Response was rejected"):
+        await run_tool_call_loop(
+            provider=ProviderConfig(
+                id="test", protocol="openai_responses", base_url="https://example.test/v1",
+                api_key_env="K", default_model="test", models=["test"],
+            ),
+            request=request,
+            context=ToolExecutionContext(
+                group_id="1", user_id="2", sender_name="Member", provider_id="test", model="test",
+            ),
+            build_provider_client=lambda _provider: client,
+            tool_registry=registry,
+            runtime_config=RuntimeConfig(tool_max_rounds=2),
+            logger=logging.getLogger(__name__),
+            search_tool_name="search_web",
+            search_failsafe_max_rounds=3,
+            search_failsafe_max_calls_per_round=3,
+        )
+    client.complete.assert_awaited_once()
+    for handler in handlers:
+        handler.assert_not_called()
 
 
 async def test_budget_caps_model_completions_for_uncounted_tool_rounds():

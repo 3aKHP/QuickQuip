@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+from functools import partial
 import logging
 from typing import Any
 
@@ -21,6 +22,7 @@ from quickquip.llm.provider.base import (
 )
 from quickquip.llm.tools import LLMToolCall
 from quickquip.llm.provider.openai_responses.profiles import ResponsesProfile
+from quickquip.llm.provider.openai_responses.tool_integrity import validate_tool_terminal
 from quickquip.llm.provider.openai_responses.web_search import (
     KNOWN_SEARCH_ACTION_TYPES,
     cited_text_and_spans,
@@ -240,6 +242,7 @@ def parse_responses_body(
             status_code=400,
         )
 
+    validate_tool_terminal(body["output"], status, partial(_malformed, provider_id=provider_id))
     generated_images, stripped_items = _extract_generated_images(body["output"])
     allow_plaintext = bool(profile and profile.allow_plaintext_reasoning)
     items = validate_output_items(
@@ -257,7 +260,8 @@ def parse_responses_body(
             id=str(item["call_id"]),
             name=("web_run" if item.get("namespace") == "web"
                   and item["name"] == "run" else str(item["name"])),
-            arguments_json=_arguments_json(item["arguments"]),
+            # A blank argument stays invalid when the registry applies its empty-string default.
+            arguments_json=item["arguments"].strip() or " ",
         )
         for item in items
         if item.get("type") == "function_call"
@@ -384,11 +388,6 @@ def _plaintext_reasoning_text(items: list[dict[str, Any]]) -> str:
             if isinstance(part, dict) and part.get("type") == "reasoning_text":
                 parts.append(str(part.get("text", "")))
     return "".join(parts)
-
-
-def _arguments_json(raw: Any) -> str:
-    text = str(raw).strip()
-    return text or "{}"
 
 
 def _optional_int(value: Any) -> int | None:

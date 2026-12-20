@@ -622,6 +622,34 @@ def test_parse_body_requires_completion():
         )
 
 
+@pytest.mark.parametrize("status", ["in_progress", "incomplete"])
+def test_tool_item_requires_completed_status_if_supplied(status):
+    item = {
+        "type": "function_call", "call_id": "call_a", "name": "sample",
+        "arguments": "{}", "status": status,
+    }
+    with pytest.raises(LLMProviderError, match="工具条目未完成") as caught:
+        parse_responses_body(_completed_body([item]), provider_id="fake", fallback_model="test")
+    assert not caught.value.transport and not caught.value.http_reject
+
+
+@pytest.mark.parametrize("arguments", ["", "  ", "{}"])
+def test_tool_argument_projection_preserves_empty_object_distinction(arguments):
+    item = {
+        "type": "function_call", "call_id": "call_a", "name": "sample",
+        "arguments": arguments,
+    }
+    response = parse_responses_body(
+        _completed_body([item]), provider_id="fake", fallback_model="test"
+    )
+    assert response.native_blocks == [item]
+    (call,) = response.tool_calls
+    if arguments == "{}":
+        assert json.loads(call.arguments_json) == {}
+    else:
+        assert call.arguments_json and not call.arguments_json.strip()
+
+
 @pytest.mark.parametrize(
     "output",
     [
