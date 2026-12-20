@@ -4,20 +4,20 @@ Responses 流采用前向兼容的事件接收与严格的输出校验：
 
 - 语义事件（delta/output_item.done/completed/failed/incomplete/error）
   显式处理；已知附加事件忽略；未知事件限量记录后跳过，继续等待终态。
-- ``sequence_number`` 连续性校验；个别事件被中转剥除序号后退化为
-  单调递增校验（剥除事件消耗了全局序号位，严格等值会误报跳变）。
+- 中转档位在序号追踪前仅移除已验证的前导空保活帧；其余无序号事件不关闭
+  后续前向缺口检查。
 - 中转正文末尾 delta 与 done 同号时，核对条目、内容位置和完整正文。
 - 中转流前向跳号时仅接受索引连续且与终态完全相符的完成条目。
 - 终态（response.completed）之后再收到任何事件即畸形。
-- 流式累计（正文/reasoning/function arguments）与终态 body 逐项交叉
-  验证，不一致判畸形——重试不得泄漏半截输出。
+- 普通、跳号与同号流共用逐条目、逐分段坐标与内容核验；不一致判畸形——
+  重试不得泄漏半截输出。
 - ``codex-http-relay``：output_item.done 按到达顺序索引校验并与终态
   逐项子集核对（终态缺省可选字段时以流式完整 item 为准），并容忍
   ``codex.*`` 中转私有结构事件。
 
-QuickQuip 基座（base._post_stream_sse）已在传输层把 SSE 文本折叠为事件
-dict 列表并容忍无 ``[DONE]`` 终止（Responses 以 response.completed 收
-尾），本模块只做事件语义折叠。
+QuickQuip 传输层已把 Responses SSE 文本解码为事件列表与帧诊断（容忍无
+``[DONE]`` 终止，Responses 以 response.completed 收尾），本模块只做事件
+语义折叠。
 """
 from __future__ import annotations
 
@@ -37,6 +37,12 @@ from quickquip.llm.provider.openai_responses.response import (
     parse_responses_body,
 )
 
+from quickquip.llm.provider.openai_responses.coordinates import (
+    COORD_EVENT_TYPES,
+    strip_relay_keepalive_prelude,
+    validate_event_coordinates,
+    validate_stream_item_coordinates,
+)
 from quickquip.llm.provider.openai_responses.sse import (
     DecodedResponsesStream,
     SSEFrameErrorKind,
@@ -118,6 +124,7 @@ class _StreamReason(StrEnum):
     INVALID_SEQUENCE = "invalid_sequence"
     SEQUENCE_GAP = "sequence_gap"
     SHARED_TEXT_CONFLICT = "shared_text_conflict"
+    IDENTITY_CONFLICT = "identity_conflict"
     MISSING_TERMINAL = "missing_terminal"
     UPSTREAM_FAILURE = "upstream_failure"
     TERMINAL_CONFLICT = "terminal_conflict"
@@ -135,6 +142,9 @@ class _StreamDiagnostics:
     first_expected: int = 0
     first_received: int = 0
     gap_count: int = 0
+    missing_sequences: int = 0
+    unnumbered_events: int = 0
+    keepalive_prelude: bool = False
     frame_errors: int = 0
     unclosed_tail: bool = False
 
@@ -151,6 +161,7 @@ class _StreamEvidence:
     summary_deltas: list[str] = field(default_factory=list)
     plaintext_reasoning_deltas: list[str] = field(default_factory=list)
     tool_events: list[dict[str, Any]] = field(default_factory=list)
+    coord_events: list[dict[str, Any]] = field(default_factory=list)
     relay_done_items: list[dict[str, Any]] = field(default_factory=list)
     # The ordinal is the number of completed items when the text event arrived.
     # Keep event references so that validation can use identity and segment coordinates.
@@ -212,7 +223,8 @@ def fold_stream_events(
             logger.log(
                 level,
                 "Responses stream fold profile=%s outcome=%s reason=%s events=%d "
-                "gaps=%d first_expected=%s first_received=%s shared_text_done=%s "
+                "gaps=%d first_expected=%s first_received=%s missing_sequences=%d "
+                "unnumbered=%d keepalive_prelude=%s shared_text_done=%s "
                 "frame_errors=%d unclosed_tail=%s",
                 profile.profile_id if profile.profile_id in PROFILES else "unknown",
                 "verified" if verified else "rejected",
@@ -221,6 +233,9 @@ def fold_stream_events(
                 diagnostics.gap_count,
                 diagnostics.first_expected if diagnostics.gap_count else None,
                 diagnostics.first_received if diagnostics.gap_count else None,
+                diagnostics.missing_sequences,
+                diagnostics.unnumbered_events,
+                diagnostics.keepalive_prelude,
                 diagnostics.shared_text_done,
                 diagnostics.frame_errors,
                 diagnostics.unclosed_tail,
@@ -278,10 +293,10 @@ def _collect_evidence(
     events: list[dict[str, Any]], provider_id: str,
     profile: ResponsesProfile, diagnostics: _StreamDiagnostics,
 ) -> _StreamEvidence:
+    events, stripped_keepalive = strip_relay_keepalive_prelude(events, profile=profile)
+    diagnostics.keepalive_prelude = stripped_keepalive
     evidence = _StreamEvidence()
     expected_sequence = 0
-    # 一旦出现无序号事件（中转剥除），序号校验退化为单调不减。
-    saw_unnumbered = False
     logged_unknown_event_types: set[str] = set()
     _malformed = partial(diagnostics.malformed, provider_id)
 
@@ -293,9 +308,10 @@ def _collect_evidence(
             raise _malformed("事件缺少 type。")
         if evidence.terminal is not None:
             raise _malformed(f"终态事件后又收到 {event_type}。")
+        validate_event_coordinates(event, _malformed)
         sequence = event.get("sequence_number")
         if sequence is None:
-            saw_unnumbered = True
+            diagnostics.unnumbered_events += 1
         elif not isinstance(sequence, int) or isinstance(sequence, bool):
             raise _malformed(
                 f"事件序号从 {expected_sequence} 跳变到 {sequence}。",
@@ -318,13 +334,18 @@ def _collect_evidence(
                 )
             diagnostics.shared_text_done = True
         else:
-            # 延后裁决前向缺口，让后续 failed/error 保留真实错误和重试分类。
-            if sequence > expected_sequence and not saw_unnumbered:
+            # 延后裁决前向缺口，让后续 failed/error 保留真实错误和重试分类；
+            # 普通无序号事件不关闭后续缺口检查。
+            if sequence > expected_sequence:
                 if not diagnostics.gap_count:
                     diagnostics.first_expected = expected_sequence
                     diagnostics.first_received = sequence
                 diagnostics.gap_count += 1
+                diagnostics.missing_sequences += sequence - expected_sequence
             expected_sequence = sequence + 1
+
+        if event_type in COORD_EVENT_TYPES:
+            evidence.coord_events.append(event)
 
         if profile.reconcile_relay_items and event_type in (
             "response.output_text.delta", "response.output_text.done"
@@ -572,6 +593,14 @@ def _fold_events(
     effective_terminal = _reconcile_relay_terminal(
         terminal, relay_done_items, profile=profile,
         fail=partial(_malformed, reason=_StreamReason.TERMINAL_CONFLICT),
+    )
+    validate_stream_item_coordinates(
+        effective_terminal.get("output"),
+        evidence.coord_events,
+        allow_plaintext_reasoning=profile.allow_plaintext_reasoning,
+        fail_item=partial(_malformed, reason=_StreamReason.IDENTITY_CONFLICT),
+        fail_text=partial(_malformed, reason=_StreamReason.TEXT_CONFLICT),
+        fail_reasoning=partial(_malformed, reason=_StreamReason.REASONING_CONFLICT),
     )
     try:
         response = parse_responses_body(
