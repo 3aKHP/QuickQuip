@@ -105,6 +105,8 @@ Responses 适配器支持六档 `responses_profile`（`openai-public`、`respons
 
 Responses 流折叠先收集事件证据，再核对完成条目和终态。函数参数按输出位置累积片段，同号正文按内容位置核对。证据引用原始条目，大体积媒体和不透明回放字段在收集时保留原值。
 
+Responses 客户端在交给工具循环之前核验整批函数调用。流式响应需要终态事件与响应状态一致，并将实际提供的条目身份和参数证据与原始终态核对。非流式响应同样核验工具条目的完成状态。证据冲突会终止这一轮，已核验的调用在注册表继续接受工具参数校验。
+
 排查 Responses 流时，先在 HTTP Trace 确认传输状态，再查看 `Responses stream fold` 日志中的 `outcome` 和 `reason`。折叠日志记录档位、事件数、序号缺口数、首处缺口两侧编号和同号正文标记。拒绝及观察到前向缺口的流使用 WARNING，查看普通通过的折叠记录时需启用 DEBUG。按档位和时间范围查看诊断趋势。需要将单次折叠与 HTTP Trace 对应时，可在隔离的本地环境使用一条合成请求核对。折叠通过后，客户端还会核对本次请求的原生搜索权限。业务交付结果以执行记录的交付状态为准。
 
 `responses_system_prompt_placement` 独立于端点档位。默认 `instructions` 将系统提示词写入顶层。[OpenAI 的缓存规则](https://developers.openai.com/api/docs/guides/prompt-caching)（2026-12-14 核对）说明 GPT-6.2 起会把顶层指令追加在可缓存前缀之后。`developer_input` 在历史序列化完成后把非空系统提示词作为首条 developer 消息前置，顶层 `instructions` 默认发送空字符串；渠道可通过顶层固定字段 `responses_instructions_placeholder`（单行纯文本，最多 256 码点，禁止换行／控制字符／纯空白，不做环境变量展开）覆盖该空字符串，以兼容在空 `instructions` 时注入默认提示词的中转端点。系统提示词为空时两者均省略（普通探活在渠道启用 `developer_input` 与非空占位时携带极短系统提示词以经过完整投影路径）。逐轮变化的上下文留在当轮用户消息中；请求预算、能力包裁剪与历史调查估算均在占位生效时计入其 token 开销。
