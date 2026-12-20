@@ -42,12 +42,30 @@ class DecodedResponsesStream:
 
 
 def _iter_sse_lines(raw: str) -> Iterator[str]:
-    """Yield lines split strictly on CRLF, LF, or CR without touching Unicode separators."""
+    """Yield lines split strictly on CRLF, LF, or CR without touching Unicode separators.
+
+    Caches the next ``\\r`` and ``\\n`` positions so pure-LF, pure-CR, CRLF, and
+    mixed streams are all scanned in linear time without rescanning the tail.
+    """
     pos = 0
     length = len(raw)
+    cr = raw.find("\r")
+    if cr == -1:
+        while pos < length:
+            nl = raw.find("\n", pos)
+            if nl == -1:
+                yield raw[pos:]
+                break
+            yield raw[pos:nl]
+            pos = nl + 1
+        return
+
+    nl = raw.find("\n")
     while pos < length:
-        nl = raw.find("\n", pos)
-        cr = raw.find("\r", pos)
+        if cr != -1 and cr < pos:
+            cr = raw.find("\r", pos)
+        if nl != -1 and nl < pos:
+            nl = raw.find("\n", pos)
         if cr != -1 and (nl == -1 or cr < nl):
             yield raw[pos:cr]
             pos = cr + 2 if (cr + 1 < length and raw[cr + 1] == "\n") else cr + 1
