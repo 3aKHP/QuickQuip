@@ -2718,13 +2718,15 @@ def test_verified_text_done_can_share_sequence_only_on_relay(caplog):
     assert _fold(chunks, "codex-http-relay").text == "你好，世界"
     with pytest.raises(LLMProviderError, match="序号"):
         _fold(chunks, "openai-public")
-    fold_logs = [r.getMessage() for r in caplog.records if r.name == fold_stream_events.__module__]
+    fold_logs = [r for r in caplog.records if r.name == fold_stream_events.__module__]
     verified, rejected = fold_logs
-    assert "outcome=verified reason=verified" in verified
-    assert "shared_text_done=True" in verified
-    assert "outcome=rejected reason=invalid_sequence" in rejected
+    assert verified.levelno == logging.DEBUG
+    assert "outcome=verified reason=verified" in verified.getMessage()
+    assert "shared_text_done=True" in verified.getMessage()
+    assert rejected.levelno == logging.WARNING
+    assert "outcome=rejected reason=invalid_sequence" in rejected.getMessage()
     for value in ("你好，世界", "msg_1", "fake", "gpt-test"):
-        assert all(value not in message for message in fold_logs)
+        assert all(value not in record.getMessage() for record in fold_logs)
 
 
 def test_stream_fold_log_failure_preserves_business_result(monkeypatch):
@@ -2779,6 +2781,11 @@ def test_relay_summary_conflict_status_quo(sequence_gap, repeated_summary, reaso
         assert response.text == "Here is the result."
         assert response.native_blocks == items
         assert response.tool_calls == []
+        if sequence_gap:
+            (record,) = caplog.records
+            assert record.levelno == logging.WARNING
+            assert "outcome=verified reason=verified" in record.getMessage()
+            assert "gaps=1 first_expected=1 first_received=2" in record.getMessage()
     else:
         with pytest.raises(LLMProviderError) as exc:
             _fold(events, "codex-http-relay")
