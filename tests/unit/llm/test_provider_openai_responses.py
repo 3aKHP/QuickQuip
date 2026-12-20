@@ -2764,6 +2764,27 @@ def test_stream_fold_log_failure_preserves_business_result(monkeypatch):
     assert exc.value.transport
 
 
+def test_shared_text_sequence_after_a_completed_reasoning_item():
+    chunks = _shared_text_sequence()
+    for event in chunks[2:]:
+        event["sequence_number"] += 1
+        if "output_index" in event:
+            event["output_index"] += 1
+    reasoning = {
+        "type": "reasoning", "id": "rs_first", "summary": [],
+        "encrypted_content": "synthetic-reasoning",
+    }
+    chunks.insert(2, {
+        "type": "response.output_item.done", "sequence_number": 2,
+        "output_index": 0, "item": deepcopy(reasoning),
+    })
+    chunks[-1]["response"]["output"].insert(0, reasoning)
+
+    response = _fold(chunks, "codex-http-relay")
+    assert response.text == "你好，世界"
+    assert response.native_blocks == chunks[-1]["response"]["output"]
+
+
 @pytest.mark.parametrize(
     ("sequence_gap", "repeated_summary", "reason"),
     [
