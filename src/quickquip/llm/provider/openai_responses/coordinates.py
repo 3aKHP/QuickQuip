@@ -72,6 +72,139 @@ def strip_relay_keepalive_prelude(
     return events, False
 
 
+_SUMMARY_EVENT_TYPES = frozenset(
+    {
+        "response.reasoning_summary_part.added",
+        "response.reasoning_summary_part.done",
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_summary_text.done",
+    }
+)
+
+
+def reconcile_duplicated_reasoning_summary(
+    terminal: dict[str, Any],
+    relay_done_items: list[dict[str, Any]],
+    coord_events: list[dict[str, Any]],
+    *,
+    profile: ResponsesProfile,
+    terminal_event: str | None,
+    implicit_index: bool,
+    has_tool_events: bool,
+) -> tuple[dict[str, Any], bool]:
+    """Minimal proof for relay-duplicated single-segment reasoning summary.
+
+    Only applies to relay profiles on a completed 3-item response
+    (reasoning, reasoning, message) with no tools/media, explicit contiguous
+    done items, identical ciphertexts/fields across done and terminal, an
+    explicitly empty done summary on item 0, and all summary events strictly
+    attributed to item 1 matching its single summary_text segment.
+
+    Returns a non-mutating copy of ``terminal`` whose ``output`` uses the
+    verified ``relay_done_items`` list so original trace payloads stay intact.
+    """
+    if (
+        not profile.reconcile_relay_items
+        or terminal_event != "response.completed"
+        or terminal.get("status") != "completed"
+        or implicit_index
+        or has_tool_events
+    ):
+        return terminal, False
+
+    term_output = terminal.get("output")
+    if (
+        not isinstance(term_output, list)
+        or len(term_output) != 3
+        or len(relay_done_items) != 3
+    ):
+        return terminal, False
+
+    done0, done1, done2 = relay_done_items
+    term0, term1, term2 = term_output
+    if not all(isinstance(item, dict) for item in (done0, done1, done2, term0, term1, term2)):
+        return terminal, False
+
+    if (
+        done0.get("type") != "reasoning"
+        or term0.get("type") != "reasoning"
+        or done1.get("type") != "reasoning"
+        or term1.get("type") != "reasoning"
+        or done2.get("type") != "message"
+        or term2.get("type") != "message"
+    ):
+        return terminal, False
+
+    ids = (done0.get("id"), done1.get("id"), done2.get("id"))
+    if not all(_is_nonempty_str(i) for i in ids) or len(set(ids)) != 3:
+        return terminal, False
+    if (term0.get("id"), term1.get("id"), term2.get("id")) != ids:
+        return terminal, False
+
+    if done1 != term1 or done2 != term2:
+        return terminal, False
+    if "summary" not in done0 or done0["summary"] != []:
+        return terminal, False
+    if {k: v for k, v in done0.items() if k != "summary"} != {
+        k: v for k, v in term0.items() if k != "summary"
+    }:
+        return terminal, False
+
+    summary1 = done1.get("summary")
+    if not isinstance(summary1, list) or len(summary1) != 1:
+        return terminal, False
+    part1 = summary1[0]
+    if (
+        not isinstance(part1, dict)
+        or part1.get("type") != "summary_text"
+        or not isinstance(part1.get("text"), str)
+        or not part1["text"]
+    ):
+        return terminal, False
+    if term0.get("summary") != summary1:
+        return terminal, False
+
+    r1_id = ids[1]
+    expected_text = part1["text"]
+    summary_deltas: list[str] = []
+    saw_delta = False
+    for event in coord_events:
+        etype = event.get("type")
+        if etype not in _SUMMARY_EVENT_TYPES:
+            continue
+        if (
+            type(event.get("output_index")) is not int
+            or event["output_index"] != 1
+            or event.get("item_id") != r1_id
+            or type(event.get("summary_index")) is not int
+            or event["summary_index"] != 0
+        ):
+            return terminal, False
+        if etype == "response.reasoning_summary_text.delta":
+            delta = event.get("delta")
+            if not isinstance(delta, str):
+                return terminal, False
+            summary_deltas.append(delta)
+            saw_delta = True
+        elif etype == "response.reasoning_summary_text.done":
+            if "text" in event and event["text"] != expected_text:
+                return terminal, False
+        elif etype == "response.reasoning_summary_part.done":
+            if "part" in event:
+                part = event["part"]
+                if (
+                    not isinstance(part, dict)
+                    or part.get("type") != "summary_text"
+                    or part.get("text") != expected_text
+                ):
+                    return terminal, False
+
+    if not saw_delta or "".join(summary_deltas) != expected_text:
+        return terminal, False
+
+    return {**terminal, "output": list(relay_done_items)}, True
+
+
 def _content_parts_conflict(done_parts: list[Any], terminal_parts: list[Any]) -> bool:
     if len(done_parts) != len(terminal_parts):
         return True

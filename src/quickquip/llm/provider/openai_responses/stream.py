@@ -39,6 +39,7 @@ from quickquip.llm.provider.openai_responses.response import (
 
 from quickquip.llm.provider.openai_responses.coordinates import (
     COORD_EVENT_TYPES,
+    reconcile_duplicated_reasoning_summary,
     strip_relay_keepalive_prelude,
     validate_event_coordinates,
     validate_stream_item_coordinates,
@@ -145,6 +146,7 @@ class _StreamDiagnostics:
     missing_sequences: int = 0
     unnumbered_events: int = 0
     keepalive_prelude: bool = False
+    reconciled_duplicate_summary: bool = False
     frame_errors: int = 0
     unclosed_tail: bool = False
 
@@ -215,6 +217,7 @@ def fold_stream_events(
                 diagnostics.gap_count
                 or diagnostics.frame_errors
                 or diagnostics.unclosed_tail
+                or diagnostics.reconciled_duplicate_summary
                 or not verified
             )
             else logging.DEBUG
@@ -225,7 +228,7 @@ def fold_stream_events(
                 "Responses stream fold profile=%s outcome=%s reason=%s events=%d "
                 "gaps=%d first_expected=%s first_received=%s missing_sequences=%d "
                 "unnumbered=%d keepalive_prelude=%s shared_text_done=%s "
-                "frame_errors=%d unclosed_tail=%s",
+                "reconciled_duplicate_summary=%s frame_errors=%d unclosed_tail=%s",
                 profile.profile_id if profile.profile_id in PROFILES else "unknown",
                 "verified" if verified else "rejected",
                 diagnostics.reason,
@@ -237,6 +240,7 @@ def fold_stream_events(
                 diagnostics.unnumbered_events,
                 diagnostics.keepalive_prelude,
                 diagnostics.shared_text_done,
+                diagnostics.reconciled_duplicate_summary,
                 diagnostics.frame_errors,
                 diagnostics.unclosed_tail,
             )
@@ -553,18 +557,44 @@ def _fold_events(
             "Responses 流的结束事件与响应状态不一致。", reason=_StreamReason.INVALID_TERMINAL
         )
 
+    has_tool_events = any(
+        event.get("type") in (
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+        )
+        or (
+            isinstance(event.get("item"), dict)
+            and event["item"].get("type") in (
+                "function_call", "web_search_call", "image_generation_call"
+            )
+        )
+        for event in evidence.tool_events
+    )
+    reconciled_terminal, reconciled_summary = reconcile_duplicated_reasoning_summary(
+        terminal,
+        relay_done_items,
+        evidence.coord_events,
+        profile=profile,
+        terminal_event=evidence.terminal_event,
+        implicit_index=evidence.implicit_index,
+        has_tool_events=has_tool_events,
+    )
+    diagnostics.reconciled_duplicate_summary = reconciled_summary
+
     # 截断可以只有部分正文或空输出。禁止从缺口流补出未核实的工具调用。
     truncated_text = (
         evidence.terminal_event == "response.incomplete"
-        and terminal.get("status") == "incomplete"
+        and reconciled_terminal.get("status") == "incomplete"
         and not relay_done_items
-        and isinstance(terminal.get("output"), list)
+        and isinstance(reconciled_terminal.get("output"), list)
         and all(isinstance(item, dict) and item.get("type") in ("message", "reasoning")
-                for item in terminal["output"])
+                for item in reconciled_terminal["output"])
     )
     if diagnostics.shared_text_done:
-        if (evidence.terminal_event != "response.completed" or terminal.get("status") != "completed"
-                or evidence.implicit_index or terminal.get("output") != relay_done_items):
+        if (evidence.terminal_event != "response.completed"
+                or reconciled_terminal.get("status") != "completed"
+                or evidence.implicit_index
+                or reconciled_terminal.get("output") != relay_done_items):
             raise _malformed(
                 "同号正文缺少可核验的完整终态。", reason=_StreamReason.SHARED_TEXT_CONFLICT
             )
@@ -576,7 +606,7 @@ def _fold_events(
         not profile.reconcile_relay_items
         or evidence.implicit_index
         or not relay_done_items
-        or terminal.get("output") != relay_done_items
+        or reconciled_terminal.get("output") != relay_done_items
     ):
         raise _malformed(
             f"事件序号缺口（预期 {diagnostics.first_expected}，"
@@ -585,13 +615,13 @@ def _fold_events(
         )
 
     validate_stream_tool_evidence(
-        terminal.get("output"),
+        reconciled_terminal.get("output"),
         expected_status,
         evidence.tool_events,
         partial(_malformed, reason=_StreamReason.TOOL_EVIDENCE_CONFLICT),
     )
     effective_terminal = _reconcile_relay_terminal(
-        terminal, relay_done_items, profile=profile,
+        reconciled_terminal, relay_done_items, profile=profile,
         fail=partial(_malformed, reason=_StreamReason.TERMINAL_CONFLICT),
     )
     validate_stream_item_coordinates(
