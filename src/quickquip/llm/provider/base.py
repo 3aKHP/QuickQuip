@@ -160,8 +160,10 @@ def _parse_sse_and_measure(raw: str) -> tuple[list[dict[str, Any]], int]:
     return _parse_sse_text(raw), len(raw.encode("utf-8"))
 
 
-def _is_sse_done_line(line: str) -> bool:
+def _is_sse_done_line(line: str, *, strip_bom: bool = False) -> bool:
     content = line.rstrip("\r\n")
+    if strip_bom and content.startswith("\ufeff"):
+        content = content[1:]
     return content.startswith("data:") and content[5:].strip() == "[DONE]"
 
 
@@ -194,8 +196,9 @@ class _SSETextCapture:
         self._pending += "".join(self._tail) + chunk
         self._tail.clear()
         while line := self._take_line():
+            is_first = not self._raw_parts
             self._raw_parts.append(line)
-            if _is_sse_done_line(line):
+            if _is_sse_done_line(line, strip_bom=is_first):
                 blank = self._take_line()
                 if blank is not None and not blank.rstrip("\r\n"):
                     self._raw_parts.append(blank)
@@ -1012,6 +1015,13 @@ class BaseProviderClient:
         )
         return result
 
+    def _decode_sse_text(self, raw: str) -> Any:
+        """Internal SSE decoder hook; default path preserves legacy parsing for other protocols."""
+        return _parse_sse_text(raw)
+
+    def _decode_sse_and_measure(self, raw: str) -> tuple[Any, int]:
+        return self._decode_sse_text(raw), len(raw.encode("utf-8"))
+
     async def _post_stream_sse(
         self, url: str, headers: dict[str, str], payload: dict[str, Any]
     ) -> list[dict[str, Any]]:
@@ -1127,7 +1137,10 @@ class BaseProviderClient:
 
         # 解析与终态序列化放线程池执行（性能背景见 _SSETextCapture docstring）。
         try:
-            events, raw_bytes = await asyncio.to_thread(_parse_sse_and_measure, raw)
+            if type(self)._decode_sse_text is BaseProviderClient._decode_sse_text:
+                events, raw_bytes = await asyncio.to_thread(_parse_sse_and_measure, raw)
+            else:
+                events, raw_bytes = await asyncio.to_thread(self._decode_sse_and_measure, raw)
             try:
                 combined_response, combined_bytes = await asyncio.to_thread(
                     self._dump_stream_trace, events, _trace_model(url, payload)
