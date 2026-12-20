@@ -38,6 +38,10 @@ from quickquip.llm.provider.openai_responses.profiles import (
 )
 from quickquip.llm.provider.openai_responses.request import build_responses_payload
 from quickquip.llm.provider.openai_responses.response import parse_responses_body
+from quickquip.llm.provider.openai_responses.sse import (
+    DecodedResponsesStream,
+    decode_responses_sse,
+)
 from quickquip.llm.provider.openai_responses.stream import fold_stream_events
 
 logger = logging.getLogger(__name__)
@@ -190,8 +194,11 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
             profile=self._profile(),
         )
 
+    def _decode_sse_text(self, raw: str) -> DecodedResponsesStream:
+        return decode_responses_sse(raw)
+
     def _assemble_stream_response(
-        self, chunks: list[dict[str, Any]], fallback_model: str
+        self, chunks: list[dict[str, Any]] | DecodedResponsesStream, fallback_model: str
     ) -> LLMResponse:
         return fold_stream_events(
             chunks,
@@ -202,7 +209,7 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
 
     @staticmethod
     def _combine_stream_trace(
-        chunks: list[dict[str, Any]],
+        chunks: list[dict[str, Any]] | DecodedResponsesStream,
         fallback_model: str,
     ) -> dict[str, Any]:
         """流式 trace 的可读重建：有终态直接采用，失败流如实标注失败形态。
@@ -211,7 +218,8 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
         抛出（此处抛错只会被基座捕获并把 trace 记为重建失败，掩盖真实
         的失败原因）。
         """
-        for chunk in reversed(chunks):
+        event_list = chunks.events if isinstance(chunks, DecodedResponsesStream) else chunks
+        for chunk in reversed(event_list):
             if not isinstance(chunk, dict):
                 continue
             chunk_type = chunk.get("type")

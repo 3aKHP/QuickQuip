@@ -37,6 +37,11 @@ from quickquip.llm.provider.openai_responses.response import (
     parse_responses_body,
 )
 
+from quickquip.llm.provider.openai_responses.sse import (
+    DecodedResponsesStream,
+    SSEFrameErrorKind,
+    SSEFrameIssue,
+)
 from quickquip.llm.provider.openai_responses.tool_integrity import validate_stream_tool_evidence
 
 logger = logging.getLogger(__name__)
@@ -108,6 +113,7 @@ _FATAL_FAILURE_CODES = frozenset(
 
 class _StreamReason(StrEnum):
     VERIFIED = "verified"
+    FRAME_INVALID = "frame_invalid"
     INVALID_EVENT = "invalid_event"
     INVALID_SEQUENCE = "invalid_sequence"
     SEQUENCE_GAP = "sequence_gap"
@@ -129,6 +135,8 @@ class _StreamDiagnostics:
     first_expected: int = 0
     first_received: int = 0
     gap_count: int = 0
+    frame_errors: int = 0
+    unclosed_tail: bool = False
 
     def malformed(
         self, provider_id: str, detail: str, *, reason: _StreamReason = _StreamReason.INVALID_EVENT
@@ -153,34 +161,69 @@ class _StreamEvidence:
 
 
 def fold_stream_events(
-    events: list[dict[str, Any]],
+    events: list[dict[str, Any]] | DecodedResponsesStream,
     *,
     provider_id: str,
     fallback_model: str,
     profile: ResponsesProfile,
 ) -> LLMResponse:
     """把一次 SSE 流的事件列表折叠为终态 ``LLMResponse``（含交叉验证）。"""
-    diagnostics = _StreamDiagnostics()
+    if isinstance(events, DecodedResponsesStream):
+        event_list = events.events
+        frame_issues = events.issues
+        total_frames = events.total_frames
+    else:
+        event_list = events
+        frame_issues = ()
+        total_frames = len(events)
+    diagnostics = _StreamDiagnostics(
+        frame_errors=sum(
+            1 for issue in frame_issues if issue.kind is not SSEFrameErrorKind.UNCLOSED_TAIL
+        ),
+        unclosed_tail=any(
+            issue.kind is SSEFrameErrorKind.UNCLOSED_TAIL for issue in frame_issues
+        ),
+    )
     try:
-        response = _fold_events(events, provider_id, fallback_model, profile, diagnostics)
+        response = _fold_events(
+            event_list,
+            provider_id,
+            fallback_model,
+            profile,
+            diagnostics,
+            frame_issues=frame_issues,
+            total_frames=total_frames,
+        )
         diagnostics.reason = _StreamReason.VERIFIED
         return response
     finally:
         verified = diagnostics.reason is _StreamReason.VERIFIED
-        level = logging.WARNING if diagnostics.gap_count or not verified else logging.DEBUG
+        level = (
+            logging.WARNING
+            if (
+                diagnostics.gap_count
+                or diagnostics.frame_errors
+                or diagnostics.unclosed_tail
+                or not verified
+            )
+            else logging.DEBUG
+        )
         try:
             logger.log(
                 level,
                 "Responses stream fold profile=%s outcome=%s reason=%s events=%d "
-                "gaps=%d first_expected=%s first_received=%s shared_text_done=%s",
+                "gaps=%d first_expected=%s first_received=%s shared_text_done=%s "
+                "frame_errors=%d unclosed_tail=%s",
                 profile.profile_id if profile.profile_id in PROFILES else "unknown",
                 "verified" if verified else "rejected",
                 diagnostics.reason,
-                len(events),
+                len(event_list),
                 diagnostics.gap_count,
                 diagnostics.first_expected if diagnostics.gap_count else None,
                 diagnostics.first_received if diagnostics.gap_count else None,
                 diagnostics.shared_text_done,
+                diagnostics.frame_errors,
+                diagnostics.unclosed_tail,
             )
         except Exception:
             # A failed log sink must preserve the response or original provider error.
@@ -427,9 +470,38 @@ def _collect_evidence(
     return evidence
 
 
+def _validate_decoded_frames(
+    frame_issues: tuple[SSEFrameIssue, ...],
+    *,
+    total_frames: int,
+    profile: ResponsesProfile,
+    fail: Callable[[str], LLMProviderError],
+) -> None:
+    if not frame_issues:
+        return
+    for issue in frame_issues:
+        if issue.kind is SSEFrameErrorKind.INVALID_JSON:
+            raise fail(f"第 {issue.frame_index} 帧包含无法解析的 JSON。")
+        if issue.kind is SSEFrameErrorKind.NON_OBJECT:
+            raise fail(f"第 {issue.frame_index} 帧不是 JSON 对象。")
+    # Only unclosed complete-JSON tail frames remain.
+    if (
+        not profile.reconcile_relay_items
+        or len(frame_issues) != 1
+        or frame_issues[0].frame_index != total_frames - 1
+    ):
+        raise fail("SSE 尾帧未以空行结束。")
+
+
 def _fold_events(
-    events: list[dict[str, Any]], provider_id: str, fallback_model: str,
-    profile: ResponsesProfile, diagnostics: _StreamDiagnostics,
+    events: list[dict[str, Any]],
+    provider_id: str,
+    fallback_model: str,
+    profile: ResponsesProfile,
+    diagnostics: _StreamDiagnostics,
+    *,
+    frame_issues: tuple[SSEFrameIssue, ...] = (),
+    total_frames: int = 0,
 ) -> LLMResponse:
     evidence = _collect_evidence(events, provider_id, profile, diagnostics)
     _malformed = partial(diagnostics.malformed, provider_id)
@@ -443,6 +515,13 @@ def _fold_events(
             # 撕裂的 TCP/帧错误已在 base._post_stream_sse 捕获为 transport。
             transport=True,
         )
+
+    _validate_decoded_frames(
+        frame_issues,
+        total_frames=total_frames,
+        profile=profile,
+        fail=partial(_malformed, reason=_StreamReason.FRAME_INVALID),
+    )
 
     terminal_status = terminal.get("status")
     expected_status = (
