@@ -762,7 +762,7 @@ def test_stream_moderation_metadata_preserves_response(numbered, profile_id):
     }
     if numbered:
         metadata["sequence_number"] = chunks[-1]["sequence_number"]
-    chunks[-1]["sequence_number"] += 1
+        chunks[-1]["sequence_number"] += 1
     chunks.insert(-1, metadata)
 
     response = _fold(chunks, profile_id=profile_id)
@@ -991,19 +991,34 @@ def test_stream_incomplete_event_folds_to_length_finish(sequence):
     assert response.text == "截断前的一半"
 
 
-def test_stream_sequence_relaxed_after_unnumbered_event():
-    """中转剥除个别事件序号后退化为单调校验：缺口放行、回跳仍 fail-closed。"""
-    terminal = RESPONSES_TEXT_CHUNKS[-1]["response"]
-    gap_chunks = [
+def test_stream_unnumbered_event_does_not_suppress_subsequent_gaps():
+    """普通无序号事件不关闭后续跳号检查：无完成项时拒绝，中转有匹配完成项才放行，回跳仍拒。"""
+    terminal = deepcopy(RESPONSES_TEXT_CHUNKS[-1]["response"])
+    msg_item = terminal["output"][0]
+    unverified_gap = [
         {"type": "response.created", "sequence_number": 0},
-        {"type": "codex.rate_limits"},  # 剥除序号（占了一个全局序号位）
-        {"type": "response.in_progress", "sequence_number": 2},  # 缺口 1
+        {"type": "codex.rate_limits"},  # 普通无序号事件不得抹掉后续跳号
+        {"type": "response.in_progress", "sequence_number": 2},
         {"type": "response.output_text.delta", "sequence_number": 3, "delta": "你好"},
         {"type": "response.output_text.delta", "sequence_number": 4, "delta": "，世界"},
         {"type": "response.completed", "sequence_number": 5, "response": terminal},
     ]
-    response = _fold(gap_chunks, profile_id="codex-http-relay")
-    assert response.text == "你好，世界"
+    with pytest.raises(LLMProviderError, match="缺口"):
+        _fold(unverified_gap, profile_id="codex-http-relay")
+
+    verified_relay_gap = [
+        *unverified_gap[:-1],
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 5,
+            "output_index": 0,
+            "item": deepcopy(msg_item),
+        },
+        {"type": "response.completed", "sequence_number": 6, "response": terminal},
+    ]
+    assert _fold(verified_relay_gap, profile_id="codex-http-relay").text == "你好，世界"
+    with pytest.raises(LLMProviderError, match="缺口"):
+        _fold(verified_relay_gap, profile_id="openai-public")
 
     backward = [
         {"type": "response.created", "sequence_number": 0},
@@ -2937,3 +2952,375 @@ def test_shared_sequence_checks_later_parts_even_when_combined_text_matches(item
     else:
         with pytest.raises(LLMProviderError):
             _fold(chunks, "codex-http-relay")
+
+
+# ── PR 3a: 统一条目/分段坐标校验与限定空保活隔离 ──────────────────────────────
+
+
+def _keepalive_stream(prelude_overrides: dict | None = None) -> list[dict]:
+    prelude: dict = {
+        "type": "response.output_text.delta",
+        "item_id": "SSE-Keep-Alive",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": "",
+        "SSE-Keep-Alive": True,
+    }
+    if prelude_overrides:
+        prelude.update(prelude_overrides)
+    msg = {
+        "type": "message",
+        "id": "msg_ka_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "保活正文", "annotations": []}],
+    }
+    return [
+        prelude,
+        {"type": "response.created", "sequence_number": 0},
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": msg,
+        },
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 2,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "msg_ka_1",
+            "delta": "保活正文",
+        },
+        {
+            "type": "response.output_text.done",
+            "sequence_number": 3,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "msg_ka_1",
+            "text": "保活正文",
+        },
+        {"type": "response.output_item.done", "sequence_number": 4, "output_index": 0, "item": msg},
+        {
+            "type": "response.completed",
+            "sequence_number": 5,
+            "response": _completed_body([msg]),
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("profile_id", "should_pass"),
+    [
+        ("codex-http-relay", True),
+        ("codex-relay-hosted-tools", True),
+        ("codex-relay-standalone-search", True),
+        ("codex-relay-hosted-tools-with-webrun", True),
+        ("openai-public", False),
+        ("responses-plaintext-reasoning", False),
+    ],
+)
+def test_verified_keepalive_prelude_only_exempt_on_relay_profiles(profile_id, should_pass, caplog):
+    caplog.set_level(logging.DEBUG, logger="quickquip.llm.provider.openai_responses.stream")
+    events = _keepalive_stream()
+    if should_pass:
+        response = _fold(events, profile_id)
+        assert response.text == "保活正文"
+        assert "keepalive_prelude=True" in caplog.text
+    else:
+        with pytest.raises(LLMProviderError):
+            _fold(events, profile_id)
+        assert "keepalive_prelude=False" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "non_empty_delta",
+        "keepalive_false",
+        "keepalive_string",
+        "keepalive_int",
+        "seq_zero",
+        "seq_one",
+        "output_index_one",
+        "content_index_one",
+        "bool_output_index",
+        "next_not_created",
+        "next_created_seq_one",
+        "not_leading",
+    ],
+)
+def test_keepalive_prelude_variants_cannot_borrow_exemption(mutation):
+    events = _keepalive_stream()
+    if mutation == "non_empty_delta":
+        events[0]["delta"] = "x"
+    elif mutation == "keepalive_false":
+        events[0]["SSE-Keep-Alive"] = False
+    elif mutation == "keepalive_string":
+        events[0]["SSE-Keep-Alive"] = "true"
+    elif mutation == "keepalive_int":
+        events[0]["SSE-Keep-Alive"] = 1
+    elif mutation == "seq_zero":
+        events[0]["sequence_number"] = 0
+    elif mutation == "seq_one":
+        events[0]["sequence_number"] = 1
+    elif mutation == "output_index_one":
+        events[0]["output_index"] = 1
+    elif mutation == "content_index_one":
+        events[0]["content_index"] = 1
+    elif mutation == "bool_output_index":
+        events[0]["output_index"] = False
+    elif mutation == "next_not_created":
+        events[1]["type"] = "response.in_progress"
+    elif mutation == "next_created_seq_one":
+        events[1]["sequence_number"] = 1
+    elif mutation == "not_leading":
+        ka = events.pop(0)
+        events.insert(1, ka)
+    with pytest.raises(LLMProviderError):
+        _fold(events, "codex-relay-hosted-tools")
+
+
+def _coordinated_text_stream(*, refusal: bool = False) -> list[dict]:
+    part_type = "refusal" if refusal else "output_text"
+    val_key = "refusal" if refusal else "text"
+    msg = {
+        "type": "message",
+        "id": "msg_c",
+        "role": "assistant",
+        "status": "completed",
+        "content": [
+            {"type": part_type, val_key: "A"},
+            {"type": part_type, val_key: "B"},
+        ],
+    }
+    return [
+        {"type": "response.created", "sequence_number": 0},
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": msg,
+        },
+        {
+            "type": f"response.{part_type}.delta",
+            "sequence_number": 2,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "msg_c",
+            "delta": "A",
+        },
+        {
+            "type": f"response.{part_type}.done",
+            "sequence_number": 3,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "msg_c",
+            val_key: "A",
+        },
+        {
+            "type": "response.content_part.done",
+            "sequence_number": 4,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "msg_c",
+            "part": {"type": part_type, val_key: "A"},
+        },
+        {
+            "type": f"response.{part_type}.delta",
+            "sequence_number": 5,
+            "output_index": 0,
+            "content_index": 1,
+            "item_id": "msg_c",
+            "delta": "B",
+        },
+        {
+            "type": f"response.{part_type}.done",
+            "sequence_number": 6,
+            "output_index": 0,
+            "content_index": 1,
+            "item_id": "msg_c",
+            val_key: "B",
+        },
+        {"type": "response.output_item.done", "sequence_number": 7, "output_index": 0, "item": msg},
+        {
+            "type": "response.completed",
+            "sequence_number": 8,
+            "response": _completed_body([msg]),
+        },
+    ]
+
+
+@pytest.mark.parametrize("refusal", [False, True])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "bool_content_index",
+        "negative_content_index",
+        "bool_output_index",
+        "negative_output_index",
+        "wrong_item_id",
+        "cross_part_index",
+        "done_conflict",
+        "done_conflict_without_delta",
+        "content_part_done_conflict",
+        "write_after_part_done",
+        "write_after_item_done",
+    ],
+)
+def test_unified_text_and_refusal_coordinate_checks_fail_closed(refusal, damage):
+    events = _coordinated_text_stream(refusal=refusal)
+    val_key = "refusal" if refusal else "text"
+    assert _fold(deepcopy(events), "openai-public").text == "AB"
+
+    if damage == "bool_content_index":
+        events[2]["content_index"] = False
+    elif damage == "negative_content_index":
+        events[2]["content_index"] = -1
+    elif damage == "bool_output_index":
+        events[2]["output_index"] = False
+    elif damage == "negative_output_index":
+        events[2]["output_index"] = -1
+    elif damage == "wrong_item_id":
+        events[2]["item_id"] = "msg_other"
+    elif damage == "cross_part_index":
+        events[2]["content_index"] = 1
+    elif damage == "done_conflict":
+        events[3][val_key] = "X"
+    elif damage == "done_conflict_without_delta":
+        events.pop(2)
+        events[2][val_key] = "X"
+        for seq, ev in enumerate(events):
+            ev["sequence_number"] = seq
+    elif damage == "content_part_done_conflict":
+        events[4]["part"][val_key] = "X"
+    elif damage == "write_after_part_done":
+        events.insert(5, dict(events[2], delta=""))
+        for seq, ev in enumerate(events):
+            ev["sequence_number"] = seq
+    elif damage == "write_after_item_done":
+        events.insert(8, dict(events[5], delta=""))
+        for seq, ev in enumerate(events):
+            ev["sequence_number"] = seq
+
+    with pytest.raises(LLMProviderError):
+        _fold(events, "openai-public")
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "bool_summary_index",
+        "negative_summary_index",
+        "summary_done_conflict",
+        "summary_write_after_item_done",
+        "ciphertext_conflict",
+    ],
+)
+def test_unified_reasoning_coordinate_and_ciphertext_checks_fail_closed(damage):
+    r0 = {
+        "type": "reasoning",
+        "id": "rs_0",
+        "summary": [{"type": "summary_text", "text": "S0"}],
+        "encrypted_content": "enc_0",
+    }
+    r1 = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [{"type": "summary_text", "text": "S1"}],
+        "encrypted_content": "enc_1",
+    }
+    msg = {
+        "type": "message",
+        "id": "msg_r",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "ok"}],
+    }
+    events = [
+        {"type": "response.created", "sequence_number": 0},
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": deepcopy(r0),
+        },
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "sequence_number": 2,
+            "output_index": 0,
+            "summary_index": 0,
+            "item_id": "rs_0",
+            "delta": "S0",
+        },
+        {
+            "type": "response.reasoning_summary_text.done",
+            "sequence_number": 3,
+            "output_index": 0,
+            "summary_index": 0,
+            "item_id": "rs_0",
+            "text": "S0",
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 4,
+            "output_index": 0,
+            "item": deepcopy(r0),
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 5,
+            "output_index": 1,
+            "item": deepcopy(r1),
+        },
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "sequence_number": 6,
+            "output_index": 1,
+            "summary_index": 0,
+            "item_id": "rs_1",
+            "delta": "S1",
+        },
+        {
+            "type": "response.reasoning_summary_text.done",
+            "sequence_number": 7,
+            "output_index": 1,
+            "summary_index": 0,
+            "item_id": "rs_1",
+            "text": "S1",
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 8,
+            "output_index": 1,
+            "item": deepcopy(r1),
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 9,
+            "output_index": 2,
+            "item": deepcopy(msg),
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 10,
+            "response": _completed_body([deepcopy(r0), deepcopy(r1), deepcopy(msg)]),
+        },
+    ]
+    assert _fold(deepcopy(events), "codex-relay-hosted-tools").text == "ok"
+
+    if damage == "bool_summary_index":
+        events[2]["summary_index"] = False
+    elif damage == "negative_summary_index":
+        events[2]["summary_index"] = -1
+    elif damage == "summary_done_conflict":
+        events[3]["text"] = "TAMPERED"
+    elif damage == "summary_write_after_item_done":
+        # Cross-item write targeting already-closed output_index=0.
+        events[7]["output_index"] = 0
+        events[7]["item_id"] = "rs_0"
+    elif damage == "ciphertext_conflict":
+        events[-1]["response"]["output"][0]["encrypted_content"] = "enc_tampered"
+
+    with pytest.raises(LLMProviderError):
+        _fold(events, "codex-relay-hosted-tools")
