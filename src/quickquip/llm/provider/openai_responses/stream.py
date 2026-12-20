@@ -142,8 +142,7 @@ class _StreamEvidence:
     text_deltas: list[str] = field(default_factory=list)
     summary_deltas: list[str] = field(default_factory=list)
     plaintext_reasoning_deltas: list[str] = field(default_factory=list)
-    argument_events: list[dict[str, Any]] = field(default_factory=list)
-    item_events: list[dict[str, Any]] = field(default_factory=list)
+    tool_events: list[dict[str, Any]] = field(default_factory=list)
     relay_done_items: list[dict[str, Any]] = field(default_factory=list)
     # The ordinal is the number of completed items when the text event arrived.
     # Keep event references so that validation can use identity and segment coordinates.
@@ -312,14 +311,13 @@ def _collect_evidence(
                 raise _malformed(
                     "function arguments delta 畸形。", reason=_StreamReason.TOOL_EVIDENCE_CONFLICT
                 )
-            evidence.argument_events.append(event)
+            evidence.tool_events.append(event)
         elif event_type == "response.function_call_arguments.done":
-            if any(key in event for key in ("output_index", "item_id", "arguments")):
-                evidence.argument_events.append(event)
+            evidence.tool_events.append(event)
         elif event_type == "response.output_item.added":
-            evidence.item_events.append(event)
+            evidence.tool_events.append(event)
         elif event_type == "response.output_item.done":
-            evidence.item_events.append(event)
+            evidence.tool_events.append(event)
             item = event.get("item")
             if profile.reconcile_relay_items:
                 if not isinstance(item, dict):
@@ -489,8 +487,7 @@ def _fold_events(
     validate_stream_tool_evidence(
         terminal.get("output"),
         expected_status,
-        evidence.item_events,
-        evidence.argument_events,
+        evidence.tool_events,
         partial(_malformed, reason=_StreamReason.TOOL_EVIDENCE_CONFLICT),
     )
     effective_terminal = _reconcile_relay_terminal(

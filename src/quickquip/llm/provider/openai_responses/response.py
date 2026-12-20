@@ -99,7 +99,12 @@ def validate_output_items(
                 raise _malformed("Provider 返回未支持的 namespace。", provider_id)
             call_id = item.get("call_id")
             name = item.get("name")
-            if not isinstance(call_id, str) or not call_id or not name:
+            if (
+                not isinstance(call_id, str)
+                or not call_id.strip()
+                or not isinstance(name, str)
+                or not name.strip()
+            ):
                 raise _malformed(
                     "Provider 响应包含畸形 function_call item。", provider_id
                 )
