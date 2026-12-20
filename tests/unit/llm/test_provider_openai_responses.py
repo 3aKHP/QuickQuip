@@ -679,6 +679,28 @@ def test_stream_fold_tool_round_cross_validated():
     assert response.thinking_blocks[0]["reasoning_content"] == "需要先查询身份。"
 
 
+def test_stream_fold_preserves_parameters_and_order_for_interleaved_calls():
+    items = [
+        {"type": "function_call", "call_id": "call_a", "name": "alpha", "arguments": '{"n":17}'},
+        {"type": "function_call", "call_id": "call_b", "name": "beta", "arguments": '{"n":29}'},
+    ]
+    fragments = [(1, '{"n":'), (0, '{"n":1'), (1, '29}'), (0, '7}')]
+    events = [
+        {"type": "response.function_call_arguments.delta", "sequence_number": number,
+         "output_index": index, "delta": delta}
+        for number, (index, delta) in enumerate(fragments)
+    ]
+    events.append({
+        "type": "response.completed", "sequence_number": len(events),
+        "response": _completed_body(items),
+    })
+
+    response = _fold(events)
+    assert [(c.id, c.name, c.arguments_json) for c in response.tool_calls] == [
+        (item["call_id"], item["name"], item["arguments"]) for item in items
+    ]
+
+
 def test_stream_fold_relay_reconciliation():
     response = _fold(RESPONSES_RELAY_TOOL_CHUNKS, profile_id="codex-http-relay")
     # 终态缺省可选字段：以流式完整 item 为准（summary: [] 保留）
@@ -2740,6 +2762,27 @@ def test_stream_fold_log_failure_preserves_business_result(monkeypatch):
     with pytest.raises(LLMProviderError) as exc:
         _fold([])
     assert exc.value.transport
+
+
+def test_shared_text_sequence_after_a_completed_reasoning_item():
+    chunks = _shared_text_sequence()
+    for event in chunks[2:]:
+        event["sequence_number"] += 1
+        if "output_index" in event:
+            event["output_index"] += 1
+    reasoning = {
+        "type": "reasoning", "id": "rs_first", "summary": [],
+        "encrypted_content": "synthetic-reasoning",
+    }
+    chunks.insert(2, {
+        "type": "response.output_item.done", "sequence_number": 2,
+        "output_index": 0, "item": deepcopy(reasoning),
+    })
+    chunks[-1]["response"]["output"].insert(0, reasoning)
+
+    response = _fold(chunks, "codex-http-relay")
+    assert response.text == "你好，世界"
+    assert response.native_blocks == chunks[-1]["response"]["output"]
 
 
 @pytest.mark.parametrize(
