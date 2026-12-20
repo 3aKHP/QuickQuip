@@ -597,6 +597,7 @@ def _fold_events(
     validate_stream_item_coordinates(
         effective_terminal.get("output"),
         evidence.coord_events,
+        allow_plaintext_reasoning=profile.allow_plaintext_reasoning,
         fail_item=partial(_malformed, reason=_StreamReason.IDENTITY_CONFLICT),
         fail_text=partial(_malformed, reason=_StreamReason.TEXT_CONFLICT),
         fail_reasoning=partial(_malformed, reason=_StreamReason.REASONING_CONFLICT),

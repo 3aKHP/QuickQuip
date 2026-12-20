@@ -3324,3 +3324,115 @@ def test_unified_reasoning_coordinate_and_ciphertext_checks_fail_closed(damage):
 
     with pytest.raises(LLMProviderError):
         _fold(events, "codex-relay-hosted-tools")
+
+
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "wrong_item_id",
+        "cross_part_index",
+        "done_text_conflict",
+        "write_after_done",
+        "write_after_item_done",
+        "item_done_content_conflict",
+    ],
+)
+def test_plaintext_reasoning_coordinate_and_lifecycle_checks_fail_closed(alias, damage):
+    prefix = "response.reasoning" if alias else "response.reasoning_text"
+    r0 = {
+        "type": "reasoning",
+        "id": "rs_pt",
+        "content": [
+            {"type": "reasoning_text", "text": "P1"},
+            {"type": "reasoning_text", "text": "P2"},
+        ],
+    }
+    msg = {
+        "type": "message",
+        "id": "msg_pt",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "ok"}],
+    }
+    events = [
+        {"type": "response.created", "sequence_number": 0},
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": deepcopy(r0),
+        },
+        {
+            "type": f"{prefix}.delta",
+            "sequence_number": 2,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "rs_pt",
+            "delta": "P1",
+        },
+        {
+            "type": f"{prefix}.done",
+            "sequence_number": 3,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "rs_pt",
+            "text": "P1",
+        },
+        {
+            "type": f"{prefix}.delta",
+            "sequence_number": 4,
+            "output_index": 0,
+            "content_index": 1,
+            "item_id": "rs_pt",
+            "delta": "P2",
+        },
+        {
+            "type": f"{prefix}.done",
+            "sequence_number": 5,
+            "output_index": 0,
+            "content_index": 1,
+            "item_id": "rs_pt",
+            "text": "P2",
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 6,
+            "output_index": 0,
+            "item": deepcopy(r0),
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 7,
+            "output_index": 1,
+            "item": deepcopy(msg),
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 8,
+            "response": _completed_body([deepcopy(r0), deepcopy(msg)]),
+        },
+    ]
+    ok_res = _fold(deepcopy(events), "responses-plaintext-reasoning")
+    assert ok_res.text == "ok"
+    assert ok_res.thinking_blocks[0]["reasoning_content"] == "P1P2"
+
+    if damage == "wrong_item_id":
+        events[2]["item_id"] = "rs_other"
+    elif damage == "cross_part_index":
+        events[2]["content_index"] = 1
+    elif damage == "done_text_conflict":
+        events[3]["text"] = "TAMPERED"
+    elif damage == "write_after_done":
+        events.insert(4, dict(events[2], delta=""))
+        for seq, ev in enumerate(events):
+            ev["sequence_number"] = seq
+    elif damage == "write_after_item_done":
+        events.insert(7, dict(events[4], delta=""))
+        for seq, ev in enumerate(events):
+            ev["sequence_number"] = seq
+    elif damage == "item_done_content_conflict":
+        events[6]["item"]["content"][0]["text"] = "TAMPERED"
+
+    with pytest.raises(LLMProviderError):
+        _fold(events, "responses-plaintext-reasoning")

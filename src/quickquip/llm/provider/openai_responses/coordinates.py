@@ -92,6 +92,7 @@ def validate_stream_item_coordinates(
     output_items: Any,
     coord_events: list[dict[str, Any]],
     *,
+    allow_plaintext_reasoning: bool = False,
     fail_item: Callable[[str], LLMProviderError],
     fail_text: Callable[[str], LLMProviderError],
     fail_reasoning: Callable[[str], LLMProviderError],
@@ -124,6 +125,8 @@ def validate_stream_item_coordinates(
     summary_deltas: dict[tuple[int, int], list[str]] = {}
     closed_summary_text: set[tuple[int, int]] = set()
     closed_summary_part: set[tuple[int, int]] = set()
+    plaintext_deltas: dict[tuple[int, int], list[str]] = {}
+    closed_plaintext_reasoning: set[tuple[int, int]] = set()
 
     def resolve_item(
         event: dict[str, Any],
@@ -200,6 +203,12 @@ def validate_stream_item_coordinates(
                             and item["summary"] != terminal_item["summary"]
                         ):
                             raise fail_reasoning("流式 reasoning 摘要与终态不一致。")
+                        if (
+                            "content" in item
+                            and "content" in terminal_item
+                            and item["content"] != terminal_item["content"]
+                        ):
+                            raise fail_reasoning("流式明文 reasoning 内容与终态不一致。")
                     elif terminal_item.get("type") == "message":
                         done_content = item.get("content")
                         term_content = terminal_item.get("content")
@@ -361,6 +370,56 @@ def validate_stream_item_coordinates(
                     ):
                         raise fail_reasoning("reasoning 摘要分段完成项与终态不一致。")
                 closed_summary_part.add(pos)
+            continue
+
+        if etype in ("response.reasoning_text.delta", "response.reasoning_text.done") or (
+            allow_plaintext_reasoning
+            and etype in ("response.reasoning.delta", "response.reasoning.done")
+        ):
+            is_done = etype.endswith(".done")
+            resolved = resolve_item(
+                event, event.get("item_id"), has_item_id="item_id" in event, fail=fail_reasoning
+            )
+            if resolved is None:
+                if is_done and "text" in event:
+                    done_val = event["text"]
+                    if not isinstance(done_val, str):
+                        raise fail_reasoning("明文 reasoning 完成事件内容类型无效。")
+                    matching = [
+                        part.get("text")
+                        for item in output_items
+                        if isinstance(item, dict) and item.get("type") == "reasoning"
+                        for part in (item.get("content") or [])
+                        if isinstance(part, dict) and part.get("type") == "reasoning_text"
+                    ]
+                    if len(matching) == 1 and done_val != matching[0]:
+                        raise fail_reasoning("流式明文 reasoning 完成值与终态不一致。")
+                continue
+            idx, terminal_item = resolved
+            if idx in closed_items or terminal_item.get("type") != "reasoning":
+                raise fail_reasoning("明文 reasoning 事件的位置或生命周期无效。")
+            if "content_index" not in event:
+                continue
+            c_idx = event["content_index"]
+            parts = terminal_item.get("content")
+            if (
+                not isinstance(parts, list)
+                or c_idx >= len(parts)
+                or not isinstance(parts[c_idx], dict)
+                or parts[c_idx].get("type") != "reasoning_text"
+            ):
+                raise fail_reasoning("明文 reasoning 分段索引或类型与终态不符。")
+            pos = (idx, c_idx)
+            if pos in closed_plaintext_reasoning:
+                raise fail_reasoning("明文 reasoning 分段在结束后继续写入。")
+            if not is_done:
+                plaintext_deltas.setdefault(pos, []).append(event["delta"])
+            else:
+                if "text" in event:
+                    done_val = event["text"]
+                    if not isinstance(done_val, str) or done_val != parts[c_idx].get("text"):
+                        raise fail_reasoning("明文 reasoning 分段完成文本与终态不一致。")
+                closed_plaintext_reasoning.add(pos)
 
     for (idx, c_idx), frags in text_deltas.items():
         if "".join(frags) != output_items[idx]["content"][c_idx].get("text"):
@@ -371,3 +430,6 @@ def validate_stream_item_coordinates(
     for (idx, s_idx), frags in summary_deltas.items():
         if "".join(frags) != output_items[idx]["summary"][s_idx].get("text"):
             raise fail_reasoning("流式 reasoning 摘要分段增量与终态不一致。")
+    for (idx, c_idx), frags in plaintext_deltas.items():
+        if "".join(frags) != output_items[idx]["content"][c_idx].get("text"):
+            raise fail_reasoning("流式明文 reasoning 分段增量与终态不一致。")
