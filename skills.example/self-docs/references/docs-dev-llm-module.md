@@ -103,6 +103,8 @@ Responses 适配器支持六档 `responses_profile`（`openai-public`、`respons
 
 流式序号须严格递增。部分中转会对同一段正文的末个 `response.output_text.delta` 与紧随的 `response.output_text.done` 使用相同序号。仅当条目 ID 和位置匹配、分段增量与正文一致、完成条目索引连续且与成功终态完全一致时，中转档位接受这一同号组合。其他重复、回退或序号类型错误会终止解析。连续编号中出现前向缺口时，先处理 `response.failed` 和 `error` 的错误分类，保留瞬态重试。中转档位仅在 `output_item.done` 显式索引从零连续、条目与终态输出完全一致且增量校验通过时接受跳号的成功响应。普通截断仍按 `response.incomplete` 处理，缺口流不能从残缺的终态恢复工具调用。
 
+排查 Responses 流时，先在 HTTP Trace 确认传输状态，再查看 `Responses stream fold` 日志中的 `outcome` 和 `reason`。折叠日志记录档位、事件数、序号缺口数、首处缺口两侧编号和同号正文标记。拒绝及观察到前向缺口的流使用 WARNING，查看普通通过的折叠记录时需启用 DEBUG。按档位和时间范围查看诊断趋势。需要将单次折叠与 HTTP Trace 对应时，可在隔离的本地环境使用一条合成请求核对。折叠通过后，客户端还会核对本次请求的原生搜索权限。业务交付结果以执行记录的交付状态为准。
+
 `responses_system_prompt_placement` 独立于端点档位。默认 `instructions` 将系统提示词写入顶层。[OpenAI 的缓存规则](https://developers.openai.com/api/docs/guides/prompt-caching)（2026-12-14 核对）说明 GPT-6.2 起会把顶层指令追加在可缓存前缀之后。`developer_input` 在历史序列化完成后把非空系统提示词作为首条 developer 消息前置，顶层 `instructions` 默认发送空字符串；渠道可通过顶层固定字段 `responses_instructions_placeholder`（单行纯文本，最多 256 码点，禁止换行／控制字符／纯空白，不做环境变量展开）覆盖该空字符串，以兼容在空 `instructions` 时注入默认提示词的中转端点。系统提示词为空时两者均省略（普通探活在渠道启用 `developer_input` 与非空占位时携带极短系统提示词以经过完整投影路径）。逐轮变化的上下文留在当轮用户消息中；请求预算、能力包裁剪与历史调查估算均在占位生效时计入其 token 开销。
 
 前置消息只存在于出站请求中。`developer_input` 在配置校验和请求构建时拒绝 `extra_body` 覆盖 `input` 与 `instructions`。原生回放归属指纹仅在 `developer_input` 下追加放置参数，不纳入 `responses_instructions_placeholder`（也不纳入能力包 `cache_uuid` 摘要），切换或微调占位不会打断既有会话的原生回放与前缀缓存键。

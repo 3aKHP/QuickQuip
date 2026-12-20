@@ -23,11 +23,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
+from functools import partial
 import logging
 from typing import Any
 
 from quickquip.llm.provider.base import LLMProviderError, LLMResponse
-from quickquip.llm.provider.openai_responses.profiles import ResponsesProfile
+from quickquip.llm.provider.openai_responses.profiles import PROFILES, ResponsesProfile
 from quickquip.llm.provider.openai_responses.response import (
     _message_text,
     _plaintext_reasoning_text,
@@ -102,11 +104,29 @@ _FATAL_FAILURE_CODES = frozenset(
 )
 
 
+class _StreamReason(StrEnum):
+    VERIFIED = "verified"
+    INVALID_EVENT = "invalid_event"
+    INVALID_SEQUENCE = "invalid_sequence"
+    SEQUENCE_GAP = "sequence_gap"
+    SHARED_TEXT_CONFLICT = "shared_text_conflict"
+    MISSING_TERMINAL = "missing_terminal"
+    UPSTREAM_FAILURE = "upstream_failure"
+    TERMINAL_CONFLICT = "terminal_conflict"
+    INVALID_TERMINAL = "invalid_terminal"
+    TEXT_CONFLICT = "text_conflict"
+    REASONING_CONFLICT = "reasoning_conflict"
+    ARGUMENTS_CONFLICT = "arguments_conflict"
+    UNEXPECTED_ERROR = "unexpected_error"
+
+
 @dataclass
-class _SequenceGaps:
+class _StreamDiagnostics:
+    reason: _StreamReason = _StreamReason.UNEXPECTED_ERROR
+    shared_text_done: bool = False
     first_expected: int = 0
     first_received: int = 0
-    count: int = 0
+    gap_count: int = 0
 
 
 def fold_stream_events(
@@ -117,18 +137,31 @@ def fold_stream_events(
     profile: ResponsesProfile,
 ) -> LLMResponse:
     """把一次 SSE 流的事件列表折叠为终态 ``LLMResponse``（含交叉验证）。"""
-    gaps = _SequenceGaps()
-    outcome = "rejected"
+    diagnostics = _StreamDiagnostics()
     try:
-        response = _fold_events(events, provider_id, fallback_model, profile, gaps)
-        outcome = "verified"
+        response = _fold_events(events, provider_id, fallback_model, profile, diagnostics)
+        diagnostics.reason = _StreamReason.VERIFIED
         return response
     finally:
-        if gaps.count:
-            logger.warning(
-                "[%s] Responses sequence gaps=%d first_expected=%d first_received=%d outcome=%s",
-                provider_id, gaps.count, gaps.first_expected, gaps.first_received, outcome,
+        verified = diagnostics.reason is _StreamReason.VERIFIED
+        level = logging.WARNING if diagnostics.gap_count or not verified else logging.DEBUG
+        try:
+            logger.log(
+                level,
+                "Responses stream fold profile=%s outcome=%s reason=%s events=%d "
+                "gaps=%d first_expected=%s first_received=%s shared_text_done=%s",
+                profile.profile_id if profile.profile_id in PROFILES else "unknown",
+                "verified" if verified else "rejected",
+                diagnostics.reason,
+                len(events),
+                diagnostics.gap_count,
+                diagnostics.first_expected if diagnostics.gap_count else None,
+                diagnostics.first_received if diagnostics.gap_count else None,
+                diagnostics.shared_text_done,
             )
+        except Exception:
+            # A failed log sink must preserve the response or original provider error.
+            pass
 
 
 def _text_part(event: dict[str, Any]) -> tuple[int, int, str] | None:
@@ -182,7 +215,7 @@ def _verify_shared_text_sequences(
 
 def _fold_events(
     events: list[dict[str, Any]], provider_id: str, fallback_model: str,
-    profile: ResponsesProfile, gaps: _SequenceGaps,
+    profile: ResponsesProfile, diagnostics: _StreamDiagnostics,
 ) -> LLMResponse:
     streamed_content: list[str] = []
     streamed_reasoning: list[str] = []
@@ -194,10 +227,12 @@ def _fold_events(
     # 一旦出现无序号事件（中转剥除），序号校验退化为单调不减。
     saw_unnumbered = False
     implicit_index = False
-    shared_text_done = False
     logged_unknown_event_types: set[str] = set()
 
-    def _malformed(detail: str) -> LLMProviderError:
+    def _malformed(
+        detail: str, *, reason: _StreamReason = _StreamReason.INVALID_EVENT
+    ) -> LLMProviderError:
+        diagnostics.reason = reason
         return LLMProviderError(f"[{provider_id}] Responses 流畸形：{detail}")
 
     for position, event in enumerate(events):
@@ -213,7 +248,8 @@ def _fold_events(
             saw_unnumbered = True
         elif not isinstance(sequence, int) or isinstance(sequence, bool):
             raise _malformed(
-                f"事件序号从 {expected_sequence} 跳变到 {sequence}。"
+                f"事件序号从 {expected_sequence} 跳变到 {sequence}。",
+                reason=_StreamReason.INVALID_SEQUENCE,
             )
         elif sequence < expected_sequence:
             previous = events[position - 1] if position else {}
@@ -226,15 +262,18 @@ def _fold_events(
                 and _text_part(previous) == key
                 and key[0] == len(relay_done_items)
             ):
-                raise _malformed(f"事件序号从 {expected_sequence} 回跳到 {sequence}。")
-            shared_text_done = True
+                raise _malformed(
+                    f"事件序号从 {expected_sequence} 回跳到 {sequence}。",
+                    reason=_StreamReason.INVALID_SEQUENCE,
+                )
+            diagnostics.shared_text_done = True
         else:
             # 延后裁决前向缺口，让后续 failed/error 保留真实错误和重试分类。
             if sequence > expected_sequence and not saw_unnumbered:
-                if not gaps.count:
-                    gaps.first_expected = expected_sequence
-                    gaps.first_received = sequence
-                gaps.count += 1
+                if not diagnostics.gap_count:
+                    diagnostics.first_expected = expected_sequence
+                    diagnostics.first_received = sequence
+                diagnostics.gap_count += 1
             expected_sequence = sequence + 1
 
         if event_type in ("response.output_text.delta", "response.refusal.delta"):
@@ -284,14 +323,18 @@ def _fold_events(
         elif event_type == "response.completed":
             response_body = event.get("response")
             if not isinstance(response_body, dict):
-                raise _malformed("completed 事件缺少终态 response。")
+                raise _malformed(
+                    "completed 事件缺少终态 response。", reason=_StreamReason.INVALID_TERMINAL
+                )
             terminal = response_body
         elif event_type == "response.incomplete":
             # incomplete 是正常截断终态（reasoning 计入输出上限时常见）：
             # 折叠进终态由 parse_responses_body 归一为 length/原因终值。
             response_body = event.get("response")
             if not isinstance(response_body, dict):
-                raise _malformed("incomplete 事件缺少终态 response。")
+                raise _malformed(
+                    "incomplete 事件缺少终态 response。", reason=_StreamReason.INVALID_TERMINAL
+                )
             terminal = response_body
         elif event_type == "response.failed":
             # 载荷形状先守卫再取字段：畸形载荷以 malformed 终止，不允许
@@ -310,6 +353,7 @@ def _fold_events(
             # stream.ts：error != null && !fatal）；无 error 对象的 failed
             # 是终态失败，不做满额重发。
             fatal = not error or code in _FATAL_FAILURE_CODES
+            diagnostics.reason = _StreamReason.UPSTREAM_FAILURE
             raise LLMProviderError(
                 f"[{provider_id}] Responses 流失败（{code or 'unknown'}）：{message}",
                 status_code=400 if fatal else 500,
@@ -321,6 +365,7 @@ def _fold_events(
             code = error.get("code")
             if code is not None and not isinstance(code, str):
                 raise _malformed("错误事件的 code 类型无效。")
+            diagnostics.reason = _StreamReason.UPSTREAM_FAILURE
             if code in _FATAL_FAILURE_CODES:
                 # 与 response.failed 共用致命码判据：重试必然徒劳的码
                 # 直接终态拒绝。
@@ -362,6 +407,7 @@ def _fold_events(
                 )
 
     if terminal is None:
+        diagnostics.reason = _StreamReason.MISSING_TERMINAL
         raise LLMProviderError(
             f"[{provider_id}] Responses 流在 response.completed 前结束。",
             # 连接干净关闭导致的截断按传输层失败归类，交基座退避重试；
@@ -378,44 +424,58 @@ def _fold_events(
         and all(isinstance(item, dict) and item.get("type") in ("message", "reasoning")
                 for item in terminal["output"])
     )
-    if shared_text_done:
+    if diagnostics.shared_text_done:
         if (event_type != "response.completed" or terminal.get("status") != "completed"
                 or implicit_index or terminal.get("output") != relay_done_items):
-            raise _malformed("同号正文缺少可核验的完整终态。")
-        _verify_shared_text_sequences(events, relay_done_items, _malformed)
-    if gaps.count and not truncated_text and (
+            raise _malformed(
+                "同号正文缺少可核验的完整终态。", reason=_StreamReason.SHARED_TEXT_CONFLICT
+            )
+        _verify_shared_text_sequences(
+            events, relay_done_items, partial(_malformed, reason=_StreamReason.SHARED_TEXT_CONFLICT)
+        )
+    if diagnostics.gap_count and not truncated_text and (
         not profile.reconcile_relay_items
         or implicit_index
         or not relay_done_items
         or terminal.get("output") != relay_done_items
     ):
         raise _malformed(
-            f"事件序号缺口（预期 {gaps.first_expected}，收到 {gaps.first_received}），"
-            "无法确认流式输出完整。"
+            f"事件序号缺口（预期 {diagnostics.first_expected}，"
+            f"收到 {diagnostics.first_received}），无法确认流式输出完整。",
+            reason=_StreamReason.SEQUENCE_GAP,
         )
 
     effective_terminal = _reconcile_relay_terminal(
-        terminal, relay_done_items, profile=profile, fail=_malformed
+        terminal, relay_done_items, profile=profile,
+        fail=partial(_malformed, reason=_StreamReason.TERMINAL_CONFLICT),
     )
-    response = parse_responses_body(
-        effective_terminal,
-        provider_id=provider_id,
-        fallback_model=fallback_model,
-        profile=profile,
-    )
+    try:
+        response = parse_responses_body(
+            effective_terminal,
+            provider_id=provider_id,
+            fallback_model=fallback_model,
+            profile=profile,
+        )
+    except LLMProviderError:
+        diagnostics.reason = _StreamReason.INVALID_TERMINAL
+        raise
 
     content = "".join(streamed_content)
     raw_text = _message_text(response.native_blocks, render_citations=False)
     if content and content != raw_text:
-        raise _malformed("流式正文与终态 items 不一致。")
+        raise _malformed("流式正文与终态 items 不一致。", reason=_StreamReason.TEXT_CONFLICT)
     reasoning = "".join(streamed_reasoning)
     if reasoning and reasoning != _summary_text(response.native_blocks or []):
-        raise _malformed("流式 reasoning 与终态 items 不一致。")
+        raise _malformed(
+            "流式 reasoning 与终态 items 不一致。", reason=_StreamReason.REASONING_CONFLICT
+        )
     plaintext_reasoning = "".join(streamed_plaintext_reasoning)
     if plaintext_reasoning and plaintext_reasoning != _plaintext_reasoning_text(
         response.native_blocks or []
     ):
-        raise _malformed("流式明文 reasoning 与终态 items 不一致。")
+        raise _malformed(
+            "流式明文 reasoning 与终态 items 不一致。", reason=_StreamReason.REASONING_CONFLICT
+        )
     output_items = effective_terminal.get("output") or []
     for output_index, arguments_text in streamed_arguments.items():
         item = (
@@ -426,12 +486,14 @@ def _fold_events(
         if not isinstance(item, dict) or item.get("type") != "function_call":
             raise _malformed(
                 f"流式 function arguments（output index {output_index}）"
-                "在终态没有对应的 function_call item。"
+                "在终态没有对应的 function_call item。",
+                reason=_StreamReason.ARGUMENTS_CONFLICT,
             )
         if item.get("arguments") != arguments_text:
             raise _malformed(
                 f"流式 function arguments（output index {output_index}）"
-                "与终态 item 不一致。"
+                "与终态 item 不一致。",
+                reason=_StreamReason.ARGUMENTS_CONFLICT,
             )
     return response
 
