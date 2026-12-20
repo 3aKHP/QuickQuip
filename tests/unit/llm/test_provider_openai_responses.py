@@ -3436,3 +3436,54 @@ def test_plaintext_reasoning_coordinate_and_lifecycle_checks_fail_closed(alias, 
 
     with pytest.raises(LLMProviderError):
         _fold(events, "responses-plaintext-reasoning")
+
+
+@pytest.mark.parametrize("profile_id", ["openai-public", "codex-http-relay"])
+def test_non_plaintext_profiles_reject_plaintext_reasoning_stream_alias(profile_id):
+    events = [
+        {"type": "response.created", "sequence_number": 0},
+        {"type": "response.reasoning.delta", "sequence_number": 1, "delta": "step"},
+        {"type": "response.reasoning.done", "sequence_number": 2, "text": "step"},
+        {
+            "type": "response.completed",
+            "sequence_number": 3,
+            "response": _completed_body(
+                [
+                    {
+                        "type": "reasoning",
+                        "id": "rs_np",
+                        "content": [{"type": "reasoning_text", "text": "step"}],
+                    },
+                    {
+                        "type": "message",
+                        "id": "msg_np",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "ok"}],
+                    },
+                ]
+            ),
+        },
+    ]
+    with pytest.raises(LLMProviderError, match="不支持的 reasoning content"):
+        _fold(events, profile_id)
+
+
+def test_coordinate_less_done_guards_non_iterable_terminal_content():
+    for event_type, item_type in (
+        ("response.output_text.done", "message"),
+        ("response.reasoning_text.done", "reasoning"),
+    ):
+        events = [
+            {"type": "response.created", "sequence_number": 0},
+            {"type": event_type, "sequence_number": 1, "text": "x"},
+            {
+                "type": "response.completed",
+                "sequence_number": 2,
+                "response": _completed_body(
+                    [{"type": item_type, "role": "assistant", "content": 123}]
+                ),
+            },
+        ]
+        with pytest.raises(LLMProviderError):
+            _fold(events, "responses-plaintext-reasoning")

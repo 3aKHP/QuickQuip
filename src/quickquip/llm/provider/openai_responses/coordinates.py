@@ -282,8 +282,10 @@ def validate_stream_item_coordinates(
                     matching = [
                         part.get(value_key)
                         for item in output_items
-                        if isinstance(item, dict) and item.get("type") == "message"
-                        for part in (item.get("content") or [])
+                        if isinstance(item, dict)
+                        and item.get("type") == "message"
+                        and isinstance(item.get("content"), list)
+                        for part in item["content"]
                         if isinstance(part, dict) and part.get("type") == want_type
                     ]
                     if len(matching) == 1 and done_val != matching[0]:
@@ -293,6 +295,19 @@ def validate_stream_item_coordinates(
             if idx in closed_items or terminal_item.get("type") != "message":
                 raise fail_text("正文事件的位置或生命周期无效。")
             if "content_index" not in event:
+                if is_done and value_key in event:
+                    done_val = event[value_key]
+                    if not isinstance(done_val, str):
+                        raise fail_text("正文完成事件内容类型无效。")
+                    parts = terminal_item.get("content")
+                    if isinstance(parts, list):
+                        matching = [
+                            part.get(value_key)
+                            for part in parts
+                            if isinstance(part, dict) and part.get("type") == want_type
+                        ]
+                        if len(matching) == 1 and done_val != matching[0]:
+                            raise fail_text("分段完成文本与终态不一致。")
                 continue
             c_idx = event["content_index"]
             parts = terminal_item.get("content")
@@ -388,8 +403,10 @@ def validate_stream_item_coordinates(
                     matching = [
                         part.get("text")
                         for item in output_items
-                        if isinstance(item, dict) and item.get("type") == "reasoning"
-                        for part in (item.get("content") or [])
+                        if isinstance(item, dict)
+                        and item.get("type") == "reasoning"
+                        and isinstance(item.get("content"), list)
+                        for part in item["content"]
                         if isinstance(part, dict) and part.get("type") == "reasoning_text"
                     ]
                     if len(matching) == 1 and done_val != matching[0]:
@@ -399,6 +416,19 @@ def validate_stream_item_coordinates(
             if idx in closed_items or terminal_item.get("type") != "reasoning":
                 raise fail_reasoning("明文 reasoning 事件的位置或生命周期无效。")
             if "content_index" not in event:
+                if is_done and "text" in event:
+                    done_val = event["text"]
+                    if not isinstance(done_val, str):
+                        raise fail_reasoning("明文 reasoning 完成事件内容类型无效。")
+                    parts = terminal_item.get("content")
+                    if isinstance(parts, list):
+                        matching = [
+                            part.get("text")
+                            for part in parts
+                            if isinstance(part, dict) and part.get("type") == "reasoning_text"
+                        ]
+                        if len(matching) == 1 and done_val != matching[0]:
+                            raise fail_reasoning("明文 reasoning 分段完成文本与终态不一致。")
                 continue
             c_idx = event["content_index"]
             parts = terminal_item.get("content")
