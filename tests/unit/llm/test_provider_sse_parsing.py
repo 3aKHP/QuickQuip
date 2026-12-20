@@ -31,6 +31,7 @@ from quickquip.llm.provider import trace
 from quickquip.llm.provider.base import _SSETextCapture
 from quickquip.llm.provider.openai_responses.sse import (
     SSEFrameErrorKind,
+    _iter_sse_lines,
     decode_responses_sse,
 )
 from quickquip.llm.provider.retry import RetryPolicy
@@ -898,3 +899,62 @@ async def test_responses_sse_cancellation_closes_pending_trace(monkeypatch, tmp_
     assert detail["state"] == "error"
     assert detail["error_type"] == "CancelledError"
     assert "response.created" in detail["response_raw_text"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", []),
+        ("single", ["single"]),
+        ("\n", [""]),
+        ("\r\n", [""]),
+        ("\r", [""]),
+        ("a\nb\n", ["a", "b"]),
+        ("a\r\nb\r\n", ["a", "b"]),
+        ("a\rb\r", ["a", "b"]),
+        ("a\r\r\nb\n\r\nc\r\n\rd", ["a", "", "b", "", "c", "", "d"]),
+        ("first\rmiddle\nlast", ["first", "middle", "last"]),
+        ("first\nmiddle\rlast", ["first", "middle", "last"]),
+        ("u\u2028v\u0085w\x0bx\x0cy\u2029z\n", ["u\u2028v\u0085w\x0bx\x0cy\u2029z"]),
+    ],
+)
+def test_responses_sse_iter_lines_strict_delimiter_matrix(raw, expected):
+    """Line splitter handles LF, CRLF, bare CR, and mixed sequences without Unicode splitting."""
+    assert list(_iter_sse_lines(raw)) == expected
+
+
+@pytest.mark.parametrize("sep", ["\n", "\r", "\r\n"])
+def test_responses_sse_many_short_lines_stays_linear(sep):
+    """Regression guard: many short lines (LF, CR, CRLF, mixed) must scan in linear time.
+
+    Rescanning the tail for a missing CR or LF on every line causes quadratic blowup
+    on long pure-LF or pure-CR streams; cached delimiter positions keep 20k lines
+    in single-digit milliseconds.
+    """
+    short_line = 'data: {"type":"response.output_text.delta","sequence_number":1,"delta":"x"}'
+    line_count = 20_000
+    raw = (short_line + sep) * line_count
+
+    started = time.perf_counter()
+    split_count = sum(1 for _ in _iter_sse_lines(raw))
+    elapsed = time.perf_counter() - started
+    assert split_count == line_count
+    assert elapsed < 1.0, (
+        f"_iter_sse_lines took {elapsed:.3f}s for {line_count} lines (sep={sep!r}); "
+        "expected linear single-pass scanning"
+    )
+
+    # Also verify full decode_responses_sse on 4,000 events (8,000 lines), including
+    # a stream that mixes a single trailing CR into an otherwise pure-LF payload.
+    event_count = 4_000
+    stream_text = (short_line + sep + sep) * event_count
+    if sep == "\n":
+        stream_text = stream_text[:-1] + "\r"
+    started = time.perf_counter()
+    decoded = decode_responses_sse(stream_text)
+    decode_elapsed = time.perf_counter() - started
+    assert len(decoded.events) == event_count
+    assert decoded.issues == ()
+    assert decode_elapsed < 2.0, (
+        f"decode_responses_sse took {decode_elapsed:.3f}s for {event_count} events (sep={sep!r})"
+    )
