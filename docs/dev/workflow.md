@@ -72,7 +72,7 @@ QuickQuip 将“**质量门禁**”与“**操作授权**”拆分为两条完�
 - 目标提交**已通过本轮 Tier 1／Tier 2 代码 CR 或发布专项 CR，且无新增未审提交**：Pre-Deploy CR 聚焦上述四项运维与回滚边界即可。
 - 目标提交**未经代码 CR**（例如 Quick PR 直接上生产，或合并前特性分支试运行）：Pre-Deploy CR 同时覆盖高风险边界的代码快检（协议处理、持久化、敏感词出口、群隔离、Web 鉴权与部署脚本）。
 
-输出沿用四分类（`Blocking`、`Should-fix`、`Nits`、`Verified claims`、`Not verified`），**0 未解 Blocking 方可执行部署**。若合并前试运行发现回归，立即记录日志证据并在可逆前提下切回上一发行版，严禁带着已知回归继续 `LAND`。
+评审输出统一包含 `Blocking`、`Should-fix`、`Nits`、`Verified claims` 和 `Not verified`，**0 未解 Blocking 方可执行部署**。若合并前试运行发现回归，立即记录日志证据并在可逆前提下切回上一发行版，严禁带着已知回归继续 `LAND`。
 
 ## SubAgent 并行开发规范
 
@@ -134,7 +134,7 @@ CI 中的依赖漏洞审计门禁（当前为 `.github/workflows/_tests.yml` 的
 仅当上游尚无补丁版本，或补丁包含破坏性大版本变化无法快速采纳时，才允许走临时豁免：
 
 1. **禁止弱化整条门禁**：不得将 CI 审计步骤改为 `continue-on-error`，也不得跳过未改动锁文件的审计检查。
-2. **按精确公告 ID 豁免**：仅对单条已分诊公告启用精确忽略（前端通过 `frontend/package.json` 的 `pnpm.auditConfig.ignoreCves`，Python 通过 `pip-audit --ignore-vuln <ID>`）。
+2. **按精确公告 ID 豁免**：仅对单条已分诊公告启用精确忽略（前端通过 `frontend/package.json` 的 `pnpm.auditConfig.ignoreCves` 忽略 CVE 或 `pnpm.auditConfig.ignoreGhsas` 忽略 GHSA，Python 通过 `pip-audit --ignore-vuln <ID>`）。
 3. **强制留痕与到期复核**：在 commit、PR 说明与维护记录中明确登记公告 ID、适用性／不可达证据、适用平台或部署范围、负责人及**明确的复核到期日**。到期前必须重新分诊——补丁可用即采纳并移除豁免，禁止静默续期。
 
 ### 4. 与 SLD 及 Release 门禁的联动
