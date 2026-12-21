@@ -255,7 +255,7 @@
                   <label>
                     思考档位
                     <span v-if="draftTriState.reasoning_effort !== null" class="override-badge">已覆盖</span>
-                    <UiInfoTip text="该会话的思考档位覆盖（等效群内指令 /llm effort）：六档 low/medium/high/xhigh/max/ultra；选「跟随 provider 配置档」即沿用 LLM 配置 中生效 provider 的 reasoning_effort，provider 留空时回模型默认档（不发送思考参数）。" />
+                    <UiInfoTip text="该会话的思考档位覆盖（等效群内指令 /llm effort）：六档 low/medium/high/xhigh/max/ultra；选「跟随 provider 配置档」即沿用 LLM 配置 中生效 provider 的 reasoning_effort，provider 留空时回模型默认档（不发送思考参数）。若切换后出现 400 等 4xx 错误，说明该渠道或模型不支持此档位，切回「跟随 provider 配置档」（或群内发送 /llm effort default）即可恢复。" />
                   </label>
                   <select v-model="draftTriState.reasoning_effort">
                     <option :value="null">跟随 provider 配置档（当前：{{ effortFollowHint }}）</option>
@@ -438,11 +438,12 @@ const defaults = computed(() => options.value?.defaults || {})
 /** 六档词表：与后端 REASONING_EFFORT_CHOICES（llm/config.py）保持一致 */
 const EFFORT_CHOICES = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 
-const effortFollowHint = computed(() => {
+const effectiveProvider = computed(() => {
   const providerId = draftTriState.value.provider_id ?? defaults.value.provider_id
-  const provider = providers.value.find(p => p.id === providerId)
-  return provider?.reasoning_effort || '默认'
+  return providers.value.find(p => p.id === providerId)
 })
+
+const effortFollowHint = computed(() => effectiveProvider.value?.reasoning_effort || '默认')
 
 function defaultHint(field: keyof GroupSettingsDefaults): string {
   const value = defaults.value[field]
@@ -452,17 +453,9 @@ function defaultHint(field: keyof GroupSettingsDefaults): string {
   return String(value)
 }
 
-const modelPlaceholder = computed(() => {
-  const providerId = draftTriState.value.provider_id ?? defaults.value.provider_id
-  const provider = providers.value.find(p => p.id === providerId)
-  return provider?.default_model || '默认 model'
-})
+const modelPlaceholder = computed(() => effectiveProvider.value?.default_model || '默认 model')
 
-const modelSuggestions = computed(() => {
-  const providerId = draftTriState.value.provider_id ?? defaults.value.provider_id
-  const provider = providers.value.find(p => p.id === providerId)
-  return provider?.models || []
-})
+const modelSuggestions = computed(() => effectiveProvider.value?.models || [])
 
 function onRefresh() {
   if (hasChanges.value && !confirm('当前修改未保存，刷新会丢失。是否继续？')) return
