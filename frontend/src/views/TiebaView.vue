@@ -1,11 +1,12 @@
 <template>
   <div class="tieba-view">
-    <UiPageHeader title="贴吧帖子池" subtitle="只读视图，依赖 tieba 爬虫后台同步的数据">
+    <UiPageHeader title="贴吧帖子池" subtitle="管理贴吧配置与本地帖子池缓存">
       <template #actions>
         <div class="page-actions">
+          <UiButton icon="Settings" @click="showConfig = true">贴吧配置</UiButton>
           <UiButton icon="RefreshCw" :loading="loading" @click="loadAll">刷新</UiButton>
           <UiButton icon="Download" :loading="syncing" @click="confirmSyncAll">立即同步全部</UiButton>
-          <UiInfoTip text="除后台按 TIEBA_SYNC_INTERVAL_SECONDS 周期自动同步外，点此立即手动全量同步各吧缓存。" />
+          <UiInfoTip text="立即同步所有已配置贴吧的缓存。自动同步间隔在「贴吧配置」中设置。" />
           <UiButton icon="Radar" :disabled="!selectedForum" :loading="peeking" @click="peekSelected">现爬一条</UiButton>
           <UiInfoTip text="实时抓取该吧首页帖子、优先随机返回带图帖，仅预览不写入本地帖子池。" />
         </div>
@@ -72,7 +73,7 @@
                     <div class="thread-title">
                       <span class="title-text">{{ t.title }}</span>
                       <UiTag v-if="t.was_sent" size="sm" variant="success">已发送过</UiTag>
-                      <UiInfoTip v-if="t.was_sent" text="该帖此前已通过群内 /tieba 指令推送到群聊；随机抽帖时会避开最近发送过的若干条（TIEBA_RANDOM_AVOID_RECENT）。" />
+                      <UiInfoTip v-if="t.was_sent" text="该帖已通过群内 /tieba 指令发送。随机抽帖回避的近期已发条数在「贴吧配置」中设置。" />
                       <UiTag v-if="t.is_deleted" size="sm" variant="danger">已删除</UiTag>
                       <UiTag v-if="t.image_count" size="sm">{{ t.image_count }} 图</UiTag>
                     </div>
@@ -97,6 +98,7 @@
     </div>
 
     <ThreadDetailDialog v-if="detail" :detail="detail" @close="detail = null" />
+    <TiebaConfigDialog v-if="showConfig" @close="showConfig = false" @saved="loadAll" />
   </div>
 </template>
 
@@ -111,6 +113,7 @@ import UiLoading from '../components/ui/UiLoading.vue'
 import UiEmpty from '../components/ui/UiEmpty.vue'
 import UiInfoTip from '../components/ui/UiInfoTip.vue'
 import ThreadDetailDialog from '../components/tieba/ThreadDetailDialog.vue'
+import TiebaConfigDialog from '../components/tieba/TiebaConfigDialog.vue'
 import { listTiebaForums, fetchTiebaThreads, fetchTiebaThread, tiebaImgProxyUrl, peekTiebaThread } from '../api/tieba'
 import type { TiebaForumInfo, TiebaThread, TiebaThreadRow } from '../api/tieba'
 import { useTiebaSync } from '../composables/useTiebaSync'
@@ -122,6 +125,7 @@ const LIST_SOFT_CAP = 500
 const forums = ref<TiebaForumInfo[]>([])
 const loading = ref(false)
 const loadError = ref<string | null>(null)
+const showConfig = ref(false)
 
 const peeking = ref(false)
 

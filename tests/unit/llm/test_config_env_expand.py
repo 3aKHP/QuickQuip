@@ -20,11 +20,8 @@ CONFIG_WITH_ENV_VARS = textwrap.dedent(
 
     [tools]
     enabled = []
-    discovery_mode = "on"
-    discovery_min_tools = 3
-    discovery_search_limit = 4
-    discovery_max_loaded_tools = 9
-    always_loaded = ["tool_search", "tool_list", "search_web"]
+    max_main_tools = "${QQ_TEST_TOOL_LIMIT:-48}"
+    max_main_schema_tokens = 18000
 
     [[mcp.servers]]
     id = "expand"
@@ -56,6 +53,7 @@ def test_env_expand_with_explicit_values(tmp_path: Path, monkeypatch):
     config_path.write_text(CONFIG_WITH_ENV_VARS, encoding="utf-8")
 
     monkeypatch.setenv("QQ_TEST_ENABLED", "true")
+    monkeypatch.setenv("QQ_TEST_TOOL_LIMIT", "33")
     monkeypatch.setenv("QQ_TOOL_CALLING_ENABLED", "true")
     monkeypatch.setenv("QQ_MCP_ENABLED", "true")
     monkeypatch.setenv("QQ_MCP_SERVER_ENABLED", "true")
@@ -63,11 +61,8 @@ def test_env_expand_with_explicit_values(tmp_path: Path, monkeypatch):
     loaded = llm_runtime_module.load_llm_config(config_path)
     assert loaded.runtime.enabled is True
     assert loaded.runtime.tool_calling_enabled is True
-    assert loaded.tools.discovery_mode == "on"
-    assert loaded.tools.discovery_min_tools == 3
-    assert loaded.tools.discovery_search_limit == 4
-    assert loaded.tools.discovery_max_loaded_tools == 9
-    assert loaded.tools.always_loaded == ["tool_search", "tool_list", "search_web"]
+    assert loaded.tools.max_main_tools == 33
+    assert loaded.tools.max_main_schema_tokens == 18000
     assert loaded.mcp.enabled is True
     assert loaded.mcp.servers[0].enabled is True
     assert loaded.mcp.servers[0].include_tools == ["search_code", "get_file_contents"]

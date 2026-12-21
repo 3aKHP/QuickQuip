@@ -60,6 +60,8 @@ unsubscribe_gold = 500
 decay_rate_high = 0.01
 # [-50, 50] 范围内的调整率：正长度缩短此比例，负长度绝对值增加此值的 0.8 倍
 decay_rate_normal = 0.005
+# 打胶增长公式尺度参数（越大随当前长度放大的增长越缓和）
+glue_growth_scale = 500.0
 # 打胶凹侧 sublinear 加深强度（越大凹侧萎缩越深，1.0 为线性基准）
 glue_neg_shrink_depth = 1.0
 

@@ -58,7 +58,7 @@
       <p v-else-if="health && !healthError" class="health-empty">近 {{ health.days }} 天无总结族调用记录。</p>
     </UiCard>
 
-    <p v-if="groupId && !selected && !listLoading" class="pub-legend">「已发布」= 已推送到群聊；「未发布」= 已生成、等待下次调度推送。</p>
+    <p v-if="groupId && !selected && !listLoading" class="pub-legend">「已发布」表示已推送到群聊。「发布受阻」表示安全检查未通过，已停止自动补发。</p>
 
     <div v-if="listError" class="error-block">
       <UiIcon name="CircleX" :size="16" />
@@ -86,7 +86,8 @@
             <span class="meta" :title="`${item.model} · ${item.charCount} 字`">
               {{ item.model }} · {{ item.charCount }} 字
             </span>
-            <UiTag class="status-tag" :variant="item.published ? 'success' : 'warn'">
+            <UiTag v-if="item.blocked" class="status-tag" variant="danger">发布受阻</UiTag>
+            <UiTag v-else class="status-tag" :variant="item.published ? 'success' : 'warn'">
               {{ item.published ? '已发布' : '未发布' }}
             </UiTag>
           </div>
@@ -118,10 +119,13 @@
           <span>{{ detailError }}</span>
         </div>
 
-        <div v-else class="sum-body markdown-body" v-html="renderedContent" />
+        <template v-else>
+          <UiTag v-if="detail?.publication_blocked" variant="danger">发布受阻，已停止自动补发</UiTag>
+          <div class="sum-body markdown-body" v-html="renderedContent" />
+        </template>
 
         <details v-if="detail && !detailLoading && !detailError" class="genlog" @toggle="onGenLogToggle">
-          <summary>生成日志<UiInfoTip text="记录这份报文生成时经历的每一跳模型调用：按级联配置依次尝试，前一跳未被采纳（空响应/异常结束/调用失败）才走下一跳，「被采纳」的一跳即为正文来源。" /></summary>
+          <summary>生成日志<UiInfoTip text="每次生成首次命中拦截词时，当前模型可重新生成一次。仍未通过时，按级联顺序尝试后续模型。每次调用的费用分别记录。" /></summary>
           <UiLoading v-if="genLogLoading" text="正在读取生成日志" />
           <div v-else-if="genLogError" class="error-block">
             <UiIcon name="CircleX" :size="16" />
@@ -186,6 +190,7 @@ interface SummaryListItem {
   model: string
   charCount: number | string
   published: boolean
+  blocked: boolean
 }
 
 interface TabConfig {
@@ -263,6 +268,7 @@ const normalizedList = computed<SummaryListItem[]>(() => {
         model: item.model_used || '—',
         charCount: item.char_count ?? '—',
         published: Boolean(item.published_at),
+        blocked: item.publication_blocked,
       }
     })
     .filter(item => item.key && item.key !== '未知')
@@ -296,16 +302,18 @@ const outcomeLabels: Record<string, string> = {
   accepted: '已接受正文',
   discarded_finish: '完成原因异常',
   discarded_empty: '空响应',
+  discarded_sensitive: '敏感词拦截',
+  discarded_scan_error: '安全检查异常',
   provider_error: '调用失败',
   cancelled: '已取消',
   unknown: '历史未知',
 }
 
 // 「异常」表头说明：标签名直接引用 outcomeLabels，避免与映射表漂移；gloss 需随语义同步
-const outcomeTip = `各异常标签含义：${outcomeLabels.discarded_finish} = 模型非正常结束（截断/内容过滤等），正文被丢弃；${outcomeLabels.discarded_empty} = 模型返回空文本；${outcomeLabels.provider_error} = 服务商报错；${outcomeLabels.cancelled} = 请求中途被取消；${outcomeLabels.unknown} = 旧版本未记录该次结果。`
+const outcomeTip = `${outcomeLabels.discarded_sensitive}表示正文被过滤，${outcomeLabels.discarded_scan_error}表示无法完成扫描。${outcomeLabels.discarded_finish} = 模型非正常结束（截断/内容过滤等），正文被丢弃；${outcomeLabels.discarded_empty} = 模型返回空文本；${outcomeLabels.provider_error} = 服务商报错；${outcomeLabels.cancelled} = 请求中途被取消；${outcomeLabels.unknown} = 旧版本未记录该次结果。`
 
 const linkTip = '三条生成链路：日报 = 每日群聊总结；简报 = 早/午/晚播报（LLM 配置 [daily_briefing]，直接发群、不在下方归档列表）；周月报 = 周报与月报共用同一链路统计。'
-const acceptTip = '该跳响应被采纳的判定：正文非空且模型正常结束（finish_reason 为 stop/end_turn/stop_sequence/eos 之一）；级联中未被采纳才会尝试下一跳。'
+const acceptTip = '正文非空且完成原因正常或未上报。日报和周月报还需通过生成时的安全检查。'
 
 function outcomeLabel(outcome: string): string {
   return outcomeLabels[outcome] ?? outcome

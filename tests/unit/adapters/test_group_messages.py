@@ -20,6 +20,7 @@ import quickquip.chat.awakening.config as awakening_config_module
 import quickquip.chat.awakening.state as awakening_state_module
 from quickquip.adapters.nonebot._llm_reply import reset_mention_cooldowns
 from quickquip.chat.repeat_detector import RepeatAction
+from quickquip.chat.rule_switch import GroupRuleSwitch
 from quickquip.chat.awakening import (
     AwakeningConfig,
     AwakeningDefaults,
@@ -285,6 +286,33 @@ def test_plain_rule_reply_cq_literal_stays_text():
     assert _segment_snapshot(outbound) == [("text", {"text": "[CQ:at,qq=10001]"})]
 
 
+async def test_qa_judge_receives_prior_human_mention(harness_factory, monkeypatch):
+    h = harness_factory()
+    monkeypatch.setattr(
+        awakening_config_module, "_config",
+        AwakeningConfig(defaults=AwakeningDefaults(qa_threshold=0.5)),
+    )
+    monkeypatch.setattr(gm, "fetch_mention_names", AsyncMock(return_value={"42": "小周"}))
+    h.svc.quick_judge_detailed.return_value = QuickJudgeResult(
+        text='{"score": 0.1}', outcome="ok", provider_id="prov", model="test-model",
+    )
+
+    await h.handle(DummyGroupEvent(DummyMessage([
+        at_seg("42"), text_seg(" 然后我上传了文件"),
+    ]), message_id="previous"))
+    await h.handle(DummyGroupEvent(
+        DummyMessage([text_seg("怎么识别")]), message_id="current",
+    ))
+
+    h.svc.quick_judge_detailed.assert_awaited_once()
+    prompt = h.svc.quick_judge_detailed.await_args.args[0]
+    assert "然后我上传了文件" in prompt
+    assert "QQ42" in prompt and "当前发言人" in prompt and "距当前秒数" in prompt
+    assert prompt.count("怎么识别") == 1
+    h.svc.generate_reply.assert_not_awaited()
+    assert h.recorder.sent == []
+
+
 async def test_passive_trigger_excludes_current_message_from_context(harness_factory):
     h = harness_factory()
     h.awakening_state.bot_messages.add(
@@ -500,53 +528,49 @@ def _snap_with_jingzi():
     return IdentitySnapshot(index=index, names={})
 
 
-async def test_explicit_reply_quotes_trigger_message(harness_factory):
-    """主动触发：最终单发带 reply 段引用触发消息。"""
-    h = harness_factory(_llm_settings(allow_prefix=True))
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "passive"])
+@pytest.mark.parametrize("quote_enabled", [True, False], ids=["default", "disabled"])
+async def test_quote_switch_controls_each_turn_and_final_reply(
+    harness_factory, monkeypatch, explicit, quote_enabled,
+):
+    h = harness_factory(_llm_settings(allow_prefix=explicit))
+    h.svc.config.runtime.reply_send_interval_ms = 0
+    switches = GroupRuleSwitch()
+    monkeypatch.setattr(gm, "rule_switch", switches)
+    if not quote_enabled:
+        assert switches.disable(100, "llm_quote_reply")
 
-    event = DummyGroupEvent(
-        DummyMessage([text_seg("/ai 你好")]), message_id="12345"
-    )
-    await h.handle(event)
+    if explicit:
+        text = "/ai 你好"
+    else:
+        h.awakening_state.bot_messages.add(
+            100, "the Kubernetes deployment failed with ImagePullBackOff"
+        )
+        _seed_recent(h, ["早上好", "今天吃什么"])
+        text = "Kubernetes ImagePullBackOff again?"
 
-    sent = h.recorder.sent[-1]
-    assert sent[0].type == "reply"
-    assert sent[0].data["id"] == "12345"
-    assert sent[1].type == "text"
+    batches = (("第一轮第一段", "第一轮第二段"), ("第二轮第一段", "第二轮第二段"))
 
+    async def generate_reply(*, delivery_sink, **kwargs):
+        for turn, chunks in enumerate(batches):
+            async with delivery_sink.turn_batch() as send:
+                for index, chunk in enumerate(chunks):
+                    await send(f"chunk-{turn}-{index}", {"text": chunk})
+        return {"reply": "最终答复", "llm_used": True}
 
-async def test_quote_reply_switch_off_sends_plain(harness_factory, monkeypatch):
-    """llm_quote_reply 关闭后，回复不带引用段。"""
-    h = harness_factory(_llm_settings(allow_prefix=True))
-    monkeypatch.setattr(gm, "rule_switch", FakeRuleSwitch(disabled={"llm_quote_reply"}))
-
-    event = DummyGroupEvent(
-        DummyMessage([text_seg("/ai 你好")]), message_id="12345"
-    )
-    await h.handle(event)
-
-    sent = h.recorder.sent[-1]
-    assert all(seg.type != "reply" for seg in sent)
-
-
-async def test_passive_reply_quotes_trigger_message(harness_factory):
-    """被动唤醒（提问/兴趣触发）：回复同样引用触发消息。"""
-    h = harness_factory()
-    h.awakening_state.bot_messages.add(
-        100, "the Kubernetes deployment failed with ImagePullBackOff"
-    )
-    _seed_recent(h, ["早上好", "今天吃什么"])
-
-    event = DummyGroupEvent(
-        DummyMessage([text_seg("Kubernetes ImagePullBackOff again?")]),
-        message_id="23456",
-    )
+    h.svc.generate_reply.side_effect = generate_reply
+    event = DummyGroupEvent(DummyMessage([text_seg(text)]), message_id="12345")
     await h.handle(event)
 
     h.svc.generate_reply.assert_awaited_once()
-    sent = h.recorder.sent[-1]
-    assert sent[0].type == "reply"
-    assert sent[0].data["id"] == "23456"
+    quote = [("reply", {"id": "12345"})] if quote_enabled else []
+    assert [_segment_snapshot(message) for message in h.recorder.sent] == [
+        [*quote, ("text", {"text": "第一轮第一段"})],
+        [("text", {"text": "第一轮第二段"})],
+        [*quote, ("text", {"text": "第二轮第一段"})],
+        [("text", {"text": "第二轮第二段"})],
+        [*quote, ("text", {"text": "最终答复"})],
+    ]
 
 
 def _enable_at_mention(h, monkeypatch):
@@ -613,3 +637,217 @@ async def test_at_mention_switch_off_keeps_name_as_text(harness_factory, monkeyp
     assert all(seg.type != "at" for seg in sent)
     text = "".join(seg.data.get("text", "") for seg in sent)
     assert "@镜子 说得对" in text
+
+
+# ── 显式 LLM 限流：按群隔离、可观测性（日志 + BOT_ACTION_TRACE）与冷却提示 ──
+
+
+async def test_explicit_llm_rate_limit_isolates_groups_and_notifies_with_cooldown(
+    harness_factory, monkeypatch, caplog,
+):
+    import quickquip.adapters.nonebot._llm_reply as llm_reply_module
+    from quickquip.common.rate_limit import KeyedRateLimiter
+
+    llm_reply_module.reset_rate_limit_notice_cooldowns()
+    llm_reply_module.reset_delivery_throttle()
+    try:
+        h = harness_factory(_llm_settings(allow_prefix=True))
+        h.svc.config.runtime.reply_send_interval_ms = 0
+        limiter = KeyedRateLimiter(
+            rule_limits={
+                "llm_chat": {"global_limit": 2, "user_limit": 1, "scope": "group", "window": 60},
+            },
+            window_seconds=60,
+        )
+        monkeypatch.setattr(gm, "rate_limiter", limiter)
+        traces: list[dict] = []
+        monkeypatch.setattr(
+            llm_reply_module,
+            "log_bot_action_trace",
+            lambda **kwargs: traces.append(kwargs) or {},
+        )
+
+        # Group 100: u1 and u2 fill global_limit=2.
+        await h.handle(
+            DummyGroupEvent(
+                DummyMessage([text_seg("/ai 一")]), group_id=100, user_id=1, message_id="101",
+            )
+        )
+        await h.handle(
+            DummyGroupEvent(
+                DummyMessage([text_seg("/ai 二")]), group_id=100, user_id=2, message_id="102",
+            )
+        )
+        assert h.svc.generate_reply.await_count == 2
+        sent_before = len(h.recorder.sent)
+
+        # Group 100: u3 hits global_limit -> blocked, logged, traced, and sends one notice.
+        with caplog.at_level("WARNING", logger=llm_reply_module.__name__):
+            await h.handle(
+                DummyGroupEvent(
+                    DummyMessage([text_seg("/ai 三")]), group_id=100, user_id=3, message_id="103",
+                )
+            )
+            # u4 also hits global_limit within cooldown -> blocked & traced, no duplicate notice.
+            await h.handle(
+                DummyGroupEvent(
+                    DummyMessage([text_seg("/ai 四")]), group_id=100, user_id=4, message_id="104",
+                )
+            )
+
+        assert h.svc.generate_reply.await_count == 2
+        assert len(h.recorder.sent) == sent_before + 1
+        notice_text = "".join(seg.data.get("text", "") for seg in h.recorder.sent[-1])
+        assert "群内提问太密集" in notice_text
+        assert len(traces) == 2
+        assert all(t["outcome"] == "rate_limited" for t in traces)
+        assert "reason=global_limit" in caplog.text
+
+        # Group 200 stays unaffected by Group 100's saturation.
+        await h.handle(
+            DummyGroupEvent(
+                DummyMessage([text_seg("/ai 别群")]), group_id=200, user_id=3, message_id="201",
+            )
+        )
+        assert h.svc.generate_reply.await_count == 3
+    finally:
+        llm_reply_module.reset_rate_limit_notice_cooldowns()
+        llm_reply_module.reset_delivery_throttle()
+
+
+async def test_private_explicit_llm_rate_limit_isolates_users_and_notifies(monkeypatch, caplog):
+    import quickquip.adapters.nonebot._llm_reply as llm_reply_module
+    import quickquip.adapters.nonebot.private_messages as pm
+    from quickquip.common.rate_limit import KeyedRateLimiter
+
+    llm_reply_module.reset_rate_limit_notice_cooldowns()
+    llm_reply_module.reset_delivery_throttle()
+    try:
+        recorder = RecordingMatcher()
+        svc = _make_svc(_llm_settings(allow_prefix=True))
+        svc.config.runtime.reply_send_interval_ms = 0
+        svc.build_chat_scope_key = lambda cid, chat_type="private": f"private:{cid}"
+        svc.get_chat_settings = lambda cid, chat_type="private": _llm_settings(enabled=True)
+        svc.generate_private_reply = AsyncMock(
+            return_value={
+                "reply": "私聊回复",
+                "llm_used": True,
+                "provider_id": "prov",
+                "model": "test-model",
+            }
+        )
+        limiter = KeyedRateLimiter(
+            rule_limits={
+                "llm_chat": {"global_limit": 24, "user_limit": 1, "scope": "group", "window": 60},
+            },
+            window_seconds=60,
+        )
+        monkeypatch.setattr(pm, "_ensure_llm_bindings", lambda: None)
+        monkeypatch.setattr(pm, "get_llm_service", lambda: svc)
+        monkeypatch.setattr(pm, "message_deduper", FakeDedup())
+        monkeypatch.setattr(pm, "rate_limiter", limiter)
+        monkeypatch.setattr(pm, "recent_messages", RecentMessageBuffer())
+        monkeypatch.setattr(pm, "get_sender_name", lambda event: "Alice")
+        traces: list[dict] = []
+        monkeypatch.setattr(
+            llm_reply_module,
+            "log_bot_action_trace",
+            lambda **kwargs: traces.append(kwargs) or {},
+        )
+
+        pm.register_private_message_matcher(lambda **kwargs: recorder)
+        handler = recorder.handlers[0]
+
+        class DummyPrivateEvent:
+            def __init__(self, text, user_id, message_id):
+                self._msg = Message([MessageSegment.text(text)])
+                self.group_id = None
+                self.message_type = "private"
+                self.user_id = user_id
+                self.self_id = 999
+                self.message_id = message_id
+                self.reply = None
+
+            def get_message(self):
+                return self._msg
+
+        await handler(None, DummyPrivateEvent("你好", user_id=11, message_id="p1"))
+        assert svc.generate_private_reply.await_count == 1
+        sent_before = len(recorder.sent)
+
+        # Second hit by user 11 trips user_limit -> blocked, traced, sends notice once.
+        with caplog.at_level("WARNING", logger=llm_reply_module.__name__):
+            await handler(None, DummyPrivateEvent("再问一次", user_id=11, message_id="p2"))
+            await handler(None, DummyPrivateEvent("第三次", user_id=11, message_id="p3"))
+
+        assert svc.generate_private_reply.await_count == 1
+        assert len(recorder.sent) == sent_before + 1
+        assert len(traces) == 2
+        assert all(t["outcome"] == "rate_limited" for t in traces)
+        assert "reason=user_limit" in caplog.text
+
+        # Another private user is unaffected.
+        await handler(None, DummyPrivateEvent("换人问", user_id=22, message_id="p4"))
+        assert svc.generate_private_reply.await_count == 2
+    finally:
+        llm_reply_module.reset_rate_limit_notice_cooldowns()
+        llm_reply_module.reset_delivery_throttle()
+
+
+async def test_rate_limit_notice_serializes_with_scope_send_lock(monkeypatch):
+    import asyncio
+    import quickquip.adapters.nonebot._llm_reply as llm_reply_module
+    from quickquip.common.rate_limit import RateLimitDecision
+
+    llm_reply_module.reset_rate_limit_notice_cooldowns()
+    llm_reply_module.reset_delivery_throttle()
+    try:
+        monkeypatch.setattr(llm_reply_module, "log_bot_action_trace", lambda **kwargs: {})
+        events: list[str] = []
+        notice_entered = asyncio.Event()
+
+        async def send_notice(message):
+            events.append("notice")
+            notice_entered.set()
+            return {"message_id": "n1"}
+
+        decision = RateLimitDecision(
+            allowed=False,
+            reason="user_limit",
+            retry_after_seconds=12.0,
+            user_used=4,
+            user_limit=4,
+            window_seconds=60,
+        )
+
+        # Hold the scope send lock as an active chunked reply would.
+        async with llm_reply_module._scope_send_lock("100"):
+            events.append("batch_start")
+            task = asyncio.create_task(
+                llm_reply_module.notify_llm_chat_rate_limited(
+                    decision,
+                    chat_type="group",
+                    scope_key="100",
+                    group_id=100,
+                    user_id=7,
+                    incoming_message_id="m7",
+                    incoming_preview="/ai hi",
+                    trigger_source="prefix",
+                    source="group_message.explicit_llm",
+                    send=send_notice,
+                    Message=DummyMessage,
+                    MessageSegment=DummySegment,
+                    interval_ms=0,
+                )
+            )
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not notice_entered.is_set()
+            events.append("batch_end")
+
+        sent = await task
+        assert sent is True
+        assert events == ["batch_start", "batch_end", "notice"]
+    finally:
+        llm_reply_module.reset_rate_limit_notice_cooldowns()
+        llm_reply_module.reset_delivery_throttle()

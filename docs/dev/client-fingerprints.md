@@ -22,12 +22,12 @@ Profile 仅负责塑造出站 HTTP 请求的客户端特征；人格、模型选
 
 ### 1. 请求头、Session 投影与分布式追踪
 
-- **默认客户端标识**：User-Agent 固定为 `opencode/latest/2.0.27/cli`，`client` 请求头设为 `cli`，不下发四个 `x-quickquip-*` 自有品牌头。
+- **默认客户端标识**：User-Agent 固定为 `opencode/latest/2.0.27/cli`，`x-opencode-client` 请求头设为 `cli`，不下发四个 `x-quickquip-*` 自有品牌头。
 - **Session 与 Project 身份派生**：
-  - 四个 OpenCode 会话亲和性请求头共用同一个业务 Session 派生值，格式为 **`ses_` + 26 位字符**，由当前业务 Session 的 UUID 与创建时间纯函数计算得出。冷场缩窗、历史裁剪、纪元推进以及从私聊存档恢复会话均保持完全相同的 `ses_...` 值，仅在新建或清空会话时改变；无父子会话关系时自动省略 `parent` 头，默认也不发送 `x-opencode-request`。
-  - `project` 请求头为当前部署内恒定不变的 **40 位不透明标识**，由 `data/client_identity.json` 中的安装身份经域分离哈希派生，不包含任何群号、用户 QQ 号或宿主机文件系统路径。
+  - 四个 OpenCode 会话亲和性请求头（`x-opencode-session`、`x-opencode-session-id`、`x-session-affinity`、`x-session-id`）共用同一个业务 Session 派生值，格式为 **`ses_` + 26 位字符**，由当前业务 Session 的 UUID 与创建时间纯函数计算得出。冷场缩窗、历史裁剪、纪元推进以及从私聊存档恢复会话均保持完全相同的 `ses_...` 值，仅在新建或清空会话时改变；无父子会话关系时自动省略 `parent` 头，默认也不发送 `x-opencode-request`。
+  - `x-opencode-project` 请求头为当前部署内恒定不变的 **40 位不透明标识**，由 `data/client_identity.json` 中的安装身份经域分离哈希派生，不包含任何群号、用户 QQ 号或宿主机文件系统路径。
 - **`b3` 与 `traceparent` 追踪头**：在单进程内关联同一次逻辑模型调用及其底层多次 HTTP 尝试——同进程共享追踪根标识，每次 `complete()` 建立父级 Span，每次退避重试或切换备用地址派生独立子 Span，并发请求与工具续轮各自隔离。
-- **受管请求头保护**：上述自动派生的会话头、`project` 头与追踪头（含任意大小写变体）均由 Profile 独占管理，禁止在渠道自定义 `headers` 中手工覆盖。
+- **受管请求头保护**：上述自动派生的会话头、`x-opencode-project` 头与追踪头（含任意大小写变体）均由 Profile 独占管理，禁止在渠道自定义 `headers` 中手工覆盖。
 
 ### 2. Body 策略（`openai-chat-native`）与端点兼容规则
 
@@ -81,7 +81,8 @@ Profile 仅负责塑造出站 HTTP 请求的客户端特征；人格、模型选
 ### 1. 客户端基线与四处同源 Session 绑定
 
 - **默认客户端标识**：`openai_responses` 协议使用 `default` 或显式选择 `codex` 时，User-Agent 默认为 `codex-tui/0.162.1 (Ubuntu 24.04; x86_64) unknown (codex-tui; 0.162.1)`，`originator` 头为 `codex-tui`，压缩声明为 `gzip, deflate`（需要调整操作系统标识时可复制编辑本地 `codex.toml` 后重启服务）。
-- **请求头与缓存键四处同源绑定**：请求头中的 **`session-id`**、**`thread-id`**、**`x-client-request-id`** 以及请求体中的 **`prompt_cache_key`** 全部绑定为同一个业务 Session UUIDv4；在退避重试、工具续轮、冷场缩窗、历史裁剪、纪元推进与存档恢复期间均保持不变，仅在新建或清空会话时轮换。
+- **默认绑定**：`session-id`、`thread-id`、`x-client-request-id` 和 `prompt_cache_key` 使用同一个业务 Session UUIDv4。重试、工具续轮、冷场缩窗、历史裁剪、纪元推进与存档恢复沿用该标识，新建或清空会话时轮换。
+- **能力包跨任务缓存复用**：当渠道开启固定字段 `responses_capability_pack_cache = true` 且所选 Profile 声明 `supports_pack_cache = true`（如内置 `codex`）时，能力包私有子循环启用[独立缓存投影](adr/0033-pack-cache-affinity.md)：`pack_cache.py` 的 `cache_uuid()` 依据固定前缀 `"quickquip.capability-pack-cache.v1"`、授权作用域摘要 `pack_scope(chat_type, scope, pack, sorted_binding_fingerprints)`、渠道 `provider_id`、当前尝试端点 `endpoint_fingerprint(url)`、实际 wire `model`、`responses_system_prompt_placement`、实际生效的静态系统提示词（`instructions` 正文或 `developer_input` 模式下首条 `developer` 消息正文）以及按发送线序保留的 `tools` 列表计算 SHA-256 并编码为 UUIDv8（不纳入 `responses_instructions_placeholder`）。该 UUIDv8 同步写入 `session-id` 与 `prompt_cache_key`，切换备用端点或任一前缀要素变化时自动重新派生；`thread-id` 与 `x-client-request-id` 仍保留各次子任务自身的业务 UUIDv4。
 
 ### 2. `body_bindings` 与 `prompt_cache_key` 覆盖保护
 

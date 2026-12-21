@@ -225,7 +225,11 @@ def test_responses_native_nested_text_is_scanned(tmp_path, location):
     assert prepared[0].turns[0].native_state is None
 
 
-def test_responses_annotation_text_is_scanned(tmp_path):
+@pytest.mark.parametrize(("url", "title"), [
+    ("https://example.test/blockedword/invite", "Clean page"),
+    ("https://example.test/clean/invite", "blockedword page"),
+])
+def test_responses_annotation_text_is_scanned(tmp_path, url, title):
     """output_text 附带的 url_citation annotations（url/title）是第三方
     可控的可读载荷，原生回放上 wire 前必须进扫描面。"""
     blocks = [
@@ -240,8 +244,8 @@ def test_responses_annotation_text_is_scanned(tmp_path):
                     "annotations": [
                         {
                             "type": "url_citation",
-                            "url": "https://example.test/blockedword/invite",
-                            "title": "blockedword page",
+                            "url": url,
+                            "title": title,
                         }
                     ],
                 }
@@ -257,7 +261,7 @@ def test_responses_annotation_text_is_scanned(tmp_path):
         "loop", "1001", 1, "group_direct", "2026-09-01", "2026-09-01",
         "completed", None, False, 0, 100, {"content": "question"}, (turn,),
     )
-    sensitive = make_sensitive_filter(tmp_path, "block")
+    sensitive = make_sensitive_filter(tmp_path, "block", "blockedword")
     prepared, archived = prepare_safe_history([loop], sensitive)
     assert loop.loop_id in archived
     assert prepared[0].turns[0].native_state is None

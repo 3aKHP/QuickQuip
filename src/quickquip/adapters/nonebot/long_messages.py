@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import logging
 
 from quickquip.adapters.nonebot._safe_send import send_group_image, send_group_text
+from quickquip.adapters.nonebot.outbound_guard import report_forward
+from quickquip.common.bot_action_trace import (
+    OUTBOUND_BLOCKED, current_bot_action_trace, overlay_bot_action_trace,
+)
 from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK, scan_and_log
 from quickquip.common.text_image import render_text_to_image
 
@@ -46,33 +51,52 @@ async def send_long_group_message(
     *,
     node_name: str,
     log_name: str,
-) -> None:
-    """优先以群合并转发发送长文；失败时降级渲染为单张长图发送，避免多条文本刷屏。"""
+    report: bool = False,
+) -> bool:
+    """Deliver via forward or image. Return False on block. Reports suppress the fallback."""
     scan_result = scan_and_log(
         content,
         channel=f"outbound_long:{log_name}",
         scope=str(group_id),
     )
-    if scan_result.blocked:
-        await send_group_text(bot, group_id, DEFAULT_OUTPUT_FALLBACK)
-        return
-    chunks = split_long_message(content)
-    try:
-        await bot.call_api(
-            "send_group_forward_msg",
-            group_id=group_id,
-            messages=[
-                {
-                    "type": "node",
-                    "data": {
-                        "name": node_name,
-                        "uin": str(bot.self_id),
-                        "content": [{"type": "text", "data": {"text": chunk}}],
-                    },
-                }
-                for chunk in chunks
-            ],
+    blocked = scan_result.blocked
+    if report and (blocked or content.strip() == DEFAULT_OUTPUT_FALLBACK):
+        return False
+    outbound = DEFAULT_OUTPUT_FALLBACK if blocked else content
+    trace = (overlay_bot_action_trace(reply_preview=outbound)
+             if current_bot_action_trace() is not None else nullcontext())
+    with trace:
+        if blocked:
+            await send_group_text(bot, group_id, outbound)
+            return False
+        return await _send_long_content(
+            bot, group_id, outbound, node_name=node_name, log_name=log_name, report=report,
         )
+
+
+async def _send_long_content(
+    bot, group_id: int, content: str, *, node_name: str, log_name: str, report: bool,
+) -> bool:
+    messages = [
+        {
+            "type": "node",
+            "data": {
+                "name": node_name,
+                "uin": str(bot.self_id),
+                "content": [{"type": "text", "data": {"text": chunk}}],
+            },
+        }
+        for chunk in split_long_message(content)
+    ]
+    token = report_forward.set(messages if report else None)
+    try:
+        try:
+            result = await bot.call_api(
+                "send_group_forward_msg", group_id=group_id, messages=messages,
+            )
+        finally:
+            report_forward.reset(token)
+        return result is not OUTBOUND_BLOCKED
     except Exception:
         logger.warning("%s: forward msg failed, falling back to long image", log_name)
         image_bytes = await asyncio.to_thread(
@@ -82,3 +106,4 @@ async def send_long_group_message(
             footer=_IMAGE_FALLBACK_FOOTER,
         )
         await send_group_image(bot, group_id, image_bytes)
+        return True

@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from quickquip.common.sensitive_filter import (
     SCRUB_PLACEHOLDER,
     SensitiveFilter,
+    _AhoCorasick,
     _word_hash,
 )
 
@@ -113,13 +116,10 @@ words = ["免费教程"]
 def test_scrub_merges_overlapping_hits(tmp_path):
     path = _write_toml(tmp_path, """
 [block.test]
-words = ["abc", "bcd"]
+words = ["甲乙丙", "乙丙丁"]
 """)
     sf = SensitiveFilter.from_toml(path)
-    # "abcd" contains both "abc" (0-3) and "bcd" (1-4); they should merge into
-    # one placeholder rather than producing two adjacent placeholders.
-    result = sf.scrub("xabcdy")
-    assert result.count(SCRUB_PLACEHOLDER) == 1
+    assert sf.scrub("Before  甲乙丙 丁\nAfter") == f"Before  {SCRUB_PLACEHOLDER}\nAfter"
 
 
 def test_scrub_returns_text_unchanged_when_no_hits(tmp_path):
@@ -158,20 +158,23 @@ words = ["target"]
 def test_reload_replaces_word_list(tmp_path):
     path = _write_toml(tmp_path, """
 [block.v1]
-words = ["alpha"]
+words = ["alpha", "蓝铃"]
 """)
     sf = SensitiveFilter.from_toml(path)
     assert sf.scan("alpha").blocked
     assert sf.scan("beta").blocked is False
+    assert sf.scan("蓝 铃").blocked
 
     path.write_text("""
 [block.v2]
-words = ["beta"]
+words = ["beta", "青灯"]
 """, encoding="utf-8")
     sf.load_toml(path)
     # old word released, new word picked up
     assert sf.scan("alpha").blocked is False
     assert sf.scan("beta").blocked
+    assert not sf.scan("蓝铃").blocked
+    assert sf.scan("青 灯").blocked
 
 
 def test_block_takes_precedence_over_soft_for_same_word(tmp_path):
@@ -205,28 +208,72 @@ def test_dedup_preserves_distinct_overlapping_matches(tmp_path):
     # survive.
     path = _write_toml(tmp_path, """
 [block.t]
-words = ["abcd", "abcde"]
+words = ["甲乙丙", "甲乙丙丁"]
 """)
     sf = SensitiveFilter.from_toml(path)
-    result = sf.scan("abcde")
-    matched_hashes = {h.word_hash for h in result.hits}
-    assert _word_hash("abcd") in matched_hashes
-    assert _word_hash("abcde") in matched_hashes
+    result = sf.scan("甲乙丙丁")
+    assert {(hit.start, hit.end) for hit in result.hits} == {(0, 3), (0, 4)}
 
 
-def test_aho_corasick_finds_all_overlapping_matches(tmp_path):
-    # Sanity check the classic AC overlap case.
+def test_aho_corasick_finds_all_overlapping_matches():
+    automaton = _AhoCorasick()
+    for word in ("he", "she", "his", "hers"):
+        automaton.add(word, None)
+    automaton.build()
+
+    assert {(start, end, word) for start, end, word, _ in automaton.search("ushers")} == {
+        (1, 4, "she"), (2, 4, "he"), (2, 6, "hers"),
+    }
+
+
+@pytest.mark.parametrize(("text", "blocked"), [
+    ("a foo b", False),
+    ("https://afoobc.example", False),
+    ("foob1", False),
+    ("中文foob中文", True),
+    ("foob", True),
+    ("(foob)", True),
+    ("foo-foob-bar", True),
+    ("foo_foob_bar", True),
+    ("f\u200boob", True),
+    ("bad  \tphrase", True),
+    ("bad\nphrase", False),
+    ("abad phrasec", False),
+])
+def test_ascii_terms_require_ascii_alphanumeric_boundaries(tmp_path, text, blocked):
+    path = _write_toml(tmp_path, '[block.test]\nwords = ["foob", "bad phrase"]')
+    assert SensitiveFilter.from_toml(path).scan(text).blocked is blocked
+
+
+def test_scan_offsets_and_scrub_across_tracks_preserve_original_text(tmp_path):
     path = _write_toml(tmp_path, """
-[block.t]
-words = ["he", "she", "his", "hers"]
+[block.test]
+words = ["Straße甲", "甲乙", "foob", "ß"]
+
+[soft.test]
+words = ["watch"]
 """)
     sf = SensitiveFilter.from_toml(path)
-    result = sf.scan("ushers")
-    matched_hashes = {h.word_hash for h in result.hits}
-    # "she" (1-4), "he" (2-4), "hers" (2-6) all overlap inside "ushers"
-    assert _word_hash("she") in matched_hashes
-    assert _word_hash("he") in matched_hashes
-    assert _word_hash("hers") in matched_hashes
+    original = "Élan  STRAßE 甲\u200b乙, ß; FoOb.\n WAtCH  "
+    spans = [(hit.start, hit.end, original[hit.start:hit.end]) for hit in sf.scan(original).hits]
+    assert spans == [
+        (10, 11, "ß"), (6, 14, "STRAßE 甲"), (13, 16, "甲\u200b乙"),
+        (18, 19, "ß"), (21, 25, "FoOb"), (28, 33, "WAtCH"),
+    ]
+    assert sf.scrub(original, "<x>") == "Élan  <x>, <x>; <x>.\n WAtCH  "
+
+
+def test_folded_aliases_across_tracks_deduplicate_per_original_span(tmp_path):
+    path = _write_toml(tmp_path, """
+[block.test]
+words = ["ss", "ß", "ſ"]
+""")
+    sf = SensitiveFilter.from_toml(path)
+    scan = sf.scan("(ß)")
+    assert sorted((hit.start, hit.end, hit.word_hash) for hit in scan.hits) == sorted([
+        (1, 2, _word_hash("s")), (1, 2, _word_hash("ss")),
+    ])
+    assert sf.scrub("XßY", "<x>") == "X<x>Y"
 
 
 def test_long_text_scan_completes_quickly(tmp_path):

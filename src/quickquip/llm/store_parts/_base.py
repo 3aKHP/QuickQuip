@@ -14,6 +14,7 @@ from quickquip.llm.scope_types import GroupSettingsOverride as GroupSettingsOver
 import json
 import logging
 import re
+from threading import RLock
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -75,6 +76,8 @@ class _StoreBase:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._unavailable = False
+        self._publication_readers_lock = RLock()
+        self._publication_readers: dict[str, dict[object, tuple[int, int]]] = {}
         # epoch_events 过期清理的按日节流标记（EpochEventsStoreMixin 使用）
         self._epoch_events_cleanup_date: str | None = None
         try:
@@ -223,6 +226,13 @@ class _StoreBase:
                 conn.execute("ALTER TABLE conversation_messages ADD COLUMN message_id TEXT")
             if "raw_content" not in conversation_columns:
                 conn.execute("ALTER TABLE conversation_messages ADD COLUMN raw_content TEXT")
+
+            epoch_event_columns = {row["name"] for row in conn.execute(
+                "PRAGMA table_info(epoch_events)"
+            )}
+            for column in ("old_floor_seq", "new_floor_seq"):
+                if column not in epoch_event_columns:
+                    conn.execute(f"ALTER TABLE epoch_events ADD COLUMN {column} INTEGER")
 
     # ── 群历史开关（#72）：群级启用状态存运行库，None 继承全局配置 ──
 

@@ -41,11 +41,14 @@
 
 - [ ] `.venv/bin/ruff check .`
 - [ ] `.venv/bin/python scripts/ci/validate_toml_examples.py`
+- [ ] `.venv/bin/python -m quickquip.llm.config_cli validate config/llm.json.example`
 - [ ] `.venv/bin/python -m pytest -n auto`
 - [ ] `pnpm --dir frontend type-check`
 - [ ] `pnpm --dir frontend test`
 - [ ] `pnpm --dir frontend build`
-- [ ] self-docs 同步、ID 检查及发布说明提取通过
+- [ ] `.venv/bin/python scripts/ci/sync_self_docs_references.py --check`
+- [ ] `.venv/bin/python scripts/ci/check_issue_seal.py`
+- [ ] ID 检查及发布说明提取通过
 - 未验证平台／真实渠道与后续安排：
 
 ## 人工合并审核

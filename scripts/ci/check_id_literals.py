@@ -22,7 +22,15 @@ ALLOWLIST = {"1000000000", "1000000001", "123456789", "987654321"}
 
 # Public QQ forward sender sentinel, required verbatim by protocol regression tests.
 # https://github.com/SaltifyDev/milky/issues/46
-PROTOCOL_LITERALS = {"tests/unit/adapters/test_forward.py": {"1094950020"}}
+# Public GitHub repository ID for 3aKHP/QuickQuip in issue-seal manifest.
+PROTOCOL_LITERALS = {
+    "tests/unit/adapters/test_forward.py": {"1094950020"},
+    ".github/issue-seal.json": {"1182929512"},
+    ".github/pages/seal/seal.js": {"1182929512"},
+}
+
+# Minified third-party crypto bundles contain decimal SHA-256/ChaCha20 constants.
+SKIP_FILES = {".github/pages/seal/vendor-crypto.js"}
 
 SCAN_PATHS = (
     "tests",
@@ -52,6 +60,8 @@ def _tracked_files() -> list[pathlib.Path]:
 
 
 def _in_scope(path: pathlib.Path) -> bool:
+    if path.as_posix() in SKIP_FILES:
+        return False
     parts = path.parts
     if parts and parts[0] == "config":
         # config/personas.example/*.toml end with .toml, keep them via parent dir

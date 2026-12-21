@@ -32,9 +32,13 @@ superseded_by: []
 
 后续新增动态上下文字段时，应明确其仅限当轮消费还是需要进入持久化历史。前缀缓存收益通过真实协议序列化回归与渠道返回的缓存计量指标核对；历史消息表达的稳定追加见 [ADR-0003](0003-epoch-history-freezing.md)。
 
+## 后续演进
+
+针对 OpenAI Responses 部分模型将顶层 `instructions` 置于可缓存前缀之后的规则，[PR #407](https://github.com/3aKHP/QuickQuip/pull/407) 与 [PR #427](https://github.com/3aKHP/QuickQuip/pull/427) 在渠道层新增 `responses_system_prompt_placement`（设为 `developer_input` 时，将非空静态系统提示词作为出站 `input` 首条 `developer` 消息前置）及可选固定字段 `responses_instructions_placeholder`（兼容在空 `instructions` 时自动注入默认提示词的中转端点）。该调整仅改变静态前缀在出站协议载荷中的安放位置，动态轮次信息仍保留在当轮 `user` 信封中，且不改变数据库落库结构。
+
 ## 依据与相关契约
 
-- [PR #195：静态 system 与轮次信封](https://github.com/3aKHP/QuickQuip/pull/195)
-- [人格、词表与身份注入](../llm-module.md#5-人格注入设计)
+- [PR #195：静态 system 与轮次信封](https://github.com/3aKHP/QuickQuip/pull/195)、[PR #407：Responses 系统提示词放置](https://github.com/3aKHP/QuickQuip/pull/407)、[PR #427：Responses 指令占位](https://github.com/3aKHP/QuickQuip/pull/427)
+- [人格、词表与身份注入](../llm-module.md#5-人格注入设计)、[Responses 前缀放置契约](../llm-module.md#请求组装与协议处理)
 - [提示词组装](../../../src/quickquip/llm/prompting.py)
 - [纪元历史冻结](0003-epoch-history-freezing.md)、[当轮信封术语](../../glossary.md#turn-envelope)

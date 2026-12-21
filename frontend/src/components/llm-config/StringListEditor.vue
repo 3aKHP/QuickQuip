@@ -9,7 +9,13 @@
       </span>
     </div>
     <form class="string-list__adder" @submit.prevent="add">
-      <input v-model="draft" :placeholder="placeholder || '输入后回车添加'" autocomplete="off" spellcheck="false" />
+      <input
+        v-model="draft"
+        :placeholder="effectivePlaceholder"
+        autocomplete="off"
+        spellcheck="false"
+        @paste="onPaste"
+      />
       <UiButton size="sm" icon="Plus" :disabled="!canAdd" type="submit">添加</UiButton>
     </form>
   </div>
@@ -20,19 +26,69 @@ import { computed, ref } from 'vue'
 import UiButton from '../ui/UiButton.vue'
 import UiIcon from '../ui/UiIcon.vue'
 
-const props = withDefaults(defineProps<{ modelValue: string[]; placeholder?: string; unique?: boolean }>(), { placeholder: undefined, unique: true })
+const props = withDefaults(
+  defineProps<{
+    modelValue: string[]
+    placeholder?: string
+    unique?: boolean
+    /** 允许按逗号/分号与换行批量拆分添加（适合工具名、Skill 名等无逗号标识符列表） */
+    splitCommas?: boolean
+  }>(),
+  { placeholder: undefined, unique: true, splitCommas: false },
+)
 const emit = defineEmits<{ 'update:modelValue': [value: string[]] }>()
 
 const draft = ref('')
+
+const effectivePlaceholder = computed(() => {
+  if (props.placeholder) return props.placeholder
+  return props.splitCommas ? '输入后回车，或粘贴逗号/换行分隔的多项' : '输入后回车添加'
+})
+
+function parseItems(raw: string): string[] {
+  const splitter = props.splitCommas ? /[\r\n,，;；]+/ : /[\r\n]+/
+  return raw
+    .split(splitter)
+    .map(part => part.trim())
+    .filter(Boolean)
+}
+
+function appendItems(candidates: string[]): boolean {
+  if (!candidates.length) return false
+  const next = [...props.modelValue]
+  let added = false
+  for (const item of candidates) {
+    if (props.unique && next.includes(item)) continue
+    next.push(item)
+    added = true
+  }
+  if (added) emit('update:modelValue', next)
+  return added
+}
+
 const canAdd = computed(() => {
-  const value = draft.value.trim()
-  return value !== '' && (!props.unique || !props.modelValue.includes(value))
+  const items = parseItems(draft.value)
+  if (!items.length) return false
+  return !props.unique || items.some(item => !props.modelValue.includes(item))
 })
 
 function add() {
   if (!canAdd.value) return
-  emit('update:modelValue', [...props.modelValue, draft.value.trim()])
+  appendItems(parseItems(draft.value))
   draft.value = ''
+}
+
+function onPaste(event: ClipboardEvent) {
+  const text = event.clipboardData?.getData('text') ?? ''
+  if (!text) return
+  const hasNewline = /[\r\n]/.test(text)
+  const items = parseItems(text)
+  if (items.length >= 2 || (hasNewline && items.length >= 1)) {
+    event.preventDefault()
+    const merged = draft.value.trim() ? [...parseItems(draft.value), ...items] : items
+    appendItems(merged)
+    draft.value = ''
+  }
 }
 
 function remove(index: number) {

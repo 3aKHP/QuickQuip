@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 
 from plugins.llm_runtime import LLMService
 from quickquip.llm.provider import LLMRequest, LLMResponse
@@ -110,7 +111,10 @@ def _store_service(tmp_path: Path) -> LLMService:
     return LLMService(**paths)
 
 
-def _seed_loop_with_turn(store, scope="1001", *, text="工具轮正文", qq_id="qq-1"):
+def _seed_loop_with_turn(
+    store, scope="1001", *, text="工具轮正文", qq_id="qq-1", tool_names=("get_identity",),
+    native_blocks=None, owner=None,
+):
     """落一个已关闭的带工具 Loop，返回 (handle-like ids, turn_row_id)。"""
     from quickquip.llm.agent_records import (
         DeliveryKind,
@@ -138,15 +142,21 @@ def _seed_loop_with_turn(store, scope="1001", *, text="工具轮正文", qq_id="
             text_policy=TextPolicy.ALLOWED,
             output_status=TurnOutputStatus.VISIBLE,
             finish_reason="tool_calls",
-            parts=({"type": "text_ref", "start": 0, "end": len(text), "origin": "model"},
-                   {"type": "tool_ref", "execution_id": "exec_seed_0"}),
+            owner=owner,
+            native_state={"version": 1, "blocks": native_blocks} if native_blocks else None,
+            parts=(
+                {"type": "text_ref", "start": 0, "end": len(text), "origin": "model"},
+                *({"type": "tool_ref", "execution_id": f"exec_seed_{i}"}
+                  for i in range(len(tool_names))),
+            ),
         ),
         [
             ToolDeclarationRecord(
-                execution_id="exec_seed_0", call_index=0, provider_call_id="call_seed_0",
-                tool_name="get_identity", arguments_json='{"query":"镜子"}',
+                execution_id=f"exec_seed_{i}", call_index=i, provider_call_id=f"call_seed_{i}",
+                tool_name=name, arguments_json='{"query":"镜子"}',
                 arguments_omission_reason=None,
             )
+            for i, name in enumerate(tool_names)
         ],
         [
             DeliveryPlanItem(
@@ -156,11 +166,12 @@ def _seed_loop_with_turn(store, scope="1001", *, text="工具轮正文", qq_id="
         ],
         turn_id=turn_id,
     )
-    store.mark_tool_started(handle, "exec_seed_0")
-    store.finish_tool(
-        handle, "exec_seed_0",
-        ToolResultRecord(content="镜子是群友。", is_error=False, original_bytes=18),
-    )
+    for i in range(len(tool_names)):
+        store.mark_tool_started(handle, f"exec_seed_{i}")
+        store.finish_tool(
+            handle, f"exec_seed_{i}",
+            ToolResultRecord(content="镜子是群友。", is_error=False, original_bytes=18),
+        )
     attempt = store.start_delivery(handle, "dlv_seed_0")
     from quickquip.llm.agent_records import DeliveryReceipt, DeliveryStatus
 
@@ -375,76 +386,155 @@ def test_config_parses_budget_and_retention_fields(tmp_path: Path):
     assert service.config.runtime.agent_record_retention_days == 14
 
 
-async def test_epoch_sticky_tools_persist_across_turns_and_keep_system_prompt_stable(
-    tmp_path: Path, patch_provider_builder, monkeypatch
+@pytest.mark.parametrize("protocol", ["openai", "claude", "gemini", "openai_responses"])
+async def test_retired_discovery_names_and_old_mcp_alias_replay_without_execution(
+    llm_service, monkeypatch, patch_provider_builder, protocol,
 ):
-    from quickquip.llm.tools import LLMToolCall
+    from dataclasses import asdict, replace
 
-    service = _store_service(tmp_path)
-    monkeypatch.setattr(service.config.tools, "discovery_mode", "on")
+    from quickquip.llm.provider import build_provider_client
+    from quickquip.llm.tools import LLMToolSpec
 
-    seen_requests: list[LLMRequest] = []
+    names = ("tool_search", "tool_list", "mcp_tavily_tavily_search")
+    base = llm_service.config.providers["openai-main"]
+    provider = replace(base, protocol=protocol, fingerprint_runtime=None, stream_enabled=False)
+    llm_service.config = replace(llm_service.config, providers={base.id: provider})
+    if protocol == "claude":
+        from quickquip.llm.provider.owner import build_response_owner, primary_endpoint_url
 
-    class _StickyToolClient:
-        async def complete(self, request: LLMRequest) -> LLMResponse:
-            seen_requests.append(request)
-            if len(seen_requests) == 1:
-                return LLMResponse(
-                    text="",
-                    model=request.model,
-                    tool_calls=[
-                        LLMToolCall(
-                            id="call_search_1",
-                            name="tool_search",
-                            arguments_json='{"query": "select:get_llm_status"}',
-                        )
-                    ],
-                )
-            return LLMResponse(text="完成", model=request.model)
+        owner = build_response_owner(provider, primary_endpoint_url(provider, base.default_model),
+                                     base.default_model)
+        blocks = [{"type": "tool_use", "id": f"call_seed_{i}", "name": name, "input": {}}
+                  for i, name in enumerate(names)]
+        _seed_loop_with_turn(
+            llm_service.store, tool_names=names, native_blocks=blocks, owner=asdict(owner),
+        )
+    else:
+        _seed_loop_with_turn(llm_service.store, tool_names=names)
+    monkeypatch.setenv(base.api_key_env, "fixture-key")
+    executed = []
 
-    patch_provider_builder(lambda provider: _StickyToolClient())
+    for name in names:
+        llm_service.tool_registry.register(
+            LLMToolSpec(name, "historical", {"type": "object"}),
+            lambda args, ctx, name=name: executed.append(name),
+        )
+    payloads = []
 
-    await service.generate_reply(
-        group_id=1001, user_id="2002", sender_name="镜子", prompt="第一轮加载状态工具"
+    class Client:
+        async def complete(self, request):
+            wire_client = build_provider_client(provider)
+            _, _, payload = await wire_client._build_request_parts(request)
+            payloads.append(payload)
+            return LLMResponse(text="续答", model=request.model)
+
+    patch_provider_builder(lambda _provider: Client())
+    await llm_service.generate_reply(group_id=1001, user_id=2003, sender_name="A", prompt="继续")
+    assert not executed and len(payloads) == 1
+    payload = payloads[0]
+    if protocol == "openai":
+        messages = payload["messages"]
+        calls = [(call["id"], call["function"]["name"])
+                 for message in messages for call in message.get("tool_calls", [])]
+        replies = [message["tool_call_id"] for message in messages if message["role"] == "tool"]
+    elif protocol == "claude":
+        blocks = [block for message in payload["messages"] if isinstance(message["content"], list)
+                  for block in message["content"]]
+        calls = [(block["id"], block["name"]) for block in blocks if block["type"] == "tool_use"]
+        replies = [block["tool_use_id"] for block in blocks if block["type"] == "tool_result"]
+    elif protocol == "gemini":
+        parts = [part for content in payload["contents"] for part in content["parts"]]
+        calls = [(part["functionCall"]["id"], part["functionCall"]["name"])
+                 for part in parts if "functionCall" in part]
+        replies = [part["functionResponse"]["id"] for part in parts if "functionResponse" in part]
+    else:
+        calls = [(item["call_id"], item["name"]) for item in payload["input"]
+                 if item.get("type") == "function_call"]
+        replies = [item["call_id"] for item in payload["input"]
+                   if item.get("type") == "function_call_output"]
+    assert [name for _, name in calls] == list(names)
+    assert [call_id for call_id, _ in calls] == replies
+
+
+async def test_late_image_turn_cannot_replace_new_shared_surface(
+    llm_service, patch_provider_builder,
+):
+    import asyncio
+    from dataclasses import replace
+
+    from quickquip.llm.epoch import EpochKey
+    from quickquip.llm.image_preprocessor import ImageDescription
+
+    started, released = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    class Preprocessor:
+        async def describe_images(self, urls, *, session=None, epoch_id=None):
+            started.set()
+            await released.wait()
+            return [ImageDescription(url, "图片转述", True) for url in urls]
+
+    class Client:
+        async def complete(self, request):
+            requests.append(request)
+            return LLMResponse(text="回答", model=request.model)
+
+    async def chat(user_id, **kwargs):
+        return await llm_service.generate_reply(
+            group_id=1001, user_id=user_id, sender_name="测试", prompt="测试问题",
+            recent_messages=[], **kwargs,
+        )
+
+    patch_provider_builder(lambda provider: Client())
+    service = llm_service
+    service.config.providers["openai-main"].non_vision_models = ["gpt-test"]
+    service.image_preprocessor = Preprocessor()
+    await chat(2001)
+    initial = requests[0]
+    older = asyncio.create_task(chat(2002, image_urls=["https://example.test/image.png"]))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        service.config = replace(service.config, revision=2, tools=replace(
+            service.config.tools, enabled=["draw_svg"],
+        ))
+        await chat(2003)
+        newer = requests[1]
+    finally:
+        released.set()
+        await asyncio.wait_for(older, 3)
+    late = requests[2]
+    assert len(requests) == 3
+    assert "draw_svg" in {spec.name for spec in newer.tools}
+    assert late.tools == initial.tools
+    assert len({initial.epoch_id, newer.epoch_id, late.epoch_id}) == 3
+    assert service._epochs.current_id(EpochKey("1001", "openai-main", "gpt-test")) == newer.epoch_id
+
+
+async def test_budget_retry_reuses_frozen_tools_and_static_system(
+    llm_service, patch_provider_builder, monkeypatch,
+):
+    from quickquip.llm.request_budget import RequestBudgetExceeded
+
+    requests = []
+    assemblies = []
+
+    class Client:
+        async def complete(self, request):
+            requests.append(request)
+            return LLMResponse(text="回答", model=request.model)
+
+    def check(config, provider, request):
+        assemblies.append(request)
+        if len(assemblies) == 1:
+            raise RequestBudgetExceeded("forced retry")
+
+    llm_service.remember_memory("1001", "用于测试预算降级的记忆")
+    patch_provider_builder(lambda _: Client())
+    monkeypatch.setattr("quickquip.llm.service.enforce_request_budget", check)
+    result = await llm_service.generate_reply(
+        group_id=1001, user_id=2002, sender_name="测试", prompt="测试问题", recent_messages=[],
     )
-    await service.generate_reply(
-        group_id=1001, user_id="2002", sender_name="镜子", prompt="第二轮继续"
-    )
-
-    assert len(seen_requests) == 3
-    turn1_start, turn1_after_search, turn2_start = seen_requests
-    assert "get_llm_status" not in [s.name for s in turn1_start.tools]
-    assert "get_llm_status" in [s.name for s in turn1_after_search.tools]
-    assert [s.name for s in turn2_start.tools] == [s.name for s in turn1_after_search.tools]
-    # system_prompt 必须逐字节保持不变（不混入粘性工具）
-    assert turn2_start.system_prompt == turn1_start.system_prompt
-    # 第二轮尾部信封延迟列表不再重复公告已粘性工具
-    assert "get_llm_status" not in turn2_start.messages[-1].content
-
-    # 清空上下文后重置纪元，粘性工具清零
-    service.clear_group_context(1001)
-    await service.generate_reply(
-        group_id=1001, user_id="2002", sender_name="镜子", prompt="清空后第三轮"
-    )
-    assert "get_llm_status" not in [s.name for s in seen_requests[-1].tools]
-
-
-def test_sticky_tools_cap_and_deferred_names_stay_complementary(tmp_path: Path, monkeypatch):
-    service = _store_service(tmp_path)
-    monkeypatch.setattr(service.config.tools, "discovery_mode", "on")
-    always = service._get_always_loaded_tool_names(chat_type="group", provider_id="fake")
-    # 设总上限为常驻数 + 1，传入 2 个粘性工具：第 1 个装载，第 2 个因超限回到延迟名单
-    monkeypatch.setattr(service.config.tools, "discovery_max_loaded_tools", len(always) + 1)
-    extras = ["get_llm_status", "search_recent_messages", "nonexistent_tool"]
-    specs = service._get_enabled_tool_specs(
-        chat_type="group", provider_id="fake", extra_loaded_names=extras
-    )
-    loaded_names = {s.name for s in specs}
-    deferred = service._get_deferred_tool_names(
-        chat_type="group", provider_id="fake", extra_loaded_names=extras
-    )
-    assert "get_llm_status" in loaded_names
-    assert "get_llm_status" not in deferred
-    assert "search_recent_messages" not in loaded_names
-    assert "search_recent_messages" in deferred
-    assert "nonexistent_tool" not in loaded_names
+    assert result["reply"] == "回答"
+    assert len(assemblies) >= 2
+    assert all(request.tools == assemblies[0].tools for request in [*assemblies, *requests])
+    assert all(request.system_prompt == assemblies[0].system_prompt for request in requests)

@@ -9,6 +9,7 @@ import time
 from typing import Any
 from urllib import parse
 
+from quickquip.llm.loop_budget import LoopBudgetExceeded
 from quickquip.llm.tools import LLMConversationMessage, LLMToolCall
 from quickquip.llm.provider.owner import build_response_owner
 from quickquip.llm.thinking import resolve_thinking
@@ -112,6 +113,22 @@ def _merge_extra_body(payload: dict[str, Any], extra_body: dict[str, Any]) -> No
             payload["toolConfig"] = merged
             continue
         payload[key] = deepcopy(value)
+
+
+def serialize_gemini_tools(specs, policy, builtin_search):
+    tools = []
+    if specs:
+        schema_field = (policy.tool_schema_field if isinstance(policy, GeminiBodyPolicy)
+                        else "parameters")
+        schema = deepcopy if schema_field == "parametersJsonSchema" else sanitize_gemini_schema
+        tools.append({"functionDeclarations": [
+            {"name": spec.name, "description": spec.description,
+             schema_field: schema(spec.input_schema)}
+            for spec in specs
+        ]})
+    if builtin_search:
+        tools.append({"google_search": {}})
+    return tools
 
 
 class GeminiProviderClient(BaseProviderClient):
@@ -300,29 +317,11 @@ class GeminiProviderClient(BaseProviderClient):
                     "thinkingBudget": directive.budget_tokens,
                 }
         has_client_tools = bool(request.allow_tool_calls and request.tools)
-        if has_client_tools:
-            payload["tools"] = [
-                {
-                    "functionDeclarations": [
-                        {
-                            "name": spec.name,
-                            "description": spec.description,
-                            (policy.tool_schema_field if isinstance(policy, GeminiBodyPolicy)
-                             else "parameters"): (
-                                deepcopy(spec.input_schema)
-                                if isinstance(policy, GeminiBodyPolicy)
-                                and policy.tool_schema_field == "parametersJsonSchema"
-                                else sanitize_gemini_schema(spec.input_schema)
-                            ),
-                        }
-                        for spec in request.tools
-                    ]
-                }
-            ]
-        if request.builtin_search:
-            # google_search 是服务端执行的工具声明，与客户端 functionDeclarations
-            # 并列成独立 tools 条目；不依赖 allow_tool_calls / 客户端工具列表。
-            payload.setdefault("tools", []).append({"google_search": {}})
+        tools = serialize_gemini_tools(
+            request.tools if request.allow_tool_calls else (), policy, request.builtin_search,
+        )
+        if tools:
+            payload["tools"] = tools
         if has_client_tools and request.builtin_search:
             # Google 原生校验要求 functionDeclarations 与 google_search 混用时
             # 显式开启 toolConfig.includeServerSideToolInvocations。
@@ -627,7 +626,7 @@ class GeminiProviderClient(BaseProviderClient):
             sum_recovery_usage(initial, recovered)
             recovered.owner = initial.owner
             return recovered
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, LoopBudgetExceeded):
             _schedule_usage_record(self, request, known_usage, started, stream, "ok")
             raise
         except Exception as exc:

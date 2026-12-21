@@ -14,6 +14,7 @@ from quickquip.configuration.errors import ConfigError
 from quickquip.config_workspace.codec import decode, encode, parse, render_table
 from quickquip.config_workspace.layout import read_tree
 from quickquip.configuration import snapshot as content
+from quickquip.llm.config_store import dumps, project_document
 
 
 def provider(workspace):
@@ -54,6 +55,34 @@ def test_roundtrip_keeps_values_text_and_runtime_and_is_idempotent(workspace, pr
     assert content.read(root) == before
     assert (root / "data/config_runtime.db").read_bytes() == runtime
     assert files(workspace.storage.directory) == unpacked
+
+
+def test_unpacked_default_provider_concurrency_has_no_workspace_changes(workspace, project):
+    _, service = project
+    assert service.read()["document"]["providers"][0]["max_concurrency"] is None
+    path = provider(workspace)
+    assert "max_concurrency" not in decode(parse(path.read_bytes(), path.name))
+    assert workspace.refresh()["workspace_changes"] == []
+
+
+@pytest.mark.parametrize("action", ["pack", "unpack"])
+def test_reconcile_provider_concurrency_changed_only_in_source(workspace, project, action):
+    _, service = project
+    draft = service.read()
+    draft["document"]["providers"][0]["max_concurrency"] = 4
+    saved = service.replace(draft["document"], draft["revision"])
+
+    preview = workspace.refresh()
+    getattr(workspace, action)()
+    assert preview["conflicts"] == []
+    assert preview["workspace_changes"] == []
+
+    path = provider(workspace)
+    assert decode(parse(path.read_bytes(), path.name))["max_concurrency"] == 4
+    current = service.read()
+    assert current["document"]["providers"][0]["max_concurrency"] == 4
+    assert current["revision"] == saved["revision"]
+    assert workspace.refresh()["source_changes"] == []
 
 
 def test_field_merge_retains_independent_changes_and_refresh_is_readonly(workspace, project):
@@ -283,3 +312,91 @@ def test_pack_flushes_writable_files_for_windows(workspace, project, monkeypatch
     assert content.read(root)["document"]["providers"][0]["parameters"]["temperature"] == 0.2
     staged = content.read(root / ".config-staging")
     assert staged["document"]["providers"][0]["parameters"]["temperature"] == 0.3
+
+
+def test_group_concurrency_round_trip_and_old_workspace_default(workspace, project):
+    root, service = project
+    runtime = workspace.storage.directory / "db/llm/settings/runtime.toml"
+    assert read_tree(workspace.storage.directory).snapshot["document"]["settings"]["runtime"][
+        "group_max_concurrency"
+    ] == 3
+
+    # Simulate both the original managed DB and an unpacked workspace predating the field.
+    edit(runtime, lambda value: value.pop("group_max_concurrency"))
+    state_path = workspace.storage.directory / ".qqconf/state.json"
+    state = json.loads(state_path.read_bytes())
+    state["base"]["document"]["settings"]["runtime"].pop("group_max_concurrency")
+    state_path.write_text(json.dumps(state))
+    with sqlite3.connect(root / "config/managed/config.db") as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(runtime_settings)")}
+        assert "group_max_concurrency" not in columns
+        document = json.loads(conn.execute("SELECT document FROM config_meta").fetchone()[0])
+        document["settings"]["runtime"].pop("group_max_concurrency")
+        conn.execute("UPDATE config_meta SET document = ?", (dumps(document),))
+        project_document(conn, document)
+
+    before = runtime.read_bytes()
+    preview = workspace.refresh()
+    assert preview["workspace_changes"] == preview["source_changes"] == preview["conflicts"] == []
+    revision = service.read()["revision"]
+    assert workspace.pack()["phase"] == "unchanged"
+    assert runtime.read_bytes() == before and service.read()["revision"] == revision
+
+    edit(runtime, lambda value: value.update(group_max_concurrency=6))
+    preview = workspace.refresh()
+    assert preview["source_changes"] == preview["conflicts"] == []
+    [change] = preview["workspace_changes"]
+    assert (change["field"], change["before"], change["after"]) == (
+        "document.settings.runtime.group_max_concurrency", 3, 6,
+    )
+    workspace.pack()
+    assert service.read()["document"]["settings"]["runtime"]["group_max_concurrency"] == 6
+    assert read_tree(workspace.storage.directory).snapshot["document"]["settings"]["runtime"][
+        "group_max_concurrency"
+    ] == 6
+    assert workspace.refresh()["workspace_changes"] == workspace.refresh()["source_changes"] == []
+
+
+def test_format_two_workspace_merges_unpacked_edits_and_can_publish(workspace, project):
+    from copy import deepcopy
+    from quickquip.config_workspace.layout import workspace_files
+    from quickquip.config_sync.endpoint import Endpoint
+
+    root, service = project
+    state = workspace.storage.state()
+    old_state = deepcopy(state)
+    doc = old_state["base"]["document"]
+    doc["format_version"] = 2
+    doc["settings"]["tools"] = {
+        "enabled": ["tool_list"], "enabled_mode": "replace",
+        "discovery_mode": "on", "discovery_min_tools": 7,
+    }
+    old_state["base"]["document"]["settings"].pop("capability_packs")
+    workspace.storage.save(
+        workspace_files(state["base"]), workspace_files(old_state["base"]), old_state,
+    )
+    provider = workspace.storage.directory / "db/llm/providers/alpha.toml"
+    provider.write_text(provider.read_text().replace("temperature = 1.0", "temperature = 0.6"))
+    draft = service.read()
+    draft["document"]["providers"][0]["parameters"]["timeout_seconds"] = 42
+    service.replace(draft["document"], draft["revision"])
+    workspace.pack()
+    merged = Endpoint(root).capture()["bundle"]["document"]
+    assert merged["format_version"] == 3
+    params = merged["providers"][0]["parameters"]
+    assert params["temperature"] == 0.6 and params["timeout_seconds"] == 42
+    assert merged["settings"]["tools"]["enabled_mode"] == "append"
+    assert "discovery_mode" not in merged["settings"]["tools"]
+
+
+def test_pack_cache_roundtrip_and_removal(workspace, project):
+    _, service = project
+    path = provider(workspace)
+    edit(
+        path, lambda p: p.update(protocol="openai_responses", responses_capability_pack_cache=True)
+    )
+    workspace.pack()
+    assert service.read()["document"]["providers"][0]["responses_capability_pack_cache"] is True
+    edit(path, lambda p: p.pop("responses_capability_pack_cache"))
+    workspace.pack()
+    assert "responses_capability_pack_cache" not in service.read()["document"]["providers"][0]

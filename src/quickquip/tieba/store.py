@@ -1,14 +1,66 @@
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass, field
-from pathlib import Path
+import json
+import logging
 import random
-from time import time
-from typing import Iterable
+import sqlite3
+from collections import deque
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
+from copy import deepcopy
+from dataclasses import dataclass, field
+from os.path import lexists
+from pathlib import Path
+from time import monotonic, sleep, time
 
-from quickquip.common.persistence import load_json, save_json
-from quickquip.tieba.config import normalize_forum_keyword
+from quickquip.tieba.config import normalize_forum_keyword, normalize_forum_keywords
+
+
+logger = logging.getLogger(__name__)
+
+_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS tieba_forums (
+        forum_keyword TEXT PRIMARY KEY,
+        last_sync_started_at REAL NOT NULL DEFAULT 0.0,
+        last_sync_completed_at REAL NOT NULL DEFAULT 0.0,
+        last_sync_status TEXT NOT NULL DEFAULT 'idle',
+        last_error TEXT NOT NULL DEFAULT '',
+        login_required INTEGER NOT NULL DEFAULT 0,
+        recent_sent_ids_json TEXT NOT NULL DEFAULT '[]'
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tieba_threads (
+        forum_keyword TEXT NOT NULL,
+        tid TEXT NOT NULL,
+        title TEXT NOT NULL,
+        thread_url TEXT NOT NULL,
+        author_name TEXT NOT NULL DEFAULT '',
+        main_post_text TEXT NOT NULL DEFAULT '',
+        cover_image_url TEXT NOT NULL DEFAULT '',
+        image_urls_json TEXT NOT NULL DEFAULT '[]',
+        fetched_at REAL NOT NULL DEFAULT 0.0,
+        last_seen_at REAL NOT NULL DEFAULT 0.0,
+        is_deleted INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (forum_keyword, tid),
+        FOREIGN KEY (forum_keyword) REFERENCES tieba_forums(forum_keyword) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_tieba_threads_sort
+    ON tieba_threads (forum_keyword, last_seen_at DESC, fetched_at DESC, tid ASC)
+    """,
+)
+
+_FORUM_FIELDS = (
+    "last_sync_started_at",
+    "last_sync_completed_at",
+    "last_sync_status",
+    "last_error",
+    "login_required",
+    "recent_sent_ids",
+)
 
 
 @dataclass(slots=True)
@@ -90,11 +142,102 @@ class TiebaStore:
         *,
         max_threads: int = 300,
         recent_sent_limit: int = 30,
+        legacy_json_path: str | Path | None = None,
     ):
         self.path = Path(path)
+        self.legacy_json_path = Path(legacy_json_path) if legacy_json_path is not None else None
+        if self.legacy_json_path is None and self.path.name != "pool.json":
+            self.legacy_json_path = self.path.with_name("pool.json")
         self.max_threads = max_threads
         self.recent_sent_limit = recent_sent_limit
         self.forums: dict[str, TiebaForumState] = {}
+        self._saved_forums: dict[str, TiebaForumState] = {}
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000")
+            # Concurrent first opens can collide during the switch to WAL before SQLite
+            # invokes its busy handler.
+            deadline = monotonic() + 5
+            while True:
+                try:
+                    conn.execute("PRAGMA journal_mode = WAL").fetchone()
+                    break
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or monotonic() >= deadline:
+                        raise
+                    sleep(0.01)
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA foreign_keys = ON")
+            self._initialize(conn)
+            yield conn
+
+    def _initialize(self, conn: sqlite3.Connection) -> None:
+        if conn.execute("PRAGMA user_version").fetchone()[0] != 0:
+            return
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("PRAGMA user_version").fetchone()[0] != 0:
+                return
+            for statement in _SCHEMA:
+                conn.execute(statement)
+            migrated = self._migrate_legacy(conn)
+            conn.execute("PRAGMA user_version = 1")
+        if migrated:
+            self._archive_legacy(migrated)
+
+    def _migrate_legacy(self, conn: sqlite3.Connection) -> Path | None:
+        path = self.legacy_json_path
+        if path is None or conn.execute("SELECT 1 FROM tieba_forums LIMIT 1").fetchone():
+            return None
+        try:
+            if not path.is_file():
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("expected a JSON object")
+            if isinstance(data.get("forums"), list):
+                entries = data["forums"]
+            elif "forum_keyword" in data:
+                entries = [data]
+            else:
+                raise ValueError("expected a forum or a list of forums")
+
+            states: dict[str, TiebaForumState] = {}
+            for entry in entries:
+                if isinstance(entry, dict):
+                    state = self._parse_legacy_forum(entry)
+                    if state is not None:
+                        states[state.forum_keyword] = state
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            logger.warning("Could not migrate legacy Tieba pool %s: %s", path, exc)
+            return None
+
+        for state in states.values():
+            self._upsert_forum(conn, state)
+            self._write_threads(conn, state, {})
+        return path
+
+    @staticmethod
+    def _archive_legacy(path: Path) -> None:
+        backup = path.with_name(f"{path.name}.migrated")
+        suffix = 1
+        while lexists(backup):
+            backup = path.with_name(f"{path.name}.migrated.{suffix}")
+            suffix += 1
+        try:
+            path.rename(backup)
+        except OSError as exc:
+            logger.warning("Could not archive migrated Tieba pool %s: %s", path, exc)
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
 
     def _looks_valid_thread(self, thread: TiebaThread) -> bool:
         title = thread.title.strip()
@@ -119,27 +262,32 @@ class TiebaStore:
 
     def _new_recent_sent_ids(self, values: Iterable[str] | None = None) -> deque[str]:
         normalized = [str(item).strip() for item in values or [] if str(item).strip()]
-        return deque(normalized[-self.recent_sent_limit :], maxlen=self.recent_sent_limit)
+        return deque(normalized, maxlen=self.recent_sent_limit)
 
-    def _ensure_state(self, forum_keyword: str) -> TiebaForumState:
+    def _ensure_state(self, conn: sqlite3.Connection, forum_keyword: str) -> TiebaForumState:
         normalized = normalize_forum_keyword(forum_keyword)
         if not normalized:
             raise ValueError("forum_keyword cannot be empty")
-        state = self.forums.get(normalized)
-        if state is not None:
-            return state
-        state = TiebaForumState(
+        return self._read_states(conn, (normalized,)).get(normalized) or TiebaForumState(
             forum_keyword=normalized,
             recent_sent_ids=self._new_recent_sent_ids(),
         )
-        self.forums[normalized] = state
-        return state
 
     def get_forum_state(self, forum_keyword: str) -> TiebaForumState | None:
-        return self.forums.get(normalize_forum_keyword(forum_keyword))
+        keyword = normalize_forum_keyword(forum_keyword)
+        state = self._snapshot((keyword,)).get(keyword)
+        if state is not None:
+            if state == self._saved_forums.get(keyword) and keyword in self.forums:
+                return self.forums[keyword]
+            self._remember(state)
+        return state
 
     def list_forum_keywords(self) -> list[str]:
-        return sorted(self.forums)
+        if not self.path.exists():
+            return []
+        with self._connect() as conn:
+            rows = conn.execute("SELECT forum_keyword FROM tieba_forums ORDER BY forum_keyword")
+            return [row[0] for row in rows]
 
     def set_recent_sent_limit(self, recent_sent_limit: int) -> None:
         self.recent_sent_limit = max(1, recent_sent_limit)
@@ -152,10 +300,10 @@ class TiebaStore:
         sorted_threads = sorted(state.threads.values(), key=self._sort_key)
         state.threads = {thread.tid: thread for thread in sorted_threads[: self.max_threads]}
 
-    def _load_forum_state(self, data: dict[str, object]) -> None:
+    def _parse_legacy_forum(self, data: dict[str, object]) -> TiebaForumState | None:
         forum_keyword = normalize_forum_keyword(str(data.get("forum_keyword", "")))
         if not forum_keyword:
-            return
+            return None
 
         state = TiebaForumState(
             forum_keyword=forum_keyword,
@@ -171,49 +319,189 @@ class TiebaStore:
             if not isinstance(item, dict):
                 continue
             thread = TiebaThread.from_dict(item)
-            if not thread.forum_keyword:
-                thread.forum_keyword = forum_keyword
             if self._looks_valid_thread(thread):
+                thread.forum_keyword = forum_keyword
                 state.threads[thread.tid] = thread
 
         self._prune_threads(state)
-        self.forums[forum_keyword] = state
+        # Reject non-finite numbers and unpaired surrogates before inserting any rows.
+        json.dumps(state.to_dict(), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return state
+
+    def _read_states(
+        self, conn: sqlite3.Connection, keywords: tuple[str, ...] | None = None
+    ) -> dict[str, TiebaForumState]:
+        where = ""
+        if keywords is not None:
+            placeholders = ", ".join("?" for _ in keywords)
+            where = f" WHERE forum_keyword IN ({placeholders})"
+        states = {
+            row["forum_keyword"]: TiebaForumState(
+                forum_keyword=row["forum_keyword"],
+                last_sync_started_at=row["last_sync_started_at"],
+                last_sync_completed_at=row["last_sync_completed_at"],
+                last_sync_status=row["last_sync_status"],
+                last_error=row["last_error"],
+                login_required=bool(row["login_required"]),
+                recent_sent_ids=self._new_recent_sent_ids(json.loads(row["recent_sent_ids_json"])),
+            )
+            for row in conn.execute("SELECT * FROM tieba_forums" + where, keywords or ())
+        }
+        for row in conn.execute("SELECT * FROM tieba_threads" + where, keywords or ()):
+            thread = TiebaThread(
+                tid=row["tid"],
+                title=row["title"],
+                thread_url=row["thread_url"],
+                forum_keyword=row["forum_keyword"],
+                author_name=row["author_name"],
+                main_post_text=row["main_post_text"],
+                cover_image_url=row["cover_image_url"],
+                image_urls=json.loads(row["image_urls_json"]),
+                fetched_at=row["fetched_at"],
+                last_seen_at=row["last_seen_at"],
+                is_deleted=bool(row["is_deleted"]),
+            )
+            states[thread.forum_keyword].threads[thread.tid] = thread
+        return states
+
+    def _snapshot(self, keywords: tuple[str, ...] | None = None) -> dict[str, TiebaForumState]:
+        if keywords == () or not self.path.exists():
+            return {}
+        with self._connect() as conn, conn:
+            conn.execute("BEGIN")
+            return self._read_states(conn, keywords)
+
+    @staticmethod
+    def _upsert_forum(conn: sqlite3.Connection, state: TiebaForumState) -> None:
+        conn.execute(
+            """
+            INSERT INTO tieba_forums (
+                forum_keyword, last_sync_started_at, last_sync_completed_at,
+                last_sync_status, last_error, login_required, recent_sent_ids_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (forum_keyword) DO UPDATE SET
+                last_sync_started_at = excluded.last_sync_started_at,
+                last_sync_completed_at = excluded.last_sync_completed_at,
+                last_sync_status = excluded.last_sync_status,
+                last_error = excluded.last_error,
+                login_required = excluded.login_required
+            """,
+            (
+                state.forum_keyword,
+                state.last_sync_started_at,
+                state.last_sync_completed_at,
+                state.last_sync_status,
+                state.last_error,
+                state.login_required,
+                json.dumps(list(state.recent_sent_ids), ensure_ascii=False),
+            ),
+        )
+
+    @staticmethod
+    def _write_recent_sent_ids(conn: sqlite3.Connection, state: TiebaForumState) -> None:
+        conn.execute(
+            "UPDATE tieba_forums SET recent_sent_ids_json = ? WHERE forum_keyword = ?",
+            (json.dumps(list(state.recent_sent_ids), ensure_ascii=False), state.forum_keyword),
+        )
+
+    @staticmethod
+    def _write_threads(
+        conn: sqlite3.Connection,
+        state: TiebaForumState,
+        previous_threads: dict[str, TiebaThread],
+    ) -> None:
+        conn.executemany(
+            "DELETE FROM tieba_threads WHERE forum_keyword = ? AND tid = ?",
+            ((state.forum_keyword, tid) for tid in previous_threads.keys() - state.threads.keys()),
+        )
+        conn.executemany(
+            """
+            INSERT INTO tieba_threads (
+                forum_keyword, tid, title, thread_url, author_name, main_post_text,
+                cover_image_url, image_urls_json, fetched_at, last_seen_at, is_deleted
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (forum_keyword, tid) DO UPDATE SET
+                title = excluded.title,
+                thread_url = excluded.thread_url,
+                author_name = excluded.author_name,
+                main_post_text = excluded.main_post_text,
+                cover_image_url = excluded.cover_image_url,
+                image_urls_json = excluded.image_urls_json,
+                fetched_at = excluded.fetched_at,
+                last_seen_at = excluded.last_seen_at,
+                is_deleted = excluded.is_deleted
+            """,
+            (
+                (
+                    state.forum_keyword,
+                    thread.tid,
+                    thread.title,
+                    thread.thread_url,
+                    thread.author_name,
+                    thread.main_post_text,
+                    thread.cover_image_url,
+                    json.dumps(thread.image_urls, ensure_ascii=False),
+                    thread.fetched_at,
+                    thread.last_seen_at,
+                    thread.is_deleted,
+                )
+                for tid, thread in state.threads.items()
+                if thread != previous_threads.get(tid)
+            ),
+        )
+
+    def _remember(self, state: TiebaForumState) -> None:
+        self.forums[state.forum_keyword] = state
+        self._saved_forums[state.forum_keyword] = deepcopy(state)
 
     def load(self) -> None:
-        data = load_json(self.path)
-        if data is None:
-            return
-
-        self.forums = {}
-        if isinstance(data.get("forums", []), list):
-            for item in data.get("forums", []):
-                if isinstance(item, dict):
-                    self._load_forum_state(item)
-            return
-
-        self._load_forum_state(data)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as conn, conn:
+            conn.execute("BEGIN")
+            self.forums = self._read_states(conn)
+        self._saved_forums = deepcopy(self.forums)
 
     def save(self) -> None:
-        data = {
-            "forums": [
-                {
-                    **state.to_dict(),
-                    "threads": [
-                        item.to_dict()
-                        for item in sorted(state.threads.values(), key=self._sort_key)
-                    ],
-                }
-                for _, state in sorted(self.forums.items())
-            ]
-        }
-        save_json(self.path, data)
+        """Apply edits to the in-memory forum states to the latest committed rows."""
+        saved: list[TiebaForumState] = []
+        with self._write() as conn:
+            for state in self.forums.values():
+                keyword = state.forum_keyword
+                baseline = self._saved_forums.get(keyword)
+                if state == baseline:
+                    continue
+                current = self._read_states(conn, (keyword,)).get(keyword)
+                if current is None:
+                    current = TiebaForumState(
+                        forum_keyword=keyword, recent_sent_ids=self._new_recent_sent_ids()
+                    )
+                previous_threads = current.threads.copy()
+                for name in _FORUM_FIELDS:
+                    value = getattr(state, name)
+                    if baseline is None or value != getattr(baseline, name):
+                        setattr(current, name, value)
+                if baseline is not None:
+                    for tid in baseline.threads.keys() - state.threads.keys():
+                        current.threads.pop(tid, None)
+                for tid, thread in state.threads.items():
+                    if baseline is None or thread != baseline.threads.get(tid):
+                        current.threads[tid] = thread
+                self._upsert_forum(conn, current)
+                if baseline is None or state.recent_sent_ids != baseline.recent_sent_ids:
+                    self._write_recent_sent_ids(conn, current)
+                self._write_threads(conn, current, previous_threads)
+                saved.append(current)
+        for state in saved:
+            self._remember(state)
 
     def record_sync_started(self, forum_keyword: str, *, started_at: float | None = None) -> None:
-        state = self._ensure_state(forum_keyword)
-        state.last_sync_started_at = time() if started_at is None else started_at
-        state.last_sync_status = "running"
-        state.last_error = ""
-        self.save()
+        with self._write() as conn:
+            state = self._ensure_state(conn, forum_keyword)
+            state.last_sync_started_at = time() if started_at is None else started_at
+            state.last_sync_status = "running"
+            state.last_error = ""
+            self._upsert_forum(conn, state)
+        self._remember(state)
 
     def record_sync_success(
         self,
@@ -222,8 +510,23 @@ class TiebaStore:
         *,
         completed_at: float | None = None,
     ) -> int:
-        state = self._ensure_state(forum_keyword)
-        current_ts = time() if completed_at is None else completed_at
+        with self._write() as conn:
+            state = self._ensure_state(conn, forum_keyword)
+            previous_threads = state.threads.copy()
+            current_ts = time() if completed_at is None else completed_at
+            updated = self._merge_threads(state, threads, current_ts)
+            state.last_sync_completed_at = current_ts
+            state.last_sync_status = "ok"
+            state.last_error = ""
+            state.login_required = False
+            self._upsert_forum(conn, state)
+            self._write_threads(conn, state, previous_threads)
+        self._remember(state)
+        return updated
+
+    def _merge_threads(
+        self, state: TiebaForumState, threads: list[TiebaThread], current_ts: float
+    ) -> int:
         updated = 0
         normalized_forum = state.forum_keyword
         for thread in threads:
@@ -259,11 +562,6 @@ class TiebaStore:
             if self._looks_valid_thread(thread)
         }
         self._prune_threads(state)
-        state.last_sync_completed_at = current_ts
-        state.last_sync_status = "ok"
-        state.last_error = ""
-        state.login_required = False
-        self.save()
         return updated
 
     def record_sync_failure(
@@ -274,31 +572,40 @@ class TiebaStore:
         login_required: bool = False,
         failed_at: float | None = None,
     ) -> None:
-        state = self._ensure_state(forum_keyword)
-        current_ts = time() if failed_at is None else failed_at
-        state.last_sync_completed_at = current_ts
-        state.last_sync_status = "login_required" if login_required else "error"
-        state.last_error = message.strip()
-        state.login_required = login_required
-        self.save()
+        with self._write() as conn:
+            state = self._ensure_state(conn, forum_keyword)
+            state.last_sync_completed_at = time() if failed_at is None else failed_at
+            state.last_sync_status = "login_required" if login_required else "error"
+            state.last_error = message.strip()
+            state.login_required = login_required
+            self._upsert_forum(conn, state)
+        self._remember(state)
+
+    def clear_login_required(self, forum_keywords: Iterable[str]) -> None:
+        """Clear login flags after a successful interactive login."""
+        keywords = normalize_forum_keywords(forum_keywords)
+        if not keywords:
+            return
+        with self._write() as conn:
+            conn.executemany(
+                """
+                UPDATE tieba_forums SET
+                    login_required = 0,
+                    last_error = CASE WHEN last_sync_status = 'login_required' THEN ''
+                                      ELSE last_error END
+                WHERE forum_keyword = ?
+                """,
+                ((keyword,) for keyword in keywords),
+            )
 
     def _selected_states(
         self, forum_keywords: Iterable[str] | None = None
     ) -> list[TiebaForumState]:
         if forum_keywords is None:
-            return list(self.forums.values())
-
-        selected: list[TiebaForumState] = []
-        seen: set[str] = set()
-        for item in forum_keywords:
-            forum_keyword = normalize_forum_keyword(item)
-            if not forum_keyword or forum_keyword in seen:
-                continue
-            seen.add(forum_keyword)
-            state = self.forums.get(forum_keyword)
-            if state is not None:
-                selected.append(state)
-        return selected
+            return list(self._snapshot().values())
+        keywords = normalize_forum_keywords(forum_keywords)
+        states = self._snapshot(keywords)
+        return [states[keyword] for keyword in keywords if keyword in states]
 
     def count(self, forum_keywords: Iterable[str] | None = None) -> int:
         return sum(len(state.threads) for state in self._selected_states(forum_keywords))
@@ -329,7 +636,9 @@ class TiebaStore:
             if not items:
                 continue
 
-            recent_blocklist = set(list(state.recent_sent_ids)[-max(0, avoid_recent) :])
+            recent_blocklist = (
+                set(list(state.recent_sent_ids)[-avoid_recent:]) if avoid_recent > 0 else set()
+            )
             filtered = [thread for thread in items if thread.tid not in recent_blocklist]
             available.extend(filtered or items)
 
@@ -352,16 +661,21 @@ class TiebaStore:
         if not normalized_tid:
             return
 
-        state: TiebaForumState | None = None
-        if forum_keyword:
-            state = self.get_forum_state(forum_keyword)
-        else:
-            for candidate in self.forums.values():
-                if normalized_tid in candidate.threads:
-                    state = candidate
-                    break
-
-        if state is None:
-            return
-        state.recent_sent_ids.append(normalized_tid)
-        self.save()
+        with self._write() as conn:
+            if forum_keyword:
+                keyword = normalize_forum_keyword(forum_keyword)
+            else:
+                row = conn.execute(
+                    "SELECT forum_keyword FROM tieba_threads WHERE tid = ? "
+                    "ORDER BY forum_keyword LIMIT 1",
+                    (normalized_tid,),
+                ).fetchone()
+                if row is None:
+                    return
+                keyword = row[0]
+            state = self._read_states(conn, (keyword,)).get(keyword)
+            if state is None:
+                return
+            state.recent_sent_ids.append(normalized_tid)
+            self._write_recent_sent_ids(conn, state)
+        self._remember(state)

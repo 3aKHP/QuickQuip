@@ -19,6 +19,11 @@ import logging
 from dataclasses import replace
 from typing import Any
 
+from quickquip.llm.config import RESPONSES_PROMPT_PLACEMENTS
+from quickquip.llm.responses_capabilities import (
+    normalize_responses_instructions_placeholder,
+    prompt_override_conflict,
+)
 from quickquip.llm.provider.base import (
     BaseProviderClient,
     LLMProviderError,
@@ -26,12 +31,17 @@ from quickquip.llm.provider.base import (
     LLMResponse,
 )
 from quickquip.llm.provider.owner import build_response_owner
+from quickquip.llm.provider.metrics import measure_provider_request
 from quickquip.llm.provider.openai_responses.profiles import (
     DEFAULT_PROFILE_ID,
     resolve_profile,
 )
 from quickquip.llm.provider.openai_responses.request import build_responses_payload
 from quickquip.llm.provider.openai_responses.response import parse_responses_body
+from quickquip.llm.provider.openai_responses.sse import (
+    DecodedResponsesStream,
+    decode_responses_sse,
+)
 from quickquip.llm.provider.openai_responses.stream import fold_stream_events
 
 logger = logging.getLogger(__name__)
@@ -52,14 +62,16 @@ def _payload_wire_effort(payload: dict[str, Any]) -> str | None:
 
 
 class OpenAIResponsesProviderClient(BaseProviderClient):
+    @measure_provider_request
     async def search_web(
         self, payload: dict[str, Any], request: LLMRequest,
     ) -> dict[str, Any]:
         """One bounded auxiliary HTTP attempt, with normal trace and credentials."""
         import asyncio
-        from quickquip.search.responses_web import PROFILE_ID
+        from quickquip.llm.responses_capabilities import RESPONSES_STANDALONE_SEARCH
 
-        if (self.config.responses_profile != PROFILE_ID or not request.allow_tool_calls
+        if (self.config.responses_profile not in RESPONSES_STANDALONE_SEARCH
+                or not request.allow_tool_calls
                 or not request.builtin_search
                 or not any(t.name == "web_run" for t in request.tools)):
             raise LLMProviderError("当前 Profile 未提供独立搜索。")
@@ -87,6 +99,18 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
     async def _build_request_parts(
         self, request: LLMRequest
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        placement = self.config.responses_system_prompt_placement
+        if placement not in RESPONSES_PROMPT_PLACEMENTS:
+            raise LLMProviderError("非法 responses_system_prompt_placement")
+        if key := prompt_override_conflict(placement, self.config.extra_body):
+            raise LLMProviderError(f"developer_input 模式禁止覆盖 extra_body.{key}")
+        try:
+            instructions_placeholder = normalize_responses_instructions_placeholder(
+                self.config.responses_instructions_placeholder,
+                protocol=self.config.protocol,
+            )
+        except ValueError as exc:
+            raise LLMProviderError(str(exc)) from exc
         url = self.config.base_url.rstrip("/") + "/responses"
         headers = {
             **self.config.headers,
@@ -99,6 +123,7 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
             self.config,
             stream=False,
             prepared_images=prepared_images,
+            instructions_placeholder=instructions_placeholder,
         )
         if self.config.extra_body:
             payload.update(self.config.extra_body)
@@ -119,6 +144,10 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
             )
                 or not isinstance(items, list) or not all(isinstance(i, dict) for i in items)):
             raise LLMProviderError("请求覆盖参数包含畸形 tools 或 input。")
+        if not self.config.responses_image_generation and any(
+            tool["type"] == "image_generation" for tool in tools
+        ):
+            raise LLMProviderError("托管生图已关闭，覆盖参数不能声明 image_generation。")
         search_declarations = [t.get("type") for t in tools if t.get("type") in {
             "web_search", "web_search_preview", "web_search_preview_2025_03_11",
         }]
@@ -135,15 +164,25 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
             raise LLMProviderError("请求覆盖参数与原生搜索许可不一致。")
         if not request.allow_tool_calls and payload.get("tools"):
             raise LLMProviderError("本次工具已禁用，请求覆盖参数不能声明工具。")
-        from quickquip.search.responses_web import PROFILE_ID, TOOL_NAME, namespace_spec
+        from quickquip.llm.responses_capabilities import RESPONSES_STANDALONE_SEARCH
+        from quickquip.search.responses_web import TOOL_NAME, namespace_spec
 
         namespaces = [t for t in tools if t.get("type") == "namespace"]
-        expects_web = (self.config.responses_profile == PROFILE_ID and request.allow_tool_calls
-                       and request.builtin_search
-                       and any(t.name == TOOL_NAME for t in request.tools))
+        expects_web = (
+            self.config.responses_profile in RESPONSES_STANDALONE_SEARCH
+            and request.allow_tool_calls
+            and request.builtin_search
+            and any(t.name == TOOL_NAME for t in request.tools)
+        )
         if not expects_web and any(i.get("namespace") == "web" for i in items):
             raise LLMProviderError("独立搜索未启用，不能回放原生 namespace 状态。")
-        if namespaces != ([namespace_spec()] if expects_web else []):
+        expected_ns = [
+            namespace_spec(
+                wire_model=str(payload.get("model") or request.model),
+                profile_id=self.config.responses_profile,
+            )
+        ] if expects_web else []
+        if namespaces != expected_ns:
             raise LLMProviderError("请求覆盖参数与 namespace 工具许可不一致。")
         return url, headers, payload
 
@@ -155,8 +194,11 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
             profile=self._profile(),
         )
 
+    def _decode_sse_text(self, raw: str) -> DecodedResponsesStream:
+        return decode_responses_sse(raw)
+
     def _assemble_stream_response(
-        self, chunks: list[dict[str, Any]], fallback_model: str
+        self, chunks: list[dict[str, Any]] | DecodedResponsesStream, fallback_model: str
     ) -> LLMResponse:
         return fold_stream_events(
             chunks,
@@ -167,7 +209,7 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
 
     @staticmethod
     def _combine_stream_trace(
-        chunks: list[dict[str, Any]],
+        chunks: list[dict[str, Any]] | DecodedResponsesStream,
         fallback_model: str,
     ) -> dict[str, Any]:
         """流式 trace 的可读重建：有终态直接采用，失败流如实标注失败形态。
@@ -176,7 +218,8 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
         抛出（此处抛错只会被基座捕获并把 trace 记为重建失败，掩盖真实
         的失败原因）。
         """
-        for chunk in reversed(chunks):
+        event_list = chunks.events if isinstance(chunks, DecodedResponsesStream) else chunks
+        for chunk in reversed(event_list):
             if not isinstance(chunk, dict):
                 continue
             chunk_type = chunk.get("type")

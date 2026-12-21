@@ -19,16 +19,18 @@
 
 ### 工作台分区结构
 
-| 分区 | 承载内容 |
-|---|---|
-| 概览与变更 | 本地未保存提示、草稿版本、已发布版本、Bot 加载版本、待应用差异摘要与当前控制任务进度 |
-| 渠道与模型 | 支持搜索的渠道列表、连接与鉴权设置、有序模型与别名列表、渠道默认参数、模型级参数覆盖及模型单价 |
-| 模型选择 | 默认聊天渠道、四类报告的有序模型级联、快速判定模型、图片预处理模型、历史调查执行器模型 |
-| 行为与能力 | 触发前缀与艾特开关、内置工具与按需发现、群历史查询设置、Skill 运行时、MCP 服务列表、记忆与分段交付、报告定时设置 |
-| 高级参数 | 退避重试、上下文纪元水位、输入与内联媒体预算、客户端指纹与协议专属参数 |
-| 配置交换与历史 | JSON 导入差异预览、分来源导出、历史快照恢复、应用与探测任务记录 |
+页面顶部以三段状态条持续展示“草稿最后修改 → 已发布版本 → Bot 实际运行”及活动任务进度，主体分为 6 大核心配置模块（部分模块顶部提供分节子标签过滤）：
 
-当渠道或模型数量较多时，界面采用“左侧选中渠道 → 右侧按需展开详情与模型覆盖”的分级视图，将高频参数与低频高级参数分层收纳，并为所有列表提供搜索过滤、空状态引导与已停用标识。
+| 模块 | 子标签（如有） | 承载内容 |
+|---|---|---|
+| 渠道与模型 | — | 支持搜索的渠道列表、连接与鉴权设置、渠道并发与 Responses 固定开关、有序模型与别名列表、渠道默认参数及模型级参数覆盖 |
+| 对话与上下文 | 全部视图／触发与回复／纪元与代理／上下文与记忆／回复风格 | 全局开关、群并发与触发设置、退避重试、上下文纪元水位与客户端指纹全局身份、记忆与分段交付、共享回复风格（`style_profiles`） |
+| 工具与技能 | MCP 服务与状态／能力包／工具与搜索／Skill 运行时／全部视图 | MCP 服务主从分栏与实时状态、只读能力包主从分栏与全局预算、工具白名单与主面预算、自动搜索、群历史查询设置、Skill 运行时限额 |
+| 报告与路由 | — | 默认聊天与四类周期报告的有序模型级联（`routes`）、快速判定与图片预处理路由，以及四类报告开关、Cron、消息门槛与篇幅预算 |
+| 模型价格 | — | 按 `(provider_id, model)` 维护的美元／百万 token 输入、输出及缓存单价表，提示未定价与孤立定价警告 |
+| 发布与历史 | 全部视图／版本发布与快照／JSON 导入导出 | 草稿与已发布差异及组件影响、应用与探测任务队列、历史快照与恢复、JSON 导入预览与分来源导出 |
+
+渠道、MCP 服务与能力包均采用“左侧可搜索列表（窄屏降级为下拉选择器）→ 右侧详情表单”的主从分栏交互：MCP 面板在头部展示最近一次主面准入摘要与预算跳过提示，并为每个服务提供“查看能力包”／“新建能力包”快捷联动入口，可直接跳转至能力包面板并预填绑定服务；能力包面板顶部提供可折叠的全局默认预算区，右侧按“基本信息与绑定 → 工具多选（支持勾选与手动编辑回退）→ 子模型指导与下沉 Skill”组织表单。高频参数与低频高级参数分层收纳，所有列表提供搜索过滤、空状态引导与已停用标识。
 
 ## 2 保存与应用
 
@@ -43,7 +45,7 @@
 
 接口层通过整数修订号执行并发乐观锁检查，界面层则将 `draft_version`、`published_version`、`loaded_version` 及历史快照的 `{saved_at, note}` 格式化为“YYYY-MM-DD HH:mm (备注)”展示（`saved_at` 缺失时显示“未记录时间”）。版本备注可在保存草稿或发起应用时一并提交，也可随时调用 `PUT /note` 单独修改而不递增修订号。
 
-“保存草稿”与“应用配置”严格分离：保存成功仅更新草稿；应用接口返回 HTTP `202` 时展示“已提交应用，等待 Bot 执行”；仅当应用任务状态变为 `succeeded`、Bot 心跳未过期且 `loaded_revision` 追上目标修订时，才显示“Bot 已加载目标版本”。正在执行中的对话、周期报告与计费继续持有各自启动时的旧快照，新进入的请求切换至新版本；直接重启 Bot 会加载 `published_revision`，未应用的草稿继续保留待发。
+“保存草稿”与“应用配置”严格分离：保存成功仅更新草稿；应用接口返回 HTTP `202` 时展示“已提交应用，等待 Bot 执行”；仅当应用任务状态变为 `succeeded`、Bot 心跳未过期且 `loaded_revision` 追上目标修订时，才显示“Bot 已加载目标版本”。运行中的任务持有所用的配置和计费快照。应用配置或保存会话覆盖使有效 `(provider_id, model, persona_id)` 变更时，排队中的对话取得执行权后按新绑定组装。在途轮次在模型调用和消息发送前复核绑定，失效后停止派发剩余正文，保留已送达消息的回执。直接重启 Bot 会加载 `published_revision`，未应用的草稿继续保留待发。
 
 ### 保存流程
 
@@ -63,7 +65,7 @@
 
 ## 3 配置对象与表单语义
 
-配置文档顶层由 `format_version`（当前固定为整数 `2`；导入旧版 `1` 时由后端升级价格并在预览报告中列出警告）、`providers`、`style_profiles`、`pricing`、`routes` 与 `settings` 六部分组成。
+配置文档顶层由 `format_version`（当前固定为整数 `3`；导入旧版 `1`／`2` 时由后端升级价格与工具配置，并在预览报告中列出 `pricing_upgraded`／`tools_upgraded` 警告）、`providers`、`style_profiles`、`pricing`、`routes` 与 `settings` 六部分组成。
 
 ### 渠道（Provider）
 
@@ -82,6 +84,12 @@
 | `headers` | 自定义附加请求头键值表，涉密值须使用 `${ENV_VAR}` 引用 |
 | `fallback_urls` | 有序备用地址列表 |
 | `proxy` | 显式 HTTP 代理地址，空字符串 `""` 表示不走显式代理 |
+| `max_concurrency` | 渠道级物理 HTTP 并发上限（`null` 表示不限制，正整数限制在途请求数） |
+| `responses_instructions_placeholder` | Responses 渠道级单行顶层占位指令（最多 256 字符，不做 `${ENV}` 展开）；仅 `openai_responses` 且渠道或任一模型启用 `developer_input`（或已存在非空旧值）时在“连接与认证”中展示，清空或切换非 Responses 协议时从文档移除 |
+| `responses_hosted_search` | Responses 托管搜索总开关（默认 `true`，仅 `openai_responses`） |
+| `responses_image_generation` | Responses 托管生图开关（默认 `true`，仅 `openai_responses`） |
+| `responses_web_run_token_budget` | Responses `web.run` 单次回填软预算（`null` 表示采用默认 `2400` tokens，仅 `openai_responses`） |
+| `responses_capability_pack_cache` | 能力包跨任务缓存复用开关（默认 `false`，仅 `openai_responses` 且所选 `client_fingerprint` 的 `supports_pack_cache = true` 时可开启） |
 | `parameters` | 渠道级默认请求参数对象 |
 | `models`、`aliases` | 有序模型条目数组与有序模型别名数组 |
 
@@ -112,14 +120,15 @@
 | `0` | 显式零值 | 序列化保留整数 `0`（例如内联媒体预算 `0` 代表不限制总字节数） |
 | `""` | 显式空字符串 | 序列化保留 `""`（例如清空思考档位以使用模型默认档，或清空 `style_profile`／`style_overrides`） |
 | `{}` | 显式空对象 | 序列化保留 `{}`（用于清空下层 `extra_body` 覆盖） |
+| `[]` | 显式空数组 | 序列化保留 `[]`（用于显式关闭该渠道或模型的 `moderation_rejection_patterns` 审核识别） |
 
-静态配置层级的参数解析优先级为：`模型覆盖 (model) → 渠道默认 (provider) → 同职责全局运行设置 (runtime) → 内置默认 (builtin)`（排查具体请求时，之上还可能叠加群／私聊会话覆盖或单次任务专用参数）。`style_profile`（选择共享风格名）与 `style_overrides`（附加文本）分别独立继承，最终生效风格由两者拼接而成；`extra_body` 则在覆盖时整块替换。
+静态配置层级的参数解析优先级为：`模型覆盖 (model) → 渠道默认 (provider) → 同职责全局运行设置 (runtime) → 内置默认 (builtin)`（排查具体请求时，之上还可能叠加群／私聊会话覆盖或单次任务专用参数）。`style_profile`（选择共享风格名）与 `style_overrides`（附加文本）分别独立继承，最终生效风格由两者拼接而成；`extra_body` 与 `moderation_rejection_patterns` 在覆盖时整块替换。
 
-生成与高级分组涵盖的可覆盖参数包括：采样温度（`temperature`）、最大输出上限（`max_output_tokens`）、共享风格与附加文本（`style_profile` / `style_overrides`）、Persona v3 少样本对话示例开关（`persona_few_shot`，`auto | on | off`）、思考档位（`reasoning_effort`）、提示词缓存与有效期（`prompt_caching` / `cache_ttl`）、Gemini／Claude 原生联网搜索开关（`builtin_search`）、Gemini 空回复补正开关与额度上限（`gemini_empty_response_recovery` / `gemini_empty_response_recovery_max_output_tokens`）、OpenAI Responses 协议档位（`responses_profile`），以及超时、流式开关、User-Agent、指数退避重试、上下文纪元水位、输入与内联媒体字节预算、历史工具回放预算和 `extra_body`。协议专属参数应在说明文字中注明适用协议。
+生成与高级分组涵盖的可覆盖参数包括：采样温度（`temperature`）、最大输出上限（`max_output_tokens`）、共享风格与附加文本（`style_profile` / `style_overrides`）、Persona v3 少样本对话示例开关（`persona_few_shot`，`auto | on | off`）、思考档位（`reasoning_effort`）、提示词缓存与有效期（`prompt_caching` / `cache_ttl`）、Gemini／Claude 原生联网搜索开关（`builtin_search`）、Gemini 空回复补正开关与额度上限（`gemini_empty_response_recovery` / `gemini_empty_response_recovery_max_output_tokens`）、OpenAI Responses 协议档位（`responses_profile`）与系统提示词放置方式（`responses_system_prompt_placement`，`instructions | developer_input`），以及超时、流式开关、User-Agent、指数退避重试、上游审核拦截特征（`moderation_rejection_patterns`）、上下文纪元水位、输入与内联媒体字节预算、历史工具回放预算和 `extra_body`。协议专属参数应在说明文字中注明适用协议。
 
 ### 有效值与字段约束
 
-前端启动时调用 `GET /metadata` 获取 `parameters`、`settings`、`protocols`、`route_names` 与 `client_fingerprints` 的类型、`nullable`、`inherit`、`default` 及数值上下界（`minimum` 或 `maximum` 为 `null` 表示该侧无上限／下限）；中文标签、单位、帮助提示与面板分组由前端 `frontend/src/lib/llmConfig.ts` 维护。模型当前继承到的实时有效值通过 `GET /providers/{id}/effective` 读取，渲染未覆盖字段时保持 `null` 绑定，不把默认值写回草稿。
+前端启动时调用 `GET /metadata` 获取 `format_version`、`provider_fields`、`parameters`、`settings`、`protocols`、`route_names` 与 `client_fingerprints`（含 `supports_pack_cache` 标记）的类型、`nullable`、`inherit`、`default` 及数值上下界（`minimum` 或 `maximum` 为 `null` 表示该侧无上限／下限）；中文标签、单位、帮助提示与面板分组由前端 `frontend/src/lib/llmConfig.ts` 维护。模型当前继承到的实时有效值通过 `GET /providers/{id}/effective` 读取，渲染未覆盖字段时保持 `null` 绑定，不把默认值写回草稿。
 
 例如某模型未覆盖温度、继承渠道设置的 `0.8` 时，有效值接口返回：
 
@@ -156,18 +165,19 @@
 
 | 设置域 | 界面配置内容 |
 |---|---|
-| `runtime` | 全局聊天开关、默认渠道与默认人格、记忆容量、工具轮次上限、分段交付默认开关、上下文纪元与预算参数、全局客户端身份字段 |
+| `runtime` | 全局聊天开关、默认渠道与默认人格、群并发上限（`group_max_concurrency`）、记忆容量、工具轮次上限、分段交付默认开关、上下文纪元与预算参数、全局客户端身份字段 |
 | `triggers` | 默认命令前缀、前缀触发开关、艾特触发开关与空提问兜底文案 |
 | `auto_search` | 本地自动联网搜索开关与单轮搜索次数上限 |
 | `quick_judge` | 唤醒轻量判定模型路由、请求超时与输出 Token 上限 |
 | `image_preprocessing` | 非视觉主模型的前置识图开关、视觉模型路由、转述提示词与输出上限 |
-| `tools` | 内置工具白名单、`append`／`replace` 启用模式、工具发现模式、数量／Schema 体积双触发线与 `always_loaded` 常驻列表 |
+| `tools` | 白名单、`append`／`replace`、固定能力包和主面预算 |
+| `capability_packs` | 委派预算、只读工具白名单、子模型说明和 Skill |
 | `group_history` | 群聊历史查询全局默认开关，以及专用历史调查执行器的渠道／模型选择、总超时秒数、模型调用上限与历史工具调用上限 |
 | `skills` | Skill 总开关、自定义目录路径及目录／读取／检索／脚本超时与输出字节上限（Skill 包文件本身在独立“Skill”页面查看管理） |
 | `mcp` | MCP 总开关与服务列表（按 `stdio` / `docker` / `http` / `sse` 动态切换连接表单、工具过滤名单与 `legacy` / `auto` / `modern` 版本协商字段） |
 | 四类报告子域 | `daily_summary`、`daily_briefing`、`weekly_report`、`monthly_report` 各自的开关、生成／发布五段 Cron 表达式、最少消息门槛与篇幅预算 |
 
-`settings.tools.enabled` 为空数组时启用默认内置工具集加全部已注册 MCP 工具；非空时，`append` 在默认集合之上追加，`replace` 严格按所列名称过滤。人格文件、群级覆盖（含群历史单群开关）、对话记录、用量统计、HTTP Trace 与根目录环境变量各自拥有独立后台页面，工作台通过跳转链接引导。
+`settings.tools.enabled` 在 `enabled_mode = "append"` 下允许为空数组（使用默认内置工具集加全部已注册 MCP 工具），非空时在默认集合之上追加 opt-in 工具；在 `enabled_mode = "replace"` 下严格按所列名称过滤，空数组 `[]` 会关闭全部主面工具（不会回退到默认集合）。人格文件、群级覆盖（含群历史单群开关）、对话记录、用量统计、HTTP Trace 与根目录环境变量各自拥有独立后台页面，工作台通过跳转链接引导。
 
 ## 5 运行状态与凭据
 
@@ -182,7 +192,7 @@
   "published_version": {"saved_at": 1791680000.0, "note": ""},
   "bot": {
     "boot_id": "example-boot-id",
-    "application_version": "1.16.5",
+    "application_version": "1.17.0",
     "loaded_revision": 10,
     "loaded_version": {"saved_at": 1791680000.0, "note": ""},
     "heartbeat_at": 1791680000.0,
@@ -237,7 +247,7 @@
 
 | 功能 | 请求端点与参数 | 主要响应结构 |
 |---|---|---|
-| 字段约束与枚举 | `GET /metadata` | `{parameters, settings, protocols, route_names, client_fingerprints}` |
+| 字段约束与枚举 | `GET /metadata` | `{format_version, provider_fields, parameters, settings, protocols, route_names, client_fingerprints}` |
 | 读取完整配置 | `GET ?source=draft` | `{revision, document}`（`source` 支持 `draft`、`published` 或快照号） |
 | 整份保存草稿 | `PUT` 根路径，`{expected_draft_revision, document, note?}` | `{revision, document}` |
 | 渠道列表与聚合详情 | `GET /providers`、`GET /providers/{id}` | 渠道摘要列表，或含 `{revision, provider, pricing, effective_parameters}` 的单渠道详情 |
@@ -279,7 +289,7 @@
 | 任务终态 `probe_result_unconfirmed` | 提示探测中途中断、结果未确认，等待用户手动决定是否再次探测 |
 | 网络断开或请求超时 | 保留本地编辑、清除虚假成功提示，并随本地计时将旧运行状态标为过期 |
 
-注意区分校验警告（如 `price_missing`、`price_orphan`）与阻断错误：警告在界面显式提示影响但允许继续保存草稿；非法文档由后端直接通过 `4xx` 错误响应拦截，前端不能仅靠判断 `valid === false` 捕获错误。
+注意区分校验警告（如 `price_missing`、`price_orphan`、`pricing_upgraded`、`tools_upgraded`）与阻断错误：警告在界面显式提示影响但允许继续保存草稿；非法文档由后端直接通过 `4xx` 错误响应拦截，前端不能仅靠判断 `valid === false` 捕获错误。
 
 ## 10 前端验收场景
 

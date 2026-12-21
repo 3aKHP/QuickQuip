@@ -35,9 +35,13 @@ superseded_by: []
 
 渠道绑定的 Profile 名称随 LLM 配置发布即时切换；磁盘上的本地 TOML 模板文件在进程启动时加载，手工修改模板内容后需重启服务生效。在途重试继续使用任务开始时固定的模板快照，新任务则读取最新加载的快照。
 
+## 后续演进
+
+[PR #418](https://github.com/3aKHP/QuickQuip/pull/418) 在内置 `codex` 指纹及引用它的默认模板上扩展了能力包跨任务缓存复用投影：当 Responses 渠道显式开启 `responses_capability_pack_cache` 时，能力包委派请求将 `session-id` 与 `prompt_cache_key` 投影为基于作用域、端点与静态前缀生成的同一 UUIDv8，而 `thread-id` 与 `x-client-request-id` 仍按单次任务独立派生，详见 [ADR-0033](0033-pack-cache-affinity.md)。
+
 ## 依据与相关契约
 
-- [PR #290：Profile 基础与自有品牌](https://github.com/3aKHP/QuickQuip/pull/290)
+- [PR #290：Profile 基础与自有品牌](https://github.com/3aKHP/QuickQuip/pull/290)、[PR #418：能力包跨任务前缀缓存复用](https://github.com/3aKHP/QuickQuip/pull/418)
 - [请求指纹管理手册](../../admin/client-fingerprints.md)、[请求指纹开发契约](../client-fingerprints.md)
 - [模板目录与校验](../../../src/quickquip/llm/client_fingerprints/catalog.py)、[请求投影组装](../../../src/quickquip/llm/client_fingerprints/assembly.py)
-- [业务 Session 身份](0002-business-session-identity.md)、[配置快照发布](0001-config-snapshot-publication.md)
+- [业务 Session 身份](0002-business-session-identity.md)、[在线与停服配置发布](0023-online-and-offline-configuration-publication.md)、[能力包独立缓存投影](0033-pack-cache-affinity.md)

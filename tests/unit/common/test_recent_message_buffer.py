@@ -122,6 +122,35 @@ def test_list_patch_sliding_floor_union():
     assert [m["text"] for m in patch] == ["窗内", "新增"]
 
 
+def test_moderation_cutoff_is_monotonic_and_scoped():
+    buf = RecentMessageBuffer(ttl_seconds=60)
+    for timestamp, text in [(7, "before"), (8, "at cutoff"), (9, "new")]:
+        buf.add_message(1, "u", "Test", "", text, now_ts=timestamp)
+    buf.note_patch_served(1, now_ts=8)
+    buf.note_moderation_cutoff(1, "p", 8)
+    buf.note_moderation_cutoff("1", "p", 7)
+    cutoff = buf.get_moderation_cutoff("1", "p")
+    assert cutoff == 8
+    patch = buf.list_patch(
+        1, budget_tokens=100, floor_seconds=10, token_estimator=len, now_ts=10,
+        min_created_at_exclusive=cutoff,
+    )
+    recent = buf.list_recent(
+        1, now_ts=10, limit=2, min_created_at_exclusive=cutoff, include_created_at=True,
+    )
+    assert [(row["text"], row["created_at"]) for row in patch] == [("new", 9)]
+    assert recent == patch
+    assert buf.get_moderation_cutoff(1, "other") is None
+    assert buf.get_moderation_cutoff(2, "p") is None
+    assert [row["text"] for row in buf.list_recent(1, now_ts=10)] == ["before", "at cutoff", "new"]
+    assert "created_at" not in buf.list_recent(1, now_ts=10)[0]
+
+    buf.note_moderation_cutoff(2, "p", 6)
+    buf.clear_scope(1)
+    assert buf.get_moderation_cutoff(1, "p") is None
+    assert buf.get_moderation_cutoff(2, "p") == 6
+
+
 def test_list_patch_excludes_message_ids():
     buf = RecentMessageBuffer(max_messages_per_group=20, ttl_seconds=600)
     buf.add_message(1, "u1", "a", "A", "已进history", message_id="m-1", now_ts=0)
@@ -150,3 +179,22 @@ def test_clear_scope_clears_patch_cursor():
     buf.add_message(1, "u2", "b", "B", "新话", now_ts=5)
     patch = buf.list_patch(1, budget_tokens=800, floor_seconds=0, token_estimator=len, now_ts=20)
     assert [m["text"] for m in patch] == ["新话"]
+
+
+def test_snapshot_recall_and_monotonic_sequence_with_identical_timestamps():
+    buffer = RecentMessageBuffer()
+    options = dict(now_ts=100, floor_seconds=0, budget_tokens=100, token_estimator=len)
+    buffer.add_message("g", "u", "Member", "", "first", message_id="m", now_ts=90)
+    first = buffer.snapshot_patch("g", **options)
+    buffer.add_message("g", "u", "Member", "", "second", now_ts=90)
+    second = buffer.snapshot_patch("g", **options)
+    assert [message["text"] for message in first.messages] == ["first"]
+    assert [message["text"] for message in second.messages] == ["first", "second"]
+    assert second.watermark > first.watermark
+    assert buffer.remove_by_message_id("g", "m")
+    assert first.messages == []
+    assert [message["text"] for message in second.messages] == ["second"]
+    buffer.note_patch_served("g", upto_seq=second.watermark)
+    buffer.note_patch_served("g", upto_seq=first.watermark)
+    buffer.add_message("g", "u", "Member", "", "third", now_ts=90)
+    assert [message["text"] for message in buffer.list_patch("g", **options)] == ["third"]

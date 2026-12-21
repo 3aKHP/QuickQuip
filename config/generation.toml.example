@@ -124,7 +124,7 @@ bitrate = 128000
 channel = 1
 speed = 1.0
 vol = 1.0
-pitch = 0.0
+pitch = 0
 output_format = "hex"
 
 # ── 本地/自建 TTS 示例（按需取消注释）──────────────────────────────────

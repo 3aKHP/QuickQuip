@@ -32,11 +32,15 @@ superseded_by: []
 
 实现需要维护跨表事务、`generation` 写入校验、交付状态流转与异常收尾，使模型生成完成、工具执行结束与平台确认送达各阶段的状态都能准确落库并支持排障。
 
+## 后续演进
+
+2026-12-11 合并的 [PR #402](https://github.com/3aKHP/QuickQuip/pull/402) 允许同群多个 Agent Loop 并发打开：SQLite 移除单作用域唯一未关闭 Loop 约束，并在 Loop 首次关闭的事务中分配全局递增的 `commit_seq`，使跨轮历史回放与保留期回收按完整关闭单元的提交序推进，同时保护在途未关闭行。消息外发层按作用域以单个 Turn 批次为粒度串行发送，回执按精确的助手行 ID 回填，并在发送前复核模型与人格绑定是否有效。
+
 ## 依据与相关契约
 
-- [PR #213：Agent Loop 记录、重放与交付](https://github.com/3aKHP/QuickQuip/pull/213)
+- [PR #213：Agent Loop 记录、重放与交付](https://github.com/3aKHP/QuickQuip/pull/213)、[PR #402：群级并发与提交序回放](https://github.com/3aKHP/QuickQuip/pull/402)
 - [执行记录类型与状态](../../../src/quickquip/llm/agent_records.py)
-- [存储与事务](../../../src/quickquip/llm/store_parts/agent_records.py)、[运行时交付](../../../src/quickquip/llm/service_parts/agent_runtime.py)
+- [存储与事务](../../../src/quickquip/llm/store_parts/agent_records.py)、[发布序列](../../../src/quickquip/llm/store_parts/publication.py)、[运行时交付](../../../src/quickquip/llm/service_parts/agent_runtime.py)
 - [当前取消与执行边界](../llm-module.md#11-执行记录的请求边界)
 - [原生回放资格与降级](0013-native-replay-compatibility.md)
 - [执行与交付术语](../../glossary.md#agent-loop)

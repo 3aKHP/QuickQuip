@@ -16,11 +16,13 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections import defaultdict
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from quickquip.chat.config import BEIJING_TIMEZONE
+from quickquip.chat.report_publication import BLOCKED_PARAMS, BLOCKED_SQL, record_delivery
 from quickquip.common.opt_in_groups import OptInGroupSet
 from quickquip.common.paths import PERIOD_REPORTS_DB_PATH
 
@@ -201,64 +203,51 @@ class PeriodReportStore:
             conn.close()
 
     def get_unpublished(self, period_type: str) -> list[dict]:
-        """返回指定 period_type 下所有未发布的报告。"""
+        """返回指定周期内等待调度的报告。"""
         if self._unavailable:
             raise RuntimeError("周期报告数据库不可用")
         conn = self._connect()
         try:
             rows = conn.execute(
                 "SELECT * FROM period_reports WHERE period_type = ? AND published_at IS NULL "
-                "ORDER BY period_key, group_id",
-                (period_type,),
+                f"AND NOT ({BLOCKED_SQL}) ORDER BY period_key, group_id",
+                (period_type, *BLOCKED_PARAMS),
             ).fetchall()
             return [dict(r) for r in rows]
         finally:
             conn.close()
 
-    def mark_published(self, group_id: int | str, period_type: str, period_key: str) -> None:
+    def mark_published(
+        self, group_id: int | str, period_type: str, period_key: str,
+        *, expected: dict | None = None,
+    ) -> bool:
         if self._unavailable:
-            raise RuntimeError("周期报告数据库不可用")
-        published_at = datetime.now(tz=timezone.utc).isoformat()
-        conn = self._connect()
-        try:
-            conn.execute(
-                "UPDATE period_reports SET published_at = ?, last_publish_error = NULL "
-                "WHERE group_id = ? AND period_type = ? AND period_key = ?",
-                (published_at, str(group_id), period_type, period_key),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+            raise RuntimeError("报告数据库不可用")
+        with closing(self._connect()) as conn:
+            key = (str(group_id), period_type, period_key)
+            return record_delivery(conn, key, expected) is not None
+
+    def mark_blocked(
+        self, group_id: int | str, period_type: str, period_key: str,
+        *, expected: dict,
+    ) -> bool:
+        if self._unavailable:
+            raise RuntimeError("报告数据库不可用")
+        with closing(self._connect()) as conn:
+            return record_delivery(
+                conn, (str(group_id), period_type, period_key), expected, blocked=True,
+            ) is not None
 
     def record_publish_failure(
-        self,
-        group_id: int | str,
-        period_type: str,
-        period_key: str,
-        error: str,
-    ) -> int:
-        """递增发布失败次数并记录最近一次错误，返回最新尝试次数。"""
+        self, group_id: int | str, period_type: str, period_key: str,
+        error: str, *, expected: dict | None = None,
+    ) -> int | None:
         if self._unavailable:
-            raise RuntimeError("周期报告数据库不可用")
-        truncated = str(error)[:500]
-        conn = self._connect()
-        try:
-            conn.execute(
-                "UPDATE period_reports "
-                "SET publish_attempts = COALESCE(publish_attempts, 0) + 1, "
-                "    last_publish_error = ? "
-                "WHERE group_id = ? AND period_type = ? AND period_key = ?",
-                (truncated, str(group_id), period_type, period_key),
+            raise RuntimeError("报告数据库不可用")
+        with closing(self._connect()) as conn:
+            return record_delivery(
+                conn, (str(group_id), period_type, period_key), expected, failure=error,
             )
-            row = conn.execute(
-                "SELECT publish_attempts FROM period_reports "
-                "WHERE group_id = ? AND period_type = ? AND period_key = ?",
-                (str(group_id), period_type, period_key),
-            ).fetchone()
-            conn.commit()
-            return int(row["publish_attempts"]) if row else 0
-        finally:
-            conn.close()
 
 
 class PeriodReportEnabledGroups(OptInGroupSet):

@@ -9,7 +9,7 @@ import asyncio
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from time import time
+from time import monotonic, time
 
 import pytest
 
@@ -22,6 +22,7 @@ from quickquip.llm.history_investigation import (
     ParentCancelled,
     run_history_investigation,
 )
+from quickquip.llm.loop_budget import LoopBudget, LoopBudgetExceeded, loop_budget_scope
 from quickquip.llm.tools import LLMToolCall
 
 G1 = "1000000000"
@@ -107,6 +108,32 @@ async def _run(tmp_path, script, *, task=None, limits=None, parent_check=None,
         parent_cancel_check=parent_check,
     )
     return result, client
+
+
+async def test_parent_model_budget_also_blocks_investigation_repair(tmp_path):
+    budget = LoopBudget(4, 2, 10, monotonic() + 10)
+    with loop_budget_scope(budget):
+        budget.start_model_call()
+        with pytest.raises(LoopBudgetExceeded, match="model_call_limit"):
+            await _run(tmp_path, [_FakeResponse(text="invalid report")])
+    assert budget.model_calls == 2
+    # The aborted investigation releases the same-group permit.
+    result, _ = await _run(tmp_path, [_FakeResponse(text="invalid report")] * 2)
+    assert result.status == "invalid_report"
+
+
+async def test_investigation_cannot_start_tool_round_past_parent_cap(tmp_path):
+    budget = LoopBudget(4, 6, 10, monotonic() + 10)
+    for _ in range(4):
+        budget.start_model_call()
+        budget.start_tool_round()
+    search = LLMToolCall(
+        id="search", name="search_group_history", arguments_json='{"terms":["部署方案"]}',
+    )
+    with loop_budget_scope(budget), pytest.raises(LoopBudgetExceeded, match="tool_round_limit"):
+        await _run(tmp_path, [_FakeResponse(tool_calls=[search])])
+    assert budget.tool_rounds == 4
+    assert budget.model_calls == 5
 
 
 @pytest.mark.asyncio

@@ -538,3 +538,146 @@ async def test_period_report_and_daily_summary_render_v3_persona(monkeypatch):
         assert "深蓝风衣" in req.system_prompt
         assert "清静直白短句" in req.system_prompt
         assert "SUMMARY_HIDDEN_ARCHIVE" not in req.system_prompt
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly", "monthly"])
+async def test_summary_scrubs_archive_and_names_and_rerolls_blocked_output(
+    monkeypatch, tmp_path, caplog, kind,
+):
+    from quickquip.common.sensitive_filter import SCRUB_PLACEHOLDER
+    from quickquip.llm import summarize
+    from quickquip.llm.config import DailySummaryConfig
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    sensitive = make_sensitive_filter(tmp_path, "block", "foob")
+    monkeypatch.setattr(summarize, "get_filter", lambda: sensitive)
+    stub = _StubClient(LLMResponse(text="总结包含 FoOb", model="m1", finish_reason="stop"))
+    clean = _StubClient(LLMResponse(text="安全正文", model="m1", finish_reason="stop"))
+    clients = iter([stub, clean])
+    monkeypatch.setattr(summarize, "build_provider_client", lambda provider: next(clients))
+    archive = [{"ts": 1600000000.0, "sender": "Archive Name", "text": "Original FoOb Text"}]
+    names = {"10002": "Display FoOb Name"}
+    config = _llm_config()
+    kwargs = dict(
+        name_table=names, llm_config=config, default_provider_id="a", default_model="m1",
+        local_tz=LOCAL_TZ,
+    )
+
+    if kind == "daily":
+        result = await summarize.generate_daily_summary(
+            archive, config.personas["default"], "10001", date_label="测试日期",
+            summary_config=DailySummaryConfig(), **kwargs,
+        )
+    else:
+        result = await generate_period_report(
+            archive, config.personas["default"], "10001", period_label="测试日期",
+            period_kind=kind, length_hint=100, model_cascade=["a/m1"], **kwargs,
+        )
+
+    assert result == ("安全正文", "a/m1")
+    assert clean.requests == stub.requests
+    assert clean.requests[0] is not stub.requests[0]
+    request, = stub.requests
+    assert f"Original {SCRUB_PLACEHOLDER} Text" in request.messages[0].content
+    assert f"10002 → Display {SCRUB_PLACEHOLDER} Name" in request.system_prompt
+    assert archive[0]["text"] == "Original FoOb Text"
+    assert names["10002"] == "Display FoOb Name"
+    assert "sensitive_filter[summary_output] blocked scope=10001" in caplog.text
+    assert "foob" not in caplog.text.lower()
+
+
+@pytest.mark.parametrize(("outputs", "expected"), [
+    (["正常"], "a"),
+    (["鲜花生长", "正常"], "aa"),
+    (["花生", "花生", "正常"], "aab"),
+    (["error", "花生", "正常"], "abb"),
+    (["花生", "error", "正常"], "aab"),
+    (["花生", "花生", "花生"], "aab"),
+    (["花生", "cancel"], "aa"),
+])
+async def test_report_attempt_budget_and_metering(tmp_path, monkeypatch, outputs, expected):
+    import asyncio
+    from quickquip.llm import summarize, usage
+    from quickquip.llm.config import PricingRates
+    from quickquip.llm.provider import LLMProviderError
+    from quickquip.llm.provider.base import BaseProviderClient
+    from quickquip.llm.usage_store import LLMUsageStore
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    store = LLMUsageStore(tmp_path / "usage.db")
+    monkeypatch.setattr("quickquip.llm.usage_store.usage_store", store)
+    sf = make_sensitive_filter(tmp_path, "block", "花生")
+    monkeypatch.setattr(summarize, "get_filter", lambda: sf)
+    from unittest.mock import Mock
+
+    scan = Mock(wraps=summarize.scan_and_log)
+    monkeypatch.setattr(summarize, "scan_and_log", scan)
+    calls = []
+
+    class Client(BaseProviderClient):
+        async def _complete_non_stream(self, request):
+            calls.append(self.config.id)
+            text = outputs[len(calls) - 1]
+            if text == "error":
+                raise LLMProviderError("offline")
+            if text == "cancel":
+                raise asyncio.CancelledError()
+            return LLMResponse(text=text, model=request.model, input_tokens=100, output_tokens=50)
+
+    monkeypatch.setattr(summarize, "build_provider_client", Client)
+    config = _llm_config()
+    for key in [("a", "m1"), ("b", "m2")]:
+        config.pricing_references[key] = PricingRates(input_per_mtok=1.0, output_per_mtok=2.0)
+    task = generate_period_report(
+        _sample_messages(), config.personas["default"], "10001",
+        period_label="测试日期", period_kind="weekly", name_table={}, length_hint=200,
+        model_cascade=["a/m1", "b/m2"], llm_config=config,
+        default_provider_id="a", default_model="m1", local_tz=LOCAL_TZ,
+    )
+    if outputs[-1] == "正常":
+        assert (await task)[0] == "正常"
+    else:
+        with pytest.raises(asyncio.CancelledError if outputs[-1] == "cancel"
+                           else summarize.ReportBlocked):
+            await task
+    await usage.drain_usage_tasks()
+    assert "".join(calls) == expected
+    assert scan.call_count == sum(text not in ("error", "cancel") for text in outputs)
+    hops = store.list_generation_hops(run_id=usage.current_usage_run_id())
+    outcomes = {"正常": "accepted", "error": "provider_error", "cancel": "cancelled"}
+    assert [h["response_outcome"] for h in hops] == [
+        outcomes.get(text, "discarded_sensitive") for text in outputs
+    ]
+    for text, hop in zip(outputs, hops):
+        if text not in ("error", "cancel"):
+            assert hop["state"] == "ok"
+            assert hop["cost_usd"] == pytest.approx(0.0002)
+
+
+@pytest.mark.parametrize("mode", ["soft", "blocked", "scan_error"])
+async def test_single_candidate_report_filter_boundaries(monkeypatch, tmp_path, mode):
+    from quickquip.llm import summarize
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    sf = make_sensitive_filter(tmp_path, "soft" if mode == "soft" else "block", "花生")
+    monkeypatch.setattr(summarize, "get_filter", lambda: sf)
+    if mode == "scan_error":
+        def broken(*args, **kwargs):
+            raise RuntimeError("scan failed")
+
+        monkeypatch.setattr(summarize, "scan_and_log", broken)
+    config = _llm_config()
+    stub = _StubClient(LLMResponse(text="花生", model="m1"))
+    monkeypatch.setattr(summarize, "build_provider_client", lambda _: stub)
+    task = generate_period_report(
+        _sample_messages(), config.personas["default"], "10001",
+        period_label="测试日期", period_kind="monthly", name_table={}, length_hint=200,
+        model_cascade=["a/m1"], llm_config=config,
+        default_provider_id="a", default_model="m1", local_tz=LOCAL_TZ,
+    )
+    if mode == "soft":
+        assert await task == ("花生", "a/m1")
+    else:
+        with pytest.raises(summarize.ReportBlocked):
+            await task
+    assert len(stub.requests) == (2 if mode == "blocked" else 1)

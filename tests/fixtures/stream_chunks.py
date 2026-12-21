@@ -290,7 +290,9 @@ RESPONSES_TOOL_CHUNKS: list[dict] = [
         "type": "response.output_item.added",
         "sequence_number": 3,
         "output_index": 1,
-        "item": {"type": "function_call", "call_id": "call_1", "name": "get_identity"},
+        "item": {
+            "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_identity",
+        },
     },
     {
         "type": "response.function_call_arguments.delta",
@@ -306,12 +308,18 @@ RESPONSES_TOOL_CHUNKS: list[dict] = [
         "output_index": 1,
         "delta": 'ery":"哈基镜"}',
     },
-    {"type": "response.function_call_arguments.done", "sequence_number": 6},
+    {
+        "type": "response.function_call_arguments.done",
+        "sequence_number": 6,
+        "item_id": "fc_1",
+        "output_index": 1,
+        "arguments": '{"query":"哈基镜"}',
+    },
     {
         "type": "response.output_item.added",
         "sequence_number": 7,
         "output_index": 2,
-        "item": {"type": "function_call", "call_id": "call_2", "name": "search_web"},
+        "item": {"type": "function_call", "id": "fc_2", "call_id": "call_2", "name": "search_web"},
     },
     {
         "type": "response.function_call_arguments.delta",

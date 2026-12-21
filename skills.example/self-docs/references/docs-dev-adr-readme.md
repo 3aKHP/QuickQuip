@@ -42,6 +42,7 @@
 | [ADR-0012](0012-static-prefix-turn-envelope.md) | 将动态轮次信息放入当轮信封 | Accepted | — |
 | [ADR-0013](0013-native-replay-compatibility.md) | 按归属与结构校验选择原生回放 | Accepted | — |
 | [ADR-0014](0014-client-fingerprint-profiles.md) | 以客户端 Profile 组织出口请求特征 | Accepted | — |
+| [ADR-0033](0033-pack-cache-affinity.md) | Responses 能力包独立投影缓存标识 | Accepted | — |
 
 ### 执行、工具与扩展
 

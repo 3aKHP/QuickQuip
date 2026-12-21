@@ -34,7 +34,11 @@ Closes #<issue>
 - [ ] `.venv/bin/ruff check .`
 - [ ] `.venv/bin/python -m pytest -n auto`
 - [ ] `.venv/bin/python scripts/ci/validate_toml_examples.py`（配置模板有变时）
+- [ ] `.venv/bin/python -m quickquip.llm.config_cli validate config/llm.json.example`（LLM 配置模板或 Schema 有变时）
+- [ ] `.venv/bin/python scripts/ci/sync_self_docs_references.py --check`（公开文档或 self-docs 有变时）
+- [ ] `.venv/bin/python scripts/ci/check_issue_seal.py`（Issue 模板或加密诊断配置有变时）
 - [ ] `pnpm --dir frontend type-check`（前端有变时）
+- [ ] `pnpm --dir frontend test`（前端有变时）
 - [ ] `pnpm --dir frontend build`（前端有变时）
 - [ ] 与变更类型相称的定向测试 / smoke
 

@@ -186,10 +186,10 @@ ssh -N -L 5104:127.0.0.1:5104 user@server
 
 - **统计与群管**：各群消息统计、活跃用户、规则触发次数；群级规则实时 Toggle 开关；每日总结 / 每日播报群组管理。
 - **LLM 工坊与配置**：LLM 结构化配置、保存草稿／应用到 Bot、JSON 导入预览、Bot 实际加载状态监控与配置任务追踪。
-- **环境变量在线管理（只写不回显）**：在“系统安全 → 环境变量”页面维护根目录 `.env` 中的凭据与运行参数，已有变量值不回显，已绑定渠道的 API Key 与贴吧关键词支持热更新（详见[管理环境变量](environment.md)）。
-- **独立 TOML 配置在线编辑**：支持在线编辑 `config/generation.toml`、`config/chat_rules.toml`、`config/games.toml`、`config/awakening.toml`、`config/niuniu_text.toml`、`config/niuniu_text_safe.toml`（保存前会自动校验 TOML 语法）。
+- **环境变量在线管理（只写不回显）**：支持在“系统安全 → 环境变量”页面维护根目录 `.env` 中的凭据与运行参数。热更新范围见[管理环境变量](environment.md#生效方式)。
+- **独立 TOML 配置在线编辑**：支持在线编辑 `config/generation.toml`、`config/chat_rules.toml`、`config/games.toml`、`config/awakening.toml`、`config/niuniu_text.toml`、`config/niuniu_text_safe.toml`（保存前会自动校验 TOML 语法）；贴吧配置 `config/tieba.toml` 通过“贴吧帖子 → 贴吧配置”对话框维护（仅文件缺失时回退读取 `.env`）。
 - **敏感词状态查看（只读）**：后台仅提供敏感词过滤器的只读状态查看；`config/sensitive_words.toml` 词表文件只能通过服务器本地文件或部署流程维护，**不会**在 Web Admin 中回显或允许编辑。
-- **业务与监控面板**：记忆、对话、人格、群资料、低频唤醒、LLM 用量统计、MCP 状态、贴吧、词云、群语录、调度器监控、操作审计、金币经济与牛牛游戏面板。
+- **业务与监控面板**：记忆、对话、人格、群资料、低频唤醒、LLM 用量统计、MCP 状态、贴吧（读取 `config/tieba.toml` 与本地帖子池 `data/tieba/pool.db`）、词云、群语录、调度器监控、操作审计、金币经济与牛牛游戏面板。
 - **日志与 Trace 观测**：实时日志、历史日志归档（读取 `../data/logs`），以及 LLM HTTP 调用索引与请求/响应正文追踪（读取 `../data/llm_trace.db`）。
 
 #### 7.3 配置 HTTPS 反向代理与 Session 参数（可选）
@@ -223,7 +223,7 @@ WEB_ADMIN_COOKIE_SECURE=auto
 
 ### 首次准备贴吧登录态
 
-如果需要使用贴吧相关功能，建议先在有图形界面的**本地电脑**上运行登录命令生成登录态，再通过部署脚本同步到云端：
+先按[贴吧配置](configuration.md#configtiebatoml--贴吧采集)填写采集来源，再在有图形界面的**本地电脑**上运行登录命令生成登录态。
 
 ```bash
 python -m quickquip.tieba.login
@@ -326,7 +326,7 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 - **Skill 目录挂载**：将部署根目录共享的 `skills/`（扁平安装时即项目根 `skills/`，与 `data/` 同级）挂载到容器内 `/app/skills`——其中 `quickquip` 容器为**只读**，`web-admin` 容器为**读写**（供 Web 后台 Skill 页在线管理）。
 - **群资料与词表挂载**：将 `../llm_about`（含全局与按群覆盖的 `vocab.yaml` / `identities.yaml`）挂载到 `/app/llm_about`。
 - **持久化数据挂载**：将 `../data` 挂载到 `/app/data`（存放统计数据、规则开关、运行期数据库等）。
-- **贴吧采集与基础镜像**：直接基于预装了浏览器与系统依赖的 Playwright Python 镜像运行贴吧采集，从 `/app/data/tieba/storage_state.json` 读取跨平台登录态；构建时通过构建参数将 pip 源切到国内镜像以减少云端拉取超时，也可通过 `PLAYWRIGHT_BASE_IMAGE` 自定义适合当前网络环境的 Playwright 基础镜像。
+- **贴吧采集与基础镜像**：直接基于预装了浏览器与系统依赖的 Playwright Python 镜像运行贴吧采集，优先读取 `config/tieba.toml`（文件缺失时回退读取 `.env`），从 `/app/data/tieba/storage_state.json` 读取跨平台登录态，并将本地帖子池持久化在 `/app/data/tieba/pool.db`；构建时通过构建参数将 pip 源切到国内镜像以减少云端拉取超时，也可通过 `PLAYWRIGHT_BASE_IMAGE` 自定义适合当前网络环境的 Playwright 基础镜像。
 
 ### OneBot 连接与配置重载
 
@@ -360,7 +360,7 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 
 当你使用自动部署脚本发布时，以下文件会被一并同步并用于容器运行：
 - 根目录 `.env`
-- `config/` 目录下的运行配置（如 `generation.toml`、`awakening.toml`、`sensitive_words.toml`、`games.toml` 等）
+- `config/` 目录下的运行配置（如 `generation.toml`、`awakening.toml`、`tieba.toml`、`sensitive_words.toml`、`games.toml` 等）
 - `skills/` 目录：每次部署会将本地 `skills/` 中**新增**的 Skill **非破坏性合并**进服务器部署根目录的共享 `skills/` 中（即：服务器上已存在的同名文件不会被覆盖、本地删除不会传播到线上；已安装 Skill 的更新与删除请通过 Web Admin 管理页或在服务器上手动维护）
 - `llm_about/vocab.yaml`、`llm_about/identities.yaml` 以及群级目录 `llm_about/{群号}/vocab.yaml`、`llm_about/{群号}/identities.yaml`
 - `data/tieba/storage_state.json`（如果本地存在该文件，部署脚本会将其单独上传到云端，供贴吧功能复用本地导出的登录态）
@@ -405,7 +405,7 @@ docker compose --env-file ../.env exec -T quickquip python scripts/maintenance/b
 
 ## 日常维护
 
-启用环境变量在线管理（生产模板默认开启）后，通过 Web Admin“系统安全 → 环境变量”更新已绑定渠道的 API Key 与贴吧关键词会在运行中自动热更新，无需重建容器（若通过 `qqsync push` 同步 `.env` 文件变化，工具仍会先暂停服务并按新 `.env` 重新启动容器，详见[配置同步](config-sync.md)）。当你在服务器手动修改了根目录 `.env` 中的启动期参数（如 `ONEBOT_*` 连接配置、监听端口、`WEB_ADMIN_PASSWORD`）或调整了 Compose 编排与卷挂载时，需在实际 Compose 所在目录重新执行 `up -d` 创建容器使其生效（若仅修改了 `WEB_ADMIN_PASSWORD`，可单独重建 `web-admin` 容器）。
+通过 Web Admin 在线管理环境变量时，已绑定渠道的 API Key 等参数会按[各自的生效方式](environment.md#生效方式)加载。通过 `qqsync push` 同步 `.env` 文件时，工具会暂停服务并按新 `.env` 启动容器，详见[配置同步](config-sync.md)。在服务器手动修改根目录 `.env` 中的启动期参数（如 `ONEBOT_*` 连接配置、监听端口、`WEB_ADMIN_PASSWORD`）或调整 Compose 编排与卷挂载后，在实际 Compose 所在目录重新执行 `up -d` 创建容器。单独修改 `WEB_ADMIN_PASSWORD` 时，可单独重建 `web-admin` 容器。
 
 > **提示**：如果是通过 `deploy-v4` 部署的版本目录（release）结构，在服务器手动执行以下命令前，请先按[手动访问步骤](../../scripts/deploy/README.md#manual-compose-access)导出环境变量，并将下方命令中的 `--env-file ../.env` 替换为 `--env-file "$QUICKQUIP_ENV_FILE"`。
 

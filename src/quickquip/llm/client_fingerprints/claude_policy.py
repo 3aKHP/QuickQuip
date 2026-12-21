@@ -122,6 +122,22 @@ def validate_claude_overrides(policy: ClaudeBodyPolicy, overrides: dict,
                               f"{location}.metadata.user_id")
 
 
+CLAUDE_CACHEABLE_BLOCK_TYPES = frozenset({
+    "text",
+    "image",
+    "document",
+    "tool_use",
+    "tool_result",
+    "server_tool_use",
+    "web_search_tool_result",
+})
+
+
+def is_claude_cacheable_block(block: object) -> bool:
+    """Anthropic 外层可挂 cache_control 的内容块判定（不含 thinking 与未知块）。"""
+    return isinstance(block, dict) and block.get("type") in CLAUDE_CACHEABLE_BLOCK_TYPES
+
+
 def _cache_blocks(payload: dict):
     """Yield only API cache positions; tool inputs and result text remain opaque."""
     yield from payload.get("system", [])
@@ -169,9 +185,7 @@ def project_claude_body(
             blocks = tail.get("content")
             if isinstance(blocks, list):
                 for block in reversed(blocks):
-                    if isinstance(block, dict) and block.get("type") not in (
-                        "thinking", "redacted_thinking",
-                    ):
+                    if is_claude_cacheable_block(block):
                         block["cache_control"] = dict(cache)
                         break
     if sum("cache_control" in block for block in _cache_blocks(result)

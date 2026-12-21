@@ -4,6 +4,8 @@
 # 本文件保留旧字段层级；注释说明其迁移与当前配置含义。
 
 [runtime]
+# 单群同时执行的 LLM 轮次上限（1–16）；私聊固定为 1。
+group_max_concurrency = 3
 enabled = true
 default_provider = "openai-main"
 default_persona = "quickquip-default"
@@ -105,28 +107,40 @@ timeout = 2.0      # 秒；reasoning 模型延迟更高，需调大（如 6.0）
 max_tokens = 256   # 默认 256；reasoning 模型的思考 token 计入该预算，按需调大
 
 [tools]
-# enabled 是工具名单：留空 [] 用默认白名单 + 全部 MCP 工具；
-# 非空时的作用方式由 enabled_mode 决定。
-#   append  （默认）在默认白名单 + MCP 工具之上追加——启用可选内置工具
-#           （如 draw_svg 画图，还需在 generation.toml [svg] 开 enabled；
-#           manage_scheduled_messages 让 LLM 管理当前群定时消息）写这里；
-#           get_group_stats / get_rule_status / get_health_status 群状态与
-#           自检工具默认不暴露，需要时同样写这里。
-#   replace 精确过滤：只暴露所列工具（含 MCP），用于主动收敛暴露面。
+# append 在内置默认工具和直挂 MCP 工具上追加，可填 draw_svg、get_health_status 等可选工具。
+# replace 只允许名单中的内置工具名和已注册的 MCP 别名，空列表关闭主面工具。
 enabled = []
 enabled_mode = "append"
-# 工具发现：工具较多时仅常驻核心工具，其余工具通过 tool_search（支持关键词搜索或
-# select:名称1,名称2 按名批量加载）及 tool_list 按需加载，并在同一会话纪元内跨轮粘性保留。
-# auto 模式在可延迟工具数超过 discovery_min_tools，或可延迟工具的估算 Schema Token 总量
-# 超过 discovery_min_schema_tokens 时自动启用（满足任一条件即触发，后者设为 0 关闭体积判断）。
-# 默认常驻 9 项：群聊默认启用 15 项（含 query_group_quotes，可延迟 6 项），接入 ≥1 个 MCP 工具
-# 或开启群聊历史查询即触发；私聊默认启用 14 项（可延迟 5 项），接入 ≥2 个 MCP 工具即触发。
-discovery_mode = "auto"       # off | on | auto
-discovery_min_tools = 6
-discovery_min_schema_tokens = 2000
-discovery_search_limit = 5
-discovery_max_loaded_tools = 12
-always_loaded = ["tool_search", "tool_list", "get_identity", "list_memories", "read_memory", "write_memory", "delete_memory", "search_web", "activate_skill"]
+# 按顺序将能力包中审核通过的只读工具固定到主面。
+pinned_packs = []
+max_main_tools = 48
+max_main_schema_tokens = 12000
+
+[capability_packs]
+# 启用后，模型可把只读任务委派给包内工具。留空的渠道与模型跟随会话。
+enabled = false
+provider_id = ""
+model = ""
+# timeout_seconds = 90          # 单次能力包委派总超时（秒）
+# max_model_calls = 8           # 单次委派最多模型调用轮次
+# max_tool_calls = 20           # 单次委派最多工具调用次数
+# max_input_tokens = 32000      # 单次委派单轮输入 token 上限
+# max_total_tokens = 120000     # 单次委派累计 token 上限
+# max_concurrent_global = 4     # 全局并发委派上限
+# max_concurrent_per_scope = 2  # 单作用域并发委派上限
+# report_max_tokens = 2000      # 能力包返回报告的最大输出 token
+# allow_passive = false         # 是否允许被动唤醒路径调用能力包
+
+# [[capability_packs.packs]]
+# id = "library"
+# mcp_server_id = "library"
+# description = "查询馆藏目录与条目。"
+# allowed_tools = ["search_entries", "read_entry"]
+# enabled = true
+# hide_from_main = true
+# max_tools = 32
+# instructions = "报告中附上条目出处。"
+# skills = ["library-guide"]
 
 # 群聊历史查询：允许模型按需搜索与阅读本群聊天归档（只读，仅限同群，私聊不启用）。
 # 全局默认关闭；群内 /llm history on|off|reset 或 Web Admin“群 LLM”页设置的群级开关优先覆盖全局默认。
@@ -399,6 +413,7 @@ default_model = "gpt-5.4"
 models = ["gpt-5.4", "gpt-5.2", "gpt-5.1"]
 style_profile = "openai_family"
 timeout_seconds = 180
+# max_concurrency = 4  # 渠道同时在途的 HTTP POST 上限（1–128，省略表示不限）
 # temperature = 0.8       # 采样温度（0-2）；留空表示不下发，采用模型自身默认值
 max_output_tokens = 16384
 # persona_few_shot = "auto"  # Persona v3 语感示例注入策略："auto"（默认，非 Gemini 协议自动注入）| "on" | "off"
@@ -406,7 +421,8 @@ max_output_tokens = 16384
 #                   # /llm use 拒绝；配置保留，改回 true 即恢复。
 # stream_enabled = true  # 是否启用 SSE 流式响应（默认开启）。
 # aliases = { gpt4 = "gpt-5.4", mini = "gpt-5.2" }  # 短别名 → 完整模型 ID，用于 /llm use
-# fallback_urls = ["https://backup-relay.example/v1"]  # 主地址失败（5xx/网络）时自动切换
+# fallback_urls = ["https://backup-relay.example/v1"]  # 主地址遇到 429、5xx 或网络错误时切换
+# moderation_rejection_patterns = ["request_rejected", "content moderation"]  # 覆写上游审核拦截特征；留空数组 [] 关闭识别
 # proxy = "http://127.0.0.1:7890"  # HTTP(S) 代理地址，Docker 容器内可用宿主机网桥 IP；代理宕机时 fallback_urls 同样不可达
 # user_agent = ""  # 注入 User-Agent 头；留空则不注入
 # extra_body = {}  # 注入到每次请求体的额外字段，例如 { custom_header_field = "value" }
@@ -421,7 +437,7 @@ models = ["claude-sonnet-4-6", "claude-opus-4-5", "claude-sonnet-4-5"]
 style_profile = "claude_family"
 # auth_method = "bearer"      # 认证方式："api_key"=x-api-key 头（默认），"bearer"=Authorization: Bearer
 # prompt_caching = true       # 启用 Anthropic Prompt Caching（需中转站支持 CLI 格式）
-# cache_ttl = "1h"            # Claude prompt cache TTL：留空 = 默认 5min，"1h" = 扩展缓存（仅 prompt_caching 开启时生效）
+# cache_ttl = "1h"            # Claude prompt cache TTL：留空或 "5m" = 默认 5 分钟，"1h" = 扩展缓存（仅 prompt_caching 开启时生效）
 # builtin_search = true       # 声明 Anthropic web_search_20250305 服务端搜索工具（max_uses=5），可与自定义工具共存；开启后该会话移除本地 search_web 工具
 # headers = { x-app = "cli" } # 自定义 HTTP 头；不设置 x-app 时自动补为 "cli"
 # model_context_windows = { "claude-sonnet-4-6" = 200000 }  # wire 模型 → 上下文窗口；未配置的模型按内置家族表解析，中继自定义模型名建议显式声明
@@ -482,7 +498,7 @@ api_key_env = "OPENAI_API_KEY"
 default_model = "gpt-5.2"
 models = ["gpt-5.2", "gpt-5.1"]
 style_profile = "openai_family"
-# responses_profile：OpenAI Responses 后端能力档位，共 5 档可选：
+# responses_profile：OpenAI Responses 后端能力档位，共 6 档可选：
 #   - "openai-public"（默认）：官方 /v1/responses API，发送 service_tier="auto"，思考档位词表 low..xhigh；
 #   - "responses-plaintext-reasoning"：兼容第三方端点返回的明文 reasoning.content（reasoning_text）
 #     及 response.reasoning.{delta,done} 流式事件别名，不发 service_tier，档位词表 low..xhigh；
@@ -493,15 +509,33 @@ style_profile = "openai_family"
 #     模型自主搜索可能产生额外费用，渠道不支持托管工具时请切回 codex-http-relay）；
 #   - "codex-relay-standalone-search"：继承 codex-http-relay 并保留 image_generation 生图，不声明托管
 #     web_search，改用原生 web.run 调用 /alpha/search 独立搜索端点并将搜索材料作为工具结果保存
-#     （需渠道同时支持 namespace 工具和独立搜索端点，受工具调用许可约束）。
+#     （需渠道同时支持 namespace 工具和独立搜索端点，受工具调用许可约束）；
+#   - "codex-relay-hosted-tools-with-webrun"：继承 codex-http-relay 并保留 image_generation 生图，
+#     不声明托管 web_search，改用原生 web.run 调用 /alpha/search 并按 responses_web_run_token_budget
+#     定向裁剪回填（需渠道同时支持 namespace 工具和独立搜索端点，受工具调用许可约束）。
 # responses_profile = "openai-public"
+# 渠道级能力开关（仅 openai_responses 协议生效，默认均为 true）：
+#   responses_hosted_search = false 可在 codex-relay-hosted-tools 档位下停用托管 web_search；
+#   responses_image_generation = false 可在支持生图的 codex-* 档位下停用托管 image_generation。
+# responses_hosted_search = true
+# responses_image_generation = true
+# 渠道级 web.run 定向回填预算（256–32768，省略默认 2400，仅 codex-relay-hosted-tools-with-webrun 生效）：
+# responses_web_run_token_budget = 2400
+# 系统指令默认放在顶层 instructions。GPT-6.2 起可选 developer_input 复用稳定指令前缀。
+# 启用前确认端点接受空 instructions（或配置下方占位指令），并移除 extra_body 中的 input 和 instructions。
+# responses_system_prompt_placement = "instructions"
+# 渠道级单行短占位指令（最多 256 字符，默认留空发送 ""）。仅在 developer_input 模式下随非空系统指令
+# 一起下发；若中转在顶层 instructions 为空时注入默认提示词，可填写简短占位（不参与前缀缓存）。
+# responses_instructions_placeholder = "Follow the developer instructions."
+# 渠道级开关。确认上游支持会话头复用与独立线程后，可为本渠道所有模型的能力包开启。
+# responses_capability_pack_cache = false
 # reasoning_effort：思考档位（全协议通用）。可选六档 low / medium / high / xhigh / max / ultra；
 # 留空表示不发送思考参数（由上游采用模型默认档位）。各协议按后端能力自动映射与降档钳制：
 #   - openai chat：顶层 reasoning_effort 按模型家族词表钳制；
 #   - claude：按代际映射为 adaptive effort 或固定 budget_tokens 表；
 #   - gemini：按代际映射为 thinkingLevel 或 thinkingBudget 表；
 #   - openai_responses：按所选 responses_profile 的词表降档——openai-public 与
-#     responses-plaintext-reasoning 超出 xhigh 时降为 xhigh，三个 codex-* 中转档支持 low..max
+#     responses-plaintext-reasoning 超出 xhigh 时降为 xhigh，四个 codex-* 中转档支持 low..max
 #     （ultra 在所有渠道均降为 max）。
 # reasoning_effort = "high"
 # 注意：部分思考系模型只接受默认温度或禁止传入 temperature，留空即可由上游采用默认温度。

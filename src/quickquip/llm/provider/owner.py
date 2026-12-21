@@ -68,6 +68,9 @@ def profile_fingerprint(config: ProviderConfig) -> str:
     fields = _PROFILE_FIELDS
     if config.protocol == "openai_responses":
         fields = _PROFILE_FIELDS + _RESPONSES_PROFILE_FIELDS
+        # Keep the fingerprint of all previously persisted default-mode responses.
+        if config.responses_system_prompt_placement == "developer_input":
+            fields += ("responses_system_prompt_placement",)
     parts = [f"{field}={getattr(config, field, None)!r}" for field in fields]
     return _short_digest(f"profile:{'|'.join(parts)}")
 

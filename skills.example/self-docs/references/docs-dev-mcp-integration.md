@@ -50,6 +50,11 @@ MCP 集成由三层组成：
 
 运行时按配置快照管理 MCP 连接代际与任务租约：修改与 MCP 无关的配置字段时复用现有连接；当 MCP 配置变更触发重连时，已在执行中的对话任务继续持有原代际连接直至该轮结束，新进入的请求切换至新代际资源。
 
+在单次连接周期内，`MCPClientManager` 为每个服务维护递增的绑定列举代际，并响应远端推送的 `notifications/tools/list_changed` 通知：
+
+- **通知驱动刷新与实时原子撤权**：`mcp/jsonrpc.py` 收到 `notifications/tools/list_changed` 后，立即将对应服务加入失效集合并递增其绑定列举代际，使该服务既有绑定在 `bindings`／`get_binding()` 视图中即刻不可见。已在途的主对话直接工具调用与能力包子循环在每次派发前核验 `MCPBindingFingerprint` 与实时授权，命中撤权时原子返回 `{"error":"binding_revoked"}` 而不再把旧工具调用发往上游；下一次同步或刷新完成后，新请求才启用重列举得到的新绑定。
+- **共享状态快照（`data/mcp_status.json`）**：每次同步与状态变更后原子写出供 Web Admin 消费的 JSON 快照。除服务基础连接状态外，每条服务记录包含 `discovered_count`（`tools/list` 原始发现数）、`registered_count`（过滤并排除冲突后的实际注册数，失效待刷新时为 `0`）、`unmatched_exclude_tools`（未命中任何工具的排除项提示）与 `bindings_pending`（服务收到变更通知、等待重列举标记）；每条绑定记录额外附带 `legacy_alias`（历史未去重前缀别名），顶层附带 `surface` 主面准入摘要。
+
 ### 4.2 当前项目配置形式
 
 导出 JSON 在 `settings.mcp.servers` 下声明 MCP 服务列表，保存草稿后经应用任务生效：
@@ -101,11 +106,8 @@ MCP 集成由三层组成：
 
 MCP 总开关与单服务 `enabled` 控制连接装载，全局开关 `settings.runtime.tool_calling_enabled`（默认 `false`）控制是否向模型开放工具调用。
 
-接入包含大量工具的 MCP 服务时，建议先在 `settings.mcp.servers` 中用 `include_tools`／`exclude_tools` 裁剪需要注册的子集，再由 `settings.tools` 管理请求装载策略。默认 `discovery_mode = "auto"` 在可延迟工具数量超过 `discovery_min_tools` 或可延迟工具 Schema 估算总体积超过 `discovery_min_schema_tokens` 时自动开启按需发现：首轮请求携带 `always_loaded` 常驻工具与当前纪元已加载工具，模型通过 `tool_search`（支持关键词检索与 `select:` 精确批量加载）或 `tool_list` 按需装载目标 MCP 工具，装载结果进入下一轮请求并在同一会话纪元内跨轮保留。
+接入大型 MCP 服务时，先用 `include_tools` 和 `exclude_tools` 裁剪服务侧注册范围，再由主面按已审核的固定能力包（`pinned_packs`）和直挂 MCP 服务分组准入；完整预算与实时撤权规则见[主面冻结与派发契约](tool-discovery.md)。启用严格白名单（`enabled_mode = "replace"`）时，应填写唯一注册的 MCP 别名，并按需显式列入 `use_capability` 等委派入口。
 
-若将 `settings.tools.enabled_mode` 设为严格的 `"replace"` 白名单，须同时列入 `tool_search`、`tool_list` 及所需 MCP 工具的生成别名。工具发现的完整契约与测试入口见 [`tool-discovery.md`](tool-discovery.md)。
-
----
 
 ## 7. 扩展与维护
 

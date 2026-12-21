@@ -113,6 +113,16 @@ PROFILES: dict[str, ResponsesProfile] = {
         reconcile_relay_items=True,
         hosted_tools=RESPONSES_HOSTED_TOOLS["codex-relay-hosted-tools"],
     ),
+    # 继承 codex-relay-hosted-tools 的全部中转能力位与原生生图，将托管
+    # web_search 替换为客户端 web.run（含按模型匹配工具描述与定向阅读选段）。
+    "codex-relay-hosted-tools-with-webrun": ResponsesProfile(
+        profile_id="codex-relay-hosted-tools-with-webrun",
+        wire_efforts=frozenset({"low", "medium", "high", "xhigh", "max"}),
+        service_tier=None,
+        recognize_relay_events=True,
+        reconcile_relay_items=True,
+        hosted_tools=RESPONSES_HOSTED_TOOLS["codex-relay-hosted-tools-with-webrun"],
+    ),
 }
 
 def resolve_profile(profile_id: str) -> ResponsesProfile:

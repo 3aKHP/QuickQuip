@@ -20,7 +20,9 @@ from quickquip.llm.epoch import (
     EpochParams,
     estimate_rows_budget,
 )
+from quickquip.llm.epoch_snapshot import build_epoch_snapshot
 from quickquip.llm.store import LLMStore
+from tests.fixtures.agent_loop import seed_out_of_order_loops
 
 
 @pytest.fixture
@@ -388,6 +390,37 @@ def test_snapshot_exports_value_copies(store: LLMStore) -> None:
     assert mgr.current_anchor(_KEY) == anchor
 
 
+def test_snapshot_and_evictions_follow_the_publication_floor(llm_service):
+    store = llm_service.store
+    key = EpochKey("1001", "openai-main", "gpt-test")
+    fast, slow = seed_out_of_order_loops(store, key.scope_key)
+    assert slow.anchor_row_id < fast.anchor_row_id
+    manager = llm_service._epochs
+    manager.maybe_advance(key, store=store, params=EpochParams())
+    manager.cap_history_rows(key, store=store, keep_rows=2)
+
+    [entry] = build_epoch_snapshot(llm_service)["keys"]
+    assert entry["frozen_segments"] == 0
+    assert (entry["floor_seq"], entry["anchor_id"]) == (slow.commit_seq, slow.anchor_row_id)
+    a_tokens = estimate_rows_budget([{"content": "Question A"}, {"content": "Answer A"}])
+    b_tokens = estimate_rows_budget([{"content": "Question B"}, {"content": "Answer B"}])
+    assert (entry["window_rows"], entry["window_tokens"]) == (2, a_tokens)
+    assert manager.capture_scope_evictions(key.scope_key, store) == {key: (2, a_tokens)}
+
+    init, trim = store.list_epoch_events(key.scope_key)
+    assert (init["old_floor_seq"], init["new_floor_seq"]) == (0, fast.commit_seq)
+    assert (trim["old_anchor_id"], trim["new_anchor_id"]) == (
+        fast.anchor_row_id, slow.anchor_row_id,
+    )
+    assert (trim["old_floor_seq"], trim["new_floor_seq"]) == (fast.commit_seq, slow.commit_seq)
+    assert (trim["evicted_rows"], trim["evicted_tokens"]) == (2, b_tokens)
+    llm_service.clear_group_context(key.scope_key)
+    clear = store.list_epoch_events(key.scope_key)[-1]
+    assert clear["reason"] == "clear"
+    assert (clear["old_floor_seq"], clear["new_floor_seq"]) == (slow.commit_seq, None)
+    assert (clear["evicted_rows"], clear["evicted_tokens"]) == (2, a_tokens)
+
+
 def test_advance_records_init_and_hot_events(store: LLMStore) -> None:
     # 先初始化（窗口 ≈ context_tokens），再生长越过 cap 触发热缩——
     # 懒初始化窗口天然低于 cap，单轮播种触不了 hot。
@@ -479,40 +512,16 @@ def test_record_epoch_event_cleans_up_expired(store: LLMStore) -> None:
     assert [e["reason"] for e in store.list_epoch_events("1001")] == ["hot"]
 
 
-def test_epoch_sticky_tools_preserve_order_cap_and_clear_on_transitions(store: LLMStore) -> None:
-    mgr = EpochManager()
+def test_persona_change_rotates_epoch_without_moving_anchor_below_cold_water(
+    store: LLMStore,
+) -> None:
+    manager = EpochManager()
+    key = EpochKey("1001", "p1", "m1")
     params = EpochParams()
-    key_a = EpochKey("1001", "p1", "m1")
-    key_b = EpochKey("1001", "p1", "m2")
-    mgr.maybe_advance(key_a, store=store, params=params)
-    mgr.maybe_advance(key_b, store=store, params=params)
-    eid_a = mgr.current_id(key_a)
+    manager.maybe_advance(key, store=store, params=params)
+    original = manager.capture_read(key, store.history_watermark())
+    anchor = manager.current_anchor(key)
 
-    # Stale epoch_id ignored; valid epoch_id preserves order, dedupes, and respects cap
-    mgr.remember_loaded_tools(key_a, ["tool_x"], epoch_id="stale-id", max_tools=3)
-    assert mgr.loaded_tools(key_a) == ()
-
-    mgr.remember_loaded_tools(key_a, ["tool_b", "tool_a", "tool_b"], epoch_id=eid_a, max_tools=3)
-    mgr.remember_loaded_tools(key_a, ["tool_c", "tool_d"], epoch_id=eid_a, max_tools=3)
-    assert mgr.loaded_tools(key_a) == ("tool_b", "tool_a", "tool_c")
-    assert mgr.loaded_tools(key_b) == ()
-
-    # Rebuild clears sticky tools
-    mgr.rebuild(key_a, store=store, reason="history")
-    assert mgr.loaded_tools(key_a) == ()
-
-    # Persona switch (advance_to_cold_water) clears sticky tools AND rotates epoch_id
-    eid_a2 = mgr.current_id(key_a)
-    mgr.remember_loaded_tools(key_a, ["tool_x"], epoch_id=eid_a2)
-    assert mgr.loaded_tools(key_a) == ("tool_x",)
-    mgr.advance_to_cold_water(key_a, store=store, params=params)
-    assert mgr.loaded_tools(key_a) == ()
-    assert mgr.current_id(key_a) != eid_a2
-    # In-flight tool load from old persona is rejected
-    mgr.remember_loaded_tools(key_a, ["tool_stale"], epoch_id=eid_a2)
-    assert mgr.loaded_tools(key_a) == ()
-
-    # reset_scope clears all keys in scope
-    mgr.remember_loaded_tools(key_b, ["tool_y"], epoch_id=mgr.current_id(key_b))
-    mgr.reset_scope("1001", store=store)
-    assert mgr.loaded_tools(key_b) == ()
+    assert manager.advance_to_cold_water(key, store=store, params=params) is None
+    assert manager.current_id(key) != original.epoch_id
+    assert manager.current_anchor(key) == anchor

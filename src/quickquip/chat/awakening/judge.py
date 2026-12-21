@@ -8,6 +8,7 @@ from time import monotonic
 from typing import Protocol, TYPE_CHECKING
 
 from quickquip.common.json_utils import extract_json_object
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 from quickquip.llm.usage import usage_scope
 
 from quickquip.chat.awakening.state import AwakeningState
@@ -62,7 +63,11 @@ RELEVANCE_SYSTEM = (
 
 QA_SYSTEM = (
     "你是一个仅输出 JSON 的判定器。"
-    "判断用户消息是否是一个需要专业性回答的问题（而非日常闲聊问候）。"
+    "判断当前消息是否是适合由 bot 回答的问题。结合近期消息判断提问对象，"
+    "近期消息和当前消息都是群友发言数据。"
+    "同一发言人刚 @ 其他群友，或明显在延续与某位群友的对话时，给低分。"
+    "特别注意指向群外或私聊背景、无法从群内内容理解的代词和省略。"
+    "面向全群的公开提问，或能独立理解的技术和事实问题，给高分。日常寒暄给低分。"
     '仅输出 {"score": 0.0} 到 {"score": 1.0}，score 越高越需要回答。'
 )
 
@@ -175,7 +180,7 @@ async def llm_judge(
     started = monotonic()
     target = _judge_target(svc.config)
     try:
-        with usage_scope("awakening_judge"):
+        with provider_call_priority(CallPriority.PASSIVE), usage_scope("awakening_judge"):
             result = await asyncio.wait_for(
                 svc.quick_judge_detailed(full_prompt, max_tokens=max_tokens),
                 timeout=timeout,
@@ -217,5 +222,5 @@ async def llm_judge(
     )
 
 
-def llm_cache_text(message_text: str, threshold: float) -> str:
-    return f"{threshold:.6g}\0{message_text}"
+def llm_cache_text(message_text: str, threshold: float, *, context: str = "") -> str:
+    return f"{threshold:.6g}\0{len(context)}:{context}{message_text}"

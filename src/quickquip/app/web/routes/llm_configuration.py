@@ -113,6 +113,10 @@ class DocumentBody(RevisionBody):
     note: str | None = Field(default=None, max_length=120)
 
 
+class ImportDocumentBody(DocumentBody):
+    pass
+
+
 class ValidateBody(BaseModel):
     document: dict[str, Any] | None = None
 
@@ -227,12 +231,12 @@ def get_diff(source: str = "draft", target: str = "published"):
 
 
 @router.post("/import/preview")
-def preview_import(body: DocumentBody):
+def preview_import(body: ImportDocumentBody):
     return get_config_service().preview_import(body.document, body.expected_draft_revision)
 
 
 @router.post("/import")
-def import_config(body: DocumentBody, request: Request):
+def import_config(body: ImportDocumentBody, request: Request):
     result = get_config_service().replace(body.document, body.expected_draft_revision)
     _audit(request, "import")
     return result

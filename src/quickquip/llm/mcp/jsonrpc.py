@@ -24,6 +24,7 @@ class JsonRpcSession:
     """
 
     def __init__(self, transport: Transport, *, server_id: str, timeout_seconds: float):
+        self.on_tools_changed = None
         self._transport = transport
         self._server_id = server_id
         self._timeout = timeout_seconds
@@ -113,6 +114,8 @@ class JsonRpcSession:
 
         if message.get("method") == "notifications/tools/list_changed":
             logger.info("MCP server %s reported tools/list change", self._server_id)
+            if self.on_tools_changed is not None:
+                self.on_tools_changed(self._server_id)
 
     def _fail_pending(self, message: str) -> None:
         for future in self._pending.values():

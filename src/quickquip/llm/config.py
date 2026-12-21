@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from quickquip.llm.responses_capabilities import (
-    RESPONSES_HOSTED_TOOLS, RESPONSES_STANDALONE_SEARCH,
+    MAX_RESPONSES_INSTRUCTIONS_PLACEHOLDER_CHARS as MAX_RESPONSES_INSTRUCTIONS_PLACEHOLDER_CHARS,
+    RESPONSES_HOSTED_TOOLS,
+    RESPONSES_STANDALONE_SEARCH,
 )
 
 from quickquip.llm.client_fingerprints.catalog import FingerprintRuntime
@@ -64,6 +66,7 @@ class QuickJudgeConfig:
 @dataclass(slots=True)
 class RuntimeConfig:
     enabled: bool = False
+    group_max_concurrency: int = 3
     memory_enabled: bool = True
     default_provider: str | None = None
     default_persona: str | None = None
@@ -128,17 +131,9 @@ class ToolsConfig:
     # enabled 列表的作用模式：append = 在默认白名单 + MCP 工具之上追加
     # （默认，opt-in 工具的启用路径）；replace = 精确过滤，只暴露所列工具
     enabled_mode: str = "append"  # append | replace
-    discovery_mode: str = "auto"  # off | on | auto
-    # 与默认面联动校准：私聊默认 14（群聊默认 15）、常驻 9，可延迟数 = 5–6 + MCP 工具数；
-    # 阈值 6 保持「≥2 个 MCP 工具即开启发现」的既有 auto 边界。
-    discovery_min_tools: int = 6
-    # 体量控线：可延迟工具的 schema 总 token 超过该值时 auto 同样开启
-    # 发现（与个数阈值 OR 关系）。个数制对 schema 体重不敏感——少量重型
-    # MCP 工具足以常驻挤占上下文时也应触发；0 关闭该控线。
-    discovery_min_schema_tokens: int = 2000
-    discovery_search_limit: int = 5
-    discovery_max_loaded_tools: int = 12
-    always_loaded: list[str] = field(default_factory=list)
+    pinned_packs: list[str] = field(default_factory=list)
+    max_main_tools: int = 48
+    max_main_schema_tokens: int = 12_000
 
 
 @dataclass(slots=True)
@@ -172,6 +167,36 @@ class GroupHistoryConfig:
     investigation_timeout_seconds: int = 240
     investigation_max_calls: int = 10
     investigation_tool_calls: int = 30
+
+
+@dataclass(slots=True)
+class CapabilityPackConfig:
+    id: str = ""
+    description: str = ""
+    mcp_server_id: str = ""
+    allowed_tools: list[str] = field(default_factory=list)
+    enabled: bool = True
+    hide_from_main: bool = True
+    max_tools: int = 32
+    instructions: str = ""
+    skills: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class CapabilityPacksConfig:
+    enabled: bool = False
+    provider_id: str = ""
+    model: str = ""
+    timeout_seconds: int = 90
+    max_model_calls: int = 8
+    max_tool_calls: int = 20
+    max_input_tokens: int = 32_000
+    max_total_tokens: int = 120_000
+    max_concurrent_global: int = 4
+    max_concurrent_per_scope: int = 2
+    report_max_tokens: int = 2_000
+    allow_passive: bool = False
+    packs: list[CapabilityPackConfig] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -240,6 +265,7 @@ DISABLED_PROVIDER_REPLY = (
 # （provider/openai_responses/）从本模块取词表——config 不能 import
 # provider 包（base.py 依赖 config，反向才不构成环），守护测试断言两侧相等。
 RESPONSES_PROFILE_IDS = frozenset(RESPONSES_HOSTED_TOOLS)
+RESPONSES_PROMPT_PLACEMENTS = ("instructions", "developer_input")
 REASONING_EFFORT_CHOICES = ("low", "medium", "high", "xhigh", "max", "ultra")
 DEFAULT_RESPONSES_PROFILE_ID = "openai-public"
 
@@ -279,6 +305,7 @@ class ProviderConfig:
     # RESPONSES_PROFILE_IDS / DEFAULT_RESPONSES_PROFILE_ID（provider/
     # openai_responses/profiles.py 反向引用）。
     responses_profile: str = DEFAULT_RESPONSES_PROFILE_ID
+    responses_system_prompt_placement: str = "instructions"
     # 思考档位（全协议生效），词表单源 REASONING_EFFORT_CHOICES；留空 =
     # 不发思考参数 = 模型默认档。到各协议 wire 参数的翻译与钳制集中在
     # thinking.resolve_thinking（openai_responses 走其 profile 词表层）。
@@ -289,6 +316,7 @@ class ProviderConfig:
     retry_max_attempts: int = DEFAULT_RETRY_MAX_ATTEMPTS
     retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY
     retry_jitter: float = DEFAULT_RETRY_JITTER
+    moderation_rejection_patterns: list[str] | None = None
     # 会话纪元参数的 provider 级覆盖；None = 继承 [runtime] 全局缺省。
     # 解析合并见 LLMConfig.resolve_epoch_params（不走 retry 的就地盖章范式）。
     epoch_context_tokens: int | None = None
@@ -313,6 +341,12 @@ class ProviderConfig:
     style_profile: str = ""
     style_append: str | None = None
     persona_few_shot: str = "auto"  # "auto" | "on" | "off"
+    max_concurrency: int | None = None
+    responses_capability_pack_cache: bool = False
+    responses_hosted_search: bool = True
+    responses_image_generation: bool = True
+    responses_web_run_token_budget: int | None = None
+    responses_instructions_placeholder: str = ""
 
 
 def provider_builtin_search_active(provider: ProviderConfig) -> bool:
@@ -323,8 +357,13 @@ def provider_builtin_search_active(provider: ProviderConfig) -> bool:
     """
     return (provider.builtin_search and provider.protocol in {"gemini", "claude"}) or (
         provider.protocol == "openai_responses"
-        and ("web_search" in RESPONSES_HOSTED_TOOLS.get(provider.responses_profile, ())
-             or provider.responses_profile in RESPONSES_STANDALONE_SEARCH)
+        and (
+            (
+                provider.responses_hosted_search
+                and "web_search" in RESPONSES_HOSTED_TOOLS.get(provider.responses_profile, ())
+            )
+            or provider.responses_profile in RESPONSES_STANDALONE_SEARCH
+        )
     )
 
 
@@ -425,6 +464,7 @@ class LLMConfig:
     revision: int = 0
     load_error: str | None = None
     source_path: Path | None = None
+    capability_packs: CapabilityPacksConfig = field(default_factory=CapabilityPacksConfig)
 
     @property
     def is_available(self) -> bool:

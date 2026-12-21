@@ -74,7 +74,7 @@ PowerShell 执行：
 
 ### 3. 在 Web Admin 添加服务
 
-打开“LLM 配置 → 工具与技能”，开启“启用工具调用”。在“MCP 服务与状态”开启 MCP 总开关，点击“添加 MCP 服务”，填写：
+打开“LLM 配置 → 工具与技能”，切到“工具与搜索”开启“启用工具调用”。再回到“MCP 服务与状态”开启 MCP 总开关，点击“添加服务”，填写：
 
 | 表单项 | 值 |
 |---|---|
@@ -84,21 +84,20 @@ PowerShell 执行：
 | 请求头 | 留空 |
 | 协议协商 | `legacy` |
 | 协议版本 | `2025-03-26` |
-| 只装载这些工具 | `echo` |
 
-其余字段保留缺省值。若已有非空工具名单采用 `replace`，把 `mcp_echo_lab_echo` 加入该名单。点击顶部“保存草稿 → 应用到 Bot”，等待任务成功和 Bot 加载目标版本。刷新连接状态，`echo_lab` 应显示已连接、1 个工具；展开“已装载工具清单”可看到服务原始工具名 `echo`。Bot 使用的调用名称为 `mcp_echo_lab_echo`，由服务 ID 与原始工具名组成。
+展开下方“工具清单与过滤”卡片中的“工具白名单与排除规则”折叠区，在“只装载这些工具（`include_tools`）”填入 `echo`。其余字段保留缺省值。若工具名单采用 `replace` 模式，把 `mcp_echo_lab_echo` 加入该名单。点击“保存草稿 → 应用到 Bot”，等待任务成功和 Bot 加载目标版本。刷新连接状态，`echo_lab` 应显示已连接、1 个工具；展开“查看已注册工具”可看到 `mcp_echo_lab_echo（echo）`，其中括号内为服务原始工具名，前面为 Bot 使用的调用别名（由服务 ID 与原始工具名组成）。
 
 ### 4. 调用并确认结果
 
 在已开启 AI 的群或私聊发送下面的提问。这里使用默认 `/ai` 前缀；已修改前缀的会话使用实际设置：
 
 ```text
-/ai 请调用 mcp_echo_lab_echo，text 参数为 quickquip-mcp-162，并告诉我工具返回了什么。如果工具尚未加载，请先搜索 echo 工具再调用。
+/ai 请调用 mcp_echo_lab_echo，text 参数为 quickquip-mcp-162，并告诉我工具返回了什么。
 ```
 
 服务终端出现 `echo 收到：quickquip-mcp-162`，表示服务已执行这次调用，并返回 `echo: quickquip-mcp-162`。机器人随后据此回复。确认时把服务终端的调用记录与机器人给出的工具结果对照。
 
-若服务已连接而没有调用记录，检查当前模型是否支持工具调用，以及工具调用开关和工具名单；工具发现开启时，让模型先搜索并加载 echo。若显示连接失败，先确认服务终端保持运行、Bot 与服务在同一台主机、端口与 `/mcp` 路径一致，详细错误在“MCP 服务与状态”查看。
+若服务已连接而没有调用记录，确认模型支持工具调用，再检查聊天工具开关、主面名单和能力包。后台的 MCP 面板会显示最近主面的准入数量和预算跳过项。
 
 回显服务本身在本地免费运行，但通过 `/ai` 触发测试仍会调用当前配置的对话模型并按模型渠道计费（模型调用消耗可在后台“LLM 用量”页查看；接入第三方付费 MCP 服务时，工具侧账单请在对应服务商后台核对）。练习结束后，可在 Web 后台停用或删除 `echo_lab` 并保存应用，随后回到练习终端按 `Ctrl+C` 停止服务。
 
@@ -115,10 +114,10 @@ PowerShell 执行：
 
 ## 接入清单
 
-先确认基础 LLM 对话可用，并在“LLM 配置 → 工具与技能”开启 `settings.runtime.tool_calling_enabled`。新建配置库的工具调用缺省关闭，Bot 通过此开关向模型提供已连接的 MCP 工具；若工具名单非空且采用 `settings.tools.enabled_mode = "replace"`，显式允许需要的 MCP 工具。以下配置与工具开关一并保存草稿并应用。
+先确认基础 LLM 对话可用，并在“LLM 配置 → 工具与技能”开启 `settings.runtime.tool_calling_enabled`。新建配置库的工具调用缺省关闭，Bot 通过此开关向模型提供已连接的 MCP 工具；若工具名单采用 `settings.tools.enabled_mode = "replace"`，须显式允许需要的 MCP 工具。以下配置与工具开关一并保存草稿并应用。
 
 1. **拿到连接信息**：从服务提供方的接入说明取得 MCP 端点 URL、传输方式、协议版本和鉴权方法。端点包含服务使用的路径；凭据由该工具服务签发，与模型渠道的 API key 分别配置。先选择一个读类工具，按其所需权限申请凭据，并核对服务方计费说明。本地 server 还需准备启动命令或镜像，以及所需环境变量。
-2. **写配置**：在“工具与技能 → MCP 服务与状态”打开 MCP 总开关，点击“添加 MCP 服务”，按示例填写服务 ID、传输方式和服务地址。以下为导出 JSON 内的字段对照，`mcp.example.com` 需替换为实际 MCP 端点：
+2. **写配置**：在“工具与技能 → MCP 服务与状态”打开 MCP 总开关，点击“添加服务”，按示例填写服务 ID、传输方式和服务地址。以下为导出 JSON 内的字段对照，`mcp.example.com` 需替换为实际 MCP 端点：
 
    ```json
    {
@@ -208,14 +207,14 @@ MCP_PRTS_WIKI_TOKEN=your_token_here
 | `negotiation` | 协议协商模式，仅 `http` transport 生效：`legacy`（默认）/ `auto` / `modern`；`auto` / `modern` 需同时配置 `supported_protocol_versions` |
 | `image` / `mounts` | docker transport 的镜像与卷挂载，格式 `host:container` 或 `host:container:ro`，值支持 `${ENV_VAR}` 展开 |
 
-字段全集与默认值见 [configuration.md](configuration.md) 的 `settings.mcp` 段，语义详解见 [mcp-tutorial.md](../dev/mcp-tutorial.md)。接入 GitHub MCP 这类大工具集时，建议先用 `include_tools` 收窄到读类工具，再交给 `tool_search` / `tool_list` 做按需发现加载。
+字段全集与默认值见[配置参考](configuration.md)。接入大型 MCP 服务时，可在“工具清单与过滤”中展开“工具白名单与排除规则”，使用 `include_tools` 收窄注册范围，再选中服务并点击详情顶部的“新建能力包”（已有绑定包时显示“查看能力包”），将审核过的只读工具归入[能力包](tool-discovery.md)。
 
 ## 排障
 
-- **装载失败**：先看 `/llm mcp status` 的 `error=` 类别（配置错误 / 认证失败 / 连接超时 / 传输错误等）；显示“总开关：OFF”时检查 `settings.mcp.enabled = true` 是否已设。脱敏后的具体错误文本与手动重连入口在 “LLM 配置 → 工具与技能 → MCP 服务与状态”和“运维诊断”页。启动时的瞬时连接失败会自动重试（最多 3 次、间隔 2 秒），认证与配置类错误直接失败。
+- **装载失败**：先看 `/llm mcp status` 的 `error=` 类别（配置错误 / 认证失败 / 连接超时 / 传输错误等）；显示“总开关：OFF”时检查 `settings.mcp.enabled = true` 是否已设。脱敏后的具体错误文本与手动重连入口在“LLM 配置 → 工具与技能 → MCP 服务与状态”和“运维诊断”页。启动时的瞬时连接失败会自动重试（最多 3 次、间隔 2 秒），认证与配置类错误直接失败。
 - **别名冲突**：不同 server 生成相同工具名时冲突工具全部不注册，status 标为配置错误；用 `tool_prefix` 区分。
 - **服务显示已连接但找不到工具**：检查该服务自身的 `include_tools` / `exclude_tools` 过滤规则，并确认 `settings.tools` 的 `enabled` 与 `enabled_mode` 没有将该 MCP 工具排除在可用工具列表之外。
-- **工具已装载但模型没有调用**：确认当前模型支持工具调用，全局工具调用开关已应用；给出具体工具名称、参数和任务。工具发现启用时，模型先通过 `tool_search` 或 `tool_list` 加载工具，再发起调用。
+- **模型没有调用工具**：确认工具通过主面准入，或已列入一个可委派的能力包。给出具体的查询对象和任务。
 - **stale session（http legacy）**：会话过期后 `tools/list` 等只读请求会最多自动重连 2 次；`tools/call` 不自动重放，当次调用失败，下一次调用走新会话。
 - **工具结果大小边界**：resource 文本超过 60,000 code point 截断并附固定标记；图片单张上限 5 MiB、每个工具结果最多交付 5 张（仅 PNG / JPEG / GIF / WebP）。
 - 深入排查见 [mcp-integration.md](../dev/mcp-integration.md)。

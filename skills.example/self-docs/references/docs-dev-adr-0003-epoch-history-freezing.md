@@ -26,7 +26,7 @@ superseded_by: []
 
 早期每轮从执行记录实时重新投影的做法，虽然能随当轮剩余预算灵活挑选更紧凑的历史表达，但每追加一轮对话都可能重新压缩早先轮次的内容。引入纪元内冻结机制将该类改写收束到明确的纪元切换边界，确保同一纪元内已发送的历史前缀可持续复用。
 
-本决定当时聚焦于冻结进入历史窗口的规范化消息表达，将完整原始请求回放与工具发现集合的跨轮生命周期留作后续独立议题；现行同一纪元内动态发现工具的跨轮粘性保留规则见[工具发现实现](../tool-discovery.md)。
+本决定当时聚焦于冻结进入历史窗口的规范化消息表达，将完整原始请求回放与工具集合的跨轮生命周期留作后续独立议题；现行主面工具冻结与纪元绑定契约见[主面冻结与派发契约](../tool-discovery.md)。
 
 ## 影响
 
@@ -34,10 +34,15 @@ superseded_by: []
 
 内存中的冻结快照必须在会话清空、保留期维护、撤回更新或切换协议归属时同步失效，并在进程重启后按持久化记录重新构造；单次超长 Agent Loop、历史回放预算与请求总预算需协同按完整回合边界裁剪。
 
+## 后续演进
+
+- **群级并发与提交序回放（[PR #402](https://github.com/3aKHP/QuickQuip/pull/402)）**：同群允许多个 Agent Loop 并发运行（默认并发上限为 3），SQLite 在 Loop 首次关闭的事务中分配全局递增的 `commit_seq`，纪元窗口与历史回放按 `commit_seq` 顺序展开完整关闭单元。并发请求在入口捕获发布水位并共享只读历史视图，失去共享历史所有权的请求转用独立读视图，维持已冻结前缀稳定。
+- **主面冻结与纪元绑定（[PR #405](https://github.com/3aKHP/QuickQuip/pull/405)）**：旧动态工具发现已退役，改为每轮请求编译并冻结不可变的 `SurfacePlan`（含工具声明、能力包目录、Skill 目录及版本、搜索模式与 MCP 执行绑定），由 `EpochManager.bind_surface` 绑定至当前纪元；主面指纹变化时保留历史锚点、轮换纪元并记录 `surface` 事件。
+
 ## 依据与相关契约
 
-- [PR #310：稳定纪元历史回放与缓存诊断](https://github.com/3aKHP/QuickQuip/pull/310)
-- [当前历史窗口与失效规则](../llm-module.md#42-llm-短期会话)、[工具发现实现](../tool-discovery.md)
-- [纪元冻结实现](../../../src/quickquip/llm/epoch_history.py)、[历史投影](../../../src/quickquip/llm/history_projection.py)
+- [PR #310：稳定纪元历史回放与缓存诊断](https://github.com/3aKHP/QuickQuip/pull/310)、[PR #402：群级并发与提交序回放](https://github.com/3aKHP/QuickQuip/pull/402)、[PR #405：能力包与主面冻结](https://github.com/3aKHP/QuickQuip/pull/405)
+- [当前历史窗口与失效规则](../llm-module.md#42-llm-短期会话)、[主面冻结与派发契约](../tool-discovery.md)
+- [纪元冻结实现](../../../src/quickquip/llm/epoch_history.py)、[历史投影](../../../src/quickquip/llm/history_projection.py)、[发布序列](../../../src/quickquip/llm/store_parts/publication.py)、[主面计划](../../../src/quickquip/llm/surface_plan.py)
 - [Session 身份决策](0002-business-session-identity.md)、[会话纪元术语](../../glossary.md#epoch)
 - [静态前缀与动态信封](0012-static-prefix-turn-envelope.md)、[原生回放资格](0013-native-replay-compatibility.md)

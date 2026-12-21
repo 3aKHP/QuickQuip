@@ -44,9 +44,13 @@ LLM 对话的自动上下文固定为最近消息窗口（默认 20 条群聊现
 - **独立配置调查工具调用上限**：按模型调用上限的固定 2 倍派生工具调用上限（20 次），在模型每轮并行发起 2.5 至 4 次工具调用的实际密度下会过早触顶。工具调用上限因此独立为配置项 `investigation_tool_calls`（默认 30 次）。
 - **预算触顶报告统一标为 `partial`**：当调查任务因触达工具调用上限或直查结果体积软预算而收束生成报告时，即便报告结构校验通过，状态也统一标记为 `partial`（仅自然完成调查时标为 `completed`）。同时要求报告中的 `suggested_followup` 只填写可供新任务独立执行的检索词与时间窗口（禁止携带单次请求游标），并在外层工具描述中声明未决线索仅供按需追查，避免主对话模型以更高单次上下文成本盲目接力穷举。
 
+## 后续演进：群级并发闸门（v1.17.0）
+
+[PR #402](https://github.com/3aKHP/QuickQuip/pull/402) 将 `ScopeGate` 由单群互斥锁演进为群级并发闸门（由 `settings.runtime.group_max_concurrency` 控制，群聊默认 `3`、同用户串行排队，私聊保持 `1`）。父级 Agent Loop 在调查执行器运行期间仅占用同群并发配额中的 1 个名额，不再默认全群互斥阻塞其他成员的常规对话；调查执行器自身仍维持全局 2 个、每群 1 个的并发上限与超时约束。
+
 ## 依据与相关契约
 
-- [Issue #72：群聊历史按需查询](https://github.com/3aKHP/QuickQuip/issues/72)、[PR #341：群历史查询与专用调查执行器](https://github.com/3aKHP/QuickQuip/pull/341)、[PR #342：计数查询与调查预算校准](https://github.com/3aKHP/QuickQuip/pull/342)
+- [Issue #72：群聊历史按需查询](https://github.com/3aKHP/QuickQuip/issues/72)、[PR #341：群历史查询与专用调查执行器](https://github.com/3aKHP/QuickQuip/pull/341)、[PR #342：计数查询与调查预算校准](https://github.com/3aKHP/QuickQuip/pull/342)、[PR #402：群级并发与提交序回放](https://github.com/3aKHP/QuickQuip/pull/402)
 - [本地归档查询实现](../../../src/quickquip/chat/history_query.py)、[群历史工具定义](../../../src/quickquip/llm/history_tools.py)、[专用调查执行器](../../../src/quickquip/llm/history_investigation.py)
-- [LLM 模块说明](../llm-module.md)、[工具发现实现](../tool-discovery.md)、[工具发现与群历史管理](../../admin/tool-discovery.md)
+- [LLM 模块说明](../llm-module.md)、[主面冻结与派发契约](../tool-discovery.md)、[群聊历史查询配置](../../admin/configuration.md#settingsgroup_history--群聊历史查询)
 - [业务 Session 身份](0002-business-session-identity.md)、[纪元内冻结历史表达](0003-epoch-history-freezing.md)、[临时查询结果保留政策](0005-tool-result-retention.md)、[统一群聊归档](0007-unified-chat-archive.md)

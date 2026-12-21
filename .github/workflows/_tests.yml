@@ -56,6 +56,9 @@ jobs:
       - name: Check ID literals
         run: python scripts/ci/check_id_literals.py
 
+      - name: Check issue-seal consistency
+        run: python scripts/ci/check_issue_seal.py
+
       - name: Seed test chat rules
         run: cp config/chat_rules.toml.example config/chat_rules.toml
 

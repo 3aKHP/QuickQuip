@@ -10,6 +10,7 @@ export interface PeriodReportRow {
   period_key: string
   generated_at: string
   published_at: string | null
+  publication_blocked: boolean
   model_used: string | null
   char_count: number | null
 }

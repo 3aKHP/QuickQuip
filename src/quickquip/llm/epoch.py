@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import count as sequence_counter
 import uuid
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from quickquip.llm.token_estimate import estimate_tokens
 
 if TYPE_CHECKING:
     from quickquip.llm.store import LLMStore
+    from quickquip.llm.surface_plan import SurfacePlan
     from quickquip.llm.epoch_history import FrozenHistory
 
 logger = logging.getLogger(__name__)
@@ -62,9 +64,24 @@ class EpochState:
     last_activity_at: float
     id: str = field(default_factory=lambda: create_epoch_id())
     history: FrozenHistory | None = None
+    floor_seq: int = 0
     released: bool = False
-    # 纪元内已动态发现并装载的工具名（保序去重），纪元重建或重置时清空。
-    loaded_tool_names: list[str] = field(default_factory=list)
+    surface_fingerprint: str = ""
+    surface_read_order: int = 0
+
+
+@dataclass(slots=True)
+class EpochRead:
+    """A request's publication bounds and working copy of the frozen projection."""
+
+    watermark: int
+    floor_seq: int
+    epoch_id: str
+    history: FrozenHistory | None
+    shared_history: FrozenHistory | None
+    shared_epoch_id: str
+    surface_plan: SurfacePlan | None = None
+    capture_order: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +115,7 @@ class EpochManager:
 
     def __init__(self, *, clock: Callable[[], float] = time.time) -> None:
         self._clock = clock
+        self._read_order = sequence_counter(1)
         self._states: dict[EpochKey, EpochState] = {}
 
     def maybe_advance(
@@ -118,39 +136,93 @@ class EpochManager:
 
         event: EpochResetEvent | None = None
 
-        # 行数硬兜底：锚点跨度超 DEFAULT_EPOCH_MAX_ROWS 时先按行数缩，
-        # 防海量 1-token 行让 messages 数组爆炸。
-        row_anchor = store.find_anchor_row_id_by_rows(key.scope_key, DEFAULT_EPOCH_MAX_ROWS)
-        if row_anchor is not None:
-            row_anchor = self._pair_align(store, key.scope_key, row_anchor)
-        if row_anchor is not None and row_anchor > state.anchor_id:
-            event = self._advance(state, store, key, row_anchor, reason="rows")
-
-        rows = store.list_conversation_messages_since(
-            key.scope_key, state.anchor_id, limit=None
-        )
+        rows = store.published_history(key.scope_key, state.floor_seq)
+        event, rows = self._cap_rows(key, state, store, rows, DEFAULT_EPOCH_MAX_ROWS)
         total = estimate_rows_budget(rows)
         idle = self._clock() - state.last_activity_at
-
         if idle > params.cold_idle_seconds and total > params.cold_trigger_tokens:
-            # 冷场主动缩回目标水位；实际缓存寿命由渠道决定。
-            candidate = self._pair_align(
-                store, key.scope_key, self._pick_anchor_by_tokens(rows, params.cold_target_tokens),
-            )
-            if candidate > state.anchor_id:
-                event = self._advance(
-                    state, store, key, candidate, reason="cold", epoch_tokens=total
-                )
-        elif total > params.cap_tokens:
-            # 触顶：付费 miss 仅这一次，缩到热水位保住长话题。
-            candidate = self._pair_align(
-                store, key.scope_key, self._pick_anchor_by_tokens(rows, params.hot_target_tokens),
-            )
-            if candidate > state.anchor_id:
-                event = self._advance(
-                    state, store, key, candidate, reason="hot", epoch_tokens=total
-                )
+            candidate = self._pick_anchor_by_tokens(rows, params.cold_target_tokens)
+            return self._advance_to_row(key, state, store, candidate, "cold", total) or event
+        if total > params.cap_tokens:
+            candidate = self._pick_anchor_by_tokens(rows, params.hot_target_tokens)
+            return self._advance_to_row(key, state, store, candidate, "hot", total) or event
         return event
+
+    def cap_history_rows(
+        self, key: EpochKey, *, store: LLMStore, keep_rows: int,
+    ) -> None:
+        state = self._states[key]
+        rows = store.published_history(key.scope_key, state.floor_seq)
+        self._cap_rows(key, state, store, rows, keep_rows, reason="context_limit")
+
+    def _cap_rows(self, key, state, store, rows, keep_rows, reason="rows"):
+        from quickquip.llm.epoch_history import window_start
+
+        candidate = window_start(rows, keep_rows)
+        event = self._advance_to_row(key, state, store, candidate, reason)
+        if event is not None:
+            rows = [row for row in rows if int(row["publication_seq"]) >= state.floor_seq]
+        return event, rows
+
+    def capture_read(self, key: EpochKey, watermark: int) -> EpochRead:
+        state = self._states[key]
+        return EpochRead(watermark, state.floor_seq, state.id, state.history, state.history,
+                         state.id, capture_order=next(self._read_order))
+
+    def bind_surface(
+        self, key: EpochKey, read: EpochRead, *, surface_plan: SurfacePlan, store: LLMStore,
+    ) -> bool:
+        """Bind a turn's declarations while retaining its historical publication bounds."""
+        state = self._states.get(key)
+        read.surface_plan = surface_plan
+        if (state is None or state.id != read.shared_epoch_id
+                or state.history is not read.shared_history
+                or state.surface_read_order > read.capture_order):
+            read.history = None
+            read.epoch_id = create_epoch_id()
+            read.shared_epoch_id = read.epoch_id
+            read.shared_history = None
+            return False
+        state.surface_read_order = read.capture_order
+        previous = state.surface_fingerprint
+        state.surface_fingerprint = surface_plan.fingerprint
+        if not previous or previous == surface_plan.fingerprint:
+            return False
+        self._advance(
+            state, store, key, state.anchor_id, reason="surface", floor_seq=state.floor_seq,
+        )
+        read.history = read.shared_history = None
+        read.epoch_id = read.shared_epoch_id = state.id
+        return True
+
+    def finish_read(
+        self, key: EpochKey, read: EpochRead, *, store: LLMStore,
+        history: FrozenHistory | None, reason: str | None = None,
+        anchor: dict[str, object] | None = None,
+    ) -> None:
+        # This compare-and-update contains no await. An older request can rebuild its
+        # own projection without replacing a sibling's newer shared history.
+        state = self._states.get(key)
+        owns_projection = (
+            state is not None and state.id == read.shared_epoch_id
+            and state.history is read.shared_history
+        )
+        read.history = history
+        if anchor is not None:
+            read.floor_seq = max(read.floor_seq, int(anchor["publication_seq"]))
+        if reason:
+            if owns_projection:
+                self._advance(
+                    state, store, key, int(anchor["id"]) if anchor else state.anchor_id,
+                    reason=reason, floor_seq=read.floor_seq,
+                )
+                read.epoch_id = state.id
+            else:
+                read.epoch_id = create_epoch_id()
+        if owns_projection:
+            state.history = history
+            read.shared_history = history
+            read.shared_epoch_id = state.id
 
     def frozen_history(self, key: EpochKey) -> FrozenHistory | None:
         state = self._states.get(key)
@@ -175,13 +247,19 @@ class EpochManager:
     ) -> EpochResetEvent:
         state = self._states[key]
         return self._advance(
-            state, store, key, max(state.anchor_id, anchor or state.anchor_id), reason=reason,
+            state, store, key, state.anchor_id if anchor is None else anchor, reason=reason,
+            floor_seq=state.floor_seq if anchor is None else None,
         )
 
-    def advance_scope(self, scope_key: str, anchor: int, *, store: LLMStore, reason: str) -> None:
+    def advance_scope(self, scope_key: str, floor_seq: int, *, store: LLMStore,
+                      reason: str) -> None:
+        rows = store.published_history(scope_key, floor_seq)
+        anchor_id = (
+            int(rows[0]["id"]) if rows else store.latest_conversation_row_id(scope_key) + 1
+        )
         for key, state in list(self._states.items()):
-            if key.scope_key == scope_key and state.anchor_id < anchor:
-                self.rebuild(key, store=store, reason=reason, anchor=anchor)
+            if key.scope_key == scope_key and state.floor_seq < floor_seq:
+                self._advance(state, store, key, anchor_id, reason=reason, floor_seq=floor_seq)
 
     def note_activity(self, key: EpochKey, *, epoch_id: str | None = None) -> None:
         """模型调用派发和结束时更新活动；失效请求不能续期新纪元。"""
@@ -197,33 +275,6 @@ class EpochManager:
         state = self._states.get(key)
         return state.id if state is not None else None
 
-    def loaded_tools(self, key: EpochKey) -> tuple[str, ...]:
-        """返回当前纪元已粘性保留的动态工具名（只读保序快照）。"""
-        state = self._states.get(key)
-        return tuple(state.loaded_tool_names) if state is not None else ()
-
-    def remember_loaded_tools(
-        self,
-        key: EpochKey,
-        names: Sequence[str],
-        *,
-        epoch_id: str | None = None,
-        max_tools: int | None = None,
-    ) -> None:
-        """把本轮新装载的工具按序记住到当前纪元；过期 epoch_id 忽略。"""
-        state = self._states.get(key)
-        if state is None or (epoch_id is not None and state.id != epoch_id):
-            return
-        cap = max(1, min(max_tools, 64)) if max_tools is not None else None
-        existing = set(state.loaded_tool_names)
-        for name in names:
-            if not name or name in existing:
-                continue
-            if cap is not None and len(state.loaded_tool_names) >= cap:
-                break
-            state.loaded_tool_names.append(name)
-            existing.add(name)
-
     def snapshot(self) -> list[dict[str, object]]:
         """全量锚点状态的值拷贝导出（epoch_snapshot action 消费）。
 
@@ -236,11 +287,12 @@ class EpochManager:
                 "provider_id": key.provider_id,
                 "model": key.model,
                 "anchor_id": state.anchor_id,
+                "floor_seq": state.floor_seq,
                 "last_activity_at": state.last_activity_at,
                 "epoch_id": state.id,
                 "frozen_segments": state.history.segment_count if state.history else 0,
                 "replay_tokens": state.history.replay_tokens if state.history else 0,
-                "loaded_tools": len(state.loaded_tool_names),
+                "surface_fingerprint": state.surface_fingerprint,
             }
             # list() 先把 items 原子快照（C 层循环不释放 GIL）：epoch_snapshot
             # 经 asyncio.to_thread 在 worker 线程执行，迭代期间事件循环线程
@@ -257,6 +309,12 @@ class EpochManager:
         ]
         return min(anchors) if anchors else None
 
+    def oldest_floor_seq(self, scope_key: str) -> int | None:
+        return min(
+            (state.floor_seq for key, state in self._states.items() if key.scope_key == scope_key),
+            default=None,
+        )
+
     def capture_scope_evictions(
         self, scope_key: str, store: "LLMStore",
     ) -> dict[EpochKey, tuple[int, int]]:
@@ -265,7 +323,9 @@ class EpochManager:
         for key, state in list(self._states.items()):
             if key.scope_key == scope_key:
                 try:
-                    counts[key] = store.conversation_range_stats(scope_key, state.anchor_id, None)
+                    counts[key] = store.conversation_range_stats(
+                        scope_key, state.anchor_id, floor_seq=state.floor_seq,
+                    )
                 except Exception:
                     logger.warning(
                         "epoch eviction snapshot failed scope=%s", scope_key, exc_info=True,
@@ -284,8 +344,10 @@ class EpochManager:
         doomed = [key for key in self._states if key.scope_key == scope_key]
         for key in doomed:
             if store is not None:
+                state = self._states[key]
                 self._record_event(
-                    store, key, "clear", self._states[key].anchor_id, None,
+                    store, key, "clear", state.anchor_id, None,
+                    old_floor_seq=state.floor_seq,
                     evicted_stats=evictions.get(key, (0, 0)) if evictions is not None else None,
                 )
             del self._states[key]
@@ -305,24 +367,16 @@ class EpochManager:
         if state is None:
             state = self._lazy_init(key, store, params)
             self._states[key] = state
-        rows = store.list_conversation_messages_since(
-            key.scope_key, state.anchor_id, limit=None
-        )
+        rows = store.published_history(key.scope_key, state.floor_seq)
         total = estimate_rows_budget(rows)
-        event: EpochResetEvent | None = None
+        event = None
         if total > params.cold_trigger_tokens:
-            candidate = self._pair_align(
-                store, key.scope_key, self._pick_anchor_by_tokens(rows, params.cold_target_tokens),
-            )
-            if candidate > state.anchor_id:
-                event = self._advance(
-                    state, store, key, candidate, reason=reason, epoch_tokens=total
-                )
-        # persona 切换后缓存重新烧入，T 从切换点重新计；清空旧人格粘性工具，
+            candidate = self._pick_anchor_by_tokens(rows, params.cold_target_tokens)
+            event = self._advance_to_row(key, state, store, candidate, reason, total)
+        # persona 切换后缓存重新烧入，T 从切换点重新计，
         # 未触发 _advance 时同样轮换 epoch_id 以拦截旧人格在途请求的回写。
         if event is None:
             state.id = create_epoch_id()
-        state.loaded_tool_names.clear()
         state.last_activity_at = self._clock()
         return event
 
@@ -343,48 +397,33 @@ class EpochManager:
         state = self._states.get(key)
         if state is None:
             return None
-        event: EpochResetEvent | None = None
-        row_anchor = store.find_anchor_row_id_by_rows(key.scope_key, DEFAULT_EPOCH_MAX_ROWS)
-        if row_anchor is not None:
-            row_anchor = self._pair_align(store, key.scope_key, row_anchor)
-        if row_anchor is not None and row_anchor > state.anchor_id:
-            event = self._advance(state, store, key, row_anchor, reason="rows")
-        rows = store.list_conversation_messages_since(
-            key.scope_key, state.anchor_id, limit=None
-        )
-        candidate = self._pair_align(
-            store, key.scope_key, self._pick_anchor_by_tokens(rows, params.hot_target_tokens),
-        )
-        if candidate > state.anchor_id:
-            return self._advance(
-                state, store, key, candidate, reason="hot", epoch_tokens=estimate_rows_budget(rows)
-            )
-        return event
-
-    # ── 内部 ─────────────────────────────────────────────────────
+        rows = store.published_history(key.scope_key, state.floor_seq)
+        event, rows = self._cap_rows(key, state, store, rows, DEFAULT_EPOCH_MAX_ROWS)
+        candidate = self._pick_anchor_by_tokens(rows, params.hot_target_tokens)
+        return self._advance_to_row(
+            key, state, store, candidate, "hot", estimate_rows_budget(rows),
+        ) or event
 
     def _lazy_init(self, key: EpochKey, store: LLMStore, params: EpochParams) -> EpochState:
-        """懒初始化：锚点 = 距 head 标准 CTX 跨度（pair 对齐），不从空纪元起步。
+        from quickquip.llm.epoch_history import window_start
 
-        覆盖两种场景：部署初始化（既有 scope 首跑）与 ``/llm use`` 新键——
-        新模型首轮缓存本冷，预热顺带烧入宽上下文，不附带截肢。活动时间记为
-        初始化时刻，避免首轮立即触发冷场重置把宽上下文裁掉。
+        rows = store.published_history(key.scope_key)
+        cap = window_start(rows, DEFAULT_EPOCH_MAX_ROWS)
+        if cap is not None:
+            rows = [row for row in rows if row["publication_seq"] >= cap["publication_seq"]]
+        candidate = self._pick_anchor_by_tokens(rows, params.context_tokens)
+        anchor = int(candidate["id"]) if candidate else 0
+        floor = int(candidate["publication_seq"]) if candidate else 0
+        self._record_event(store, key, "init", 0, anchor, old_floor_seq=0, new_floor_seq=floor)
+        return EpochState(anchor_id=anchor, floor_seq=floor, last_activity_at=self._clock())
 
-        读集先锚到最新 ``DEFAULT_EPOCH_MAX_ROWS`` 行的起点再读——直接
-        ``ASC + LIMIT`` 会读到最旧一批行，CTX 跨度就量在了错误的一端。
-        """
-        start = store.find_anchor_row_id_by_rows(key.scope_key, DEFAULT_EPOCH_MAX_ROWS) or 0
-        start = self._pair_align(store, key.scope_key, start)
-        rows = store.list_conversation_messages_since(
-            key.scope_key, start, limit=None
+    def _advance_to_row(self, key, state, store, candidate, reason, total=-1):
+        if candidate is None or int(candidate["publication_seq"]) <= state.floor_seq:
+            return None
+        return self._advance(
+            state, store, key, int(candidate["id"]), reason=reason, epoch_tokens=total,
+            floor_seq=int(candidate["publication_seq"]),
         )
-        anchor = 0
-        if rows:
-            anchor = self._pair_align(
-                store, key.scope_key, self._pick_anchor_by_tokens(rows, params.context_tokens)
-            )
-        self._record_event(store, key, "init", 0, anchor)
-        return EpochState(anchor_id=anchor, last_activity_at=self._clock())
 
     def _advance(
         self,
@@ -395,12 +434,17 @@ class EpochManager:
         *,
         reason: str,
         epoch_tokens: int = -1,
+        floor_seq: int | None = None,
     ) -> EpochResetEvent:
         old_anchor = state.anchor_id
-        state.anchor_id = self._pair_align(store, key.scope_key, candidate_anchor)
+        old_floor = state.floor_seq
+        if floor_seq is None:
+            floor_seq = store.history_seq_at_row(key.scope_key, candidate_anchor)
+        if floor_seq >= state.floor_seq:
+            state.anchor_id = candidate_anchor
+            state.floor_seq = floor_seq
         state.id = create_epoch_id()
         state.history = None
-        state.loaded_tool_names.clear()
         logger.info(
             "epoch advance scope=%s provider=%s model=%s reason=%s anchor=%d->%d tokens=%d",
             key.scope_key,
@@ -411,7 +455,10 @@ class EpochManager:
             state.anchor_id,
             epoch_tokens,
         )
-        self._record_event(store, key, reason, old_anchor, state.anchor_id, epoch_tokens)
+        self._record_event(
+            store, key, reason, old_anchor, state.anchor_id, epoch_tokens,
+            old_floor_seq=old_floor, new_floor_seq=state.floor_seq,
+        )
         return EpochResetEvent(
             reason=reason,
             old_anchor_id=old_anchor,
@@ -427,12 +474,16 @@ class EpochManager:
         old_anchor_id: int,
         new_anchor_id: int | None,
         epoch_tokens: int = -1,
+        *,
+        old_floor_seq: int,
+        new_floor_seq: int | None = None,
         evicted_stats: tuple[int, int] | None = None,
     ) -> None:
         """锚点推进的旁路落库（epoch_events 表）：失败只告警，绝不阻断主链路。"""
         try:
             evicted_rows, evicted_tokens = evicted_stats or store.conversation_range_stats(
-                key.scope_key, old_anchor_id, new_anchor_id
+                key.scope_key, old_anchor_id, new_anchor_id,
+                floor_seq=old_floor_seq, end_seq=new_floor_seq,
             )
             store.record_epoch_event(
                 scope_key=key.scope_key,
@@ -441,6 +492,8 @@ class EpochManager:
                 reason=reason,
                 old_anchor_id=old_anchor_id,
                 new_anchor_id=new_anchor_id,
+                old_floor_seq=old_floor_seq,
+                new_floor_seq=new_floor_seq,
                 epoch_tokens=epoch_tokens,
                 evicted_rows=evicted_rows,
                 evicted_tokens=evicted_tokens,
@@ -455,29 +508,22 @@ class EpochManager:
                 exc_info=True,
             )
 
-    def _pair_align(self, store: LLMStore, scope_key: str, anchor_id: int) -> int:
-        """对齐完整 Loop 或旧式 user/assistant 配对边界。"""
-        return store.align_history_anchor(scope_key, anchor_id)
-
     @staticmethod
-    def _pick_anchor_by_tokens(rows: list[dict[str, object]], target_tokens: int) -> int:
-        """从最新消息向旧累加到目标预算，至少选择两个完整历史单元。"""
-        if not rows:
-            return 0
-        total = 0
-        idx = len(rows)
-        while idx > 0:
-            idx -= 1
-            total += row_budget(rows[idx])
-            if total >= target_tokens:
-                break
+    def _pick_anchor_by_tokens(
+        rows: list[dict[str, object]], target_tokens: int,
+    ) -> dict[str, object] | None:
+        """Keep a suffix of complete units, with two units as a soft minimum."""
         from quickquip.llm.epoch_history import history_units
 
         units = history_units(rows)
-        soft_floor = int(units[max(0, len(units) - 2)][0]["id"])
-        floor_index = next(i for i, row in enumerate(rows) if int(row["id"]) == soft_floor)
-        idx = min(idx, floor_index)
-        return int(rows[idx]["id"])
+        total = 0
+        candidate = None
+        for count, unit in enumerate(reversed(units), start=1):
+            candidate = unit[0]
+            total += sum(row_budget(row) for row in unit)
+            if count >= 2 and total >= target_tokens:
+                break
+        return candidate
 
 
 def create_epoch_id() -> str:

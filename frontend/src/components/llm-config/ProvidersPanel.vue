@@ -70,16 +70,66 @@
         <UiCard v-show="activeTab === 'all' || activeTab === 'connection'" padding="lg" class="detail-card">
           <header class="detail-card__head">
             <h3>连接与认证</h3>
-            <label class="toggle-inline">
+            <div class="toggle-inline">
               <span class="muted">{{ current.enabled !== false ? '已启用' : '已停用' }}</span>
-              <UiToggle :model-value="current.enabled !== false" @update:model-value="patch({ enabled: $event })" />
-            </label>
+              <UiToggle :model-value="current.enabled !== false" aria-label="启用该渠道" @update:model-value="patch({ enabled: $event })" />
+            </div>
           </header>
           <div class="form-grid">
             <SettingField label="渠道 ID" :model-value="String(current.id ?? '')" :hint="L.id.hint" :disabled="!store.canEditProviderId(current)" placeholder="my-provider" @update:model-value="onIdInput" />
             <SettingField label="协议" :model-value="String(current.protocol ?? 'openai')" :options="protocolOptions" @update:model-value="onProtocolChange(String($event))" />
             <SettingField label="请求指纹 Profile" :model-value="String(current.client_fingerprint ?? 'default')" :options="fingerprintOptions" hint="QuickQuip Profile 会发送品牌 UA 和专有请求头；显式 UA 设置优先生效。" @update:model-value="patch({ client_fingerprint: String($event) })" />
             <SettingField label="认证方式" :model-value="String(current.auth_method ?? 'api_key')" :options="authOptions" @update:model-value="patch({ auth_method: String($event) })" />
+            <div v-if="hasResponsesToggles(current)" class="form-grid__wide toggle-list">
+              <SettingField
+                v-if="supportsPackCache(current)"
+                kind="toggle"
+                :label="PROVIDER_FIELD_LABELS.responses_capability_pack_cache.label"
+                :hint="PROVIDER_FIELD_LABELS.responses_capability_pack_cache.hint"
+                :model-value="current.responses_capability_pack_cache === true"
+                @update:model-value="patch({ responses_capability_pack_cache: Boolean($event) })"
+              />
+              <SettingField
+                v-if="supportsImageGeneration(current)"
+                kind="toggle"
+                :label="PROVIDER_FIELD_LABELS.responses_image_generation.label"
+                :hint="PROVIDER_FIELD_LABELS.responses_image_generation.hint"
+                :model-value="current.responses_image_generation !== false"
+                @update:model-value="patch({ responses_image_generation: Boolean($event) })"
+              />
+              <SettingField
+                v-if="supportsHostedSearch(current)"
+                kind="toggle"
+                :label="PROVIDER_FIELD_LABELS.responses_hosted_search.label"
+                :hint="PROVIDER_FIELD_LABELS.responses_hosted_search.hint"
+                :model-value="current.responses_hosted_search !== false"
+                @update:model-value="patch({ responses_hosted_search: Boolean($event) })"
+              />
+            </div>
+            <SettingField
+              v-if="supportsWebRunBudget(current)"
+              class="form-grid__wide"
+              :label="PROVIDER_FIELD_LABELS.responses_web_run_token_budget.label"
+              :hint="PROVIDER_FIELD_LABELS.responses_web_run_token_budget.hint"
+              :meta="store.metadata.value.provider_fields?.responses_web_run_token_budget"
+              :model-value="current.responses_web_run_token_budget ?? null"
+              placeholder="2400"
+              @update:model-value="patch({ responses_web_run_token_budget: $event })"
+            />
+            <div v-if="supportsInstructionsPlaceholder(current)" class="form-grid__wide">
+              <SettingField
+                kind="text"
+                :label="PROVIDER_FIELD_LABELS.responses_instructions_placeholder.label"
+                :hint="PROVIDER_FIELD_LABELS.responses_instructions_placeholder.hint"
+                :meta="store.metadata.value.provider_fields?.responses_instructions_placeholder"
+                :model-value="current.responses_instructions_placeholder ?? ''"
+                :placeholder="PROVIDER_FIELD_LABELS.responses_instructions_placeholder.placeholder"
+                @update:model-value="patch({ responses_instructions_placeholder: $event })"
+              />
+              <p v-if="!hasDeveloperInputPlacement(current)" class="muted placeholder-inactive-note">
+                当前渠道及模型均使用顶层 instructions，此占位暂不生效（清空后收起）。
+              </p>
+            </div>
             <SettingField class="form-grid__wide" label="API 地址" :model-value="String(current.base_url ?? '')" :hint="L.base_url.hint" :placeholder="L.base_url.placeholder" @update:model-value="patch({ base_url: String($event) })" />
             <div class="form-grid__wide api-key-row">
               <SettingField label="密钥环境变量" :model-value="String(current.api_key_env ?? '')" :hint="L.api_key_env.hint" :placeholder="L.api_key_env.placeholder" @update:model-value="patch({ api_key_env: String($event) })" />
@@ -93,6 +143,14 @@
             </div>
             <SettingField label="默认模型" :model-value="String(current.default_model ?? '')" :options="defaultModelOptions" :hint="L.default_model.hint" @update:model-value="patch({ default_model: String($event) })" />
             <SettingField label="代理" :model-value="String(current.proxy ?? '')" :placeholder="L.proxy.placeholder" @update:model-value="patch({ proxy: String($event) })" />
+            <SettingField
+              :label="PROVIDER_FIELD_LABELS.max_concurrency.label"
+              :hint="PROVIDER_FIELD_LABELS.max_concurrency.hint"
+              :meta="store.metadata.value.provider_fields?.max_concurrency"
+              :model-value="current.max_concurrency ?? null"
+              placeholder="不限"
+              @update:model-value="patch({ max_concurrency: $event })"
+            />
             <div class="form-grid__wide">
               <p class="sub-label">备用地址 <UiInfoTip :text="L.fallback_urls.hint" /></p>
               <StringListEditor :model-value="stringList(current.fallback_urls)" @update:model-value="patch({ fallback_urls: $event })" />
@@ -237,7 +295,7 @@ import ParamsEditor from './ParamsEditor.vue'
 import * as api from '../../api/llmConfiguration'
 import { injectLlmConfigStore } from '../../composables/useLlmConfigStore'
 import { toast } from '../../toast'
-import { PARAM_LABELS, PARAM_SOURCE_LABELS, PROTOCOL_LABELS, PROTOCOL_RECOMMENDED_PARAMS, fieldTemplate, isObject, providerEnvVars, type JsonObject, type JsonValue } from '../../lib/llmConfig'
+import { PARAM_LABELS, PARAM_SOURCE_LABELS, PROTOCOL_LABELS, PROTOCOL_RECOMMENDED_PARAMS, PROVIDER_FIELD_LABELS, fieldTemplate, isObject, providerEnvVars, type JsonObject, type JsonValue } from '../../lib/llmConfig'
 
 const store = injectLlmConfigStore()
 const L = { id: { hint: '全局唯一，创建后不可修改。只允许字母、数字、_ . -' }, base_url: { hint: '禁止在 URL 里直接写账号密码。', placeholder: 'https://api.example.com/v1' }, api_key_env: { hint: '只填写根目录 .env 里的变量名，不是密钥本身。', placeholder: 'EXAMPLE_API_KEY' }, default_model: { hint: '未指定模型时的兜底选择，必须在模型列表中。' }, proxy: { placeholder: 'http://127.0.0.1:7890' }, fallback_urls: { hint: '主地址失败时依次尝试。' }, headers: { hint: '涉及密钥的值必须写成 ${变量名} 引用。' } }
@@ -311,7 +369,70 @@ const keyEnvState = computed(() => {
 })
 
 function commit(next: JsonObject[]) { selfProviderCommit = true; store.updateSection('providers', next) }
-function patch(fields: JsonObject) { if (current.value) commit(providers.value.map((provider, i) => i === selected.value ? { ...provider, ...fields } : provider)) }
+function supportsPackCache(provider: JsonObject) {
+  return provider.protocol === 'openai_responses' && (store.metadata.value.client_fingerprints || [])
+    .some(profile => profile.id === (provider.client_fingerprint ?? 'default') && profile.supports_pack_cache)
+}
+function supportsImageGeneration(provider: JsonObject) {
+  const params = provider.parameters as JsonObject | undefined
+  return provider.protocol === 'openai_responses' && [
+    'codex-relay-hosted-tools', 'codex-relay-standalone-search', 'codex-relay-hosted-tools-with-webrun',
+  ].includes(String(params?.responses_profile))
+}
+function supportsHostedSearch(provider: JsonObject) {
+  const params = provider.parameters as JsonObject | undefined
+  return provider.protocol === 'openai_responses' && params?.responses_profile === 'codex-relay-hosted-tools'
+}
+function hasResponsesToggles(provider: JsonObject) {
+  return supportsPackCache(provider) || supportsImageGeneration(provider) || supportsHostedSearch(provider)
+}
+function supportsWebRunBudget(provider: JsonObject) {
+  const params = provider.parameters as JsonObject | undefined
+  return provider.protocol === 'openai_responses' && params?.responses_profile === 'codex-relay-hosted-tools-with-webrun'
+}
+function hasDeveloperInputPlacement(provider: JsonObject) {
+  const params = provider.parameters as JsonObject | undefined
+  if (params?.responses_system_prompt_placement === 'developer_input') return true
+  const models = Array.isArray(provider.models) ? provider.models : []
+  return models.some((model) => {
+    const mParams = isObject(model) && isObject(model.parameters) ? model.parameters : undefined
+    return mParams?.responses_system_prompt_placement === 'developer_input'
+  })
+}
+function hasInstructionsPlaceholderValue(provider: JsonObject) {
+  return typeof provider.responses_instructions_placeholder === 'string' && provider.responses_instructions_placeholder.length > 0
+}
+function supportsInstructionsPlaceholder(provider: JsonObject) {
+  return provider.protocol === 'openai_responses' && (
+    hasDeveloperInputPlacement(provider) || hasInstructionsPlaceholderValue(provider)
+  )
+}
+function patch(fields: JsonObject) {
+  if (!current.value) return
+  const next = { ...current.value, ...fields }
+  if (fields.responses_capability_pack_cache === false ||
+      (('protocol' in fields || 'client_fingerprint' in fields) && !supportsPackCache(next))) {
+    delete next.responses_capability_pack_cache
+  }
+  if (fields.responses_hosted_search === true ||
+      ('protocol' in fields && next.protocol !== 'openai_responses')) {
+    delete next.responses_hosted_search
+  }
+  if (fields.responses_image_generation === true ||
+      ('protocol' in fields && next.protocol !== 'openai_responses')) {
+    delete next.responses_image_generation
+  }
+  if (fields.responses_web_run_token_budget === null ||
+      ('protocol' in fields && next.protocol !== 'openai_responses')) {
+    delete next.responses_web_run_token_budget
+  }
+  if (('responses_instructions_placeholder' in fields &&
+       (fields.responses_instructions_placeholder === null || fields.responses_instructions_placeholder === '')) ||
+      ('protocol' in fields && next.protocol !== 'openai_responses')) {
+    delete next.responses_instructions_placeholder
+  }
+  commit(providers.value.map((provider, i) => i === selected.value ? next : provider))
+}
 function onProtocolChange(protocol: string) {
   if (!current.value) return
   const fields: JsonObject = { protocol }
@@ -640,6 +761,16 @@ onMounted(() => { if (!store.environment.value) void store.loadEnvironment() })
   grid-column: 1 / -1;
 }
 
+.toggle-list {
+  display: grid;
+  border-top: 1px solid var(--qq-border-soft);
+}
+
+.toggle-list :deep(.setting-field--row) {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--qq-border-soft);
+}
+
 .sub-label {
   margin: 0 0 6px;
   color: var(--qq-text);
@@ -689,6 +820,10 @@ onMounted(() => { if (!store.environment.value) void store.loadEnvironment() })
   margin: 0;
   color: var(--qq-text-muted);
   font-size: var(--qq-text-sm);
+}
+
+.placeholder-inactive-note {
+  margin-top: 6px;
 }
 
 .model-row {

@@ -17,6 +17,7 @@ from quickquip.llm.config_document import (
     compile_document, environment_references, resolve_model_provider,
 )
 from quickquip.llm.config_errors import ConfigError
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 from quickquip.llm.provider_health import probe_provider
 from quickquip.llm.usage import configuration_pricing
 
@@ -126,9 +127,35 @@ class ConfigRuntimeWorker:
         with self.service.execution.connect() as conn:
             self.service.tasks.assert_claim(conn, operation["id"], operation["claim_token"])
 
+    def _known_surface_bindings(self, config):
+        current = self.runtime._runtime_snapshot
+        if not config.mcp.enabled or not current.config.mcp.enabled:
+            return {}
+        previous = {server.id: server for server in current.config.mcp.servers}
+        unchanged = {
+            server.id for server in config.mcp.servers
+            if server.enabled and previous.get(server.id) == server
+        }
+        return {
+            alias: binding for alias, binding in current.resources.manager.bindings.items()
+            if binding.server_id in unchanged
+        }
+
+    @staticmethod
+    def _surface_binding_versions(bindings):
+        from quickquip.llm.surface_plan import MCPBindingFingerprint
+
+        return {alias: MCPBindingFingerprint.from_binding(binding)
+                for alias, binding in bindings.items()}
+
     def _validate_local(self, config, document):
         from quickquip.llm.config_preflight import validate_runtime_configuration
-        validate_runtime_configuration(config, document)
+
+        bindings = self._known_surface_bindings(config)
+        validate_runtime_configuration(
+            config, document, known_mcp_bindings=bindings, config_dir=self.service.config_dir,
+        )
+        return self._surface_binding_versions(bindings)
 
     def _validate_overrides(self, document):
         self.service.validate_group_overrides(document)
@@ -170,7 +197,11 @@ class ConfigRuntimeWorker:
 
                 started = time.monotonic()
                 probe_timeout = max(30.0, min(provider.timeout_seconds, 120.0))
-                with usage_scope("diagnostics"), collect_trace_calls(force=True) as trace_call_ids:
+                with (
+                    provider_call_priority(CallPriority.BACKGROUND),
+                    usage_scope("diagnostics"),
+                    collect_trace_calls(force=True) as trace_call_ids,
+                ):
                     response = await asyncio.wait_for(
                         client.complete(request), timeout=probe_timeout
                     )
@@ -192,13 +223,21 @@ class ConfigRuntimeWorker:
 
     async def _apply(self, operation, config, document):
         self._verify(operation)
-        self._validate_local(config, document)
+        known_bindings = self._validate_local(config, document)
         snapshot = self.runtime.prepare_configuration(config)
         old_config = self.runtime.config
         rollback = None
         try:
             self.service.tasks.update_stage(operation["id"], operation["claim_token"], "switching")
             async with self.runtime._configuration_gate:
+                current_bindings = self._surface_binding_versions(
+                    self._known_surface_bindings(config),
+                )
+                if current_bindings != known_bindings:
+                    raise ConfigError(
+                        "surface_changed", "MCP 工具清单在校验期间变化，请重新应用配置",
+                        "settings.mcp",
+                    )
                 # Shared reference lock excludes concurrent group overrides across processes.
                 if self.schedules is not None:
                     with self.runtime.configuration_view(snapshot):
@@ -231,6 +270,7 @@ class ConfigRuntimeWorker:
         if self._tick_lock.locked():
             return
         async with self._tick_lock:
+            self.runtime._runtime_snapshot.apply_provider_limits()
             self.report()
             operation = self.service.tasks.claim(self.boot_id, boot_id=self.boot_id)
             if operation is None:

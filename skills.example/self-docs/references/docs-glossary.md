@@ -53,10 +53,12 @@ QuickQuip 与上游模型服务通信时使用的请求和响应格式约定，�
 
 供本地文件编辑使用的配置展开目录（默认位于 `.config-workspace/`）。其中数据库受管配置会展开为带注释的业务 TOML 文件，其余独立配置文件保持原格式，同时保存合并基线与中断恢复信息。见[工作副本操作](admin/config-workspace.md)。
 
+<a id="qqconf"></a>
 ### qqconf
 
 管理本地配置工作副本的命令行工具：`unpack` 从真实配置生成或更新工作副本，`refresh` 只读预览双端差异，`pack` 校验并将修改写回本地配置或生成 `.config-staging/` 暂存候选。见[命令指南](admin/config-workspace.md)。
 
+<a id="qqsync"></a>
 ### qqsync
 
 跨环境同步配置并触发服务生效的命令行工具，按根 `.env` 中的部署位置与运行方式工作：`refresh` 只读预览变更，`push` 推送本地配置或安装暂存候选并按需通知运行中服务生效，`pull` 将线上配置拉回本地。见[命令指南](admin/config-sync.md)。
@@ -183,7 +185,7 @@ Bot 进程实际完成装载并投入运行的配置版本（状态字段 `loade
 <a id="group-history-query"></a>
 ### 群历史查询（Group history query）
 
-供 AI 按需只读检索本群聊天归档的能力，包含关键词搜索（`search_group_history`）、按来源引用展开上下文（`read_group_history`）和委派子代理处理复杂追溯问题（`investigate_group_history`）三个工具。全局默认关闭，支持按群显式开启或关闭（私聊不提供）；检索内容按临时检索结果处理，不自动写入长期记忆。见 [ADR-0027](dev/adr/0027-history-investigation-executor.md)。
+供 AI 按需只读检索本群聊天归档的能力，包含按关键词或仅按发言人检索（`search_group_history`）、按来源引用展开上下文（`read_group_history`）和委派子代理处理复杂追溯问题（`investigate_group_history`）三个工具。全局默认关闭，支持按群显式开启或关闭（私聊不提供）；检索内容按临时检索结果处理，不自动写入长期记忆。见 [ADR-0027](dev/adr/0027-history-investigation-executor.md)。
 
 <a id="message-ref"></a>
 ### 来源引用（Message ref）
@@ -210,7 +212,17 @@ Bot 进程实际完成装载并投入运行的配置版本（状态字段 `loade
 <a id="tool"></a>
 ### 工具（Tool）
 
-向模型公开名称、用途说明和参数 Schema，并由运行时校验参数后调度的可调用能力，来源包括内置工具、外部 MCP 服务及已激活的 Skill 脚本。见[工具发现](dev/tool-discovery.md)。
+向模型公开名称、用途说明和参数 Schema，并由运行时校验参数后调度的可调用能力，来源包括内置工具、外部 MCP 服务及已激活的 Skill 脚本。见[主面冻结与派发契约](dev/tool-discovery.md)。
+
+<a id="surface-plan"></a>
+### 主面计划（Surface plan）
+
+在每轮请求进入工具循环前编译并冻结的工具执行视图，包含当前生效的主面工具声明、能力包目录、Skill 目录及版本、搜索模式和 MCP 执行绑定（代码中为 `SurfacePlan`）。主面指纹变化时轮换会话纪元；工具循环、预算降级与审核重试均复用同一份主面计划。见[主面冻结与派发契约](dev/tool-discovery.md)及[主面工具与能力包配置](admin/tool-discovery.md)。
+
+<a id="capability-pack"></a>
+### 能力包（Capability pack）
+
+面向只读 MCP 工具的受限委派单元，由管理员在 `settings.capability_packs` 中按单个 MCP 服务与显式白名单定义，可附带专用操作说明与下沉 Skill。主模型通过 `use_capability` 将复杂查询交由独立子任务执行并收回证据摘要，也可经 `pinned_packs` 将审核通过的包内工具固定到主面。见[主面工具与能力包配置](admin/tool-discovery.md)及[主面冻结与派发契约](dev/tool-discovery.md)。
 
 <a id="tool-execution"></a>
 ### 工具执行（Tool execution）

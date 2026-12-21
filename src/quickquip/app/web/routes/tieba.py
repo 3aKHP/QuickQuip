@@ -1,10 +1,23 @@
 import asyncio
+from dataclasses import replace
 import logging
 import re
 import urllib.request
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from quickquip.app.web.audit import audit_logger
+from quickquip.common.config_writes import ConfigurationBusy, configuration_write
+from quickquip.common.paths import CONFIG_DIR, CONFIG_TIEBA_TOML
+from quickquip.tieba.config import (
+    TiebaConfig,
+    load_tieba_config,
+    normalize_forum_keywords,
+    save_tieba_config_toml,
+    tieba_config_source,
+)
 
 _ALLOWED_IMAGE_HOST_RE = re.compile(r"^https?://[^/]*\.baidu\.com/")
 _IMAGE_PROXY_HEADERS = {
@@ -18,6 +31,89 @@ logger = logging.getLogger(__name__)
 _FORUM_RE = re.compile(r"^[^\s/\\:]{1,32}$")
 _TID_RE = re.compile(r"^\d{1,20}$")
 _PREVIEW_MAX_CHARS = 240
+_CONFIG_PATH = CONFIG_TIEBA_TOML
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+class TiebaConfigBody(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    enabled: bool
+    forum_keywords: list[str]
+    sync_interval_seconds: int = Field(ge=60, le=86400)
+    max_pool_size: int = Field(ge=20, le=5000)
+    detail_fetch_limit: int = Field(ge=1, le=200)
+    recent_sent_limit: int = Field(ge=1, le=1000)
+    random_avoid_recent: int = Field(ge=0, le=1000)
+    prefer_image_threads: bool
+    browser_headless: bool
+    browser_channel: str
+
+    @field_validator("forum_keywords")
+    @classmethod
+    def validate_keywords(cls, values: list[str]) -> list[str]:
+        if any(not _FORUM_RE.fullmatch(word) for word in normalize_forum_keywords(values)):
+            raise ValueError("贴吧名称须为 1 到 32 个字符，且不能含空白、斜杠或冒号")
+        return values
+
+    @field_validator("browser_channel")
+    @classmethod
+    def validate_channel(cls, value: str) -> str:
+        channel = value.strip()
+        if len(channel) > 64 or _CONTROL_RE.search(value):
+            raise ValueError("浏览器通道最多 64 个字符，且不能含控制字符")
+        return channel
+
+
+def _config_response(config: TiebaConfig) -> dict:
+    return {
+        "source": tieba_config_source(_CONFIG_PATH),
+        "config_path": CONFIG_TIEBA_TOML.relative_to(CONFIG_DIR.parent).as_posix(),
+        **{field: getattr(config, field) for field in TiebaConfigBody.model_fields},
+        "forum_keywords": list(config.forum_keywords),
+    }
+
+
+@router.get("/tieba/config")
+def get_tieba_config():
+    from quickquip.app.message_pipeline import tieba_service
+
+    try:
+        config = tieba_service.reload_config(_CONFIG_PATH)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"贴吧配置读取失败：{exc}") from exc
+    return _config_response(config)
+
+
+@router.put("/tieba/config")
+def update_tieba_config(body: TiebaConfigBody, request: Request):
+    from quickquip.app.message_pipeline import tieba_service
+
+    try:
+        with configuration_write(_CONFIG_PATH.parent.parent / "data"):
+            previous = load_tieba_config(_CONFIG_PATH)
+            before = _config_response(previous)
+            updated = replace(
+                previous,
+                **body.model_dump(exclude={"forum_keywords"}),
+                forum_keyword="",
+                forum_keywords=tuple(body.forum_keywords),
+            )
+            save_tieba_config_toml(updated, _CONFIG_PATH)
+            after = _config_response(tieba_service.reload_config(_CONFIG_PATH))
+            audit_logger.log(
+                request,
+                action="update",
+                target_type="tieba_config",
+                target_id=after["config_path"],
+                summary_before=before,
+                summary_after=after,
+            )
+    except ConfigurationBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"贴吧配置保存失败：{exc}") from exc
+    return after
 
 
 def _validate_forum(forum: str) -> str:

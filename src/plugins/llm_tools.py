@@ -5,7 +5,6 @@ from quickquip.llm.tools import (
     LLMToolResult,
     LLMToolOutput,
     LLMToolSpec,
-    ToolManifestEntry,
     ToolExecutionContext,
 )
 
@@ -17,6 +16,5 @@ __all__ = [
     "LLMToolResult",
     "LLMToolOutput",
     "LLMToolSpec",
-    "ToolManifestEntry",
     "ToolExecutionContext",
 ]

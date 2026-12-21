@@ -6,17 +6,20 @@ Gemini inlineData parts 提取）在各协议适配器归一后，由工具循�
 工具路径的外发图片同通道、同上限（MAX_OUTBOUND_TOOL_IMAGES）、同
 "后续调用失败不丢弃已产出图片"语义。
 
-字节上限与 draw_svg 的 MAX_OUTPUT_PNG_BYTES 同口径（平台单条消息尺寸
-限制）；限流与 generation/svg.py 的 svg_render 同风格自持实例：模型
-生图是 API 侧成本，防 prompt injection 或模型自发刷图。
+单图外发字节上限独立为 MAX_GENERATED_IMAGE_BYTES（8 MiB）：常见高清生图
+PNG 可直接零损耗透传；超限时经 `asyncio.to_thread` 下沉工作线程自动重编码
+压缩至上限内（保留真实透明通道时优先 WebP，其余走高质量 JPEG），仅在压缩
+仍无法达标时丢弃并记录丢弃原因。限流与 generation/svg.py 的 svg_render 同
+风格自持实例：模型生图是 API 侧成本，防 prompt injection 或模型自发刷图。
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from quickquip.common.rate_limit import KeyedRateLimiter
-from quickquip.generation.svg import MAX_OUTPUT_PNG_BYTES
 from quickquip.llm.provider import LLMResponse
+from quickquip.llm.provider.media_guard import compress_image_to_fit
 from quickquip.llm.tools import (
     MAX_OUTBOUND_TOOL_IMAGES,
     LLMInlineImage,
@@ -24,6 +27,18 @@ from quickquip.llm.tools import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 模型产出图片的独立单图字节上限（与 draw_svg 的 MAX_OUTPUT_PNG_BYTES 解耦）：
+# 8 MiB 允许常见高分辨率模型生图 PNG 零损耗透传，超限时自动在工作线程
+# 压缩至该上限以内，仍无法压进上限才丢弃。
+MAX_GENERATED_IMAGE_BYTES = 8 * 1024 * 1024
+
+# 外发给用户的模型生图优先保画质，质量阶梯高于输入侧 media_guard 的 (85, 70)。
+_OUTBOUND_COMPRESS_QUALITY_STEPS = (92, 85, 75)
+
+DROP_REASON_OVERSIZE = "oversize"
+DROP_REASON_RATE_LIMITED = "rate_limited"
+DROP_REASON_OUTBOUND_CAP = "outbound_cap"
 
 # 与 svg_render 对齐（全局 10 次/分钟、单用户 2 次/分钟）：两条画图路径
 # 在产品层面平权，限额同风格。仅在事件循环线程调用（限流器非线程安全）。
@@ -41,10 +56,10 @@ def generated_image_allowed(
     )
 
 
-def collect_generated_images(
+async def collect_generated_images(
     response: LLMResponse, context: ToolExecutionContext
 ) -> int:
-    """响应到达点收图：越限/超上限丢弃并留痕，返回实际收进数量。"""
+    """响应到达点收图：超限先异步压缩适配，仍越限/限流/超上限则丢弃并留痕。"""
     if not response.generated_images:
         return 0
     appended = 0
@@ -56,17 +71,43 @@ def collect_generated_images(
                 context.provider_id,
                 context.model,
             )
+            context.generated_image_drops.append(DROP_REASON_OUTBOUND_CAP)
             break
-        if len(image.data) > MAX_OUTPUT_PNG_BYTES:
-            logger.warning(
-                "generated model image dropped (%d bytes > cap %d): "
+        data = image.data
+        media_type = image.media_type
+        if len(data) > MAX_GENERATED_IMAGE_BYTES:
+            fitted = await asyncio.to_thread(
+                compress_image_to_fit,
+                data,
+                media_type,
+                MAX_GENERATED_IMAGE_BYTES,
+                quality_steps=_OUTBOUND_COMPRESS_QUALITY_STEPS,
+                preserve_alpha_webp=True,
+            )
+            if fitted is None:
+                logger.warning(
+                    "generated model image dropped (%d bytes > cap %d, compression failed): "
+                    "provider=%s model=%s",
+                    len(data),
+                    MAX_GENERATED_IMAGE_BYTES,
+                    context.provider_id,
+                    context.model,
+                )
+                context.generated_image_drops.append(DROP_REASON_OVERSIZE)
+                continue
+            compressed_data, compressed_media_type = fitted
+            logger.info(
+                "generated model image compressed (%d -> %d bytes, %s -> %s): "
                 "provider=%s model=%s",
-                len(image.data),
-                MAX_OUTPUT_PNG_BYTES,
+                len(data),
+                len(compressed_data),
+                media_type or "unknown",
+                compressed_media_type,
                 context.provider_id,
                 context.model,
             )
-            continue
+            data = compressed_data
+            media_type = compressed_media_type
         if not generated_image_allowed(context.user_id, context.group_id):
             logger.warning(
                 "generated model image rate-limited: provider=%s model=%s user=%s",
@@ -74,11 +115,12 @@ def collect_generated_images(
                 context.model,
                 context.user_id,
             )
+            context.generated_image_drops.append(DROP_REASON_RATE_LIMITED)
             break
         context.outbound_images.append(
             LLMInlineImage(
-                data=image.data,
-                media_type=image.media_type,
+                data=data,
+                media_type=media_type,
                 source_label=image.source,
             )
         )

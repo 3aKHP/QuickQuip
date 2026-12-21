@@ -122,7 +122,10 @@ async def test_epoch_restore_and_new_session_lifecycles(tmp_path, capture):
     assert_identity(seen[3], seen[3].headers["session-id"])
 
 
-async def test_native_tool_reasoning_phase_and_image_replay_are_preserved(tmp_path, capture):
+@pytest.mark.parametrize("placement", ["instructions", "developer_input"])
+async def test_native_tool_reasoning_phase_and_image_replay_are_preserved(
+    tmp_path, capture, placement,
+):
     from io import BytesIO
     from PIL import Image
     from quickquip.llm.tools import LLMInlineImage
@@ -142,8 +145,12 @@ async def test_native_tool_reasoning_phase_and_image_replay_are_preserved(tmp_pa
         LLMConversationMessage("tool", "result", tool_call_id="call_1", inline_images=[
             LLMInlineImage(image.getvalue(), "image/png", "synthetic")])])
     original = deepcopy(req)
-    await build_provider_client(config(tmp_path)).complete(req)
+    cfg = config(tmp_path, responses_system_prompt_placement=placement)
+    await build_provider_client(cfg).complete(req)
     body = json.loads(seen[0].content)
+    if placement == "developer_input":
+        assert body["instructions"] == ""
+        assert body["input"].pop(0) == {"role": "developer", "content": req.system_prompt}
     assert body["input"][1:4] == native
     assert body["input"][4] == {
         "type": "function_call_output", "call_id": "call_1", "output": "result",
@@ -343,3 +350,160 @@ label = "Custom"
 [protocols.openai.body_bindings]
 prompt_cache_key = "business_session_id"
 ''', "custom")
+
+
+@pytest.mark.parametrize("profile", ["codex", "default"])
+def test_pack_cache_requires_bundled_profile_chain(tmp_path, profile):
+    doc = document()
+    provider = doc["providers"][0]
+    provider.update(client_fingerprint=profile, responses_capability_pack_cache=True)
+    assert (
+        compile_document(doc, config_dir=tmp_path).providers["test"].responses_capability_pack_cache
+    )
+    for override in {profile, "codex"}:
+        root = tmp_path / override
+        directory = root / "client_profiles"
+        directory.mkdir(parents=True)
+        source = files("quickquip.llm.client_fingerprints").joinpath("defaults", override + ".toml")
+        (directory / source.name).write_bytes(source.read_bytes())
+        with pytest.raises(ConfigError, match="能力包缓存"):
+            compile_document(doc, config_dir=root)
+    provider["responses_capability_pack_cache"] = False
+    assert (
+        not compile_document(doc, config_dir=root).providers["test"].responses_capability_pack_cache
+    )
+
+
+def test_pack_cache_channel_only(tmp_path):
+    doc = document()
+    provider = doc["providers"][0]
+    provider.update(
+        protocol="openai", client_fingerprint="default", responses_capability_pack_cache=True
+    )
+    with pytest.raises(ConfigError, match="能力包缓存"):
+        compile_document(doc, config_dir=tmp_path)
+    provider.update(protocol="openai_responses", responses_capability_pack_cache=1)
+    with pytest.raises(ConfigError):
+        compile_document(doc, config_dir=tmp_path)
+    provider.pop("responses_capability_pack_cache")
+    provider["models"][0]["parameters"] = {"responses_capability_pack_cache": True}
+    with pytest.raises(ConfigError):
+        compile_document(doc, config_dir=tmp_path)
+
+
+@pytest.mark.parametrize("placement", ["instructions", "developer_input"])
+async def test_pack_identity_through_http(tmp_path, capture, placement):
+    from uuid import UUID
+    from quickquip.llm.capability_pack import run_capability_pack
+    from quickquip.llm.config import CapabilityPackConfig, LLMConfig
+    from quickquip.llm.mcp import MCPClientManager, MCPToolBinding
+    from quickquip.llm.tools import ToolExecutionContext
+
+    seen, _ = capture
+    cfg = config(
+        tmp_path, responses_capability_pack_cache=True, responses_system_prompt_placement=placement
+    )
+    tool = MCPToolBinding("mcp_wiki_read", "wiki", "read", "lookup", {"type": "object"})
+    other = replace(tool, alias="mcp_wiki_more", tool_name="more")
+    setup = dict(
+        config=LLMConfig(),
+        pack=CapabilityPackConfig("wiki", "lookup", "wiki", ["read", "more"]),
+        mcp_manager=MCPClientManager(),
+        bindings=[tool, other],
+        provider=cfg,
+        model="gpt-test",
+        parent_context=ToolExecutionContext(101, 102, "tester", "test", "gpt-test"),
+        scope_key="101",
+        task="alpha",
+    )
+
+    async def run(**changes):
+        result = await run_capability_pack(**{**setup, **changes})
+        assert result.status == "completed"
+
+    await asyncio.gather(run(), run(task="beta", context_note="background"))
+    await run(scope_key="102")
+    await run(bindings=[replace(tool, generation=1), other])
+    await run(bindings=[other, tool])
+    await run(bindings=[replace(tool, input_schema={"type": "object", "properties": {}}), other])
+    await run(bindings=[replace(tool, description="new"), other])
+    await run(provider=replace(cfg, id="second"))
+    await run(model="another-model")
+    await run(pack=replace(setup["pack"], id="second"))
+    keys = [r.headers["session-id"] for r in seen]
+    assert len(keys) == 10 and keys[0] == keys[1] and len(set(keys)) == 9
+    assert len({r.headers["thread-id"] for r in seen}) == len(seen)
+    for r, key in zip(seen, keys, strict=True):
+        assert UUID(key).version == 8
+        assert json.loads(r.content)["prompt_cache_key"] == key
+        assert r.headers["thread-id"] == r.headers["x-client-request-id"] != key
+
+    await run(provider=replace(cfg, responses_capability_pack_cache=False))
+    assert_identity(seen[-1], seen[-1].headers["thread-id"])
+    normal = request()
+    await build_provider_client(cfg).complete(normal)
+    assert_identity(seen[-1], normal.session.id)
+
+
+async def test_pack_retry_and_followup_only_rekey_on_static_changes(tmp_path, capture):
+    seen, replies = capture
+    replies.extend([httpx.Response(503), httpx.Response(503)])
+    cfg = config(
+        tmp_path, responses_capability_pack_cache=True, fallback_urls=["https://backup.test/v1"]
+    )
+    client = build_provider_client(cfg, retry_policy=RetryPolicy(2, 0, 0))
+    req = request(
+        pack_cache_scope="scope",
+        tools=[LLMToolSpec("lookup", "desc", {"type": "object"})],
+        allow_tool_calls=True,
+    )
+    await client.complete(req)
+    await client.complete(
+        replace(req, messages=[*req.messages, LLMConversationMessage("user", "next")])
+    )
+    await client.complete(replace(req, system_prompt="clipped SOP"))
+    first, backup, retry, followup, clipped = [r.headers["session-id"] for r in seen]
+    assert first == retry == followup
+    assert len({first, backup, clipped}) == 3
+
+
+@pytest.mark.parametrize("fingerprint", ["default", "codex"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_placeholder_preserves_body_and_pack_cache_key(
+    tmp_path, capture, fingerprint, stream,
+):
+    seen, _ = capture
+    base_cfg = config(
+        tmp_path,
+        client_fingerprint=fingerprint,
+        fingerprint_runtime=FingerprintRuntime(
+            resolve_profile(fingerprint, "openai_responses"), "", tmp_path
+        ),
+        stream_enabled=stream,
+        responses_capability_pack_cache=True,
+        responses_system_prompt_placement="developer_input",
+    )
+    req = request(
+        pack_cache_scope="scope",
+        tools=[LLMToolSpec("lookup", "desc", {"type": "object"})],
+        allow_tool_calls=True,
+    )
+    await build_provider_client(base_cfg).complete(req)
+    with_ph = replace(
+        base_cfg, responses_instructions_placeholder="Follow the developer instructions.",
+    )
+    await build_provider_client(with_ph).complete(req)
+    changed_prefix = replace(req, system_prompt="Different developer prompt.")
+    await build_provider_client(with_ph).complete(changed_prefix)
+
+    r_empty, r_ph, r_prefix = seen[-3:]
+    body_empty = json.loads(r_empty.content)
+    body_ph = json.loads(r_ph.content)
+    body_prefix = json.loads(r_prefix.content)
+
+    assert body_empty["instructions"] == ""
+    assert body_ph["instructions"] == "Follow the developer instructions."
+    assert body_prefix["instructions"] == "Follow the developer instructions."
+    assert r_empty.headers["session-id"] == r_ph.headers["session-id"]
+    assert body_empty["prompt_cache_key"] == body_ph["prompt_cache_key"]
+    assert r_ph.headers["session-id"] != r_prefix.headers["session-id"]

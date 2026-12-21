@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -38,8 +40,9 @@ from quickquip.llm.agent_records import (
 )
 from quickquip.llm.delivery import SplitLimitError, SplitParams, plan_text_chunks
 from quickquip.llm.provider import LLMResponse
-from quickquip.llm.reply_presentation import PreparedReply, plain_reply, prepare_reply
-from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK
+from quickquip.llm.reply_presentation import PreparedReply, prepare_reply
+from quickquip.llm.search_summary import build_search_summary
+from quickquip.common.sensitive_filter import ScanResult
 from quickquip.llm.store_parts.agent_records import (
     LoopHandle,
     LoopRecordBudgetExceeded,
@@ -89,9 +92,7 @@ class RecorderConfig:
 class TurnRecorder:
     """单 Loop 的记录器：由 service 持有，tool_loop 通过钩子驱动。
 
-    scope 串行已由入口 ScopeGate（service_parts/scope_gate.py）保证；
-    generation 屏障由 store 写入校验兜底（ScopeGenerationMismatch →
-    Loop 关闭为 interrupted）。
+    每个记录器独立维护该 Loop 的提交与交付状态，写入时复核会话代次。
     """
 
     def __init__(
@@ -101,7 +102,8 @@ class TurnRecorder:
         handle: LoopHandle,
         config: RecorderConfig,
         sink: DeliverySink | None,
-        sensitive_scan=None,
+        sensitive_scan: Callable[[str], ScanResult] | None = None,
+        check_current: Callable[[], None] | None = None,
     ):
         self._store = store
         self._handle = handle
@@ -115,9 +117,11 @@ class TurnRecorder:
             else None
         )
         self._sensitive_scan = sensitive_scan
+        self._check_current = check_current
         self._delivery_count = 0
         self._delivery_stats = {"sent": 0, "failed": 0, "unknown": 0, "skipped": 0, "suppressed": 0}
         self._final_turn_record: TurnRecord | None = None
+        self._final_preparation: tuple[LLMResponse, PreparedReply] | None = None
         self._terminal_reason: str | None = None
         # 待发状态显式声明：on_turn 写入、deliver_turn 消费后清空。
         self._pending_record: TurnRecord | None = None
@@ -141,13 +145,32 @@ class TurnRecorder:
         """记录未完成 Loop 的领域终止原因，由 service 在收尾时关闭。"""
         self._terminal_reason = reason
 
-    def _scrubbed_reply(self, response: LLMResponse) -> tuple[PreparedReply, TextPolicy]:
-        prepared = prepare_reply(response)
+    def prepared_for(self, response: LLMResponse) -> PreparedReply | None:
+        if self._final_preparation is not None and self._final_preparation[0] is response:
+            return self._final_preparation[1]
+        return None
+
+    def _scrubbed_reply(self, response: LLMResponse) -> PreparedReply:
+        return prepare_reply(
+            response, sensitive_scan=self._sensitive_scan, scope_key=self._handle.scope_key,
+        )
+
+    def _safe_search_summary(
+        self,
+        prepared: PreparedReply,
+        *,
+        native_state_omission: NativeOmissionReason | None,
+    ) -> dict[str, Any] | None:
+        if prepared.search_query_blocked or native_state_omission is not None:
+            return None
+        summary = build_search_summary(prepared.web_search)
+        if summary is None:
+            return None
         if self._sensitive_scan is not None:
-            scan = self._sensitive_scan(prepared.text)
-            if scan.blocked:
-                return plain_reply(DEFAULT_OUTPUT_FALLBACK), TextPolicy.REPLACED_BY_FILTER
-        return prepared, TextPolicy.ALLOWED
+            for query in summary["queries"]:
+                if self._sensitive_scan(query).blocked:
+                    return None
+        return summary
 
     def _plan_deliveries(
         self, turn_id: str, prepared: PreparedReply, *, is_final: bool
@@ -231,7 +254,7 @@ class TurnRecorder:
         ``native_state_omission`` 由调用方强制省略原生副本（ephemeral
         工具触达后的 Loop：原生块可能携带临时载荷，§8.2）。
         """
-        prepared, text_policy = self._scrubbed_reply(response)
+        prepared = self._scrubbed_reply(response)
         text = prepared.text
         is_final = not executable_calls or not has_more_rounds
         turn_id = new_agent_id("turn")
@@ -262,6 +285,10 @@ class TurnRecorder:
             # 强制省略（ephemeral 触达后的 Loop）：优先于尺寸判定，
             # 原生副本整体不入业务持久层。
             native_omission = native_state_omission
+        elif response.native_blocks and (
+            prepared.search_filtered or prepared.text_policy == TextPolicy.REPLACED_BY_FILTER
+        ):
+            native_omission = NativeOmissionReason.SENSITIVE_BLOCK
         elif response.native_blocks:
             candidate = {
                 "version": AGENT_RECORD_VERSION,
@@ -279,12 +306,16 @@ class TurnRecorder:
                 )
             else:
                 native_state = candidate
+        search_summary = self._safe_search_summary(
+            prepared,
+            native_state_omission=native_state_omission,
+        )
         plan, suppressed_ids = self._plan_deliveries(turn_id, prepared, is_final=is_final)
         record = self._store.commit_turn(
             self._handle,
             TurnResponseRecord(
                 text=text,
-                text_policy=text_policy,
+                text_policy=prepared.text_policy,
                 output_status=output_status,
                 finish_reason=response.finish_reason,
                 parts=tuple(parts),
@@ -292,6 +323,7 @@ class TurnRecorder:
                 native_omission_reason=native_omission,
                 owner=_owner_payload(response.owner),
                 presentation=(prepared.presentation if native_state_omission is None else None),
+                search_summary=search_summary,
             ),
             declarations,
             plan,
@@ -299,6 +331,7 @@ class TurnRecorder:
         )
         if is_final or not has_more_rounds:
             self._final_turn_record = record
+            self._final_preparation = (response, prepared)
         # 抑制项落 planned 即收敛为 suppressed；抑制清单由 _plan_deliveries
         # 单一产出，deliver_turn 不得经 sink 发出抑制正文。
         for delivery_id in suppressed_ids:
@@ -325,37 +358,46 @@ class TurnRecorder:
         # 循环体自然跳过。
         if record is None or self._sink is None:
             return
-        for delivery_id in record.delivery_ids:
-            if self._terminal_reason is not None:
-                break
-            if delivery_id in suppressed_ids:
-                # 中间轮关闭的 suppressed 项不进入 sink：防止把抑制正文发出。
-                continue
-            item = plan.get(delivery_id)
-            chunk_text = (
-                item.display_text if item is not None and item.display_text is not None
-                else text[item.source_start:item.source_end] if item is not None else text
-            )
-            # 范围恒等要求段落分隔换行归前段（§6.1），段尾空白只属于显示层：
-            # 发送前 rstrip；剥离后为空的纯空白段按策略抑制，不发送空消息。
-            chunk_text = chunk_text.rstrip()
-            if not chunk_text:
-                self._store.suppress_delivery(self._handle, delivery_id)
-                self._delivery_stats["suppressed"] += 1
-                continue
-            attempt = self._store.start_delivery(self._handle, delivery_id)
-            receipt = await self._sink(delivery_id, {"text": chunk_text})
-            if receipt.status == DeliveryStatus.SENT and receipt.message_id:
-                self._store.set_first_chunk_message_id(record.message_row_id, receipt.message_id)
-            self._store.finish_delivery(attempt, receipt)
-            self._delivery_stats[str(receipt.status)] = (
-                self._delivery_stats.get(str(receipt.status), 0) + 1
-            )
-            self._delivery_count += 1
-            if receipt.status in (DeliveryStatus.FAILED, DeliveryStatus.UNKNOWN):
-                # D3：终止当前 Loop 后续生成、工具启动和交付。
-                self._terminal_reason = f"delivery_{receipt.status}"
-                raise DeliveryAborted(self._terminal_reason)
+        if not plan or len(suppressed_ids) == len(plan):
+            return
+        batch = getattr(type(self._sink), "turn_batch", None)
+        delivery = batch(self._sink, self._check_current) if batch else nullcontext(self._sink)
+        async with delivery as send:
+            for delivery_id in record.delivery_ids:
+                if self._terminal_reason is not None:
+                    break
+                if delivery_id in suppressed_ids:
+                    # 中间轮关闭的 suppressed 项不进入 sink：防止把抑制正文发出。
+                    continue
+                item = plan.get(delivery_id)
+                chunk_text = (
+                    item.display_text if item is not None and item.display_text is not None
+                    else text[item.source_start:item.source_end] if item is not None else text
+                )
+                # 范围恒等要求段落分隔换行归前段（§6.1），段尾空白只属于显示层：
+                # 发送前 rstrip；剥离后为空的纯空白段按策略抑制，不发送空消息。
+                chunk_text = chunk_text.rstrip()
+                if not chunk_text:
+                    self._store.suppress_delivery(self._handle, delivery_id)
+                    self._delivery_stats["suppressed"] += 1
+                    continue
+                if self._check_current is not None:
+                    self._check_current()
+                attempt = self._store.start_delivery(self._handle, delivery_id)
+                receipt = await send(delivery_id, {"text": chunk_text})
+                if receipt.status == DeliveryStatus.SENT and receipt.message_id:
+                    self._store.set_first_chunk_message_id(
+                        record.message_row_id, receipt.message_id,
+                    )
+                self._store.finish_delivery(attempt, receipt)
+                self._delivery_stats[str(receipt.status)] = (
+                    self._delivery_stats.get(str(receipt.status), 0) + 1
+                )
+                self._delivery_count += 1
+                if receipt.status in (DeliveryStatus.FAILED, DeliveryStatus.UNKNOWN):
+                    # D3：终止当前 Loop 后续生成、工具启动和交付。
+                    self._terminal_reason = f"delivery_{receipt.status}"
+                    raise DeliveryAborted(self._terminal_reason)
 
     def on_tool_started(self, execution_id: str) -> None:
         try:

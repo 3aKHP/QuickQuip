@@ -468,6 +468,7 @@ async def test_claude_builtin_search_non_stream_and_stream_parse_and_trace():
                         "url": "https://www.python.org/downloads/release/python-31318/",
                         "title": "Python 3.13.18",
                         "cited_text": "Python 3.13.18",
+                        "encrypted_index": "enc_idx_1",
                     }
                 ],
             },
@@ -686,3 +687,495 @@ async def test_claude_optional_temperature_omitted_when_none():
     )
     await client_zero.complete(req_zero)
     assert client_zero.last_payload["temperature"] == 0.0
+
+
+def test_claude_continuation_blocks_non_stream_and_stream_parity():
+    from quickquip.llm.provider.claude import ClaudeProviderClient
+
+    non_stream_body = {
+        "model": "claude-sonnet-5-5",
+        "stop_reason": "tool_use",
+        "content": [
+            {"type": "thinking", "thinking": "先搜一下。", "signature": "sig-part1-part2"},
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "web_search",
+                "input": {"query": "Python 3.13 release"},
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "title": "Python 3.13.18",
+                        "url": "https://www.python.org/downloads/release/python-31318/",
+                        "encrypted_content": "OPAQUE_CIPHER_1",
+                    }
+                ],
+            },
+            {
+                "type": "text",
+                "text": "找到了线索，继续抓页面。",
+                "citations": [
+                    {
+                        "type": "web_search_result_location",
+                        "url": "https://www.python.org/downloads/release/python-31318/",
+                        "title": "Python 3.13.18",
+                        "cited_text": "Python 3.13.18",
+                        "encrypted_index": "enc_idx_1",
+                    }
+                ],
+            },
+            {
+                "type": "tool_use",
+                "id": "toolu_fetch_1",
+                "name": "fetch_page",
+                "input": {"url": "https://www.python.org/downloads/release/python-31318/"},
+            },
+        ],
+        "usage": {
+            "input_tokens": 120,
+            "output_tokens": 35,
+            "server_tool_use": {"web_search_requests": 1, "web_fetch_requests": 0},
+        },
+    }
+    non_stream = ClaudeProviderClient._parse_response(non_stream_body, "claude-sonnet-5-5")
+
+    sse_chunks = [
+        {
+            "_sse_event": "message_start",
+            "message": {
+                "id": "msg_cont_1",
+                "model": "claude-sonnet-5-5",
+                "usage": {"input_tokens": 120},
+            },
+        },
+        {
+            "_sse_event": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": ""},
+        },
+        {
+            "_sse_event": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "先搜一下。"},
+        },
+        {
+            "_sse_event": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": "sig-part1"},
+        },
+        {
+            "_sse_event": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": "-part2"},
+        },
+        {
+            "_sse_event": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "web_search",
+                "input": {},
+            },
+        },
+        {
+            "_sse_event": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"query": "Python 3.13'},
+        },
+        {
+            "_sse_event": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": ' release"}'},
+        },
+        {
+            "_sse_event": "content_block_start",
+            "index": 2,
+            "content_block": {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "title": "Python 3.13.18",
+                        "url": "https://www.python.org/downloads/release/python-31318/",
+                        "encrypted_content": "OPAQUE_CIPHER_1",
+                    }
+                ],
+            },
+        },
+        {
+            "_sse_event": "content_block_start",
+            "index": 3,
+            "content_block": {"type": "text", "text": ""},
+        },
+        {
+            "_sse_event": "content_block_delta",
+            "index": 3,
+            "delta": {"type": "text_delta", "text": "找到了线索，继续抓页面。"},
+        },
+        {
+            "_sse_event": "content_block_delta",
+            "index": 3,
+            "delta": {
+                "type": "citations_delta",
+                "citation": {
+                    "type": "web_search_result_location",
+                    "url": "https://www.python.org/downloads/release/python-31318/",
+                    "title": "Python 3.13.18",
+                    "cited_text": "Python 3.13.18",
+                    "encrypted_index": "enc_idx_1",
+                },
+            },
+        },
+        {
+            "_sse_event": "content_block_start",
+            "index": 4,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_fetch_1",
+                "name": "fetch_page",
+                "input": {},
+            },
+        },
+        {
+            "_sse_event": "content_block_delta",
+            "index": 4,
+            "delta": {
+                "type": "input_json_delta",
+                "partial_json": '{"url": "https://www.python.org/downloads/release/python-31318/"}',
+            },
+        },
+        {
+            "_sse_event": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+            "usage": {
+                "output_tokens": 35,
+                "server_tool_use": {"web_search_requests": 1, "web_fetch_requests": 0},
+            },
+        },
+    ]
+    stream = ClaudeProviderClient._assemble_stream_response(sse_chunks, "claude-sonnet-5-5")
+
+    expected_types = [
+        "thinking",
+        "server_tool_use",
+        "web_search_tool_result",
+        "text",
+        "tool_use",
+    ]
+    for resp in (non_stream, stream):
+        assert [b["type"] for b in (resp.native_blocks or [])] == ["thinking", "text", "tool_use"]
+        assert "citations" not in (resp.native_blocks or [])[1]
+        assert resp.continuation_blocks is not None
+        assert [b["type"] for b in resp.continuation_blocks] == expected_types
+        assert resp.continuation_blocks[0]["signature"] == "sig-part1-part2"
+        assert resp.continuation_blocks[2]["content"][0]["encrypted_content"] == "OPAQUE_CIPHER_1"
+        assert len(resp.continuation_blocks[3]["citations"]) == 1
+        assert [(tc.id, tc.name) for tc in resp.tool_calls] == [("toolu_fetch_1", "fetch_page")]
+        assert resp.input_tokens == 120
+        assert resp.output_tokens == 35
+    assert stream.continuation_blocks == non_stream.continuation_blocks
+
+
+def test_claude_continuation_blocks_error_result_and_malformed_fail_safe():
+    from quickquip.llm.provider.claude import ClaudeProviderClient
+
+    # Error dict result from web_search_tool_result is valid for continuation
+    error_body = {
+        "model": "claude-sonnet-5-5",
+        "stop_reason": "tool_use",
+        "content": [
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_err",
+                "name": "web_search",
+                "input": {"query": "test"},
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_err",
+                "content": {
+                    "type": "web_search_tool_result_error",
+                    "error_code": "max_uses_exceeded",
+                },
+            },
+            {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_time",
+                "input": {},
+            },
+        ],
+    }
+    ok_err = ClaudeProviderClient._parse_response(error_body, "claude-sonnet-5-5")
+    assert ok_err.continuation_blocks is not None
+    assert [b["type"] for b in ok_err.continuation_blocks] == [
+        "server_tool_use",
+        "web_search_tool_result",
+        "tool_use",
+    ]
+
+    # Deferred server_tool_use (not yet executed in this response) is valid for continuation
+    deferred = {
+        "model": "claude-sonnet-5-5",
+        "stop_reason": "tool_use",
+        "content": [
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_deferred",
+                "name": "web_search",
+                "input": {"query": "deferred"},
+            },
+            {"type": "tool_use", "id": "toolu_1", "name": "get_time", "input": {}},
+        ],
+    }
+    deferred_resp = ClaudeProviderClient._parse_response(deferred, "claude-sonnet-5-5")
+    assert deferred_resp.continuation_blocks is not None
+    assert [b["type"] for b in deferred_resp.continuation_blocks] == [
+        "server_tool_use",
+        "tool_use",
+    ]
+
+    # Malformed web_search_tool_result items, invalid error dict, padded IDs, missing
+    # encrypted_index on citations, and non-dict input (both non-stream & SSE) fail safe
+    malformed_cases = [
+        # Non-dict item inside result list
+        [
+            {
+                "type": "server_tool_use",
+                "id": "srv_1",
+                "name": "web_search",
+                "input": {"query": "q"},
+            },
+            {"type": "web_search_tool_result", "tool_use_id": "srv_1", "content": [42]},
+        ],
+        # Missing encrypted_content on web_search_result
+        [
+            {
+                "type": "server_tool_use",
+                "id": "srv_1",
+                "name": "web_search",
+                "input": {"query": "q"},
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srv_1",
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "title": "t",
+                        "url": "https://example.com",
+                    }
+                ],
+            },
+        ],
+        # Invalid error object
+        [
+            {
+                "type": "server_tool_use",
+                "id": "srv_1",
+                "name": "web_search",
+                "input": {"query": "q"},
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srv_1",
+                "content": {"type": "other_error"},
+            },
+        ],
+        # Whitespace-padded ID (must match exact wire string)
+        [
+            {
+                "type": "server_tool_use",
+                "id": " srv_1 ",
+                "name": "web_search",
+                "input": {"query": "q"},
+            },
+            {"type": "web_search_tool_result", "tool_use_id": "srv_1", "content": []},
+        ],
+        # Missing encrypted_index on web_search_result_location citation
+        [
+            {
+                "type": "server_tool_use",
+                "id": "srv_1",
+                "name": "web_search",
+                "input": {"query": "q"},
+            },
+            {"type": "web_search_tool_result", "tool_use_id": "srv_1", "content": []},
+            {
+                "type": "text",
+                "text": "hi",
+                "citations": [
+                    {
+                        "type": "web_search_result_location",
+                        "url": "https://example.com",
+                        "title": "t",
+                        "cited_text": "hi",
+                    }
+                ],
+            },
+        ],
+        # Non-dict input on server_tool_use
+        [
+            {
+                "type": "server_tool_use",
+                "id": "srv_1",
+                "name": "web_search",
+                "input": [],
+            },
+        ],
+    ]
+    for content_blocks in malformed_cases:
+        bad = {"model": "claude-sonnet-5-5", "content": content_blocks}
+        assert (
+            ClaudeProviderClient._parse_response(bad, "claude-sonnet-5-5").continuation_blocks
+            is None
+        )
+
+    # SSE start block with malformed input: [] and no input_json_delta must NOT be rewritten to {}
+    sse_bad_input = [
+        {
+            "_sse_event": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "server_tool_use",
+                "id": "srv_bad_list",
+                "name": "web_search",
+                "input": [],
+            },
+        },
+        {
+            "_sse_event": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srv_bad_list",
+                "content": [],
+            },
+        },
+    ]
+    sse_bad_resp = ClaudeProviderClient._assemble_stream_response(
+        sse_bad_input, "claude-sonnet-5-5"
+    )
+    assert sse_bad_resp.continuation_blocks is None
+
+    # Malformed streamed JSON input on server_tool_use -> fail safe (None)
+    malformed_stream = [
+        {
+            "_sse_event": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "server_tool_use",
+                "id": "srvtoolu_bad",
+                "name": "web_search",
+                "input": {},
+            },
+        },
+        {
+            "_sse_event": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"query": broken'},
+        },
+        {
+            "_sse_event": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_bad",
+                "content": [],
+            },
+        },
+    ]
+    malformed_resp = ClaudeProviderClient._assemble_stream_response(
+        malformed_stream, "claude-sonnet-5-5"
+    )
+    assert malformed_resp.continuation_blocks is None
+
+    # Ordinary response without server search -> continuation_blocks is None
+    plain = {
+        "model": "claude-sonnet-5-5",
+        "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_time", "input": {}}],
+    }
+    plain_resp = ClaudeProviderClient._parse_response(plain, "claude-sonnet-5-5")
+    assert plain_resp.continuation_blocks is None
+
+
+async def test_claude_cache_control_handles_search_and_non_cacheable_tails():
+    from quickquip.llm.client_fingerprints.claude_policy import (
+        ClaudeBodyPolicy,
+        project_claude_body,
+    )
+
+    assistant_blocks = [
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_1",
+            "name": "web_search",
+            "input": {"query": "q"},
+        },
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": [
+                {
+                    "type": "web_search_result",
+                    "title": "t",
+                    "url": "https://example.com",
+                    "encrypted_content": "CIPHER",
+                }
+            ],
+        },
+        {"type": "thinking", "thinking": "tail", "signature": "sig"},
+        {"type": "future_unknown_block", "data": "x"},
+    ]
+    cfg = _provider_config()
+    cfg.prompt_caching = True
+    client = FakeClaudeClient(cfg, _text_body())
+    req = LLMRequest(
+        model="claude-sonnet-5-5",
+        system_prompt="系统提示",
+        messages=[
+            LLMConversationMessage(role="user", content="hi"),
+            LLMConversationMessage(role="assistant", content="", native_content=assistant_blocks),
+        ],
+        temperature=0.7,
+        max_output_tokens=128,
+    )
+    _, _, payload = await client._build_request_parts(req)
+    tail_blocks = payload["messages"][-1]["content"]
+    # Walks backward past unknown & thinking to outer web_search_tool_result
+    assert "cache_control" not in tail_blocks[3]
+    assert "cache_control" not in tail_blocks[2]
+    assert tail_blocks[1]["cache_control"] == {"type": "ephemeral"}
+    # Nested web_search_result never gets cache_control
+    assert "cache_control" not in tail_blocks[1]["content"][0]
+
+    # Fingerprint policy projection matches the exact same rule
+    policy = ClaudeBodyPolicy(
+        identity_text="identity",
+        metadata_user_id=False,
+        cache_system=True,
+        cache_tools=False,
+        cache_message_tail=True,
+        context_management_json="{}",
+        field_order=("model", "system", "messages", "max_tokens"),
+    )
+    projected = project_claude_body(
+        policy, payload, user_id=None, use_cache=True, cache_ttl="", stream=False
+    )
+    proj_tail = projected["messages"][-1]["content"]
+    assert "cache_control" not in proj_tail[3]
+    assert "cache_control" not in proj_tail[2]
+    assert proj_tail[1]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in proj_tail[1]["content"][0]
+
+    # Caching disabled removes all breakpoints
+    projected_off = project_claude_body(
+        policy, payload, user_id=None, use_cache=False, cache_ttl="", stream=False
+    )
+    assert all("cache_control" not in b for b in projected_off["messages"][-1]["content"])

@@ -1,10 +1,10 @@
 export type JsonValue = null | boolean | number | string | JsonValue[] | JsonObject
 export interface JsonObject { [key: string]: JsonValue }
-export interface FieldMetadata { type?: string; minimum?: number; maximum?: number | null; default?: JsonValue; inherit?: boolean; enum?: JsonValue[]; nullable?: boolean; description?: string }
+export interface FieldMetadata { type?: string; minimum?: number; maximum?: number | null; maxLength?: number; default?: JsonValue; inherit?: boolean; enum?: JsonValue[]; nullable?: boolean; description?: string }
 export function isObject(value: unknown): value is JsonObject { return typeof value === 'object' && value !== null && !Array.isArray(value) }
 export function fieldTemplate(key: string): JsonObject {
   const templates: Record<string, JsonObject> = {
-    providers: { id: '', protocol: 'openai', client_fingerprint: 'default', base_url: '', api_key_env: '', auth_method: 'api_key', enabled: true, default_model: '', headers: {}, fallback_urls: [], proxy: '', parameters: {}, models: [], aliases: [] },
+    providers: { id: '', protocol: 'openai', client_fingerprint: 'default', base_url: '', api_key_env: '', auth_method: 'api_key', enabled: true, default_model: '', headers: {}, fallback_urls: [], max_concurrency: null, proxy: '', parameters: {}, models: [], aliases: [] },
     models: { model: '', enabled: true, vision: true, context_window: null, parameters: {} },
     aliases: { alias: '', model: '' },
     entries: { provider_id: '', model: '' },
@@ -79,10 +79,12 @@ export const PARAM_LABELS: Record<string, FieldLabel> = {
   builtin_search: { label: '内置搜索', hint: '仅 Gemini 与 Claude 协议在请求级生效。' },
   gemini_empty_response_recovery: { label: 'Gemini 空回复补正', hint: '达到输出上限且无正文、工具调用或图片时，凭续接 token 最多补正一次；输出额度最多翻倍。默认关闭。' },
   gemini_empty_response_recovery_max_output_tokens: { label: 'Gemini 补正输出额度上限', unit: 'token', hint: '补正请求中推理与回答的合计额度上限；仅开启空回复补正时生效。' },
+  responses_system_prompt_placement: { label: 'Responses 系统指令位置', hint: 'GPT-6.2 起可将稳定指令放在首条 developer 消息中以复用前缀缓存。端点默认须接受空 instructions（若中转会在空 instructions 时注入默认提示词，可在渠道设置“Responses 顶层占位指令”），且 extra_body 不能覆盖 input 或 instructions。不兼容时切回顶层 instructions。' },
   responses_profile: { label: 'Responses 端点形态', hint: '仅 OpenAI Responses 协议使用；standalone-search 提供客户端执行的 web.run，要求渠道支持 alpha/search。' },
   retry_max_attempts: { label: '最大重试次数', hint: '失败后的额外尝试次数，0 表示不重试。' },
   retry_base_delay: { label: '重试基础延迟', unit: '秒' },
   retry_jitter: { label: '重试抖动', hint: '0–1，延迟随机化比例。' },
+  moderation_rejection_patterns: { label: '上游审核拦截特征', hint: '每行一条不区分大小写的错误体子串，用于覆写默认审核识别规则；留空继承内置默认，覆盖并置空可关闭该渠道／模型的审核识别。' },
   epoch_context_tokens: { label: '纪元上下文容量', unit: 'token' },
   epoch_cold_idle_seconds: { label: '冷纪元空闲判定时长', unit: '秒' },
   epoch_cold_target_tokens: { label: '冷态压缩目标', unit: 'token' },
@@ -99,9 +101,9 @@ export const PARAM_GROUP_LABELS: Record<string, string> = {
 }
 
 export const PARAM_GROUPS: Record<string, string[]> = {
-  generation: ['temperature', 'max_output_tokens', 'style_profile', 'style_overrides', 'persona_few_shot', 'reasoning_effort', 'prompt_caching', 'cache_ttl', 'builtin_search', 'gemini_empty_response_recovery', 'gemini_empty_response_recovery_max_output_tokens', 'responses_profile'],
+  generation: ['temperature', 'max_output_tokens', 'style_profile', 'style_overrides', 'persona_few_shot', 'reasoning_effort', 'prompt_caching', 'cache_ttl', 'builtin_search', 'gemini_empty_response_recovery', 'gemini_empty_response_recovery_max_output_tokens', 'responses_profile', 'responses_system_prompt_placement'],
   connection: ['timeout_seconds', 'stream_enabled', 'user_agent', 'extra_body'],
-  retry: ['retry_max_attempts', 'retry_base_delay', 'retry_jitter'],
+  retry: ['retry_max_attempts', 'retry_base_delay', 'retry_jitter', 'moderation_rejection_patterns'],
   epoch: ['epoch_context_tokens', 'epoch_cold_idle_seconds', 'epoch_cold_target_tokens', 'epoch_cold_trigger_tokens', 'epoch_hot_target_tokens', 'epoch_cap_tokens'],
   budget: ['request_input_token_budget', 'max_inline_media_bytes', 'agent_replay_loop_tokens'],
 }
@@ -116,6 +118,25 @@ export const PROVIDER_FIELD_LABELS: Record<string, FieldLabel> = {
   default_model: { label: '默认模型', hint: '未指定模型时的兜底选择，必须在模型列表中。' },
   proxy: { label: '代理', placeholder: 'http://127.0.0.1:7890' },
   fallback_urls: { label: '备用地址', hint: '主地址失败时依次尝试。' },
+  max_concurrency: { label: '并发请求上限', hint: '留空表示不限。该渠道的所有模型和地址共享此上限。' },
+  responses_capability_pack_cache: {
+    label: '能力包跨任务缓存复用',
+    hint: '默认关闭。开启后，本渠道所有模型的能力包可在同一会话范围内复用静态前缀。请先确认上游支持独立线程。',
+  },
+  responses_image_generation: {
+    label: 'Responses 托管生图',
+    hint: '默认开启。关闭后不再声明 image_generation，联网搜索和图片输入保持原有设置。',
+  },
+  responses_hosted_search: {
+    label: 'Responses 托管联网搜索',
+    hint: '默认开启。关闭后仅移除托管 web_search 声明与来源回传，保留其他已启用工具，且不会回落到本地搜索。',
+  },
+  responses_web_run_token_budget: { label: 'web.run 定向回填预算', hint: '留空默认 2400 tokens，与真实剩余窗口取较小值（仅 codex-relay-hosted-tools-with-webrun 生效）。', unit: 'token' },
+  responses_instructions_placeholder: {
+    label: 'Responses 顶层占位指令',
+    hint: '仅 developer_input 模式生效；留空默认发送空字符串。部分中转在空 instructions 时会注入默认提示词，填写简短单行占位可避免。该字段不参与前缀缓存，最多 256 字符。',
+    placeholder: 'Follow the developer instructions.',
+  },
   headers: { label: '附加请求头', hint: '涉及密钥的值必须写成 ${变量名} 引用。' },
 }
 
@@ -139,6 +160,7 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
     claude_code_device_id: { label: 'Claude Code 设备标识', hint: '可选的 64 位十六进制 ID；所有 CC 渠道共用。留空使用持久随机身份，可填写已有 CC 的 userID。' },
     gemini_cli_install_id: { label: 'Gemini CLI 安装标识', hint: '可选 UUIDv4；所有 Gemini CLI 渠道共用。留空使用持久随机身份，可填写已有客户端的安装 ID。' },
     enabled: { label: '启用 LLM 功能', hint: '总开关。开启前至少需要一个可用渠道。' },
+    group_max_concurrency: { label: '单群并发轮次上限', hint: '范围为 1–16，默认 3。私聊固定为 1。' },
     memory_enabled: { label: '启用记忆', hint: '关闭后不再读写群记忆。' },
     default_provider: { label: '默认渠道', hint: '留空自动使用第一个启用的渠道。' },
     default_persona: { label: '默认人格', hint: '未指定群人格时使用的人格名。' },
@@ -194,18 +216,25 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
     max_tokens: { label: '输出上限', unit: 'token' },
   },
   tools: {
-    enabled: { label: '额外启用工具', hint: '在默认白名单与 MCP 工具之上追加。' },
+    enabled: { label: '额外启用工具', hint: '填写内置工具名或唯一注册的 MCP 别名。' },
     enabled_mode: { label: '启用方式', hint: '追加＝在默认集合上加；替换＝严格只用列表内工具。' },
-    discovery_mode: { label: '工具发现', hint: '自动＝工具数量或 schema 体量达到阈值时按需检索。' },
-    discovery_min_tools: { label: '触发发现的工具数下限' },
-    discovery_min_schema_tokens: {
-      label: '触发发现的 schema 体量下限',
-      unit: 'token',
-      hint: '可延迟工具 schema 总量超过该值同样开启发现；0 关闭该控线。',
-    },
-    discovery_search_limit: { label: '每次检索返回数' },
-    discovery_max_loaded_tools: { label: '最多同时装载工具数' },
-    always_loaded: { label: '常驻工具', hint: '无论发现机制如何都直接装载。' },
+    pinned_packs: { label: '固定到主面的能力包', hint: '填写能力包 ID，按列表顺序准入。' },
+    max_main_tools: { label: '主面工具数上限' },
+    max_main_schema_tokens: { label: '主面 schema 预算', unit: 'token' },
+  },
+  capability_packs: {
+    enabled: { label: '启用能力包委派' },
+    provider_id: { label: '委派渠道', hint: '留空跟随当前对话渠道。' },
+    model: { label: '委派模型', hint: '留空使用当前会话模型或委派渠道的默认模型。' },
+    timeout_seconds: { label: '委派时限', unit: '秒' },
+    max_model_calls: { label: '每次委派的模型调用上限' },
+    max_tool_calls: { label: '每次委派的工具调用上限' },
+    max_input_tokens: { label: '单次模型输入预算', unit: 'token' },
+    max_total_tokens: { label: '委派总预算', unit: 'token' },
+    max_concurrent_global: { label: '全局并发上限' },
+    max_concurrent_per_scope: { label: '单会话并发上限' },
+    report_max_tokens: { label: '回传报告预算', unit: 'token' },
+    allow_passive: { label: '允许被动触发时委派' },
   },
   group_history: {
     enabled: {
@@ -297,7 +326,6 @@ export const MCP_NEGOTIATION_OPTIONS = ['legacy', 'auto', 'modern']
 /** 枚举值的中文显示名（提交仍用后端枚举值） */
 export const ENUM_OPTION_LABELS: Record<string, Record<string, string>> = {
   'tools.enabled_mode': { append: '追加（默认集合之上追加）', replace: '替换（只用列表内工具）' },
-  'tools.discovery_mode': { off: '关闭', on: '开启', auto: '自动（不足时按需检索）' },
 }
 
 /* ────────────────────────────────────────────────────────────────────────

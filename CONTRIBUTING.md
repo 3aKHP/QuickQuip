@@ -78,4 +78,6 @@ chmod +x .git/hooks/pre-push
 
 PR 描述说明动机、范围、验证方式和未验证项。解决 Issue 时在正文单独使用 `Closes #<issue>`；仅关联工作使用 `Refs #<issue>`。
 
+部分 Issue 可能附有仅维护者可解密的后量子加密诊断块（`private-context:v1`），用于存放未脱敏的私有辅助证据。外部贡献者无需私钥，直接依据 Issue 公开正文参与讨论或提交修复；若缺少关键复现信息，可在 Issue 下留言请维护者补充脱敏后的最小复现或摘要。提单时如需向维护者提供非凭据隐私文本，可通过仓库公钥（`.github/private-context.pub`）或 Issue 模板中的加密页生成密文块。
+
 行为、配置、协议、命令、版本或路径变化后，搜索 `README.md`、`CHANGELOG.md`、`docs/`、配置模板与 `prod.example/` 中的旧术语，并在同一变更更新拥有该事实的文档。

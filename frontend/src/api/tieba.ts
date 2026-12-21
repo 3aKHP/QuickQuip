@@ -1,5 +1,31 @@
 import { request, BASE } from './index'
 
+export interface TiebaConfigUpdate {
+  enabled: boolean
+  forum_keywords: string[]
+  sync_interval_seconds: number
+  max_pool_size: number
+  detail_fetch_limit: number
+  recent_sent_limit: number
+  random_avoid_recent: number
+  prefer_image_threads: boolean
+  browser_headless: boolean
+  browser_channel: string
+}
+
+export interface TiebaConfig extends TiebaConfigUpdate {
+  source: 'toml' | 'env_fallback'
+  config_path: string
+}
+
+export function fetchTiebaConfig(): Promise<TiebaConfig> {
+  return request('/api/tieba/config')
+}
+
+export function updateTiebaConfig(config: TiebaConfigUpdate): Promise<TiebaConfig> {
+  return request('/api/tieba/config', { method: 'PUT', body: JSON.stringify(config) })
+}
+
 /** 对应 TiebaThread.to_dict()；peek 接口原样返回此形状 */
 export interface TiebaThread {
   tid: string

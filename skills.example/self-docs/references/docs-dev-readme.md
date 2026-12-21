@@ -37,7 +37,7 @@
 | [`mcp-integration.md`](mcp-integration.md) | MCP 接入、协议协商、工具结果和安全边界 |
 | [`mcp-tutorial.md`](mcp-tutorial.md) | MCP 概念、四种 transport 与首次接入练习导航 |
 | [`skill-tutorial.md`](skill-tutorial.md) | Skill 安装、无脚本编写与完整脚本实战 |
-| [`tool-discovery.md`](tool-discovery.md) | LLM 工具发现的策略、模式、限制和测试 |
+| [`tool-discovery.md`](tool-discovery.md) | 主面冻结、协议预算与派发契约 |
 | [`game-framework.md`](game-framework.md) | 游戏注册、经济系统和扩展框架 |
 | [`regex-tutorial.md`](regex-tutorial.md) | 零基础正则教学（以项目规则为实例）与现行规则体系速览 |
 | [`sts-formula.md`](sts-formula.md) | 杀戮尖塔公式化回复的词表与运行时说明 |

@@ -7,6 +7,7 @@ export interface SummaryRow {
   summary_date: string
   generated_at: string
   published_at: string | null
+  publication_blocked: boolean
   model_used: string | null
   char_count: number | null
 }
@@ -30,7 +31,7 @@ export async function fetchSummaryGroups(): Promise<string[]> {
 /** 对应 GET /api/summaries-health：总结族生成健康度聚合（feature × outcome 桶） */
 export interface HealthFeatureRow {
   feature: string
-  outcome: 'accepted' | 'discarded_finish' | 'discarded_empty' | 'provider_error' | 'cancelled' | 'unknown'
+  outcome: 'accepted' | 'discarded_finish' | 'discarded_empty' | 'discarded_sensitive' | 'discarded_scan_error' | 'provider_error' | 'cancelled' | 'unknown'
   calls: number
   cost_usd: number | null
   avg_duration_ms: number | null

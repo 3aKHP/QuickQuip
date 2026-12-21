@@ -87,7 +87,11 @@ priority = 10
     assert len(chat_config.TEXT_REPLY_RULES) == 1
     assert chat_config.RATE_LIMIT_RULES["greeting"] == {"global_limit": 3, "user_limit": 1}
     # builtin not clobbered
-    assert chat_config.RATE_LIMIT_RULES["llm_chat"]["scope"] == "global"
+    assert chat_config.RATE_LIMIT_RULES["llm_chat"] == {
+        "global_limit": 24,
+        "user_limit": 4,
+        "scope": "group",
+    }
 
 
 def test_reload_malformed_toml_preserves_state(tmp_path: Path, restore_chat_rules):

@@ -1,5 +1,6 @@
 """Recoverable receiver-side installation of logical configuration snapshots."""
 
+from copy import deepcopy
 from contextlib import contextmanager, ExitStack
 
 from quickquip.common.config_writes import configuration_write, maintenance_owner
@@ -11,7 +12,25 @@ from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.images import write_settings
 from quickquip.configuration.merge import reconcile, same
 from quickquip.configuration.snapshot import validate
+from quickquip.llm.config_document import restore_runtime_defaults, validate_document
 from quickquip.llm.config_service import ConfigService
+
+
+def _same_document(left, right, *, config_dir=None) -> bool:
+    """Compare stored and captured LLM documents across additive schema defaults."""
+    if same(left, right):
+        return True
+    try:
+        left_doc = deepcopy(left)
+        right_doc = deepcopy(right)
+        restore_runtime_defaults(left_doc)
+        restore_runtime_defaults(right_doc)
+        return same(
+            validate_document(left_doc, config_dir=config_dir),
+            validate_document(right_doc, config_dir=config_dir),
+        )
+    except ConfigError:
+        return False
 
 
 class Installation:
@@ -149,7 +168,12 @@ class Installation:
                 self.layout.install(before["snapshot"]["files"], target["files"])
                 service = self.service()
                 current = service.read()
-                if current["document"] not in (before["draft"], record["draft"]):
+                if not any(
+                    _same_document(
+                        current["document"], expected, config_dir=self.layout.config_dir
+                    )
+                    for expected in (before["draft"], record["draft"])
+                ):
                     raise ConfigError(
                         "revision_conflict", "An independent draft edit prevents retry"
                     )
@@ -243,7 +267,12 @@ class Installation:
                 self.layout.install(record["target"]["files"], before["snapshot"]["files"])
                 service = self.service()
                 current = service.read()
-                if current["document"] not in (before["draft"], record["draft"]):
+                if not any(
+                    _same_document(
+                        current["document"], expected, config_dir=self.layout.config_dir
+                    )
+                    for expected in (before["draft"], record["draft"])
+                ):
                     raise ConfigError("revision_conflict", "Independent draft prevents recovery")
                 with service.execution.connect(write=True) as connection:
                     # Fence only this deployment's interrupted hot application.
@@ -284,7 +313,16 @@ class Installation:
 
                 wait_loaded(self.service(), record["recovery_revision"])
             actual = capture.read(self.layout, "published" if record["publish"] else "draft")
-            if actual["snapshot"] != record["before"]["snapshot"]:
+            actual_snap = actual["snapshot"]
+            before_snap = record["before"]["snapshot"]
+            if not _same_document(
+                actual_snap["document"],
+                before_snap["document"],
+                config_dir=self.layout.config_dir,
+            ) or any(
+                not same(actual_snap[key], before_snap[key])
+                for key in ("scopes", "text_modes", "files")
+            ):
                 raise ConfigError(
                     "revision_conflict", "Configuration recovery differs from original"
                 )

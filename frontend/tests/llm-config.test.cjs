@@ -321,11 +321,12 @@ function providersPanel(store) {
     computed, ref, watch, onMounted() {}, structuredClone, toast() {}, confirm: () => true,
     injectLlmConfigStore: () => store,
     PARAM_LABELS: library.PARAM_LABELS, PARAM_SOURCE_LABELS: library.PARAM_SOURCE_LABELS,
+    PROVIDER_FIELD_LABELS: library.PROVIDER_FIELD_LABELS,
     PROTOCOL_LABELS: library.PROTOCOL_LABELS,
     PROTOCOL_RECOMMENDED_PARAMS: library.PROTOCOL_RECOMMENDED_PARAMS,
     fieldTemplate: library.fieldTemplate,
     isObject: library.isObject, providerEnvVars: library.providerEnvVars,
-  }, 'selected,addProvider,removeProvider,onIdInput,onProtocolChange,formatValue,current,patch,fingerprintOptions')
+  }, 'selected,addProvider,removeProvider,onIdInput,onProtocolChange,formatValue,current,patch,fingerprintOptions,supportsPackCache,supportsImageGeneration,supportsHostedSearch,supportsWebRunBudget,supportsInstructionsPlaceholder,hasDeveloperInputPlacement')
 }
 
 test('new provider identity survives panel remount and index shifts, then locks after save', async () => {
@@ -910,4 +911,149 @@ test('ParamsEditor uses 1 as initial override value when temperature default is 
   editor.overrideParam('temperature')
   assert.equal(editor.props.modelValue.temperature, 1)
   assert.equal(editor.isOverridden('temperature'), true)
+})
+
+
+test('Responses pack caching follows the effective fingerprint and clears on opt-out', async () => {
+  let sent
+  const store = createStore({
+    saveLlmConfiguration: async document => { sent = structuredClone(document); return { revision: 6, document } },
+    fetchLlmConfigStatus: async () => status,
+  })
+  const document = structuredClone(initial.document)
+  document.providers = [{ id: 'test', protocol: 'openai_responses', models: [] }]
+  store.accept({ revision: 5, document })
+  store.metadata.value = { client_fingerprints: [
+    { id: 'default', protocols: ['openai_responses'], supports_pack_cache: true },
+    { id: 'custom', protocols: ['openai_responses'] },
+  ] }
+  const panel = providersPanel(store)
+  assert.equal(panel.supportsPackCache(panel.current.value), true)
+  panel.patch({ responses_capability_pack_cache: true })
+  await store.save()
+  assert.equal(sent.providers[0].responses_capability_pack_cache, true)
+  for (const fields of [{responses_capability_pack_cache: false}, {client_fingerprint: 'custom'}, {protocol: 'openai'}]) {
+    panel.patch({ protocol: 'openai_responses', client_fingerprint: 'default', responses_capability_pack_cache: true })
+    panel.patch(fields)
+    assert.equal('responses_capability_pack_cache' in panel.current.value, false)
+  }
+  assert.equal(panel.supportsPackCache(panel.current.value), false)
+})
+
+test('Responses hosted search toggle only shows on hosted profile and clears on default or protocol change', async () => {
+  let sent
+  const store = createStore({
+    saveLlmConfiguration: async document => { sent = structuredClone(document); return { revision: 6, document } },
+    fetchLlmConfigStatus: async () => status,
+  })
+  const document = structuredClone(initial.document)
+  document.providers = [{
+    id: 'test',
+    protocol: 'openai_responses',
+    parameters: { responses_profile: 'codex-relay-hosted-tools' },
+    models: [],
+  }]
+  store.accept({ revision: 5, document })
+  const panel = providersPanel(store)
+  assert.equal(panel.supportsHostedSearch(panel.current.value), true)
+  assert.equal(panel.supportsImageGeneration(panel.current.value), true)
+  panel.patch({ responses_image_generation: false })
+  await store.save()
+  assert.equal(sent.providers[0].responses_image_generation, false)
+  assert.equal('responses_hosted_search' in sent.providers[0], false)
+  for (const profile of ['codex-relay-standalone-search', 'codex-relay-hosted-tools-with-webrun', 'codex-http-relay']) {
+    panel.patch({ parameters: { responses_profile: profile } })
+    assert.equal(panel.supportsImageGeneration(panel.current.value), profile !== 'codex-http-relay')
+    assert.equal(panel.current.value.responses_image_generation, false)
+  }
+  panel.patch({ parameters: { responses_profile: 'codex-relay-hosted-tools' }, responses_image_generation: true })
+  assert.equal('responses_image_generation' in panel.current.value, false)
+  panel.patch({ responses_hosted_search: false })
+  await store.save()
+  assert.equal(sent.providers[0].responses_hosted_search, false)
+  // Re-enabling (default true) omits the field cleanly
+  panel.patch({ responses_hosted_search: true })
+  assert.equal('responses_hosted_search' in panel.current.value, false)
+  // Switching away from openai_responses clears explicit false
+  panel.patch({ responses_hosted_search: false, responses_image_generation: false })
+  panel.patch({ protocol: 'openai' })
+  assert.equal('responses_image_generation' in panel.current.value, false)
+  assert.equal('responses_hosted_search' in panel.current.value, false)
+  assert.equal(panel.supportsHostedSearch(panel.current.value), false)
+})
+
+test('Responses web.run token budget only shows on with-webrun profile and clears on null or protocol change', async () => {
+  let sent
+  const store = createStore({
+    saveLlmConfiguration: async document => { sent = structuredClone(document); return { revision: 7, document } },
+    fetchLlmConfigStatus: async () => status,
+  })
+  const document = structuredClone(initial.document)
+  document.providers = [{
+    id: 'test',
+    protocol: 'openai_responses',
+    parameters: { responses_profile: 'codex-relay-hosted-tools-with-webrun' },
+    models: [],
+  }]
+  store.accept({ revision: 6, document })
+  const panel = providersPanel(store)
+  assert.equal(panel.supportsWebRunBudget(panel.current.value), true)
+  panel.patch({ responses_web_run_token_budget: 3200 })
+  await store.save()
+  assert.equal(sent.providers[0].responses_web_run_token_budget, 3200)
+  panel.patch({ responses_web_run_token_budget: null })
+  assert.equal('responses_web_run_token_budget' in panel.current.value, false)
+  panel.patch({ responses_web_run_token_budget: 1600 })
+  panel.patch({ protocol: 'openai' })
+  assert.equal('responses_web_run_token_budget' in panel.current.value, false)
+  assert.equal(panel.supportsWebRunBudget(panel.current.value), false)
+})
+
+test('Responses instructions placeholder shows with developer_input or existing value and clears on empty or protocol change', async () => {
+  let sent
+  const store = createStore({
+    saveLlmConfiguration: async document => { sent = structuredClone(document); return { revision: 8, document } },
+    fetchLlmConfigStatus: async () => status,
+  })
+  const document = structuredClone(initial.document)
+  document.providers = [{
+    id: 'test',
+    protocol: 'openai_responses',
+    parameters: { responses_system_prompt_placement: 'instructions' },
+    models: [{ model: 'gpt-6.3-astra', enabled: true, vision: true, parameters: {} }],
+  }]
+  store.accept({ revision: 7, document })
+  const panel = providersPanel(store)
+  // Hidden when neither provider nor model enables developer_input and value is empty
+  assert.equal(panel.supportsInstructionsPlaceholder(panel.current.value), false)
+  // Shows when a model overrides developer_input even if provider defaults to instructions
+  panel.patch({
+    models: [{ model: 'gpt-6.3-astra', enabled: true, vision: true, parameters: { responses_system_prompt_placement: 'developer_input' } }],
+  })
+  assert.equal(panel.supportsInstructionsPlaceholder(panel.current.value), true)
+  panel.patch({ responses_instructions_placeholder: 'Follow the developer instructions.' })
+  await store.save()
+  assert.equal(sent.providers[0].responses_instructions_placeholder, 'Follow the developer instructions.')
+  // Remains visible with inactive hint if placement switches back while value is retained
+  panel.patch({ models: [{ model: 'gpt-6.3-astra', enabled: true, vision: true, parameters: {} }] })
+  assert.equal(panel.supportsInstructionsPlaceholder(panel.current.value), true)
+  assert.equal(panel.hasDeveloperInputPlacement(panel.current.value), false)
+  // Unrelated field patch must not drop the placeholder
+  panel.patch({ proxy: 'http://127.0.0.1:7890' })
+  assert.equal(panel.current.value.responses_instructions_placeholder, 'Follow the developer instructions.')
+  // Explicit clear (empty string or null) deletes the key and collapses the field
+  panel.patch({ responses_instructions_placeholder: '' })
+  assert.equal('responses_instructions_placeholder' in panel.current.value, false)
+  assert.equal(panel.supportsInstructionsPlaceholder(panel.current.value), false)
+  panel.patch({
+    parameters: { responses_system_prompt_placement: 'developer_input' },
+    responses_instructions_placeholder: 'Follow developer instructions.',
+  })
+  panel.patch({ responses_instructions_placeholder: null })
+  assert.equal('responses_instructions_placeholder' in panel.current.value, false)
+  // Switching away from openai_responses clears the field
+  panel.patch({ responses_instructions_placeholder: 'Follow developer instructions.' })
+  panel.patch({ protocol: 'openai' })
+  assert.equal('responses_instructions_placeholder' in panel.current.value, false)
+  assert.equal(panel.supportsInstructionsPlaceholder(panel.current.value), false)
 })

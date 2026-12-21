@@ -75,7 +75,7 @@ def test_hot_deploy_registers_lazily(tmp_path):
 
 
 def test_prepare_for_turn_registers_before_specs(tmp_path):
-    """prepare_skill_catalog_for_turn：specs 计算前的生产入口（一轮一次扫描）。
+    """prepare_surface_skills：specs 计算前的生产入口（一轮一次扫描）。
 
     热部署当轮：prepare 返回渲染块并完成惰性注册，随后计算的 enabled tool
     specs 即含 4 个 skill 工具（广告面零滞后）。
@@ -83,11 +83,12 @@ def test_prepare_for_turn_registers_before_specs(tmp_path):
     catalog = tmp_path / "skills"
     catalog.mkdir()
     svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
-    assert svc.prepare_skill_catalog_for_turn(provider=None, model="gpt-test") == ""
+    assert svc.prepare_surface_skills(provider=None, model="gpt-test")[0] == ""
     write_skill(catalog, "late", "热部署。")
-    block = svc.prepare_skill_catalog_for_turn(provider=None, model="gpt-test")
+    block, _, _ = svc.prepare_surface_skills(provider=None, model="gpt-test")
     assert "- late: 热部署。" in block
-    spec_names = [spec.name for spec in svc._get_enabled_tool_specs()]
+    plan = svc.compile_surface_plan(svc.config.providers["openai-main"], record=False)
+    spec_names = plan.tool_names
     for name in _TOOL_NAMES:
         assert name in spec_names
 
@@ -189,7 +190,7 @@ def test_clear_context_clears_activations(tmp_path):
     svc.clear_context(1001, chat_type="group")
     scope = svc.build_chat_scope_key(1001, "group")
     assert not svc._skill_activations.is_active(scope, "demo")
-    third = svc._tool_activate_skill({"name": "demo"}, ctx)
+    third = svc._tool_activate_skill({"name": "demo"}, _context())
     assert 'status="activated"' in third
     assert "正文内容" in third
 
@@ -226,6 +227,7 @@ def test_epoch_advance_clears_activations(tmp_path, monkeypatch):
         )
 
     # 未推进：登记保留
+    svc._epochs.maybe_advance(epoch_key, store=svc.store, params=epoch_params)
     monkeypatch.setattr(svc._epochs, "maybe_advance", lambda *a, **k: None)
     _load()
     assert svc._skill_activations.is_active(scope, "demo")
@@ -247,7 +249,7 @@ def test_catalog_drops_blocked_descriptions(tmp_path, monkeypatch):
         "quickquip.llm.service_parts.skills._get_sensitive_filter", lambda: sensitive
     )
 
-    block = svc.prepare_skill_catalog_for_turn(provider=None, model="gpt-test")
+    block, _, _ = svc.prepare_surface_skills(provider=None, model="gpt-test")
     assert "- clean: 正常描述。" in block
     assert "dirty" not in block
     (spec,) = svc.tool_registry.get_specs(["activate_skill"])
@@ -265,7 +267,7 @@ def test_catalog_descriptions_kept_when_filter_not_loaded(tmp_path, monkeypatch)
         "quickquip.llm.service_parts.skills._get_sensitive_filter",
         lambda: SensitiveFilter.empty(),
     )
-    block = svc.prepare_skill_catalog_for_turn(provider=None, model="gpt-test")
+    block, _, _ = svc.prepare_surface_skills(provider=None, model="gpt-test")
     assert "- dirty: 含 blocked 词。" in block
 
 
@@ -356,7 +358,7 @@ def test_reactivate_after_window_shrink_reinjects_body(tmp_path):
         epoch_params=EpochParams(),
     )
     assert not svc._skill_activations.is_active(scope, "demo")
-    third = svc._tool_activate_skill({"name": "demo"}, ctx)
+    third = svc._tool_activate_skill({"name": "demo"}, _context())
     assert "独特正文标记" in str(third)
 
 

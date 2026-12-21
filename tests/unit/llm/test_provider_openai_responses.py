@@ -37,7 +37,10 @@ from quickquip.llm.provider.openai_responses.request import (
     reasoning_control,
     serialize_input_items,
 )
-from quickquip.llm.provider.openai_responses.response import parse_responses_body
+from quickquip.llm.provider.openai_responses.response import (
+    blocks_replay_valid,
+    parse_responses_body,
+)
 from quickquip.llm.provider.openai_responses.stream import fold_stream_events
 from quickquip.llm.token_estimate import (
     NATIVE_ENCRYPTED_TOKENS_DEFAULT,
@@ -128,6 +131,157 @@ def test_payload_store_false_include_and_instructions():
     assert "reasoning" not in payload  # 未配置档位不发送
     assert "tools" not in payload
     assert "previous_response_id" not in payload
+
+
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+def test_developer_prompt_only_changes_the_outbound_prefix(profile):
+    from copy import deepcopy
+
+    request = _history_replay_request()
+    request.system_prompt = "  保留空白\n第二行\n"
+    original = deepcopy(request)
+    base = _payload(request, _config(responses_profile=profile))
+    assert base["instructions"] == request.system_prompt
+    config = _config(responses_profile=profile, responses_system_prompt_placement="developer_input")
+    expected = {
+        **base, "instructions": "",
+        "input": [{"role": "developer", "content": request.system_prompt}, *base["input"]],
+    }
+    assert _payload(request, config) == _payload(request, config) == expected
+    assert request == original
+    request.system_prompt = ""
+    empty = _payload(request, config)
+    assert "instructions" not in empty and empty["input"] == base["input"]
+
+
+def test_developer_prompt_separates_owners_without_invalidating_old_history():
+    from dataclasses import asdict
+    from quickquip.llm.provider.owner import build_response_owner, owner_matches
+
+    def owner(mode):
+        config = _config(responses_system_prompt_placement=mode)
+        return build_response_owner(config, config.base_url + "/responses", "gpt-test")
+
+    old = owner("instructions")
+    assert old.profile_fingerprint == "37493a681a4fceea6324c2d550efdec1"
+    new = owner("developer_input")
+    assert owner_matches(asdict(new), owner("developer_input"))
+    assert not owner_matches(asdict(old), new)
+    assert not owner_matches(asdict(new), old)
+    with_placeholder = build_response_owner(
+        _config(
+            responses_system_prompt_placement="developer_input",
+            responses_instructions_placeholder="Follow the developer instructions.",
+        ),
+        _config().base_url + "/responses",
+        "gpt-test",
+    )
+    assert owner_matches(asdict(new), with_placeholder)
+
+
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+def test_developer_prompt_placeholder_matrix_across_profiles(profile):
+    placeholder = "Follow the developer instructions."
+    request = _history_replay_request()
+    request.system_prompt = "Stable system prompt."
+
+    # instructions mode ignores placeholder
+    inst_cfg = _config(
+        responses_profile=profile,
+        responses_system_prompt_placement="instructions",
+        responses_instructions_placeholder=placeholder,
+    )
+    inst_payload = _payload(request, inst_cfg)
+    assert inst_payload["instructions"] == request.system_prompt
+    assert not (inst_payload["input"] and inst_payload["input"][0].get("role") == "developer")
+
+    # developer_input + non-empty placeholder
+    dev_cfg = _config(
+        responses_profile=profile,
+        responses_system_prompt_placement="developer_input",
+        responses_instructions_placeholder=f"  {placeholder}  ",
+    )
+    dev_payload = _payload(request, dev_cfg)
+    assert dev_payload["instructions"] == placeholder
+    assert dev_payload["input"][0] == {"role": "developer", "content": request.system_prompt}
+    # Does not mutate ProviderConfig in place
+    assert dev_cfg.responses_instructions_placeholder == f"  {placeholder}  "
+
+    # empty system_prompt omits both instructions and developer item even when placeholder is set
+    request.system_prompt = ""
+    empty_payload = _payload(request, dev_cfg)
+    assert "instructions" not in empty_payload
+    assert empty_payload["input"] == inst_payload["input"]
+
+
+@pytest.mark.parametrize("bad", ["   ", "line1\nline2", "trailing\n", "a\tb", "x" * 257])
+async def test_developer_prompt_rejects_invalid_placeholder_before_key_and_image_io(
+    bad, monkeypatch,
+):
+    config = _config(
+        responses_system_prompt_placement="developer_input",
+        responses_instructions_placeholder=bad,
+    )
+    client = FakeOpenAIResponsesClient(config, [])
+    monkeypatch.setattr(client, "_get_api_key", lambda: pytest.fail("unexpected api key lookup"))
+    monkeypatch.setattr(client, "_download_image", lambda url: pytest.fail("unexpected image GET"))
+    message = LLMConversationMessage("user", "hi", image_urls=["https://example.test/img"])
+    with pytest.raises(LLMProviderError):
+        await client.complete(_request([message]))
+    assert not client.payloads
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_developer_prompt_placeholder_preserved_on_400_reasoning_downgrade(stream):
+    placeholder = "Follow the developer instructions."
+    cfg = _config(
+        stream_enabled=stream,
+        responses_system_prompt_placement="developer_input",
+        responses_instructions_placeholder=placeholder,
+    )
+    ok_body = _completed_body([
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}
+    ])
+
+    class _DowngradeFake(FakeOpenAIResponsesClient):
+        def __init__(self, config):
+            super().__init__(config, [ok_body])
+            self.failed_once = False
+            self.sent_payloads: list[dict] = []
+
+        async def _post_json(self, url, headers, payload):
+            self.sent_payloads.append(payload)
+            if not self.failed_once:
+                self.failed_once = True
+                raise LLMProviderError("HTTP 400 bad request", status_code=400, http_reject=True)
+            return self.response_bodies.pop(0)
+
+        async def _post_stream_sse(self, url, headers, payload):
+            self.sent_payloads.append(payload)
+            if not self.failed_once:
+                self.failed_once = True
+                raise LLMProviderError("HTTP 400 bad request", status_code=400, http_reject=True)
+            return [{"type": "response.completed", "response": self.response_bodies.pop(0)}]
+
+    client = _DowngradeFake(cfg)
+    result = await client.complete(_history_replay_request())
+    assert result.text == "ok"
+    assert len(client.sent_payloads) == 2
+    for sent in client.sent_payloads:
+        assert sent["instructions"] == placeholder
+        assert sent["input"][0]["role"] == "developer"
+        assert sum(item.get("role") == "developer" for item in sent["input"]) == 1
+
+
+@pytest.mark.parametrize("key,value", [("input", []), ("instructions", None)])
+async def test_developer_prompt_rejects_body_override_before_dispatch(key, value, monkeypatch):
+    config = _config(responses_system_prompt_placement="developer_input", extra_body={key: value})
+    client = FakeOpenAIResponsesClient(config, [])
+    monkeypatch.setattr(client, "_download_image", lambda url: pytest.fail("unexpected image GET"))
+    message = LLMConversationMessage("user", "hi", image_urls=["https://example.test/img"])
+    with pytest.raises(LLMProviderError, match=f"extra_body[.]{key}"):
+        await client.complete(_request([message]))
+    assert not client.payloads
 
 
 def test_payload_relay_profile_omits_service_tier():
@@ -359,6 +513,8 @@ def test_native_items_replayed_verbatim_once():
 def test_call_id_accounting_fail_closed(messages, detail):
     with pytest.raises(LLMProviderError, match=detail):
         serialize_input_items(messages, [[] for _ in messages], provider_id="fake")
+    with pytest.raises(LLMProviderError, match=detail):
+        _payload(_request(messages), _config(responses_system_prompt_placement="developer_input"))
 
 
 def test_duplicate_declaration_fail_closed():
@@ -466,10 +622,45 @@ def test_parse_body_requires_completion():
         )
 
 
+@pytest.mark.parametrize("status", ["in_progress", "incomplete"])
+def test_tool_item_requires_completed_status_if_supplied(status):
+    item = {
+        "type": "function_call", "call_id": "call_a", "name": "sample",
+        "arguments": "{}", "status": status,
+    }
+    with pytest.raises(LLMProviderError, match="工具条目未完成") as caught:
+        parse_responses_body(_completed_body([item]), provider_id="fake", fallback_model="test")
+    assert not caught.value.transport and not caught.value.http_reject
+
+
+@pytest.mark.parametrize("arguments", ["", "  ", "{}"])
+def test_tool_argument_projection_preserves_empty_object_distinction(arguments):
+    item = {
+        "type": "function_call", "call_id": "call_a", "name": "sample",
+        "arguments": arguments,
+    }
+    response = parse_responses_body(
+        _completed_body([item]), provider_id="fake", fallback_model="test"
+    )
+    assert response.native_blocks == [item]
+    (call,) = response.tool_calls
+    if arguments == "{}":
+        assert json.loads(call.arguments_json) == {}
+    else:
+        assert call.arguments_json and not call.arguments_json.strip()
+
+
 @pytest.mark.parametrize(
     "output",
     [
-        [{"type": "web_search_call", "id": "ws_1", "status": "completed"}],  # 缺少 action
+        [
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {}},
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok"}],
+            },
+        ],  # action 缺少 type
         [{"type": "message", "role": "user", "content": []}],  # 非 assistant
         [{"type": "function_call", "call_id": "", "name": "t", "arguments": "{}"}],
         [
@@ -516,6 +707,28 @@ def test_stream_fold_tool_round_cross_validated():
     assert response.thinking_blocks[0]["reasoning_content"] == "需要先查询身份。"
 
 
+def test_stream_fold_preserves_parameters_and_order_for_interleaved_calls():
+    items = [
+        {"type": "function_call", "call_id": "call_a", "name": "alpha", "arguments": '{"n":17}'},
+        {"type": "function_call", "call_id": "call_b", "name": "beta", "arguments": '{"n":29}'},
+    ]
+    fragments = [(1, '{"n":'), (0, '{"n":1'), (1, '29}'), (0, '7}')]
+    events = [
+        {"type": "response.function_call_arguments.delta", "sequence_number": number,
+         "output_index": index, "delta": delta}
+        for number, (index, delta) in enumerate(fragments)
+    ]
+    events.append({
+        "type": "response.completed", "sequence_number": len(events),
+        "response": _completed_body(items),
+    })
+
+    response = _fold(events)
+    assert [(c.id, c.name, c.arguments_json) for c in response.tool_calls] == [
+        (item["call_id"], item["name"], item["arguments"]) for item in items
+    ]
+
+
 def test_stream_fold_relay_reconciliation():
     response = _fold(RESPONSES_RELAY_TOOL_CHUNKS, profile_id="codex-http-relay")
     # 终态缺省可选字段：以流式完整 item 为准（summary: [] 保留）
@@ -549,7 +762,7 @@ def test_stream_moderation_metadata_preserves_response(numbered, profile_id):
     }
     if numbered:
         metadata["sequence_number"] = chunks[-1]["sequence_number"]
-    chunks[-1]["sequence_number"] += 1
+        chunks[-1]["sequence_number"] += 1
     chunks.insert(-1, metadata)
 
     response = _fold(chunks, profile_id=profile_id)
@@ -744,7 +957,8 @@ def test_stream_failed_event_server_error_retryable():
     assert excinfo.value.status_code == 500  # 基座 _is_retryable 判可重试
 
 
-def test_stream_incomplete_event_folds_to_length_finish():
+@pytest.mark.parametrize("sequence", [1, 3])
+def test_stream_incomplete_event_folds_to_length_finish(sequence):
     """流式 incomplete 终态照常折叠：max_output_tokens 归一 length。"""
     chunks = [
         {
@@ -754,7 +968,7 @@ def test_stream_incomplete_event_folds_to_length_finish():
         },
         {
             "type": "response.incomplete",
-            "sequence_number": 1,
+            "sequence_number": sequence,
             "response": {
                 "id": "resp_4",
                 "model": "gpt-test",
@@ -777,19 +991,34 @@ def test_stream_incomplete_event_folds_to_length_finish():
     assert response.text == "截断前的一半"
 
 
-def test_stream_sequence_relaxed_after_unnumbered_event():
-    """中转剥除个别事件序号后退化为单调校验：缺口放行、回跳仍 fail-closed。"""
-    terminal = RESPONSES_TEXT_CHUNKS[-1]["response"]
-    gap_chunks = [
+def test_stream_unnumbered_event_does_not_suppress_subsequent_gaps():
+    """普通无序号事件不关闭后续跳号检查：无完成项时拒绝，中转有匹配完成项才放行，回跳仍拒。"""
+    terminal = deepcopy(RESPONSES_TEXT_CHUNKS[-1]["response"])
+    msg_item = terminal["output"][0]
+    unverified_gap = [
         {"type": "response.created", "sequence_number": 0},
-        {"type": "codex.rate_limits"},  # 剥除序号（占了一个全局序号位）
-        {"type": "response.in_progress", "sequence_number": 2},  # 缺口 1
+        {"type": "codex.rate_limits"},  # 普通无序号事件不得抹掉后续跳号
+        {"type": "response.in_progress", "sequence_number": 2},
         {"type": "response.output_text.delta", "sequence_number": 3, "delta": "你好"},
         {"type": "response.output_text.delta", "sequence_number": 4, "delta": "，世界"},
         {"type": "response.completed", "sequence_number": 5, "response": terminal},
     ]
-    response = _fold(gap_chunks, profile_id="codex-http-relay")
-    assert response.text == "你好，世界"
+    with pytest.raises(LLMProviderError, match="缺口"):
+        _fold(unverified_gap, profile_id="codex-http-relay")
+
+    verified_relay_gap = [
+        *unverified_gap[:-1],
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 5,
+            "output_index": 0,
+            "item": deepcopy(msg_item),
+        },
+        {"type": "response.completed", "sequence_number": 6, "response": terminal},
+    ]
+    assert _fold(verified_relay_gap, profile_id="codex-http-relay").text == "你好，世界"
+    with pytest.raises(LLMProviderError, match="缺口"):
+        _fold(verified_relay_gap, profile_id="openai-public")
 
     backward = [
         {"type": "response.created", "sequence_number": 0},
@@ -948,9 +1177,11 @@ def test_config_accepts_responses_provider(tmp_path: Path):
         default_model = "gpt-5.2"
         models = ["gpt-5.2"]
         reasoning_effort = "high"
+        responses_system_prompt_placement = "developer_input"
         """,
     )
     provider = loaded.providers["rp"]
+    assert provider.responses_system_prompt_placement == "developer_input"
     assert provider.protocol == "openai_responses"
     assert provider.responses_profile == "openai-public"  # 缺省
     assert provider.reasoning_effort == "high"
@@ -960,6 +1191,8 @@ def test_config_accepts_responses_provider(tmp_path: Path):
     "extra",
     [
         'responses_profile = "mimo-subset"',
+        'responses_system_prompt_placement = "unknown"',
+        'responses_system_prompt_placement = "developer_input"\nextra_body = {input = []}',
         'reasoning_effort = "extreme"',
     ],
 )
@@ -1401,9 +1634,10 @@ _OK_BODY = _completed_body(
 )
 
 
-async def test_client_400_history_reasoning_degrades_and_retries(caplog):
+@pytest.mark.parametrize("placement", ["instructions", "developer_input"])
+async def test_client_400_history_reasoning_degrades_and_retries(placement, caplog):
     client = _RejectingThenOkFake(
-        _config(),
+        _config(responses_system_prompt_placement=placement),
         LLMProviderError("HTTP 400 bad request", status_code=400, http_reject=True),
         [_OK_BODY],
     )
@@ -1411,6 +1645,10 @@ async def test_client_400_history_reasoning_degrades_and_retries(caplog):
         response = await client.complete(_history_replay_request())
     assert response.text == "降级后回答"
     assert len(client.payloads) == 2
+    if placement == "developer_input":
+        for payload in client.payloads:
+            assert payload["input"][0]["role"] == "developer"
+            assert sum(i.get("role") == "developer" for i in payload["input"]) == 1
     first_input = client.payloads[0]["input"]
     second_input = client.payloads[1]["input"]
     assert any(item.get("type") == "reasoning" for item in first_input)
@@ -1554,7 +1792,8 @@ async def test_client_degrade_retry_metering_two_rows(monkeypatch):
     assert calls == [("error", False), ("ok", True)]
 
 
-async def test_client_stream_400_history_reasoning_degrades_and_retries():
+@pytest.mark.parametrize("placement", ["instructions", "developer_input"])
+async def test_client_stream_400_history_reasoning_degrades_and_retries(placement):
     """流式主路径（生产默认）的降级重试：SSE 传输抛 HTTP 400 后剥历史
     reasoning 重试一次，非流式端点不被触碰。"""
 
@@ -1576,13 +1815,17 @@ async def test_client_stream_400_history_reasoning_degrades_and_retries():
             return [{"type": "response.completed", "response": body}]
 
     client = _StreamRejectingThenOkFake(
-        _config(),
+        _config(responses_system_prompt_placement=placement),
         LLMProviderError("HTTP 400 bad request", status_code=400, http_reject=True),
         [_OK_BODY],
     )
     response = await client.complete(_history_replay_request())
     assert response.text == "降级后回答"
     assert len(client.stream_payloads) == 2
+    if placement == "developer_input":
+        for payload in client.stream_payloads:
+            assert payload["input"][0]["role"] == "developer"
+            assert sum(i.get("role") == "developer" for i in payload["input"]) == 1
     assert not client.payloads, "非流式端点不被触碰"
     second = client.stream_payloads[1]["input"]
     assert not any(item.get("id") == "rs_hist" for item in second)
@@ -1818,11 +2061,232 @@ def test_hosted_profile_drops_web_search_and_rejects_replay_when_builtin_search_
         _payload(_request([replay], allow_tool_calls=True, builtin_search=False), cfg)
 
 
-@pytest.mark.parametrize("action", [{"type": "unknown"}, {"type": "search", "queries": "bad"}])
-def test_search_rejects_unknown_or_malformed_actions(action):
-    with pytest.raises(LLMProviderError):
-        parse_responses_body(_completed_body([_search_item(action)]),
-                             provider_id="fake", fallback_model="test")
+@pytest.mark.parametrize(
+    "action",
+    [
+        {},
+        "bad",
+        123,
+        {"type": ""},
+        {"type": "   "},
+        {"type": "search", "queries": "bad"},
+        {"type": "search", "queries": [123]},
+        {"type": "search", "sources": "bad"},
+        {"type": "open_page", "url": 123},
+        {"type": "find_in_page", "url": "https://example.test/weather"},
+    ],
+)
+def test_search_rejects_malformed_actions(action):
+    item = {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": action}
+    message = {
+        "type": "message", "role": "assistant",
+        "content": [{"type": "output_text", "text": "正文"}],
+    }
+    with pytest.raises(LLMProviderError, match="畸形 web_search_call"):
+        parse_responses_body(
+            _completed_body([item, message]), provider_id="fake", fallback_model="test"
+        )
+
+
+@pytest.mark.parametrize(
+    ("search_item", "expected_call_meta"),
+    [
+        (
+            {"type": "web_search_call", "id": "ws_missing", "status": "completed"},
+            {"type": "web_search_call"},
+        ),
+        (
+            {"type": "web_search_call", "id": "ws_null", "status": "completed", "action": None},
+            {"type": "web_search_call"},
+        ),
+        (
+            {
+                "type": "web_search_call",
+                "id": "ws_opaque",
+                "status": "completed",
+                "action": {"type": "other", "extra_secret": "do-not-copy"},
+            },
+            {"type": "web_search_call", "action": {"type": "other"}},
+        ),
+    ],
+)
+def test_search_accepts_optional_and_opaque_actions_and_demotes_cross_turn(
+    search_item, expected_call_meta, caplog
+):
+    message = {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "完成"}],
+    }
+    body = _completed_body([deepcopy(search_item), message])
+    with caplog.at_level("WARNING"):
+        response = parse_responses_body(body, provider_id="fake", fallback_model="test")
+    assert response.text == "完成"
+    assert response.web_search is not None
+    assert response.web_search.queries == []
+    assert response.web_search.sources == []
+    assert response.web_search.raw_metadata["calls"] == [expected_call_meta]
+    assert blocks_replay_valid(response.native_blocks) is False
+    if isinstance(search_item.get("action"), dict):
+        assert any("opaque web_search_call action type" in r.message for r in caplog.records)
+
+    events = [
+        {"type": "response.output_item.done", "output_index": 0, "item": deepcopy(search_item)},
+        {"type": "response.output_text.delta", "delta": "完成"},
+        {"type": "response.output_item.done", "output_index": 1, "item": deepcopy(message)},
+        {"type": "response.completed", "response": deepcopy(body)},
+    ]
+    streamed = fold_stream_events(
+        events,
+        provider_id="fake",
+        fallback_model="test",
+        profile=resolve_profile("codex-relay-hosted-tools"),
+    )
+    assert streamed.text == "完成"
+    assert streamed.web_search == response.web_search
+
+    # 循环内续接（含 reasoning 与本地 function_call）：保留原序，显式 action=None 发包时省略。
+    reasoning = {"type": "reasoning", "summary": [], "encrypted_content": "enc_1"}
+    fn_call = {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "get_identity",
+        "arguments": "{}",
+    }
+    native_batch = [reasoning, deepcopy(search_item), fn_call]
+    messages = [
+        LLMConversationMessage(role="assistant", content="", native_content=native_batch),
+        LLMConversationMessage(role="tool", content="ok", tool_call_id="call_1"),
+    ]
+    payload = _payload(
+        _request(messages, allow_tool_calls=True, builtin_search=True),
+        _config(responses_profile="codex-relay-hosted-tools"),
+    )
+    replayed_ws = payload["input"][1]
+    assert replayed_ws["id"] == search_item["id"]
+    if search_item.get("action") is None:
+        assert "action" not in replayed_ws
+    else:
+        assert replayed_ws["action"] == search_item["action"]
+    # 发送副本裁剪不影响原始 native_content
+    assert ("action" in native_batch[1]) == ("action" in search_item)
+
+
+def test_search_optional_action_with_generated_image_and_empty_text():
+    items = [
+        {
+            "type": "web_search_call", "id": "ws_0", "status": "completed",
+            "action": {"type": "search", "query": "ref query", "queries": ["ref query"]},
+        },
+        {
+            "type": "web_search_call", "id": "ws_1", "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "details",
+                "queries": ["details"],
+                "sources": [{"type": "url", "url": "https://example.test/gallery"}],
+            },
+        },
+        {
+            "type": "web_search_call", "id": "ws_2", "status": "completed",
+            "action": {"type": "open_page", "url": "https://example.test/gallery"},
+        },
+        {"type": "web_search_call", "id": "ws_3", "status": "completed"},
+        {"type": "web_search_call", "id": "ws_4", "status": "completed"},
+        {**_IMAGE_CALL_ITEM, "action": "edit"},
+        {
+            "type": "message", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": "", "annotations": []}],
+        },
+    ]
+    body = _completed_body(items)
+    parsed = parse_responses_body(body, provider_id="fake", fallback_model="test")
+    assert parsed.text == ""
+    assert len(parsed.generated_images) == 1
+    assert sum(b.get("type") == "web_search_call" for b in parsed.native_blocks) == 5
+    assert parsed.web_search is not None
+    assert parsed.web_search.queries == ["ref query", "details"]
+    assert [s.url for s in parsed.web_search.sources] == ["https://example.test/gallery"]
+    assert len(parsed.web_search.raw_metadata["calls"]) == 5
+    assert parsed.web_search.raw_metadata["calls"][3] == {"type": "web_search_call"}
+    assert blocks_replay_valid(parsed.native_blocks) is False
+
+    def _done(seq: int, idx: int) -> dict:
+        return {
+            "type": "response.output_item.done",
+            "sequence_number": seq,
+            "output_index": idx,
+            "item": items[idx],
+        }
+
+    events = [
+        {"type": "response.created", "sequence_number": 0, "response": {"status": "in_progress"}},
+        _done(1, 0),
+        _done(2, 1),
+        _done(3, 2),
+        {
+            "type": "response.web_search_call.in_progress",
+            "sequence_number": 4, "item_id": "ws_3", "output_index": 3,
+        },
+        {
+            "type": "response.web_search_call.searching",
+            "sequence_number": 5, "item_id": "ws_3", "output_index": 3,
+        },
+        {
+            "type": "response.web_search_call.completed",
+            "sequence_number": 6, "item_id": "ws_3", "output_index": 3,
+        },
+        _done(7, 3),
+        _done(8, 4),
+        {"type": "keepalive", "sequence_number": 9},
+        _done(10, 5),
+        _done(11, 6),
+        {"type": "response.completed", "sequence_number": 12, "response": body},
+    ]
+    streamed = fold_stream_events(
+        events,
+        provider_id="fake",
+        fallback_model="test",
+        profile=resolve_profile("codex-relay-hosted-tools"),
+    )
+    assert len(streamed.generated_images) == 1
+    assert streamed.text == ""
+    assert streamed.web_search == parsed.web_search
+
+
+def test_search_action_null_queries_and_sources_accepted():
+    item = {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "action": {"type": "search", "query": "天气", "queries": None, "sources": None},
+    }
+    message = {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "晴"}],
+    }
+    response = parse_responses_body(
+        _completed_body([item, message]), provider_id="fake", fallback_model="test"
+    )
+    assert response.text == "晴"
+    assert response.web_search is not None
+    assert response.web_search.queries == ["天气"]
+    assert response.web_search.sources == []
+    assert blocks_replay_valid(response.native_blocks) is True
+
+    replay = LLMConversationMessage(
+        role="assistant", content=response.text, native_content=response.native_blocks
+    )
+    payload = _payload(
+        _request([replay], allow_tool_calls=True, builtin_search=True),
+        _config(responses_profile="codex-relay-hosted-tools"),
+    )
+    replayed_action = payload["input"][0]["action"]
+    assert replayed_action == {"type": "search", "query": "天气"}
+    # 发送副本裁剪不影响原始 native_blocks
+    assert response.native_blocks[0]["action"]["queries"] is None
+    assert response.native_blocks[0]["action"]["sources"] is None
 
 
 def test_relay_search_and_function_call_reconcile_and_pair_replay():
@@ -1839,8 +2303,15 @@ def test_relay_search_and_function_call_reconcile_and_pair_replay():
     messages = [LLMConversationMessage(role="assistant", content="",
                                       native_content=response.native_blocks),
                 LLMConversationMessage(role="tool", content="结果", tool_call_id="call_1")]
-    assert _payload(_request(messages, allow_tool_calls=True, builtin_search=True),
-                    _config(responses_profile="codex-relay-hosted-tools"))["input"][:2] == items
+    request = _request(messages, allow_tool_calls=True, builtin_search=True)
+    config = _config(responses_profile="codex-relay-hosted-tools")
+    original = _payload(request, config)
+    assert original["input"][:2] == items
+    config.responses_system_prompt_placement = "developer_input"
+    prefixed = _payload(request, config)
+    assert prefixed["input"][1:] == original["input"]
+    assert prefixed["tools"] == original["tools"]
+    assert prefixed["include"] == original["include"]
     corrupted = deepcopy(events)
     corrupted[-1]["response"] = deepcopy(body)
     corrupted[-1]["response"]["output"][0]["id"] = "other"
@@ -2211,3 +2682,1029 @@ def test_responses_optional_temperature_omitted_when_none():
 
     payload_zero = _payload(_request(messages, temperature=0.0))
     assert payload_zero["temperature"] == 0.0
+
+
+@pytest.mark.parametrize("event_type", ["error", "response.failed"])
+@pytest.mark.parametrize("code", ["server_error", "insufficient_quota"])
+def test_gap_before_error_preserves_classification(event_type, code, caplog):
+    error = {"code": code, "message": "provider detail"}
+    body = {"error": error}
+    event = body if event_type == "error" else {"response": body}
+    with pytest.raises(LLMProviderError, match=code) as exc:
+        _fold([{"type": "response.created", "sequence_number": 0},
+               {"type": "response.in_progress", "sequence_number": 2},
+               {"type": event_type, "sequence_number": 4, **event}], "codex-http-relay")
+    if code == "insufficient_quota":
+        assert exc.value.status_code == 400
+    elif event_type == "error":
+        assert exc.value.transport
+    else:
+        assert exc.value.status_code == 500
+    assert "outcome=rejected reason=upstream_failure" in caplog.text
+    assert "gaps=2 first_expected=1 first_received=2" in caplog.text
+    assert code not in caplog.text
+    assert error["message"] not in caplog.text
+
+
+@pytest.mark.parametrize("damage", ["missing_done", "partial", "text", "args", "duplicate",
+                                    "backwards", "bool", "missing_output", "missing_index"])
+def test_relay_gap_requires_complete_matching_output(damage):
+    chunks = deepcopy(RESPONSES_TEXT_CHUNKS)
+    terminal = chunks.pop()
+    output = terminal["response"]["output"]
+    output.append({"type": "function_call", "name": "read", "arguments": "{}", "call_id": "c"})
+    chunks.extend([
+        {"type": "response.output_item.done", "sequence_number": 6,
+         "output_index": 0, "item": deepcopy(output[0])},
+        {"type": "response.function_call_arguments.delta", "sequence_number": 7,
+         "output_index": 1, "delta": "{}"},
+        {"type": "response.output_item.done", "sequence_number": 8,
+         "output_index": 1, "item": deepcopy(output[1])},
+        {**terminal, "sequence_number": 9},
+    ])
+    if damage == "missing_done":
+        chunks.pop(-2)
+    elif damage == "partial":
+        del output[1]["arguments"]
+    elif damage == "missing_output":
+        output.clear()
+    elif damage == "text":
+        chunks[2]["delta"] = "错"
+    elif damage == "args":
+        chunks[-3]["delta"] = "{"
+    elif damage == "missing_index":
+        del chunks[-2]["output_index"]
+    else:
+        chunks[-2]["sequence_number"] = {"bool": True, "duplicate": 7, "backwards": 3}[damage]
+    with pytest.raises(LLMProviderError, match="流畸形"):
+        _fold(chunks, "codex-http-relay")
+
+
+@pytest.mark.parametrize("sequence", [0, 2])
+@pytest.mark.parametrize("event", [
+    {"type": "response.incomplete", "response": {"status": "incomplete", "output": [{"type": []}]}},
+    {"type": "response.failed", "response": {"error": {"code": []}}},
+    {"type": "error", "error": {"code": {}}},
+])
+async def test_invalid_terminal_types_do_not_trigger_nonstream_retry(sequence, event):
+    class InvalidTerminalClient(OpenAIResponsesProviderClient):
+        fallback_calls = 0
+
+        async def _complete_stream(self, request):
+            return _fold([{**event, "sequence_number": sequence}], "codex-http-relay")
+
+        async def _complete_non_stream(self, request):
+            self.fallback_calls += 1
+            raise AssertionError("Malformed terminals must not cause a second request")
+
+    client = InvalidTerminalClient(_config(stream_enabled=True))
+    with pytest.raises(LLMProviderError):
+        await client.complete(_request([LLMConversationMessage("user", "test")]))
+    assert client.fallback_calls == 0
+
+
+def _shared_text_sequence():
+    chunks = deepcopy(RESPONSES_TEXT_CHUNKS)
+    terminal = chunks.pop()
+    item = terminal["response"]["output"][0]
+    item["id"] = "msg_1"
+    chunks[-1].update(sequence_number=3, item_id="msg_1", output_index=0, content_index=0)
+    chunks.extend([
+        {"type": "response.output_item.done", "sequence_number": 4, "output_index": 0,
+         "item": deepcopy(item)},
+        terminal,
+    ])
+    return chunks
+
+
+def test_verified_text_done_can_share_sequence_only_on_relay(caplog):
+    caplog.set_level("DEBUG", logger=fold_stream_events.__module__)
+    chunks = _shared_text_sequence()
+    assert _fold(chunks, "codex-http-relay").text == "你好，世界"
+    with pytest.raises(LLMProviderError, match="序号"):
+        _fold(chunks, "openai-public")
+    fold_logs = [r for r in caplog.records if r.name == fold_stream_events.__module__]
+    verified, rejected = fold_logs
+    assert verified.levelno == logging.DEBUG
+    assert "outcome=verified reason=verified" in verified.getMessage()
+    assert "shared_text_done=True" in verified.getMessage()
+    assert rejected.levelno == logging.WARNING
+    assert "outcome=rejected reason=invalid_sequence" in rejected.getMessage()
+    for value in ("你好，世界", "msg_1", "fake", "gpt-test"):
+        assert all(value not in record.getMessage() for record in fold_logs)
+
+
+def test_stream_fold_log_failure_preserves_business_result(monkeypatch):
+    def fail_log(*args, **kwargs):
+        raise RuntimeError("sink unavailable")
+
+    monkeypatch.setattr(
+        f"{fold_stream_events.__module__}.logger.log", fail_log,
+    )
+    assert _fold(RESPONSES_TEXT_CHUNKS).text == "你好，世界"
+    with pytest.raises(LLMProviderError) as exc:
+        _fold([])
+    assert exc.value.transport
+
+
+def test_shared_text_sequence_after_a_completed_reasoning_item():
+    chunks = _shared_text_sequence()
+    for event in chunks[2:]:
+        event["sequence_number"] += 1
+        if "output_index" in event:
+            event["output_index"] += 1
+    reasoning = {
+        "type": "reasoning", "id": "rs_first", "summary": [],
+        "encrypted_content": "synthetic-reasoning",
+    }
+    chunks.insert(2, {
+        "type": "response.output_item.done", "sequence_number": 2,
+        "output_index": 0, "item": deepcopy(reasoning),
+    })
+    chunks[-1]["response"]["output"].insert(0, reasoning)
+
+    response = _fold(chunks, "codex-http-relay")
+    assert response.text == "你好，世界"
+    assert response.native_blocks == chunks[-1]["response"]["output"]
+
+
+@pytest.mark.parametrize("sequence_gap", [False, True])
+@pytest.mark.parametrize("repeated_summary", [False, True])
+def test_relay_summary_reconciliation_four_cell_matrix(sequence_gap, repeated_summary, caplog):
+    caplog.set_level(logging.WARNING, logger="quickquip.llm.provider.openai_responses.stream")
+    summary = [{"type": "summary_text", "text": "Checked sources"}]
+    items = [
+        {"type": "reasoning", "id": "rs_a", "summary": [], "encrypted_content": "opaque-a"},
+        {"type": "reasoning", "id": "rs_b", "summary": summary, "encrypted_content": "opaque-b"},
+        {"type": "message", "id": "msg_a", "role": "assistant", "content": [
+            {"type": "output_text", "text": "Here is the result."},
+        ]},
+    ]
+    events = [
+        {"type": "response.created"},
+        {"type": "response.reasoning_summary_text.delta", "item_id": "rs_b", "output_index": 1,
+         "summary_index": 0, "delta": "Checked sources"},
+        {"type": "response.output_text.delta", "item_id": "msg_a", "output_index": 2,
+         "content_index": 0, "delta": "Here is the result."},
+    ]
+    for position, item in enumerate(items):
+        events.append({"type": "response.output_item.done", "output_index": position, "item": item})
+    terminal_items = deepcopy(items)
+    if repeated_summary:
+        terminal_items[0]["summary"] = [{"text": "Checked sources", "type": "summary_text"}]
+    events.append({"type": "response.completed", "response": _completed_body(terminal_items)})
+    for sequence, event in enumerate(events):
+        event["sequence_number"] = sequence + int(sequence_gap and sequence > 0)
+
+    snapshot = deepcopy(events)
+    response = _fold(events, "codex-http-relay")
+    assert events == snapshot  # Original trace payload stays untouched.
+    assert response.text == "Here is the result."
+    assert response.native_blocks == items
+    assert response.thinking_blocks == [
+        {"type": "reasoning", "reasoning_content": "Checked sources"}
+    ]
+    assert response.tool_calls == []
+    if sequence_gap or repeated_summary:
+        (record,) = caplog.records
+        assert record.levelno == logging.WARNING
+        assert "outcome=verified reason=verified" in record.getMessage()
+        assert f"reconciled_duplicate_summary={repeated_summary}" in record.getMessage()
+        if sequence_gap:
+            assert "gaps=1 first_expected=1 first_received=2" in record.getMessage()
+        for private_value in ("Checked sources", "Here is the result.", "opaque-a", "rs_b"):
+            assert private_value not in record.getMessage()
+
+    if repeated_summary:
+        for non_relay in ("openai-public", "responses-plaintext-reasoning"):
+            with pytest.raises(LLMProviderError):
+                _fold(deepcopy(events), non_relay)
+
+
+@pytest.mark.parametrize("damage", [
+    "item_id", "content_index", "output_index", "bool_index", "first_delta", "done_text",
+    "missing_index", "missing_done", "partial_terminal", "other_item", "backwards",
+    "not_adjacent", "duplicate_delta", "wrong_part", "empty_id", "missing_text",
+    "finished_item", "incomplete", "later_delta",
+])
+def test_unverified_shared_sequence_fails_closed(damage):
+    chunks = _shared_text_sequence()
+    done, item, terminal = chunks[-3:]
+    if damage in ("item_id", "content_index", "output_index"):
+        done[damage] = "other" if damage == "item_id" else 1
+    elif damage == "bool_index":
+        done["content_index"] = False
+    elif damage == "first_delta":
+        chunks[2]["item_id"] = "other"
+    elif damage == "done_text":
+        done["text"] = "，世界"
+    elif damage == "missing_index":
+        del item["output_index"]
+    elif damage == "missing_done":
+        chunks.pop(-2)
+    elif damage == "partial_terminal":
+        terminal["response"]["output"] = []
+    elif damage == "other_item":
+        item["item"]["id"] = terminal["response"]["output"][0]["id"] = "other"
+    elif damage == "backwards":
+        done["sequence_number"] = 2
+    elif damage == "not_adjacent":
+        chunks.insert(-3, {"type": "response.metadata"})
+    elif damage == "duplicate_delta":
+        chunks.insert(-3, dict(chunks[3], delta=""))
+    elif damage == "wrong_part":
+        for event in chunks[2:5]:
+            event["content_index"] = 1
+    elif damage == "empty_id":
+        for event in chunks[2:5]:
+            event["item_id"] = ""
+        item["item"]["id"] = terminal["response"]["output"][0]["id"] = ""
+    elif damage == "finished_item":
+        chunks.pop(-2)
+        chunks.insert(2, item)
+        for index, event in enumerate(chunks[:5]):
+            event["sequence_number"] = index
+        done["sequence_number"] = 4
+    elif damage == "incomplete":
+        terminal["type"] = "response.incomplete"
+        terminal["response"]["status"] = "incomplete"
+    elif damage == "later_delta":
+        chunks.insert(-2, dict(chunks[3], sequence_number=4, delta=""))
+        item["sequence_number"] = 5
+        terminal["sequence_number"] = 6
+    elif damage == "missing_text":
+        del done["text"]
+    with pytest.raises(LLMProviderError):
+        _fold(chunks, "codex-relay-hosted-tools")
+
+
+@pytest.mark.parametrize(("item_id", "content_index"), [("other", 0), ("other", 1), ("msg_1", 1)])
+def test_shared_sequence_checks_later_parts_even_when_combined_text_matches(item_id, content_index):
+    chunks = _shared_text_sequence()
+    for message in (chunks[-2]["item"], chunks[-1]["response"]["output"][0]):
+        message["content"].append({"type": "output_text", "text": "！"})
+    chunks.insert(-2, dict(chunks[3], sequence_number=4, delta="！",
+                           item_id=item_id, content_index=content_index))
+    chunks[-2]["sequence_number"] = 5
+    chunks[-1]["sequence_number"] = 6
+    if item_id == "msg_1":
+        assert _fold(chunks, "codex-http-relay").text == "你好，世界！"
+    else:
+        with pytest.raises(LLMProviderError):
+            _fold(chunks, "codex-http-relay")
+
+
+# ── PR 3a: 统一条目/分段坐标校验与限定空保活隔离 ──────────────────────────────
+
+
+def _keepalive_stream(prelude_overrides: dict | None = None) -> list[dict]:
+    prelude: dict = {
+        "type": "response.output_text.delta",
+        "item_id": "SSE-Keep-Alive",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": "",
+        "SSE-Keep-Alive": True,
+    }
+    if prelude_overrides:
+        prelude.update(prelude_overrides)
+    msg = {
+        "type": "message",
+        "id": "msg_ka_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "保活正文", "annotations": []}],
+    }
+    return [
+        prelude,
+        {"type": "response.created", "sequence_number": 0},
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": msg,
+        },
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 2,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "msg_ka_1",
+            "delta": "保活正文",
+        },
+        {
+            "type": "response.output_text.done",
+            "sequence_number": 3,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "msg_ka_1",
+            "text": "保活正文",
+        },
+        {"type": "response.output_item.done", "sequence_number": 4, "output_index": 0, "item": msg},
+        {
+            "type": "response.completed",
+            "sequence_number": 5,
+            "response": _completed_body([msg]),
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("profile_id", "should_pass"),
+    [
+        ("codex-http-relay", True),
+        ("codex-relay-hosted-tools", True),
+        ("codex-relay-standalone-search", True),
+        ("codex-relay-hosted-tools-with-webrun", True),
+        ("openai-public", False),
+        ("responses-plaintext-reasoning", False),
+    ],
+)
+def test_verified_keepalive_prelude_only_exempt_on_relay_profiles(profile_id, should_pass, caplog):
+    caplog.set_level(logging.DEBUG, logger="quickquip.llm.provider.openai_responses.stream")
+    events = _keepalive_stream()
+    if should_pass:
+        response = _fold(events, profile_id)
+        assert response.text == "保活正文"
+        assert "keepalive_prelude=True" in caplog.text
+    else:
+        with pytest.raises(LLMProviderError):
+            _fold(events, profile_id)
+        assert "keepalive_prelude=False" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "non_empty_delta",
+        "keepalive_false",
+        "keepalive_string",
+        "keepalive_int",
+        "seq_zero",
+        "seq_one",
+        "output_index_one",
+        "content_index_one",
+        "bool_output_index",
+        "next_not_created",
+        "next_created_seq_one",
+        "not_leading",
+    ],
+)
+def test_keepalive_prelude_variants_cannot_borrow_exemption(mutation):
+    events = _keepalive_stream()
+    if mutation == "non_empty_delta":
+        events[0]["delta"] = "x"
+    elif mutation == "keepalive_false":
+        events[0]["SSE-Keep-Alive"] = False
+    elif mutation == "keepalive_string":
+        events[0]["SSE-Keep-Alive"] = "true"
+    elif mutation == "keepalive_int":
+        events[0]["SSE-Keep-Alive"] = 1
+    elif mutation == "seq_zero":
+        events[0]["sequence_number"] = 0
+    elif mutation == "seq_one":
+        events[0]["sequence_number"] = 1
+    elif mutation == "output_index_one":
+        events[0]["output_index"] = 1
+    elif mutation == "content_index_one":
+        events[0]["content_index"] = 1
+    elif mutation == "bool_output_index":
+        events[0]["output_index"] = False
+    elif mutation == "next_not_created":
+        events[1]["type"] = "response.in_progress"
+    elif mutation == "next_created_seq_one":
+        events[1]["sequence_number"] = 1
+    elif mutation == "not_leading":
+        ka = events.pop(0)
+        events.insert(1, ka)
+    with pytest.raises(LLMProviderError):
+        _fold(events, "codex-relay-hosted-tools")
+
+
+def _coordinated_text_stream(*, refusal: bool = False) -> list[dict]:
+    part_type = "refusal" if refusal else "output_text"
+    val_key = "refusal" if refusal else "text"
+    msg = {
+        "type": "message",
+        "id": "msg_c",
+        "role": "assistant",
+        "status": "completed",
+        "content": [
+            {"type": part_type, val_key: "A"},
+            {"type": part_type, val_key: "B"},
+        ],
+    }
+    return [
+        {"type": "response.created", "sequence_number": 0},
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": msg,
+        },
+        {
+            "type": f"response.{part_type}.delta",
+            "sequence_number": 2,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "msg_c",
+            "delta": "A",
+        },
+        {
+            "type": f"response.{part_type}.done",
+            "sequence_number": 3,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "msg_c",
+            val_key: "A",
+        },
+        {
+            "type": "response.content_part.done",
+            "sequence_number": 4,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "msg_c",
+            "part": {"type": part_type, val_key: "A"},
+        },
+        {
+            "type": f"response.{part_type}.delta",
+            "sequence_number": 5,
+            "output_index": 0,
+            "content_index": 1,
+            "item_id": "msg_c",
+            "delta": "B",
+        },
+        {
+            "type": f"response.{part_type}.done",
+            "sequence_number": 6,
+            "output_index": 0,
+            "content_index": 1,
+            "item_id": "msg_c",
+            val_key: "B",
+        },
+        {"type": "response.output_item.done", "sequence_number": 7, "output_index": 0, "item": msg},
+        {
+            "type": "response.completed",
+            "sequence_number": 8,
+            "response": _completed_body([msg]),
+        },
+    ]
+
+
+@pytest.mark.parametrize("refusal", [False, True])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "bool_content_index",
+        "negative_content_index",
+        "bool_output_index",
+        "negative_output_index",
+        "wrong_item_id",
+        "cross_part_index",
+        "done_conflict",
+        "done_conflict_without_delta",
+        "content_part_done_conflict",
+        "write_after_part_done",
+        "write_after_item_done",
+    ],
+)
+def test_unified_text_and_refusal_coordinate_checks_fail_closed(refusal, damage):
+    events = _coordinated_text_stream(refusal=refusal)
+    val_key = "refusal" if refusal else "text"
+    assert _fold(deepcopy(events), "openai-public").text == "AB"
+
+    if damage == "bool_content_index":
+        events[2]["content_index"] = False
+    elif damage == "negative_content_index":
+        events[2]["content_index"] = -1
+    elif damage == "bool_output_index":
+        events[2]["output_index"] = False
+    elif damage == "negative_output_index":
+        events[2]["output_index"] = -1
+    elif damage == "wrong_item_id":
+        events[2]["item_id"] = "msg_other"
+    elif damage == "cross_part_index":
+        events[2]["content_index"] = 1
+    elif damage == "done_conflict":
+        events[3][val_key] = "X"
+    elif damage == "done_conflict_without_delta":
+        events.pop(2)
+        events[2][val_key] = "X"
+        for seq, ev in enumerate(events):
+            ev["sequence_number"] = seq
+    elif damage == "content_part_done_conflict":
+        events[4]["part"][val_key] = "X"
+    elif damage == "write_after_part_done":
+        events.insert(5, dict(events[2], delta=""))
+        for seq, ev in enumerate(events):
+            ev["sequence_number"] = seq
+    elif damage == "write_after_item_done":
+        events.insert(8, dict(events[5], delta=""))
+        for seq, ev in enumerate(events):
+            ev["sequence_number"] = seq
+
+    with pytest.raises(LLMProviderError):
+        _fold(events, "openai-public")
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "bool_summary_index",
+        "negative_summary_index",
+        "summary_done_conflict",
+        "summary_write_after_item_done",
+        "ciphertext_conflict",
+    ],
+)
+def test_unified_reasoning_coordinate_and_ciphertext_checks_fail_closed(damage):
+    r0 = {
+        "type": "reasoning",
+        "id": "rs_0",
+        "summary": [{"type": "summary_text", "text": "S0"}],
+        "encrypted_content": "enc_0",
+    }
+    r1 = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [{"type": "summary_text", "text": "S1"}],
+        "encrypted_content": "enc_1",
+    }
+    msg = {
+        "type": "message",
+        "id": "msg_r",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "ok"}],
+    }
+    events = [
+        {"type": "response.created", "sequence_number": 0},
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": deepcopy(r0),
+        },
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "sequence_number": 2,
+            "output_index": 0,
+            "summary_index": 0,
+            "item_id": "rs_0",
+            "delta": "S0",
+        },
+        {
+            "type": "response.reasoning_summary_text.done",
+            "sequence_number": 3,
+            "output_index": 0,
+            "summary_index": 0,
+            "item_id": "rs_0",
+            "text": "S0",
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 4,
+            "output_index": 0,
+            "item": deepcopy(r0),
+        },
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 5,
+            "output_index": 1,
+            "item": deepcopy(r1),
+        },
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "sequence_number": 6,
+            "output_index": 1,
+            "summary_index": 0,
+            "item_id": "rs_1",
+            "delta": "S1",
+        },
+        {
+            "type": "response.reasoning_summary_text.done",
+            "sequence_number": 7,
+            "output_index": 1,
+            "summary_index": 0,
+            "item_id": "rs_1",
+            "text": "S1",
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 8,
+            "output_index": 1,
+            "item": deepcopy(r1),
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 9,
+            "output_index": 2,
+            "item": deepcopy(msg),
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 10,
+            "response": _completed_body([deepcopy(r0), deepcopy(r1), deepcopy(msg)]),
+        },
+    ]
+    assert _fold(deepcopy(events), "codex-relay-hosted-tools").text == "ok"
+
+    if damage == "bool_summary_index":
+        events[2]["summary_index"] = False
+    elif damage == "negative_summary_index":
+        events[2]["summary_index"] = -1
+    elif damage == "summary_done_conflict":
+        events[3]["text"] = "TAMPERED"
+    elif damage == "summary_write_after_item_done":
+        # Cross-item write targeting already-closed output_index=0.
+        events[7]["output_index"] = 0
+        events[7]["item_id"] = "rs_0"
+    elif damage == "ciphertext_conflict":
+        events[-1]["response"]["output"][0]["encrypted_content"] = "enc_tampered"
+
+    with pytest.raises(LLMProviderError):
+        _fold(events, "codex-relay-hosted-tools")
+
+
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "wrong_item_id",
+        "cross_part_index",
+        "done_text_conflict",
+        "write_after_done",
+        "write_after_item_done",
+        "item_done_content_conflict",
+    ],
+)
+def test_plaintext_reasoning_coordinate_and_lifecycle_checks_fail_closed(alias, damage):
+    prefix = "response.reasoning" if alias else "response.reasoning_text"
+    r0 = {
+        "type": "reasoning",
+        "id": "rs_pt",
+        "content": [
+            {"type": "reasoning_text", "text": "P1"},
+            {"type": "reasoning_text", "text": "P2"},
+        ],
+    }
+    msg = {
+        "type": "message",
+        "id": "msg_pt",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "ok"}],
+    }
+    events = [
+        {"type": "response.created", "sequence_number": 0},
+        {
+            "type": "response.output_item.added",
+            "sequence_number": 1,
+            "output_index": 0,
+            "item": deepcopy(r0),
+        },
+        {
+            "type": f"{prefix}.delta",
+            "sequence_number": 2,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "rs_pt",
+            "delta": "P1",
+        },
+        {
+            "type": f"{prefix}.done",
+            "sequence_number": 3,
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": "rs_pt",
+            "text": "P1",
+        },
+        {
+            "type": f"{prefix}.delta",
+            "sequence_number": 4,
+            "output_index": 0,
+            "content_index": 1,
+            "item_id": "rs_pt",
+            "delta": "P2",
+        },
+        {
+            "type": f"{prefix}.done",
+            "sequence_number": 5,
+            "output_index": 0,
+            "content_index": 1,
+            "item_id": "rs_pt",
+            "text": "P2",
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 6,
+            "output_index": 0,
+            "item": deepcopy(r0),
+        },
+        {
+            "type": "response.output_item.done",
+            "sequence_number": 7,
+            "output_index": 1,
+            "item": deepcopy(msg),
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 8,
+            "response": _completed_body([deepcopy(r0), deepcopy(msg)]),
+        },
+    ]
+    ok_res = _fold(deepcopy(events), "responses-plaintext-reasoning")
+    assert ok_res.text == "ok"
+    assert ok_res.thinking_blocks[0]["reasoning_content"] == "P1P2"
+
+    if damage == "wrong_item_id":
+        events[2]["item_id"] = "rs_other"
+    elif damage == "cross_part_index":
+        events[2]["content_index"] = 1
+    elif damage == "done_text_conflict":
+        events[3]["text"] = "TAMPERED"
+    elif damage == "write_after_done":
+        events.insert(4, dict(events[2], delta=""))
+        for seq, ev in enumerate(events):
+            ev["sequence_number"] = seq
+    elif damage == "write_after_item_done":
+        events.insert(7, dict(events[4], delta=""))
+        for seq, ev in enumerate(events):
+            ev["sequence_number"] = seq
+    elif damage == "item_done_content_conflict":
+        events[6]["item"]["content"][0]["text"] = "TAMPERED"
+
+    with pytest.raises(LLMProviderError):
+        _fold(events, "responses-plaintext-reasoning")
+
+
+@pytest.mark.parametrize("profile_id", ["openai-public", "codex-http-relay"])
+def test_non_plaintext_profiles_reject_plaintext_reasoning_stream_alias(profile_id):
+    events = [
+        {"type": "response.created", "sequence_number": 0},
+        {"type": "response.reasoning.delta", "sequence_number": 1, "delta": "step"},
+        {"type": "response.reasoning.done", "sequence_number": 2, "text": "step"},
+        {
+            "type": "response.completed",
+            "sequence_number": 3,
+            "response": _completed_body(
+                [
+                    {
+                        "type": "reasoning",
+                        "id": "rs_np",
+                        "content": [{"type": "reasoning_text", "text": "step"}],
+                    },
+                    {
+                        "type": "message",
+                        "id": "msg_np",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "ok"}],
+                    },
+                ]
+            ),
+        },
+    ]
+    with pytest.raises(LLMProviderError, match="不支持的 reasoning content"):
+        _fold(events, profile_id)
+
+
+def test_coordinate_less_done_guards_non_iterable_terminal_content():
+    for event_type, item_type in (
+        ("response.output_text.done", "message"),
+        ("response.reasoning_text.done", "reasoning"),
+    ):
+        events = [
+            {"type": "response.created", "sequence_number": 0},
+            {"type": event_type, "sequence_number": 1, "text": "x"},
+            {
+                "type": "response.completed",
+                "sequence_number": 2,
+                "response": _completed_body(
+                    [{"type": item_type, "role": "assistant", "content": 123}]
+                ),
+            },
+        ]
+        with pytest.raises(LLMProviderError):
+            _fold(events, "responses-plaintext-reasoning")
+
+
+# ── PR 3b: 重复 reasoning 摘要最小证明与负例边界 ─────────────────────────────
+
+
+def _duplicated_summary_stream(
+    *, with_gap: bool = True, with_shared_text_done: bool = False
+) -> list[dict]:
+    summary = [{"type": "summary_text", "text": "**核验结果**"}]
+    r0_done = {"type": "reasoning", "id": "rs_0", "summary": [], "encrypted_content": "enc_0"}
+    r1_done = {"type": "reasoning", "id": "rs_1", "summary": summary, "encrypted_content": "enc_1"}
+    msg = {
+        "type": "message",
+        "id": "msg_2",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "最终回复"}],
+    }
+    r0_term = {**deepcopy(r0_done), "summary": [{"text": "**核验结果**", "type": "summary_text"}]}
+    events: list[dict] = [
+        {"type": "response.created"},
+        {"type": "response.output_item.added", "output_index": 0, "item": deepcopy(r0_done)},
+        {"type": "response.output_item.done", "output_index": 0, "item": deepcopy(r0_done)},
+        {"type": "response.output_item.added", "output_index": 1, "item": deepcopy(r1_done)},
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": 1,
+            "summary_index": 0,
+            "item_id": "rs_1",
+            "delta": "**核验结果**",
+        },
+        {
+            "type": "response.reasoning_summary_text.done",
+            "output_index": 1,
+            "summary_index": 0,
+            "item_id": "rs_1",
+            "text": "**核验结果**",
+        },
+        {"type": "response.output_item.done", "output_index": 1, "item": deepcopy(r1_done)},
+        {"type": "response.output_item.added", "output_index": 2, "item": deepcopy(msg)},
+        {
+            "type": "response.output_text.delta",
+            "output_index": 2,
+            "content_index": 0,
+            "item_id": "msg_2",
+            "delta": "最终回复",
+        },
+        {
+            "type": "response.output_text.done",
+            "output_index": 2,
+            "content_index": 0,
+            "item_id": "msg_2",
+            "text": "最终回复",
+        },
+        {"type": "response.output_item.done", "output_index": 2, "item": deepcopy(msg)},
+        {
+            "type": "response.completed",
+            "response": _completed_body([r0_term, deepcopy(r1_done), deepcopy(msg)]),
+        },
+    ]
+    seq = 0
+    for idx, ev in enumerate(events):
+        if with_gap and idx == 8:
+            seq += 4
+        if with_shared_text_done and ev["type"] == "response.output_text.done":
+            seq -= 1
+        ev["sequence_number"] = seq
+        seq += 1
+    return events
+
+
+def test_independent_identical_reasoning_summaries_are_both_preserved():
+    summary = [{"type": "summary_text", "text": "**同文独立摘要**"}]
+    r0 = {
+        "type": "reasoning", "id": "rs_0", "summary": deepcopy(summary), "encrypted_content": "e0",
+    }
+    r1 = {
+        "type": "reasoning", "id": "rs_1", "summary": deepcopy(summary), "encrypted_content": "e1",
+    }
+    msg = {
+        "type": "message",
+        "id": "msg_2",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "ok"}],
+    }
+    events = [
+        {"type": "response.created", "sequence_number": 0},
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "sequence_number": 1,
+            "output_index": 0,
+            "summary_index": 0,
+            "item_id": "rs_0",
+            "delta": "**同文独立摘要**",
+        },
+        {"type": "response.output_item.done", "sequence_number": 2, "output_index": 0, "item": r0},
+        {
+            "type": "response.reasoning_summary_text.delta",
+            "sequence_number": 3,
+            "output_index": 1,
+            "summary_index": 0,
+            "item_id": "rs_1",
+            "delta": "**同文独立摘要**",
+        },
+        {"type": "response.output_item.done", "sequence_number": 4, "output_index": 1, "item": r1},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 5,
+            "output_index": 2,
+            "content_index": 0,
+            "item_id": "msg_2",
+            "delta": "ok",
+        },
+        {"type": "response.output_item.done", "sequence_number": 6, "output_index": 2, "item": msg},
+        {
+            "type": "response.completed",
+            "sequence_number": 7,
+            "response": _completed_body([deepcopy(r0), deepcopy(r1), deepcopy(msg)]),
+        },
+    ]
+    response = _fold(events, "codex-relay-hosted-tools")
+    assert response.native_blocks[0]["summary"] == summary
+    assert response.native_blocks[1]["summary"] == summary
+    assert response.thinking_blocks == [
+        {"type": "reasoning", "reasoning_content": "**同文独立摘要****同文独立摘要**"}
+    ]
+
+
+def test_duplicated_summary_with_shared_text_done_and_gap():
+    events = _duplicated_summary_stream(with_gap=True, with_shared_text_done=True)
+    response = _fold(deepcopy(events), "codex-relay-hosted-tools")
+    assert response.text == "最终回复"
+    assert len(response.native_blocks) == 3
+    assert response.native_blocks[0]["summary"] == []
+    assert response.thinking_blocks == [{"type": "reasoning", "reasoning_content": "**核验结果**"}]
+
+    # Broken shared text done combined with duplicated summary must still reject.
+    broken = deepcopy(events)
+    broken[9]["text"] = "被篡改"
+    with pytest.raises(LLMProviderError):
+        _fold(broken, "codex-relay-hosted-tools")
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "cipher_changed_r0",
+        "cipher_changed_r1",
+        "wrong_attribution_item_id",
+        "wrong_attribution_output_index",
+        "summary_done_conflict",
+        "missing_summary_delta",
+        "accompanied_by_tool",
+        "accompanied_by_image",
+        "missing_done0_summary_key",
+        "multi_part_summary",
+        "same_reasoning_ids",
+    ],
+)
+def test_duplicated_summary_minimal_proof_rejects_boundary_violations(damage):
+    events = _duplicated_summary_stream(with_gap=True)
+    if damage == "cipher_changed_r0":
+        events[-1]["response"]["output"][0]["encrypted_content"] = "enc_tampered"
+    elif damage == "cipher_changed_r1":
+        events[-1]["response"]["output"][1]["encrypted_content"] = "enc_tampered"
+    elif damage == "wrong_attribution_item_id":
+        events[4]["item_id"] = "rs_0"
+    elif damage == "wrong_attribution_output_index":
+        events[4]["output_index"] = 0
+    elif damage == "summary_done_conflict":
+        events[5]["text"] = "**冲突摘要**"
+    elif damage == "missing_summary_delta":
+        events.pop(4)
+    elif damage == "accompanied_by_tool":
+        fc = {
+            "type": "function_call",
+            "id": "fc_3",
+            "call_id": "call_3",
+            "name": "read",
+            "arguments": "{}",
+            "status": "completed",
+        }
+        events.insert(
+            -1,
+            {
+                "type": "response.output_item.done",
+                "sequence_number": 99,
+                "output_index": 3,
+                "item": fc,
+            },
+        )
+        events[-1]["sequence_number"] = 100
+        events[-1]["response"]["output"].append(deepcopy(fc))
+    elif damage == "accompanied_by_image":
+        img = {
+            "type": "image_generation_call", "id": "ig_3", "status": "completed", "result": "aGk=",
+        }
+        events.insert(
+            -1,
+            {
+                "type": "response.output_item.done",
+                "sequence_number": 99,
+                "output_index": 3,
+                "item": img,
+            },
+        )
+        events[-1]["sequence_number"] = 100
+        events[-1]["response"]["output"].append(deepcopy(img))
+    elif damage == "missing_done0_summary_key":
+        events[2]["item"].pop("summary")
+    elif damage == "multi_part_summary":
+        extra = {"type": "summary_text", "text": "**第二段**"}
+        events[6]["item"]["summary"].append(deepcopy(extra))
+        events[-1]["response"]["output"][1]["summary"].append(deepcopy(extra))
+        events[-1]["response"]["output"][0]["summary"].append(deepcopy(extra))
+    elif damage == "same_reasoning_ids":
+        events[2]["item"]["id"] = events[-1]["response"]["output"][0]["id"] = "rs_1"
+
+    with pytest.raises(LLMProviderError):
+        _fold(events, "codex-relay-hosted-tools")

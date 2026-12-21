@@ -7,13 +7,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from weakref import WeakValueDictionary
 
 from nonebot.exception import ActionFailed
 
+from quickquip.common.bot_action_trace import bot_action_trace, log_bot_action_trace
+from quickquip.common.rate_limit import RateLimitDecision
 from quickquip.llm.agent_records import DeliveryReceipt, DeliveryStatus
+from quickquip.llm.session import SessionInvalidated
 
 if TYPE_CHECKING:
     from nonebot.adapters.onebot.v11 import Message as OneBotMessage
@@ -229,6 +235,7 @@ async def send_with_reply_fallback(
     reply_to_message_id: Any,
     Message: type[OneBotMessage],
     MessageSegment: type[OneBotMessageSegment],
+    check_current: Callable[[], None] | None = None,
 ) -> Any:
     """带引用段发送：协议端显式拒绝（ActionFailed）时去段重发，正文必达。
 
@@ -243,6 +250,8 @@ async def send_with_reply_fallback(
         return await send(quoted)
     except ActionFailed:
         logger.warning("引用段发送被协议端拒绝，去引用重发正文", exc_info=True)
+        if check_current is not None:
+            check_current()
         return await send(message)
 
 
@@ -270,6 +279,22 @@ def build_llm_reply_message(
 
 # 同 scope 相邻发送开始时间的最小间隔（§6.2）：进程内节流表。
 _LAST_SEND_AT: dict[str, float] = {}
+_SEND_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def _scope_send_lock(scope_key: str) -> asyncio.Lock:
+    lock = _SEND_LOCKS.get(scope_key)
+    if lock is None:
+        lock = _SEND_LOCKS[scope_key] = asyncio.Lock()
+    return lock
+
+
+async def _wait_for_send(scope_key: str, interval_ms: int) -> None:
+    last = _LAST_SEND_AT.get(scope_key)
+    if last is not None and interval_ms > 0:
+        wait = interval_ms / 1000 - (time.monotonic() - last)
+        if wait > 0:
+            await asyncio.sleep(wait)
 
 _DEFAULT_INTERVAL_MS = 800
 
@@ -282,9 +307,192 @@ def reply_interval_ms(svc: Any) -> int:
         return _DEFAULT_INTERVAL_MS
 
 
+async def send_final_reply(
+    svc, result: dict[str, Any], *, scope_key: str, send, message,
+    Message, MessageSegment, reply_to_message_id: Any = None,
+) -> Any:
+    """Serialize the final single send with Turn batches in the same scope."""
+    fence = result.get("delivery_fence")
+
+    def check_current() -> None:
+        if fence is not None:
+            svc.assert_reply_current(fence)
+
+    async with _scope_send_lock(scope_key):
+        await _wait_for_send(scope_key, reply_interval_ms(svc))
+        try:
+            check_current()
+            _LAST_SEND_AT[scope_key] = time.monotonic()
+            return await send_with_reply_fallback(
+                send, message, reply_to_message_id=reply_to_message_id,
+                Message=Message, MessageSegment=MessageSegment, check_current=check_current,
+            )
+        except SessionInvalidated:
+            return None
+
+
 def reset_delivery_throttle() -> None:
     """测试隔离用：清空节流表。"""
     _LAST_SEND_AT.clear()
+
+
+_RATE_LIMIT_NOTICE_COOLDOWN_SECONDS = 30.0
+_RATE_LIMIT_NOTICE_MAX_KEYS = 4096
+_LAST_RATE_LIMIT_NOTICE_AT: dict[tuple[str, str], float] = {}
+
+
+def _prune_rate_limit_notice_cooldowns(now: float, cooldown_seconds: float) -> None:
+    if len(_LAST_RATE_LIMIT_NOTICE_AT) <= _RATE_LIMIT_NOTICE_MAX_KEYS:
+        return
+    for key, ts in list(_LAST_RATE_LIMIT_NOTICE_AT.items()):
+        if now - ts >= cooldown_seconds:
+            del _LAST_RATE_LIMIT_NOTICE_AT[key]
+    while len(_LAST_RATE_LIMIT_NOTICE_AT) > _RATE_LIMIT_NOTICE_MAX_KEYS:
+        oldest = min(_LAST_RATE_LIMIT_NOTICE_AT, key=lambda k: _LAST_RATE_LIMIT_NOTICE_AT[k])
+        del _LAST_RATE_LIMIT_NOTICE_AT[oldest]
+
+
+def reset_rate_limit_notice_cooldowns() -> None:
+    """测试隔离用：清空显式 LLM 限流提示冷却表。"""
+    _LAST_RATE_LIMIT_NOTICE_AT.clear()
+
+
+def check_llm_chat_rate_limit(
+    limiter: Any,
+    user_id: int | str,
+    *,
+    group_id: int | str | None = None,
+) -> RateLimitDecision:
+    """检查显式 LLM 限流并返回结构化决策；兼容仅实现 allow() 的测试替身。"""
+    check_fn = getattr(limiter, "check_and_allow", None)
+    if callable(check_fn):
+        return check_fn("llm_chat", user_id, group_id=group_id)
+    allowed = bool(limiter.allow("llm_chat", user_id, group_id=group_id))
+    return RateLimitDecision(allowed=allowed, reason="" if allowed else "rate_limited")
+
+
+def format_llm_rate_limit_notice(decision: RateLimitDecision, *, chat_type: str) -> str:
+    wait_s = math.ceil(decision.retry_after_seconds) if decision.retry_after_seconds > 0 else 0
+    if decision.reason == "global_limit":
+        prefix = "当前群内提问太密集啦" if chat_type == "group" else "当前提问太密集啦"
+    else:
+        prefix = "提问太频繁啦"
+    if wait_s > 0:
+        return f"{prefix}，稍等约 {wait_s} 秒再试吧。"
+    return f"{prefix}，稍等片刻再试吧。"
+
+
+async def notify_llm_chat_rate_limited(
+    decision: RateLimitDecision,
+    *,
+    chat_type: str,
+    scope_key: str,
+    group_id: int | str | None,
+    user_id: int | str,
+    incoming_message_id: str,
+    incoming_preview: str,
+    trigger_source: str,
+    source: str,
+    send: Callable[[Any], Awaitable[Any]],
+    Message: type[OneBotMessage],
+    MessageSegment: type[OneBotMessageSegment],
+    reply_to_message_id: Any = None,
+    interval_ms: int = _DEFAULT_INTERVAL_MS,
+    cooldown_seconds: float = _RATE_LIMIT_NOTICE_COOLDOWN_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> bool:
+    """显式 LLM 命中限流时的可观测性记录与带冷却轻量提示。"""
+    reason = decision.reason or "rate_limited"
+    logger.warning(
+        "llm_chat rate limited: chat_type=%s scope=%s user_id=%s incoming_message_id=%s "
+        "reason=%s global=%d/%d user=%d/%d window=%ds retry_after=%.1fs",
+        chat_type,
+        scope_key,
+        user_id,
+        incoming_message_id,
+        reason,
+        decision.global_used,
+        decision.global_limit,
+        decision.user_used,
+        decision.user_limit,
+        decision.window_seconds,
+        decision.retry_after_seconds,
+    )
+    reason_code = (
+        f"llm_chat.rate_limited.{decision.reason}"
+        if decision.reason and decision.reason != "rate_limited"
+        else "llm_chat.rate_limited"
+    )
+    reason_detail = (
+        f"显式 LLM 触发（{trigger_source}）命中限流：{reason}"
+        f"（global={decision.global_used}/{decision.global_limit}, "
+        f"user={decision.user_used}/{decision.user_limit}, "
+        f"window={decision.window_seconds}s）"
+    )
+    with bot_action_trace(
+        trigger_kind="explicit_llm",
+        reason_code=reason_code,
+        reason_detail=reason_detail,
+        rule_name="llm_chat",
+        chat_type=chat_type,
+        group_id=group_id,
+        user_id=user_id,
+        incoming_message_id=incoming_message_id,
+        incoming_preview=incoming_preview,
+        llm_used=False,
+        source=source,
+    ):
+        log_bot_action_trace(
+            api="rate_limit",
+            data={
+                "group_id": group_id,
+                "user_id": user_id,
+                "message_type": chat_type,
+            },
+            outcome="rate_limited",
+        )
+
+    cooldown_target = "__global__" if decision.reason == "global_limit" else str(user_id)
+    cooldown_key = (scope_key, cooldown_target)
+    now = clock()
+    last = _LAST_RATE_LIMIT_NOTICE_AT.get(cooldown_key)
+    if cooldown_seconds > 0 and last is not None and now - last < cooldown_seconds:
+        return False
+    if cooldown_seconds > 0:
+        _LAST_RATE_LIMIT_NOTICE_AT[cooldown_key] = now
+        _prune_rate_limit_notice_cooldowns(now, cooldown_seconds)
+
+    notice_text = format_llm_rate_limit_notice(decision, chat_type=chat_type)
+    notice_message = Message([MessageSegment.text(notice_text)])
+    try:
+        async with _scope_send_lock(scope_key):
+            await _wait_for_send(scope_key, max(0, int(interval_ms)))
+            _LAST_SEND_AT[scope_key] = time.monotonic()
+            with bot_action_trace(
+                trigger_kind="explicit_llm",
+                reason_code="llm_chat.rate_limit_notice",
+                reason_detail=reason_detail,
+                rule_name="llm_chat",
+                chat_type=chat_type,
+                group_id=group_id,
+                user_id=user_id,
+                incoming_message_id=incoming_message_id,
+                incoming_preview=incoming_preview,
+                reply_preview=notice_text,
+                llm_used=False,
+                source=source,
+            ):
+                await send_with_reply_fallback(
+                    send,
+                    notice_message,
+                    reply_to_message_id=reply_to_message_id,
+                    Message=Message,
+                    MessageSegment=MessageSegment,
+                )
+    except Exception:
+        logger.warning("llm_chat 限流提示发送失败 scope=%s", scope_key, exc_info=True)
+        return False
+    return True
 
 
 class OneBotDeliverySink:
@@ -303,30 +511,50 @@ class OneBotDeliverySink:
 
     def __init__(
         self,
-        send: Callable[[str], Awaitable[Any]],
+        send: Callable[[str], Awaitable[Any]] | None = None,
         *,
         scope_key: str,
         interval_ms: int = 800,
+        send_chunk: Callable[[str, bool, Callable[[], None] | None], Awaitable[Any]] | None = None,
     ) -> None:
-        self._send = send
+        if send_chunk is None:
+            assert send is not None
+
+            async def send_chunk(text, first, check_current):
+                return await send(text)
+
+        self._send_chunk = send_chunk
         self._scope_key = scope_key
-        self._interval_seconds = max(0, int(interval_ms)) / 1000.0
-        # 仅成功回执的可见文本：供冷却缓存/trace 预览消费；失败不污染
-        # （零成功交付不得触发冷却确认）。
+        self._interval_ms = max(0, int(interval_ms))
         self.sent_texts: list[str] = []
 
+    @asynccontextmanager
+    async def turn_batch(self, check_current: Callable[[], None] | None = None):
+        async with _scope_send_lock(self._scope_key):
+            first = True
+
+            async def send(delivery_id: str, payload: dict[str, Any]) -> DeliveryReceipt:
+                nonlocal first
+                await _wait_for_send(self._scope_key, self._interval_ms)
+                if check_current is not None:
+                    check_current()
+                _LAST_SEND_AT[self._scope_key] = time.monotonic()
+                receipt = await self._deliver(str(payload.get("text", "")), first, check_current)
+                first = False
+                return receipt
+
+            yield send
+
     async def __call__(self, delivery_id: str, payload: dict[str, Any]) -> DeliveryReceipt:
-        text = str(payload.get("text", ""))
-        if self._interval_seconds:
-            last = _LAST_SEND_AT.get(self._scope_key)
-            if last is not None:
-                wait = self._interval_seconds - (time.monotonic() - last)
-                if wait > 0:
-                    await asyncio.sleep(wait)
-            _LAST_SEND_AT[self._scope_key] = time.monotonic()
+        async with self.turn_batch() as send:
+            return await send(delivery_id, payload)
+
+    async def _deliver(
+        self, text: str, first: bool, check_current: Callable[[], None] | None,
+    ) -> DeliveryReceipt:
         try:
-            resp = await self._send(text)
-        except asyncio.CancelledError:
+            resp = await self._send_chunk(text, first, check_current)
+        except (asyncio.CancelledError, SessionInvalidated):
             raise
         except Exception as exc:
             lowered = str(exc).lower()
@@ -375,14 +603,12 @@ def make_matcher_sink(
 ) -> OneBotDeliverySink:
     reply_id = _normalize_reply_id(reply_to_message_id)
 
-    async def _send(text: str):
-        nonlocal reply_id
+    async def _send(text: str, first: bool, check_current):
         message = text_only_message(text, Message, MessageSegment, resolve_mention=resolve_mention)
-        # 引用段只挂首个 chunk：消费后即置空，后续 chunk 纯文本。
-        current, reply_id = reply_id, None
         resp = await send_with_reply_fallback(
             matcher.send, message,
-            reply_to_message_id=current, Message=Message, MessageSegment=MessageSegment,
+            reply_to_message_id=reply_id if first else None,
+            Message=Message, MessageSegment=MessageSegment, check_current=check_current,
         )
         if (
             resolve_mention is not None
@@ -392,7 +618,8 @@ def make_matcher_sink(
             commit_mentions(scope_key, message, cooldown_seconds=cooldown_seconds)
         return resp
 
-    return OneBotDeliverySink(_send, scope_key=scope_key, interval_ms=interval_ms)
+    return OneBotDeliverySink(scope_key=scope_key, interval_ms=interval_ms,
+                              send_chunk=_send)
 
 
 def make_group_bot_sink(
@@ -411,13 +638,12 @@ def make_group_bot_sink(
     async def _send_message(message) -> Any:
         return await bot.send_group_msg(group_id=int(group_id), message=message)
 
-    async def _send(text: str):
-        nonlocal reply_id
+    async def _send(text: str, first: bool, check_current):
         message = text_only_message(text, Message, MessageSegment, resolve_mention=resolve_mention)
-        current, reply_id = reply_id, None
         resp = await send_with_reply_fallback(
             _send_message, message,
-            reply_to_message_id=current, Message=Message, MessageSegment=MessageSegment,
+            reply_to_message_id=reply_id if first else None,
+            Message=Message, MessageSegment=MessageSegment, check_current=check_current,
         )
         if (
             resolve_mention is not None
@@ -429,7 +655,8 @@ def make_group_bot_sink(
             )
         return resp
 
-    return OneBotDeliverySink(_send, scope_key=str(group_id), interval_ms=interval_ms)
+    return OneBotDeliverySink(scope_key=str(group_id), interval_ms=interval_ms,
+                              send_chunk=_send)
 
 
 def make_private_bot_sink(
@@ -448,7 +675,7 @@ def record_final_receipt(svc, result: dict[str, Any], sent_msg_id: str) -> None:
     """关闭开关模式下的最终单发回执：新链路用确切 row_id 回填兼容列（§4.1）。"""
     import logging as _logging
 
-    row_id = result.get("agent_turn_row_id")
+    row_id = result.get("assistant_row_id") or result.get("agent_turn_row_id")
     if row_id and sent_msg_id:
         try:
             svc.store.set_first_chunk_message_id(int(row_id), sent_msg_id)
@@ -458,7 +685,7 @@ def record_final_receipt(svc, result: dict[str, Any], sent_msg_id: str) -> None:
                 "final receipt backfill failed for row %s", row_id, exc_info=True
             )
             return
-    if sent_msg_id:
+    if sent_msg_id and "delivery_fence" not in result:
         scope_key = str(result.get("scope_key", "")) or None
         if scope_key:
             svc.store.update_last_assistant_message_id(scope_key, sent_msg_id)

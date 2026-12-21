@@ -12,25 +12,29 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from quickquip.common.sensitive_filter import (
-    DEFAULT_OUTPUT_FALLBACK,
-    SensitiveFilter,
-    log_hits as _log_sensitive_hits,
+from quickquip.common.sensitive_filter import SensitiveFilter
+from quickquip.llm.generated_images import (
+    DROP_REASON_OUTBOUND_CAP,
+    DROP_REASON_OVERSIZE,
+    DROP_REASON_RATE_LIMITED,
 )
 from quickquip.llm.image_preprocessor import ImageDescription
+from quickquip.llm.image_routing import RECENT_IMAGE_CONTEXT_PREFIX
 from quickquip.llm.persona_compiler import match_persona_lore
 from quickquip.llm.reply_presentation import PreparedReply, plain_reply, prepare_reply
-from quickquip.llm.reply_types import ChatTurnRequest, ReplyResult
+from quickquip.llm.reply_types import ChatTurnRequest, ReplyFence, ReplyResult
 from quickquip.llm.provider import LLMRequest
 from quickquip.llm.session import SessionIdentity
 
 if TYPE_CHECKING:
+    from quickquip.common.recent_message_buffer import RecentSceneSnapshot
     from quickquip.llm.config import PersonaConfig, ProviderConfig
-    from quickquip.llm.epoch import EpochKey, EpochParams
+    from quickquip.llm.epoch import EpochKey, EpochParams, EpochRead
     from quickquip.llm.persona_compiler import PersonaV3Compiled
     from quickquip.llm.provider import LLMResponse
     from quickquip.llm.settings import ResolvedGroupSettings
-    from quickquip.llm.tools import LLMConversationMessage, LLMToolSpec
+    from quickquip.llm.tools import LLMConversationMessage
+    from quickquip.llm.surface_plan import SurfacePlan
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +60,8 @@ def reply_result(
     images: list[str] | None = None,
     scope_key: str | None = None,
     agent_turn_row_id: int | None = None,
+    delivery_fence: ReplyFence | None = None,
+    assistant_row_id: int | None = None,
     cancelled_reason: str | None = None,
 ) -> ReplyResult:
     """回复返回 dict 的唯一构造点：基础四键恒在，其余键按路径显式携带。"""
@@ -75,6 +81,10 @@ def reply_result(
         result["scope_key"] = scope_key
     if agent_turn_row_id is not None:
         result["agent_turn_row_id"] = agent_turn_row_id
+    if delivery_fence is not None:
+        result["delivery_fence"] = delivery_fence
+    if assistant_row_id is not None:
+        result["assistant_row_id"] = assistant_row_id
     if cancelled_reason is not None:
         # 本轮在生成前被取消（如被动触发排队超耐心）：适配层据此跳过
         # 发送确认类副作用（冷却/统计），不得当作已发送。
@@ -248,6 +258,9 @@ class TurnRequestAssembler:
     epoch_params: "EpochParams"
     provider: "ProviderConfig"
     scene_patch_snapshot: list[dict[str, str]] | None
+    epoch_read: EpochRead
+    check_session: Callable[[], None]
+    get_moderation_cutoff: Callable[[], float | None]
 
     # 当轮消息材料（规范化后）
     mentioned_qq_ids: list[str] | None
@@ -257,6 +270,7 @@ class TurnRequestAssembler:
     memories: list[dict[str, object]]
     effective_image_urls: list[str]
     recent_images_source: list[dict[str, str]] | None
+    recent_image_snapshot: RecentSceneSnapshot | None
     request_quoted_image_urls: list[str]
     request_forward_image_urls: list[str]
     quoted_is_bot_self: bool
@@ -266,13 +280,9 @@ class TurnRequestAssembler:
     is_non_vision: bool
 
     # 请求静态段（system_prompt 已含 session_preset 的渲染效果）
-    tool_specs: list["LLMToolSpec"]
-    builtin_search_active: bool
+    surface_plan: SurfacePlan
     system_prompt: str
 
-    tools_allowed: bool = False
-    get_tool_specs: Callable[[], list["LLMToolSpec"]] | None = None
-    get_loaded_tool_names: Callable[[], Sequence[str]] | None = None
 
     # 装配产物（assemble() 每次重建）
     history: list[dict[str, object]] = field(default_factory=list)
@@ -293,6 +303,7 @@ class TurnRequestAssembler:
 
     def assemble(self) -> LLMRequest:
         """首轮和预算重建复用已消费的补丁，按最新历史重新去重。"""
+        self.check_session()
         self.history, self.participants, self.scene_patch, self.projected_segments = (
             self.load_history(
                 chat_id=self.chat_id,
@@ -310,6 +321,7 @@ class TurnRequestAssembler:
                 epoch_params=self.epoch_params,
                 provider=self.provider,
                 replay_budget=self.replay_budget,
+                epoch_read=self.epoch_read,
             )
         )
         mention_profiles = self.collect_mention_profiles(
@@ -338,11 +350,7 @@ class TurnRequestAssembler:
         envelope_kwargs: dict[str, Any] = {
             "participants": self.participants,
             "mention_profiles": mention_profiles,
-            "provider_id": self.provider.id,
-            "history_enabled": self.history_enabled,
         }
-        if self.get_loaded_tool_names is not None:
-            envelope_kwargs["extra_loaded_names"] = self.get_loaded_tool_names()
         if matched_lore:
             envelope_kwargs["persona_lore"] = matched_lore
         self.envelope_parts = self.build_turn_envelope(
@@ -357,12 +365,30 @@ class TurnRequestAssembler:
             + f"\n当前发言者 QQ={self.user_id}，角色={self.sender_role}，"
             f"消息 ID={self.message_id or '未知'}")
         self.turn_envelope = "\n".join(self.envelope_parts.values())
+        recent_images = (
+            self.recent_images_source if self.recent_image_snapshot is None
+            else self.recent_image_snapshot.messages
+        )
+        descriptions = self.image_descriptions
+        if recent_images is not None and self.include_recent_images:
+            cutoff = self.get_moderation_cutoff()
+            recent_images = [
+                row for row in recent_images
+                if (cutoff is None or not isinstance(row.get("created_at"), (int, float))
+                    or row["created_at"] > cutoff)
+            ]
+            urls = {url for row in recent_images for url in row.get("image_urls", [])}
+            descriptions = [
+                description for description in descriptions
+                if (not description.context_label.startswith(RECENT_IMAGE_CONTEXT_PREFIX)
+                    or description.source_url in urls)
+            ]
         message_kwargs: dict[str, Any] = {
             "prompt": self.trimmed_prompt,
             "image_urls": self.effective_image_urls,
             "history": self.history,
             "recent_messages": self.scene_patch,
-            "recent_images_messages": self.recent_images_source,
+            "recent_images_messages": recent_images,
             "chat_type": self.chat_type,
             "group_id": str(self.chat_id),
             "current_sender_name": self.sender_name,
@@ -376,7 +402,7 @@ class TurnRequestAssembler:
             "quoted_is_bot_self": self.quoted_is_bot_self,
             "forward_text": self.forward_text,
             "forward_image_urls": self.request_forward_image_urls,
-            "image_descriptions": self.image_descriptions or None,
+            "image_descriptions": descriptions or None,
             "include_recent_images": self.include_recent_images and not self.is_non_vision,
             "turn_envelope": self.turn_envelope,
             "projected_history_segments": self.projected_segments,
@@ -392,20 +418,39 @@ class TurnRequestAssembler:
             messages=self.messages,
             temperature=self.provider.temperature,
             max_output_tokens=self.provider.max_output_tokens,
-            tools=(
-                self.get_tool_specs()
-                if self.get_tool_specs is not None
-                else self.tool_specs
-            ),
-            allow_tool_calls=self.tools_allowed,
+            tools=list(self.surface_plan.tool_specs),
+            allow_tool_calls=self.surface_plan.allow_tool_calls,
             tool_choice="auto",
-            builtin_search=self.builtin_search_active,
+            builtin_search=self.surface_plan.builtin_search_active,
             reasoning_effort=self.settings.reasoning_effort or None,
         )
 
 
 # 空正文且未放宽 allow_empty 时的兜底占位（用户可见，单一事实来源）。
 EMPTY_REPLY_PLACEHOLDER = "模型没有返回可显示的文本。"
+GENERATED_IMAGE_OVERSIZE_PLACEHOLDER = (
+    "模型生成的图片体积过大且无法压缩到可发送大小，未能送达。"
+)
+GENERATED_IMAGE_RATE_LIMITED_PLACEHOLDER = "触发生图频率限制，本次未发送图片。"
+GENERATED_IMAGE_CAP_PLACEHOLDER = "本次生成的图片数量已达上限，未能继续发送。"
+
+_GENERATED_IMAGE_DROP_PLACEHOLDERS = (
+    (DROP_REASON_OVERSIZE, GENERATED_IMAGE_OVERSIZE_PLACEHOLDER),
+    (DROP_REASON_RATE_LIMITED, GENERATED_IMAGE_RATE_LIMITED_PLACEHOLDER),
+    (DROP_REASON_OUTBOUND_CAP, GENERATED_IMAGE_CAP_PLACEHOLDER),
+)
+
+
+def resolve_empty_reply_placeholder(
+    generated_image_drops: Sequence[str] = (),
+) -> str:
+    """无正文且无外发图片时，按生图丢弃原因选择用户可见兜底文案。"""
+    if generated_image_drops:
+        drop_set = set(generated_image_drops)
+        for reason, placeholder in _GENERATED_IMAGE_DROP_PLACEHOLDERS:
+            if reason in drop_set:
+                return placeholder
+    return EMPTY_REPLY_PLACEHOLDER
 
 
 def finalize_reply(
@@ -416,40 +461,47 @@ def finalize_reply(
     sensitive: SensitiveFilter,
     scope_key: str,
     allow_empty: bool = False,
+    empty_placeholder: str = EMPTY_REPLY_PLACEHOLDER,
+    prepared: PreparedReply | None = None,
 ) -> PreparedReply:
-    """输出后处理：剥推理头、折叠空行、内置搜索来源块与敏感词输出扫描。
-
-    敏感命中只观察不改变重试；blocked 时正文与落库共用 fallback 文本
-    （毒化下一轮上下文的内容不落 history）。``allow_empty``：响应携带
-    模型产出图片而无正文时保持空文本（占位提示会跟图片一起发给用户）。
-    """
-    prepared = prepare_reply(
-        response, empty_placeholder="" if allow_empty else EMPTY_REPLY_PLACEHOLDER,
-    )
-    text = prepared.text
-
-    if response.web_search is not None:
+    """Finalize the prepared output, reusing the recorded projection when available."""
+    if prepared is None:
+        prepared = prepare_reply(
+            response,
+            sensitive_scan=sensitive.scan if sensitive.is_loaded else None,
+            scope_key=scope_key,
+        )
+    report = prepared.web_search
+    if report is not None:
         logger.info(
-            "LLM built-in web search: provider=%s model=%s queries=%s sources=%s",
+            "LLM built-in web search: provider=%s model=%s query_count=%d sources=%s",
             provider_id,
             model,
-            response.web_search.queries,
-            [source.url for source in response.web_search.sources],
+            len(report.queries),
+            [source.url for source in report.sources],
         )
-
-    if sensitive.is_loaded:
-        output_scan = sensitive.scan(text)
-        if output_scan.hits:
-            _log_sensitive_hits("output", scope_key, output_scan)
-        if output_scan.blocked:
-            return plain_reply(DEFAULT_OUTPUT_FALLBACK)
+    if not prepared.text and not allow_empty:
+        return plain_reply(empty_placeholder or EMPTY_REPLY_PLACEHOLDER)
     return prepared
 
 
 def finalize_reply_text(
-    response: "LLMResponse", *, provider_id: str, model: str,
-    sensitive: SensitiveFilter, scope_key: str, allow_empty: bool = False,
+    response: "LLMResponse",
+    *,
+    provider_id: str,
+    model: str,
+    sensitive: SensitiveFilter,
+    scope_key: str,
+    allow_empty: bool = False,
+    empty_placeholder: str = EMPTY_REPLY_PLACEHOLDER,
 ) -> str:
     """Canonical saved reply, including citations; display projection is separate."""
-    return finalize_reply(response, provider_id=provider_id, model=model, sensitive=sensitive,
-                          scope_key=scope_key, allow_empty=allow_empty).text
+    return finalize_reply(
+        response,
+        provider_id=provider_id,
+        model=model,
+        sensitive=sensitive,
+        scope_key=scope_key,
+        allow_empty=allow_empty,
+        empty_placeholder=empty_placeholder,
+    ).text

@@ -76,6 +76,47 @@ def test_zero_false_empty_object_and_style_replace_provider_defaults(tmp_path):
     assert resolved.temperature == 0
 
 
+@pytest.mark.parametrize("limit", [None, 1, 128])
+def test_provider_concurrency_serializes_as_provider_wide_setting(tmp_path, limit):
+    doc = document()
+    doc["providers"][0]["max_concurrency"] = limit
+    serialized = json.loads(json.dumps(validate_document(doc)))
+    config = compile_document(serialized, tmp_path)
+    assert serialized["providers"][0]["max_concurrency"] == limit
+    assert resolve_model_provider(config, "p", "short").max_concurrency == limit
+    assert "max_concurrency" not in effective_parameters(doc, "p", "org/model")
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, 129, 2.0, "2"])
+def test_provider_concurrency_rejects_invalid_values_in_document_and_legacy(tmp_path, value):
+    doc = document()
+    doc["providers"][0]["max_concurrency"] = value
+    with pytest.raises(ConfigError) as error:
+        validate_document(doc)
+    assert error.value.field_path == "providers[0].max_concurrency"
+
+    path = tmp_path / "llm.toml"
+    path.write_text(f"{MIN_LLM_CONFIG_TOML}\nmax_concurrency = {json.dumps(value)}\n",
+                    encoding="utf-8")
+    assert "openai-main" not in load_llm_config(path).providers
+    with pytest.raises(ConfigError) as migration_error:
+        migrate_legacy(path)
+    assert migration_error.value.code == "invalid_legacy_provider"
+
+
+def test_provider_concurrency_migrates_from_legacy_without_model_override(tmp_path):
+    path = tmp_path / "llm.toml"
+    path.write_text(f"{MIN_LLM_CONFIG_TOML}\nmax_concurrency = 4\n", encoding="utf-8")
+    assert load_llm_config(path).providers["openai-main"].max_concurrency == 4
+    migrated, _ = migrate_legacy(path)
+    provider = migrated["providers"][0]
+    assert provider["max_concurrency"] == 4
+    provider["models"][0]["parameters"]["max_concurrency"] = 2
+    with pytest.raises(ConfigError) as error:
+        validate_document(migrated)
+    assert error.value.field_path == "providers[0].models[0].parameters.max_concurrency"
+
+
 def test_null_inherits_and_sources_remain_unexpanded(tmp_path, monkeypatch):
     doc = document()
     doc["providers"][0]["parameters"]["user_agent"] = "${QQ_AGENT}"
@@ -223,6 +264,43 @@ def test_gemini_empty_response_recovery_defaults_and_model_overrides(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("provider_patterns", "model_patterns", "expected", "source"),
+    [
+        (None, None, None, "builtin"),
+        (["provider rule"], None, ["provider rule"], "provider"),
+        (["provider rule"], ["model rule"], ["model rule"], "model"),
+        (["provider rule"], [], [], "model"),
+    ],
+)
+def test_effective_moderation_patterns(
+    tmp_path, provider_patterns, model_patterns, expected, source,
+):
+    key = "moderation_rejection_patterns"
+    doc = document()
+    doc["providers"][0]["parameters"][key] = provider_patterns
+    doc["providers"][0]["models"][0]["parameters"][key] = model_patterns
+    compiled = compile_document(validate_document(doc), tmp_path)
+    assert resolve_model_provider(compiled, "p", "short").moderation_rejection_patterns == expected
+    effective = effective_parameters(doc, "p", "org/model")[key]
+    assert (effective["value"], effective["source"]) == (expected, source)
+
+
+@pytest.mark.parametrize(("toml_value", "expected"), [
+    ('[" custom rule ", "", "  ", 42]', ["custom rule", "42"]),
+    ("[]", []),
+])
+def test_migrate_legacy_moderation_patterns(tmp_path, toml_value, expected):
+    path = tmp_path / "llm.toml"
+    path.write_text(
+        f"{MIN_LLM_CONFIG_TOML}\nmoderation_rejection_patterns = {toml_value}\n",
+        encoding="utf-8",
+    )
+    migrated, _ = migrate_legacy(path)
+    config = compile_document(migrated, tmp_path)
+    assert config.providers["openai-main"].moderation_rejection_patterns == expected
+
+
+@pytest.mark.parametrize(
     "key,value",
     [
         ("temperature", -0.1),
@@ -231,6 +309,8 @@ def test_gemini_empty_response_recovery_defaults_and_model_overrides(tmp_path):
         ("gemini_empty_response_recovery", "true"),
         ("gemini_empty_response_recovery_max_output_tokens", 0),
         ("gemini_empty_response_recovery_max_output_tokens", 1_048_577),
+        ("moderation_rejection_patterns", "single string"),
+        ("moderation_rejection_patterns", ["pattern", 1]),
         ("retry_jitter", 2),
         ("agent_replay_loop_tokens", 511),
         ("timeout_seconds", 0),
@@ -371,7 +451,7 @@ output_per_mtok = 3.0
     assert list(frozen.pricing) == ["openai-main/gpt-test", "response-only"]
     assert list(config.pricing_references) == [("openai-main", "gpt-test")]
     assert config.pricing_references[("openai-main", "gpt-test")].input_per_mtok == 0
-    dropped = [c for c in report["changes"] if c["field_path"] == "pricing.response-only"]
+    dropped = [c for c in report["changes"] if c.get("model") == "response-only"]
     assert dropped[0]["kind"] == "unmatched_dropped"
     assert source.read_text() == original
     assert migrate_legacy(source)[0] == doc
@@ -435,7 +515,7 @@ def test_format_1_catch_all_prices_upgrade_to_single_provider_owners(tmp_path):
         {"provider_id": "ghost", "model": "m", **rate},
     ]
     upgraded, changes = upgrade_document(doc)
-    assert upgraded["format_version"] == 2
+    assert upgraded["format_version"] == 3
     kinds = [(c["kind"], c.get("provider_id")) for c in changes]
     assert kinds == [
         ("duplicate_dropped", "p"),
@@ -657,3 +737,180 @@ def test_existing_business_provider_style_survives_effective_model_resolution():
     assert resolve_model_provider(config, "p", "m").style_overrides == "existing-style"
     provider.model_parameters = {"m": {"style_overrides": ""}}
     assert resolve_model_provider(config, "p", "m").style_overrides == ""
+
+
+@pytest.mark.parametrize("key,value", [("input", []), ("instructions", ""), ("instructions", None)])
+def test_responses_placement_validates_effective_body(key, value):
+    doc = document()
+    provider = doc["providers"][0]
+    provider["protocol"] = "openai_responses"
+    base = provider["parameters"]
+    model = provider["models"][0]["parameters"]
+    field = "responses_system_prompt_placement"
+    base["extra_body"] = {key: value}
+    model.update({field: "developer_input", "extra_body": None})
+    with pytest.raises(ConfigError) as err:
+        validate_document(doc)
+    assert err.value.field_path == f"providers[0].parameters.extra_body.{key}"
+    model["extra_body"] = {}
+    validate_document(doc)
+    base[field] = "developer_input"
+    with pytest.raises(ConfigError):
+        validate_document(doc)
+    base["extra_body"] = {"metadata": {"tag": "ok"}}
+    model.update({field: None, "extra_body": {key: value}})
+    with pytest.raises(ConfigError) as err:
+        validate_document(doc)
+    assert err.value.field_path == f"providers[0].models[0].parameters.extra_body.{key}"
+    model[field] = "instructions"
+    validate_document(doc)
+
+
+def test_responses_placement_roundtrip_and_override(tmp_path):
+    from quickquip.llm.config_service import ConfigService
+    from quickquip.llm.config_store import projection_consistent
+
+    field = "responses_system_prompt_placement"
+    doc = document()
+    provider = doc["providers"][0]
+    provider["protocol"] = "openai_responses"
+    provider["parameters"][field] = "developer_input"
+    provider["models"][0]["parameters"][field] = None
+    service = ConfigService(tmp_path / "config.db", config_dir=tmp_path)
+    service.initialize()
+    first = service.replace(doc, service.read()["revision"])
+    config = compile_document(service.read()["document"], tmp_path)
+    assert resolve_model_provider(config, "p", "short").responses_system_prompt_placement == (
+        "developer_input"
+    )
+    override = resolve_model_provider(config, "p", "short", {field: "instructions"})
+    assert override.responses_system_prompt_placement == "instructions"
+    provider["models"][0]["parameters"][field] = "instructions"
+    service.replace(doc, first["revision"])
+    config = compile_document(service.read()["document"], tmp_path)
+    assert resolve_model_provider(config, "p", "short").responses_system_prompt_placement == (
+        "instructions"
+    )
+    with service.store.connect() as conn:
+        projection_consistent(conn)
+        for table in ("provider_parameters", "model_parameters"):
+            assert field not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def test_legacy_pack_cache_preserves_explicit_codex_without_unknown_field_warning(tmp_path):
+    source = tmp_path / "llm.toml"
+    legacy = MIN_LLM_CONFIG_TOML.replace('protocol = "openai"', 'protocol = "openai_responses"')
+    source.write_text(
+        legacy + '\nresponses_capability_pack_cache = true\nclient_fingerprint = "codex"\n',
+        encoding="utf-8",
+    )
+    doc, report = migrate_legacy(source)
+    provider = compile_document(doc, tmp_path).providers["openai-main"]
+    assert provider.responses_capability_pack_cache and provider.client_fingerprint == "codex"
+    assert not any(w.get("field_path", "").endswith(".client_fingerprint")
+                   for w in report["warnings"])
+
+
+def test_responses_instructions_placeholder_validation_and_env_literal(tmp_path, monkeypatch):
+    from quickquip.llm.config_document import environment_references
+    from quickquip.llm.config_legacy import load_llm_config
+    from quickquip.llm.config_service import ConfigService
+    from quickquip.llm.config_store import projection_consistent
+
+    field = "responses_instructions_placeholder"
+
+    # Empty / None omit sparsely
+    for empty in ("", None):
+        doc = document()
+        doc["providers"][0]["protocol"] = "openai_responses"
+        doc["providers"][0][field] = empty
+        validated = validate_document(doc)
+        assert field not in validated["providers"][0]
+        compiled_p = compile_document(validated, tmp_path).providers["p"]
+        assert compiled_p.responses_instructions_placeholder == ""
+
+    # Valid trimming, exact 256 code points, and literal ${ENV} preservation
+    doc = document()
+    doc["providers"][0]["protocol"] = "openai_responses"
+    doc["providers"][0][field] = "  Follow ${DO_NOT_EXPAND} developer instructions.  "
+    validated = validate_document(doc)
+    assert validated["providers"][0][field] == "Follow ${DO_NOT_EXPAND} developer instructions."
+    assert "DO_NOT_EXPAND" not in environment_references(validated)
+    monkeypatch.setenv("DO_NOT_EXPAND", "SECRET_LEAK")
+    compiled = compile_document(validated, tmp_path)
+    assert compiled.providers["p"].responses_instructions_placeholder == (
+        "Follow ${DO_NOT_EXPAND} developer instructions."
+    )
+
+    doc256 = document()
+    doc256["providers"][0]["protocol"] = "openai_responses"
+    doc256["providers"][0][field] = "测" * 256
+    assert validate_document(doc256)["providers"][0][field] == "测" * 256
+
+    # Invalid inputs rejected (including trailing/leading newline BEFORE strip!)
+    bad_values = [
+        123,
+        True,
+        "   ",
+        "\u200b",
+        " \u200b ",
+        "hello\n",
+        "\rhello",
+        "line1\nline2",
+        "tab\there",
+        "null\x00byte",
+        "sep\u2028line",
+        "sep\u2029para",
+        "del\x7fchar",
+        "c1\x85char",
+        "测" * 257,
+    ]
+    for bad in bad_values:
+        bad_doc = document()
+        bad_doc["providers"][0]["protocol"] = "openai_responses"
+        bad_doc["providers"][0][field] = bad
+        with pytest.raises(ConfigError) as err:
+            validate_document(bad_doc)
+        assert err.value.field_path == f"providers[0].{field}"
+
+    # Non-openai_responses protocol rejects non-empty placeholder
+    non_resp = document()
+    non_resp["providers"][0]["protocol"] = "openai"
+    non_resp["providers"][0][field] = "Follow developer instructions."
+    with pytest.raises(ConfigError) as err:
+        validate_document(non_resp)
+    assert err.value.field_path == f"providers[0].{field}"
+
+    # Model-level developer_input inherits provider placeholder; SQLite unchanged
+    doc_model = document()
+    provider = doc_model["providers"][0]
+    provider["protocol"] = "openai_responses"
+    provider[field] = "Follow the developer instructions."
+    provider["parameters"]["responses_system_prompt_placement"] = "instructions"
+    provider["models"][0]["parameters"]["responses_system_prompt_placement"] = "developer_input"
+    service = ConfigService(tmp_path / "placeholder.db", config_dir=tmp_path)
+    service.initialize()
+    service.replace(doc_model, service.read()["revision"])
+    cfg = compile_document(service.read()["document"], tmp_path)
+    resolved = resolve_model_provider(cfg, "p", "short")
+    assert resolved.responses_system_prompt_placement == "developer_input"
+    assert resolved.responses_instructions_placeholder == "Follow the developer instructions."
+    with service.store.connect() as conn:
+        projection_consistent(conn)
+        for table in ("provider_parameters", "model_parameters"):
+            assert field not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+    # Legacy TOML loading and migration preserve literal ${ENV} without unknown field warnings
+    source = tmp_path / "llm.toml"
+    legacy = MIN_LLM_CONFIG_TOML.replace('protocol = "openai"', 'protocol = "openai_responses"')
+    source.write_text(
+        legacy + '\nresponses_instructions_placeholder = "Use ${DO_NOT_EXPAND} literally."\n',
+        encoding="utf-8",
+    )
+    loaded = load_llm_config(source)
+    assert loaded.providers["openai-main"].responses_instructions_placeholder == (
+        "Use ${DO_NOT_EXPAND} literally."
+    )
+    migrated, report = migrate_legacy(source)
+    assert migrated["providers"][0][field] == "Use ${DO_NOT_EXPAND} literally."
+    assert not any(w.get("field_path", "").endswith(f".{field}") for w in report["warnings"])

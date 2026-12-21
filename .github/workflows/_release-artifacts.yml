@@ -121,6 +121,7 @@ jobs:
             "staging\config\llm.json.example", "staging\config\llm.toml.example", "staging\config\chat_rules.toml.example",
             "staging\config\generation.toml.example", "staging\config\games.toml.example",
             "staging\config\awakening.toml.example", "staging\config\sensitive_words.toml.example",
+            "staging\config\tieba.toml.example",
             "staging\config\niuniu_text.toml.example", "staging\config\niuniu_text_safe.toml.example",
             "staging\config\niuniu_text.toml", "staging\config\niuniu_text_safe.toml",
             "staging\config\personas.example\_shared.toml", "staging\config\personas.example\private-persona.toml",

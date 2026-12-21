@@ -44,11 +44,11 @@ God file、God function、God class、mega-controller、service locator、宽 co
 - 显式、单向地传递所需能力或领域接口，不传递完整应用对象、管理器或混合状态包。
 - 可以独立变化时，策略与传输/持久化分离，纯投影与变更分离，运行时状态与展示分离。
 - 新文件放在拥有其行为的最窄现有领域目录。目录根只保留入口、facade、注册表和真正的同级模块；单文件目录与纯转发层不制造伪分类。
-- 测试采用现有的 `unit/`、`integration/`、`web/` 等层级与领域组织。fixture 先归属最近的测试域，确有跨域复用契约后才提升为共享支持。
+- 测试采用现有的 `unit/`、`integration/`、`release/` 等层级与领域组织（Web Admin 后端测试归入 `unit/web/`）。fixture 先归属最近的测试域，确有跨域复用契约后才提升为共享支持。
 
 ## QuickQuip 分层规则
 
-- `chat/`、`llm/`、`games/`、`sts/`、`generation/`、`tieba/`、`search/` 和 `common/` 是框架无关业务域。它们不导入 NoneBot、不注册 matcher，也不依赖 Web 展示层。
+- `chat/`、`llm/`、`games/`、`sts/`、`generation/`、`tieba/`、`search/`、`configuration/`、`config_sync/`、`config_workspace/`、`environment/` 和 `common/` 是框架无关业务域。它们不导入 NoneBot、不注册 matcher，也不依赖 Web 展示层。
 - `common/` 不反向依赖任一业务域。
 - `adapters/nonebot/` 只负责 OneBot/NoneBot 事件、命令、调度与生命周期适配；纯业务算法下沉到拥有它的领域。
 - `plugins/` 只为 NoneBot 发现机制 re-export，不承载业务逻辑。

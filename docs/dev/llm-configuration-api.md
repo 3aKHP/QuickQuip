@@ -6,15 +6,18 @@
 
 前端表单语义、参数继承交互与验收清单见[前端交付契约](llm-configuration-frontend.md)；核心概念定义见[项目术语表](../glossary.md#config-draft)，在线与离线发布机制的依据见 [ADR-0023](adr/0023-online-and-offline-configuration-publication.md)。
 
-配置交换 JSON 当前 `format_version` 为 `2`，顶层固定包含 `providers`、`style_profiles`、`pricing`、`routes` 与 `settings`。渠道以公开 `id` 为稳定身份，模型以发往上游的 wire 名称为身份，跨处引用统一使用 `{provider_id, model}` 对象（兼容含 `/` 的模型名）。涉密认证字段只允许保存 `.env` 变量名或 `${VARIABLE}` 引用；导出文件、错误详情与审计日志均保留符号引用，绝不回传展开后的密钥明文。
+配置交换 JSON 当前 `format_version` 为 `3`，顶层固定包含 `providers`、`style_profiles`、`pricing`、`routes` 与 `settings`。渠道以公开 `id` 为稳定身份，模型以发往上游的 wire 名称为身份，跨处引用统一使用 `{provider_id, model}` 对象（兼容含 `/` 的模型名）。涉密认证字段只允许保存 `.env` 变量名或 `${VARIABLE}` 引用；导出文件、错误详情与审计日志均保留符号引用，绝不回传展开后的密钥明文。
 
-读取历史快照、导入配置或编译旧版 `format_version = 1` 文档时，后端按确定性规则将旧价格升级为 `format_version = 2`（要求每条价格明确绑定已存在的 `provider_id`）：形如 `渠道ID/模型` 的兜底条目归入对应渠道（若该渠道已存在同模型定价则丢弃兜底项）；不含渠道前缀的纯模型名仅在全局恰好只有一个尚未定价的渠道配置了该模型时自动归入该渠道，其余存在歧义或指向不存在渠道的旧条目一律移除。底层不可变历史快照保持原始字节不变，读取接口返回升级后的规范化结构。
+读取历史快照、导入配置或编译旧版 `format_version = 1`／`2` 文档时，后端按确定性规则自动升级为 `format_version = 3`：
+
+- **v1 价格升级**：要求每条价格明确绑定已存在的 `provider_id`。形如 `渠道ID/模型` 的兜底条目归入对应渠道（若该渠道已存在同模型定价则丢弃兜底项）；不含渠道前缀的纯模型名仅在全局恰好只有一个尚未定价的渠道配置了该模型时自动归入该渠道，其余存在歧义或指向不存在渠道的旧条目一律移除。
+- **v1／v2 工具与能力包升级**：移除已退役的 `settings.tools.discovery_*` 字段及 `enabled` 中的 `tool_search`／`tool_list` 条目；将旧版 `enabled_mode = "replace"` 且 `enabled = []` 提升为 `enabled_mode = "append"`（保持旧版空名单使用默认集合的意图）；补齐 `settings.tools` 主面预算默认值与 `settings.capability_packs` 默认结构。底层不可变历史快照保持原始字节不变，读取与预览接口返回升级后的规范化结构。
 
 ## 修订与读写
 
 | 请求 | 响应与行为 |
 |---|---|
-| `GET /metadata` | 返回请求参数与 `settings` 字段的类型、数值范围、枚举值、默认值、继承规则及可用 `client_fingerprints` |
+| `GET /metadata` | 返回当前 `format_version`、渠道固定字段 `provider_fields`、请求参数与 `settings` 字段的类型、数值范围、枚举值、默认值、继承规则，以及可用 `client_fingerprints`（含 `supports_pack_cache` 能力标记） |
 | `GET` 根路径（`?source=draft`） | 返回 `{revision, document}`；省略 `source` 默认读取 `draft`，也支持传 `published` 或具体快照修订号（根路径无末尾斜杠） |
 | `PUT` 根路径 | 请求体 `{expected_draft_revision, document, note?}`，完整替换当前草稿并返回 `{revision, document}` |
 | `GET /providers` | 返回 `{revision, version, providers}` 渠道摘要列表 |
@@ -54,7 +57,7 @@
 
 `/history` 包含在线应用、离线发布与模型探测曾经固定过的全部执行快照；某条快照是否成为线上生效配置，需结合对应控制任务结果与 `published_revision` 判断。`/diff` 对有序数组可能整段返回前后值，前端可按元素的业务主键整理增删改视图。
 
-模型计费严格按 `(provider_id, model)` 精确匹配请求发出的配置模型 ID（上游响应中回报的实际模型版本号仅写入观测记录）。校验器对缺少定价的已启用模型给出 `price_missing` 警告，对指向渠道未配置模型的孤立定价给出 `price_orphan` 警告，对导入 `format_version = 1` 时自动归属或剔除的价格逐条给出 `pricing_upgraded` 警告。单价填 `0` 表示免费，缺少定价条目表示未定价，缓存单价填 `null` 表示按基础输入单价计费；修改单价只影响后续新产生的调用，历史账单保持落库时计算的金额。
+模型计费严格按 `(provider_id, model)` 精确匹配请求发出的配置模型 ID（上游响应中回报的实际模型版本号仅写入观测记录）。校验器对缺少定价的已启用模型给出 `price_missing` 警告，对指向渠道未配置模型的孤立定价给出 `price_orphan` 警告，对导入 `format_version = 1` 时自动归属或剔除的价格逐条给出 `pricing_upgraded` 警告，对导入或读取 `format_version = 1`／`2` 时自动清理退役工具字段或提升旧空 `replace` 的变更逐条给出 `tools_upgraded` 警告。单价填 `0` 表示免费，缺少定价条目表示未定价，缓存单价填 `null` 表示按基础输入单价计费；修改单价只影响后续新产生的调用，历史账单保持落库时计算的金额。
 
 ## 版本标记
 
@@ -106,13 +109,15 @@ Python 部署与同步模块通过 `ConfigService.prepare_deployment` 固定部�
 }
 ```
 
-稳定机器错误码包括 `invalid_field`、`dependency_conflict`、`literal_secret`、`revision_conflict`、`operation_conflict`、`configuration_busy`、`database_busy`、`unsupported_schema`、`database_corrupt`、`stale_claim`、`probe_result_unconfirmed`、`profile_owned_header` 与 `profile_owned_body`。调用方应以 `code` 驱动分支逻辑，`message` 仅供界面提示。
+稳定机器错误码包括 `invalid_field`、`dependency_conflict`、`literal_secret`、`revision_conflict`、`operation_conflict`、`configuration_busy`、`database_busy`、`unsupported_schema`、`database_corrupt`、`stale_claim`、`probe_result_unconfirmed`、`profile_owned_header`、`profile_owned_body`、`surface_budget_exceeded`（主面工具预算超限）、`services_running`（离线发布或数据库恢复检测到运行中服务）与 `environment_management_disabled`（环境管理能力关闭时提交写接口）。调用方应以 `code` 驱动分支逻辑，`message` 仅供界面提示。
 
 修改接口约束后须重新运行 `python scripts/ci/export_llm_configuration_openapi.py` 并提交更新后的 OpenAPI 文件；回归测试采用隔离临时 SQLite 库与真实会话鉴权，覆盖跨进程建表、乐观锁竞争、任务租约、同源保护、导入预览与敏感字段脱敏。
 
 ## 请求指纹配置
 
-渠道固定字段 `client_fingerprint` 默认为 `"default"`，仅允许在渠道层级配置（模型 `parameters` 中传入该键会被校验器拒绝）。默认档位下，`openai`、`openai_responses`、`claude`、`gemini` 四类协议分别映射至 OpenCode 2、Codex、Claude Code 与 Gemini CLI 模板策略，并与显式指定同名模板适用完全一致的受管字段保护。`GET /metadata` 的 `client_fingerprints` 数组返回各模板的 `id`、`label` 与适用 `protocols` 供前端按协议筛选。
+渠道固定字段 `client_fingerprint` 默认为 `"default"`，仅允许在渠道层级配置（模型 `parameters` 中传入该键会被校验器拒绝）。默认档位下，`openai`、`openai_responses`、`claude`、`gemini` 四类协议分别映射至 OpenCode 2、Codex、Claude Code 与 Gemini CLI 模板策略，并与显式指定同名模板适用完全一致的受管字段保护。`GET /metadata` 的 `client_fingerprints` 数组返回各模板的 `id`、`label`、适用 `protocols` 及 `supports_pack_cache`（是否支持能力包跨任务缓存投影）供前端按协议筛选。
+
+渠道固定字段 `responses_capability_pack_cache`（默认 `false`）受协议与指纹联动校验：仅当渠道协议为 `openai_responses` 且所选 `client_fingerprint` 的 `supports_pack_cache` 为 `true` 时允许设为 `true`；在其他协议或不支持该投影的 Profile 上开启会返回 `422 invalid_field`。
 
 全局标识字段位于 `settings.runtime`，随配置文档与不可变发布快照整体持久化并经应用任务生效：
 

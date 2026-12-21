@@ -85,10 +85,15 @@ def build_epoch_snapshot(svc) -> dict[str, object]:
                 frozen = svc._epochs.frozen_history(EpochKey(
                     scope_key, str(entry["provider_id"]), str(entry["model"]),
                 ))
-                rows = (frozen.rows if frozen is not None
-                        else store.list_conversation_messages_since(
-                            scope_key, int(entry["anchor_id"]), limit=None,
-                        ))
+                floor_seq = entry.get("floor_seq")
+                if frozen is not None:
+                    rows = frozen.rows
+                elif floor_seq is not None:
+                    rows = store.published_history(scope_key, int(floor_seq))
+                else:
+                    rows = store.list_conversation_messages_since(
+                        scope_key, int(entry["anchor_id"]), limit=None,
+                    )
                 window_rows = len(rows)
                 window_tokens = estimate_rows_budget(rows)
             except Exception:

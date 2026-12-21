@@ -5,14 +5,16 @@ from typing import Callable
 
 from quickquip.llm.agent_records import NativeOmissionReason, ToolSkipReason
 from quickquip.llm.generated_images import collect_generated_images
+from quickquip.llm.loop_budget import LoopBudgetExceeded, current_loop_budget, limit_loop_time
 from quickquip.llm.provider import LLMRequest
+from quickquip.llm.provider.metrics import measure_provider_request
 from quickquip.llm.provider.trace import trace_agent_loop
-from quickquip.llm.tool_discovery import ToolDiscovery
 from quickquip.llm.tool_result_pipeline import ToolResultPipeline
 from quickquip.llm.tools import LLMConversationMessage, LLMToolResult
 
 
 @trace_agent_loop
+@measure_provider_request
 async def run_tool_call_loop(
     *,
     provider,
@@ -26,23 +28,21 @@ async def run_tool_call_loop(
     search_failsafe_max_rounds: int,
     search_failsafe_max_calls_per_round: int,
     search_max_calls_per_round: int = 3,
-    tool_discovery_enabled: bool = False,
-    tool_search_name: str = "tool_search",
-    tool_list_name: str = "tool_list",
-    enabled_tool_names: list[str] | None = None,
-    initial_tool_names: list[str] | None = None,
-    tool_discovery_search_limit: int = 5,
-    tool_discovery_max_loaded_tools: int = 12,
     image_preprocessor=None,
     turn_recorder=None,
     request_guard=None,
     on_provider_activity=None,
-    on_tools_loaded: Callable[[list[str]], None] | None = None,
+    on_round_complete: Callable[[int], None] | None = None,
     result_space_probe: Callable[[LLMRequest], int] | None = None,
+    tool_round_ceiling: int = 16,
+    on_filtered_tool_result: Callable[[LLMToolResult], None] | None = None,
 ):
 
+    budget = current_loop_budget()
+    if budget is not None:
+        budget.check_model_available()
     client = build_provider_client(provider)
-    max_rounds = max(0, min(runtime_config.tool_max_rounds, 16))
+    max_rounds = max(0, min(runtime_config.tool_max_rounds, tool_round_ceiling))
     max_calls = max(1, min(runtime_config.tool_max_calls_per_round, 32))
     effective_search_max_calls = max(
         1, min(search_max_calls_per_round, search_failsafe_max_calls_per_round)
@@ -52,35 +52,25 @@ async def run_tool_call_loop(
     context.web_search = prepare_web_run(provider, request, client)
     current_request = request
     counted_rounds = 0
+    # Claude 同循环延后执行的 server_tool_use ID 集合（跨步配对 web_search_tool_result）。
+    pending_claude_server_tool_ids: set[str] = set()
     # ephemeral 工具触达标记（§8.2）：单调置位，此后本 Loop 的 Turn 原生
     # 副本不再入业务持久层（工具参数与引用其内容的 reasoning 都可能携带
     # 临时载荷）；内存协议状态不受影响。
     history_state = getattr(context, "history", None)
-    discovery = ToolDiscovery(
-        enabled=tool_discovery_enabled,
-        tool_registry=tool_registry,
-        tool_search_name=tool_search_name,
-        tool_list_name=tool_list_name,
-        enabled_tool_names=enabled_tool_names,
-        initial_tool_names=initial_tool_names,
-        search_limit=tool_discovery_search_limit,
-        max_loaded_tools=tool_discovery_max_loaded_tools,
-        request_tools=request.tools,
-    )
     result_pipeline = ToolResultPipeline(
         provider=provider,
         request=request,
         context=context,
         image_preprocessor=image_preprocessor,
+        on_filtered_result=on_filtered_tool_result,
     )
 
-    if tool_discovery_enabled:
-        current_request = replace(
-            current_request, tools=discovery.loaded_specs(current_request.tools),
-        )
-
     hosted_search_count = 0
+    pending_search_continuation_call_ids: list[str] = []
     for round_index in range(search_failsafe_max_rounds + 1):
+        if budget is not None:
+            budget.check_model_available()
         if request_guard is not None:
             # §8.3：每次 provider HTTP 尝试前对最终 payload 复检预算；
             # 超限按契约终止 Loop（request_budget_exceeded），不放行 HTTP。
@@ -89,27 +79,92 @@ async def run_tool_call_loop(
         if on_provider_activity is not None:
             on_provider_activity()
         try:
-            response = await client.complete(current_request)
+            if budget is not None:
+                budget.start_model_call()
+            async with limit_loop_time(budget):
+                response = await client.complete(current_request)
         finally:
             if on_provider_activity is not None:
                 on_provider_activity()
+        if budget is not None:
+            budget.check_deadline()
         if request_guard is not None:
             request_guard(current_request)
+        if on_round_complete is not None:
+            on_round_complete(round_index)
         # 模型产出图片（Responses 内置生图 / Gemini inlineData）收进外发
         # 通道：与工具路径同上限同语义，后续调用失败不丢弃已产出图片。
-        collect_generated_images(response, context)
+        await collect_generated_images(response, context)
+        from quickquip.llm.search_observability import (
+            ACTION_DETAIL_UNKNOWN,
+            build_continuation_stage,
+            summarize_round_search_activity,
+        )
+
+        loop_id = getattr(getattr(turn_recorder, "handle", None), "loop_id", None)
+        if pending_search_continuation_call_ids:
+            cont = build_continuation_stage(
+                call_ids=pending_search_continuation_call_ids,
+                response=response,
+            )
+            logger.info(
+                "LLM search continuation: loop=%s round=%s call_ids=%s input_tokens=%s "
+                "cached_tokens=%s uncached_tokens=%s output_tokens=%s finish_reason=%s",
+                loop_id,
+                round_index,
+                cont["call_ids"],
+                cont["input_tokens"],
+                cont["cached_tokens"],
+                cont["uncached_tokens"],
+                cont["output_tokens"],
+                cont["finish_reason"],
+            )
+            pending_search_continuation_call_ids = []
         search_items = [item for item in (response.native_blocks or [])
                         if item.get("type") == "web_search_call"]
         hosted_search_count += len(search_items)
         for item in search_items:
-            action = item.get("action", {})
+            raw_action = item.get("action")
+            action = raw_action if isinstance(raw_action, dict) else {}
+            action_type = (
+                action.get("type")
+                if isinstance(action.get("type"), str) and action.get("type").strip()
+                else ACTION_DETAIL_UNKNOWN
+            )
+            sources = action.get("sources")
+            sources_count = len(sources) if isinstance(sources, list) else 0
             logger.info(
                 "LLM hosted search: loop=%s round=%s call=%s action=%s status=%s "
                 "sources=%s encrypted=%s",
-                getattr(getattr(turn_recorder, "handle", None), "loop_id", None),
+                loop_id,
                 round_index, item.get("id"),
-                action.get("type"), item.get("status"), len(action.get("sources", [])),
+                action_type, item.get("status"), sources_count,
                 bool(item.get("encrypted_content")),
+            )
+        activity = summarize_round_search_activity(
+            request=current_request,
+            response=response,
+            protocol=provider.protocol,
+            responses_profile=getattr(provider, "responses_profile", ""),
+            responses_image_generation=getattr(provider, "responses_image_generation", True),
+            search_tool_name=search_tool_name,
+        )
+        if (
+            activity["declared"]["hosted_web_search"]
+            or activity["declared"]["standalone_web_run"]
+            or activity["declared"]["local_search_web"]
+            or any(activity["history"].values())
+            or activity["actual"]["hosted_web_search_calls"]
+            or activity["actual"]["standalone_web_run_calls"]
+            or activity["actual"]["local_search_web_calls"]
+        ):
+            logger.info(
+                "LLM search accounting: loop=%s round=%s declared=%s history=%s actual=%s",
+                loop_id,
+                round_index,
+                activity["declared"],
+                activity["history"],
+                activity["actual"],
             )
         # R03：触达检测先于任何记录分支——首个响应声明 ephemeral 工具但
         # 被整批拒绝/提前结束时，原生副本同样必须省略
@@ -144,13 +199,17 @@ async def run_tool_call_loop(
                 await turn_recorder.deliver_turn()
             return response
 
-        meta_tool_names = {search_tool_name, tool_search_name, tool_list_name}
         search_calls = [call for call in response.tool_calls if call.name == search_tool_name]
         other_calls = [call for call in response.tool_calls if call.name != search_tool_name]
-        counted_calls = [call for call in other_calls if call.name not in meta_tool_names]
-        has_counted_calls = bool(counted_calls)
+        has_counted_calls = bool(other_calls)
 
+        if budget is not None:
+            # A tool batch needs a subsequent model completion even if it only
+            # contains search calls.
+            budget.check_model_available()
         if has_counted_calls and counted_rounds >= max_rounds:
+            if budget is not None:
+                raise LoopBudgetExceeded("tool_round_limit")
             response.text = response.text or "工具调用轮次已达上限，未能完成最终回答。"
             if turn_recorder is not None:
                 execution_ids = turn_recorder.on_turn(
@@ -178,9 +237,68 @@ async def run_tool_call_loop(
             *other_calls[:max_calls],
         ]
 
-        if provider.protocol in ("gemini", "openai_responses"):
+        if (
+            provider.protocol == "claude"
+            and len({call.id for call in response.tool_calls}) != len(response.tool_calls)
+        ):
+            logger.warning(
+                "Claude tool batch rejected (duplicate call id): "
+                "provider=%s model=%s requested=%d",
+                provider.id,
+                response.model,
+                len(response.tool_calls),
+            )
+            notice = "模型返回了重复的工具调用 ID，已拒绝执行该 Claude 工具批次。"
+            response.text = "\n".join(part for part in (response.text, notice) if part)
+            if turn_recorder is not None:
+                execution_ids = turn_recorder.on_turn(
+                    response,
+                    declared_calls=[
+                        tool_registry.redacted_declaration(call)
+                        for call in response.tool_calls
+                    ],
+                    executable_calls=[],
+                    has_more_rounds=False,
+                    native_state_omission=(
+                        NativeOmissionReason.EPHEMERAL_POLICY
+                        if context.ephemeral_touched else None
+                    ),
+                )
+                await turn_recorder.deliver_turn()
+                for execution_id in execution_ids.values():
+                    turn_recorder.on_tool_skipped(execution_id, ToolSkipReason.BLOCKED)
+            response.tool_calls = []
+            return response
+
+        claude_native_continuation = False
+        claude_local_stu_ids: set[str] = set()
+        claude_local_res_ids: set[str] = set()
+        if provider.protocol == "claude" and response.continuation_blocks:
+            claude_local_stu_ids = {
+                block["id"]
+                for block in response.continuation_blocks
+                if block.get("type") == "server_tool_use"
+            }
+            claude_local_res_ids = {
+                block["tool_use_id"]
+                for block in response.continuation_blocks
+                if block.get("type") == "web_search_tool_result"
+            }
+            # 本步所有 web_search_tool_result 必须配对本步或前步延后待执行的 server_tool_use，
+            # 且新声明的 server_tool_use ID 不得与尚未闭环的前步 ID 冲突。
+            if (
+                claude_local_stu_ids.isdisjoint(pending_claude_server_tool_ids)
+                and claude_local_res_ids <= (claude_local_stu_ids | pending_claude_server_tool_ids)
+            ):
+                claude_native_continuation = True
+
+        if provider.protocol in ("gemini", "openai_responses") or claude_native_continuation:
             protocol_label = (
-                "Gemini" if provider.protocol == "gemini" else "OpenAI Responses"
+                "Gemini"
+                if provider.protocol == "gemini"
+                else "Claude"
+                if provider.protocol == "claude"
+                else "OpenAI Responses"
             )
             if len(limited_calls) != len(response.tool_calls):
                 logger.warning(
@@ -243,6 +361,8 @@ async def run_tool_call_loop(
             return response
 
         if has_counted_calls:
+            if budget is not None:
+                budget.start_tool_round()
             counted_rounds += 1
 
         if round_index >= search_failsafe_max_rounds:
@@ -301,8 +421,7 @@ async def run_tool_call_loop(
         if provider.protocol == "openai_responses" and response.native_blocks:
             # Responses 循环内原生回传契约（PR-A）：已校验的有序 output items
             # （reasoning 密文 + function_call + message）整批交给下一轮原样
-            # 序列化，通用字段不再二次投影。claude/gemini 的循环内续接继续走
-            # thinking_blocks 通用重建，其 native_content 仍仅由重放投影写入。
+            # 序列化，通用字段不再二次投影。
             # recorder 对 native_blocks 的持久化随执行记录落库（含密文，
             # 字节超限自动省略）；跨轮原生回放由 history_projection 经 owner
             # 校验后写入 native_content（PR-B）。
@@ -310,6 +429,14 @@ async def run_tool_call_loop(
             source_effort = response.owner.extra.get("effort") if response.owner else None
             if isinstance(source_effort, str):
                 assistant_message.native_effort = source_effort
+        elif claude_native_continuation:
+            # Claude 同循环内置搜索续接：按原序回传含 server_tool_use /
+            # web_search_tool_result 的完整块；仅限本次工具循环内生效，
+            # 持久层仍只存不含搜索块的 native_blocks。
+            assistant_message.native_content = list(response.continuation_blocks or [])
+            pending_claude_server_tool_ids = (
+                pending_claude_server_tool_ids | claude_local_stu_ids
+            ) - claude_local_res_ids
 
         logger.info(
             "LLM tool calls requested: provider=%s model=%s names=%s",
@@ -331,22 +458,17 @@ async def run_tool_call_loop(
         )
         declared_names = {spec.name for spec in current_request.tools}
         for call in selected_calls:
+            if budget is not None:
+                budget.check_model_available()
             if request_guard is not None:
                 request_guard(current_request)
             execution_id = execution_ids.get(call.id)
-            permitted = call.name in declared_names and (
-                not tool_discovery_enabled or discovery.is_loaded(call.name)
-            )
+            permitted = call.name in declared_names
             if not permitted:
                 result = LLMToolResult(
                     call_id=call.id,
                     name=call.name,
-                    content=(
-                        (f"工具 {call.name} 尚未加载，"
-                         f"请先调用 {tool_search_name} 搜索并加载相关工具。")
-                        if tool_discovery_enabled else
-                        f"工具 {call.name} 未在当前请求声明，已拒绝执行。"
-                    ),
+                    content=f"工具 {call.name} 未在当前请求声明，已拒绝执行。",
                     is_error=True,
                 )
                 if turn_recorder is not None and execution_id is not None:
@@ -358,48 +480,24 @@ async def run_tool_call_loop(
                 if blocked_result is not None:
                     result = blocked_result
                 else:
-                    result = await tool_registry.execute(call, context)
-                    if request_guard is not None:
-                        request_guard(current_request)
-                    result = await result_pipeline.process_result(call, result)
+                    async with limit_loop_time(budget):
+                        result = await tool_registry.execute(call, context)
+                        if request_guard is not None:
+                            request_guard(current_request)
+                        result = await result_pipeline.process_result(call, result)
             if request_guard is not None:
                 request_guard(current_request)
-            if tool_discovery_enabled and call.name == tool_search_name and not result.is_error:
-                newly_loaded, not_loaded = discovery.load_from_search_call(call)
-                if not_loaded:
-                    # 上限/启用面截断的纠正行：handler 侧无法感知本 run 的
-                    # 装载余量，这里以装载权威身份补正承诺，防止下一轮
-                    # 撞"尚未加载"错误白白多耗一轮。
-                    result.content += (
-                        f"\n注意：以下工具未加载（已达加载上限或不可用）："
-                        f"{'、'.join(not_loaded)}。请先使用已加载的工具。"
-                    )
-                if newly_loaded:
-                    if on_tools_loaded is not None:
-                        on_tools_loaded(newly_loaded)
-                    logger.info(
-                        "LLM tool discovery loaded tools: provider=%s model=%s names=%s",
-                        provider.id,
-                        response.model,
-                        newly_loaded,
-                    )
-            if tool_discovery_enabled and call.name == tool_list_name and not result.is_error:
-                newly_loaded = discovery.load_from_list_call(call)
-                if newly_loaded:
-                    if on_tools_loaded is not None:
-                        on_tools_loaded(newly_loaded)
-                    logger.info(
-                        "LLM tool list loaded tools: provider=%s model=%s names=%s",
-                        provider.id,
-                        response.model,
-                        newly_loaded,
-                    )
             tool_results.append(result)
             if permitted and turn_recorder is not None and execution_id is not None:
                 turn_recorder.on_tool_finished(
                     execution_id, result,
                     retention=tool_registry.retention_of(call.name),
                 )
+        pending_search_continuation_call_ids = [
+            item.call_id
+            for item in tool_results
+            if item.search_metadata is not None or item.name in {search_tool_name, "search_web"}
+        ]
         tool_messages = [
             LLMConversationMessage(
                 role="tool",
@@ -415,7 +513,6 @@ async def run_tool_call_loop(
         current_request = replace(
             current_request,
             messages=[*current_request.messages, assistant_message, *tool_messages],
-            tools=discovery.loaded_specs(current_request.tools),
         )
 
     raise RuntimeError("工具调用循环未按预期结束")

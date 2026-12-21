@@ -2,29 +2,22 @@ from __future__ import annotations
 
 
 import logging
-from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from quickquip.llm.capability_pack import (
+    USE_CAPABILITY_SPEC, CapabilityPackError, CapabilityPackResult, render_capability_result,
+    run_capability_pack,
+)
 from quickquip.llm.config import LLMConfig
-from quickquip.llm.search_policy import BUILTIN_SEARCH_MODES, resolve_search_mode
+from quickquip.llm.config_document import resolve_model_provider
 from quickquip.llm.image_preprocessor import ImagePreprocessor, VisionImagePreprocessor
 from quickquip.llm.provider import build_provider_client
 from quickquip.llm.service_parts.constants import (
-    ACTIVATE_SKILL_TOOL_NAME,
-    DEFAULT_ALWAYS_LOADED_TOOLS,
-    DEFAULT_ENABLED_TOOLS,
     MAX_TRIGGER_CONTEXT_MESSAGES,
-    PRIVATE_UNAVAILABLE_TOOLS,
-    READ_SKILL_RESOURCE_TOOL_NAME,
-    RUN_SKILL_SCRIPT_TOOL_NAME,
     SEARCH_TOOL_NAME,
-    SEARCH_SKILL_RESOURCES_TOOL_NAME,
-    TOOL_LIST_NAME,
-    TOOL_SEARCH_NAME,
 )
 from quickquip.llm.history_tools import (
-    HISTORY_TOOLS,
     CONTEXT_NOTE_MAX_CHARS,
     INVESTIGATION_BUDGET_REPLY,
     HistoryToolDeps,
@@ -44,9 +37,8 @@ from quickquip.llm.history_tools import (
     run_group_history_search,
 )
 from quickquip.llm.service_parts.mcp_lifecycle import McpLifecycleMixin
-from quickquip.llm.tool_discovery import resolve_explicit_tool_names
-from quickquip.llm.tool_registry import estimate_spec_tokens
-from quickquip.llm.tools import LLMToolSpec, ToolExecutionContext
+from quickquip.llm.service_parts.scope_gate import PASSIVE_TRIGGER_KINDS
+from quickquip.llm.tools import LLMToolOutput, LLMToolSpec, ToolExecutionContext
 from quickquip.search.web_search import SearXNGSearchClient, format_search_response
 
 if TYPE_CHECKING:
@@ -81,55 +73,6 @@ class ToolMixin(McpLifecycleMixin):
     def _register_builtin_tools(self) -> None:
         self.tool_registry.register(
             LLMToolSpec(
-                name=TOOL_SEARCH_NAME,
-                description="按能力关键词搜索可用工具并在下一轮加载；"
-                "query 也支持 select:名称1,名称2 按名精确批量加载"
-                "（预期要用多个工具时合并进一次调用，不要逐个加载）。",
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string"},
-                        "category": {"type": "string"},
-                        "limit": {"type": "integer"},
-                    },
-                    "required": ["query"],
-                },
-            ),
-            self._tool_search_tools,
-            category="tools",
-            keywords=["tool", "tools", "工具", "能力", "mcp", "github", "search"],
-            always_loaded=True,
-        )
-        self.tool_registry.register(
-            LLMToolSpec(
-                name=TOOL_LIST_NAME,
-                description="列出工具组、工具名称或工具摘要，"
-                "也可按精确工具名加载少量工具作为 tool_search 的兜底。",
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "mode": {
-                            "type": "string",
-                            "enum": ["groups", "names", "summaries", "group", "load"],
-                        },
-                        "group": {"type": "string"},
-                        "page": {"type": "integer"},
-                        "limit": {"type": "integer"},
-                        "names": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                        },
-                    },
-                    "required": ["mode"],
-                },
-            ),
-            self._tool_list_tools,
-            category="tools",
-            keywords=["tool", "tools", "工具", "目录", "列表", "分组", "catalog", "list", "load"],
-            always_loaded=True,
-        )
-        self.tool_registry.register(
-            LLMToolSpec(
                 name="get_identity",
                 description="按标准名、别名或 QQ 号查询当前群资料库中的人物身份信息。",
                 input_schema={
@@ -143,16 +86,12 @@ class ToolMixin(McpLifecycleMixin):
             self._tool_get_identity,
             category="identity",
             keywords=["身份", "人物", "群友", "别名", "qq"],
-            always_loaded=True,
         )
         from quickquip.llm.service_parts.memory_tools import register_memory_tools
         register_memory_tools(self.tool_registry, lambda: self.store,
                               lambda chat_id, chat_type: self.get_chat_settings(chat_id, chat_type),
                               lambda: self.config.runtime.memory_max_items_per_group,
-                              lambda name, context: self.config.runtime.tool_calling_enabled
-                              and name in self._get_enabled_tool_names(
-                                  context.chat_type, provider_id=context.provider_id,
-                                  history_enabled=bool(getattr(context, "history", None))))
+                              self._memory_tool_enabled)
         from quickquip.llm.standalone_search import register_web_tool
 
         register_web_tool(self.tool_registry)
@@ -172,7 +111,6 @@ class ToolMixin(McpLifecycleMixin):
             self._tool_search_web,
             category="search",
             keywords=["联网", "网页", "新闻", "最新", "搜索", "web", "searxng"],
-            always_loaded=True,
         )
         self.tool_registry.register(
             LLMToolSpec(
@@ -250,6 +188,14 @@ class ToolMixin(McpLifecycleMixin):
             redact_arguments=redact_search_arguments,
         )
         self.tool_registry.register(
+            USE_CAPABILITY_SPEC,
+            self._tool_use_capability,
+            category="capability",
+            invalid_arguments_content=render_capability_result(
+                CapabilityPackResult("", "failed", "invalid_arguments"), 128,
+            ),
+        )
+        self.tool_registry.register(
             LLMToolSpec(
                 name="get_llm_status",
                 description="查看当前群 LLM 状态与配置，可选返回简版状态或当前详细配置"
@@ -289,262 +235,36 @@ class ToolMixin(McpLifecycleMixin):
         # query_group_quotes 独立成 QuoteToolMixin（同上）
         self.register_quote_tools()
 
+    def _memory_tool_enabled(self, name, context) -> bool:
+        if not self.config.runtime.tool_calling_enabled:
+            return False
+        if context.surface_plan is not None:
+            return name in context.surface_plan.tool_names
+        tools = self.config.tools
+        return tools.enabled_mode != "replace" or name in {item.strip() for item in tools.enabled}
+
     def register_tool(self, spec: LLMToolSpec, handler) -> None:
         self.tool_registry.register(spec, handler)
 
-    # ── tool discovery policy (off / on / auto) ──────────────────────
-    # Moved from service.py: these methods decide which tools are visible
-    # to the LLM based on the discovery_mode config and chat_type. Called
-    # by service.py's prompt builder and tool loop, and by ToolMixin's own
-    # _tool_search_tools / _tool_list_tools handlers.
+    def compile_surface_plan(self, provider, *, model="", chat_type="group",
+                             history_enabled=False, record=True):
+        from quickquip.llm.surface_plan import admit_surface_plan, measure_surface_candidates
 
-    def _builtin_search_active(self, provider_id: str | None) -> bool:
-        """该 provider 会话是否由内置搜索接管联网检索（从而移除 search_web）。"""
-        if not provider_id:
-            return False
-        provider = (
-            self.effective_request_provider(provider_id)
-            if hasattr(self, "effective_request_provider")
-            else self.config.providers.get(provider_id)
+        catalog_block, installed, blocked = self.prepare_surface_skills(
+            provider=provider, model=model,
         )
-        return provider is not None and resolve_search_mode(
-            provider, tools_allowed=self.config.runtime.tool_calling_enabled,
-            local_search_enabled=self.config.auto_search.enabled,
-        ) in BUILTIN_SEARCH_MODES
-
-    def _get_enabled_tool_names(
-        self,
-        chat_type: str = "group",
-        *,
-        provider_id: str | None = None,
-        history_enabled: bool = False,
-    ) -> list[str]:
-        configured = self.config.tools.enabled
-        if not configured:
-            names = [*DEFAULT_ENABLED_TOOLS, *sorted(self.mcp_tool_names)]
-        elif self.config.tools.enabled_mode == "replace":
-            names = list(configured)
-        else:  # append：默认白名单 + MCP 工具之上追加，opt-in 工具的启用路径
-            names = [*DEFAULT_ENABLED_TOOLS, *sorted(self.mcp_tool_names), *configured]
-        names = [name for name in dict.fromkeys(names) if name != "web_run"]
-        if not self.config.skills.enabled:
-            skill_tools = {
-                ACTIVATE_SKILL_TOOL_NAME, READ_SKILL_RESOURCE_TOOL_NAME,
-                SEARCH_SKILL_RESOURCES_TOOL_NAME, RUN_SKILL_SCRIPT_TOOL_NAME,
-            }
-            names = [name for name in names if name not in skill_tools]
-        if chat_type == "private":
-            names = [name for name in names if name not in PRIVATE_UNAVAILABLE_TOOLS]
-        if not history_enabled:
-            # #72：群历史工具只对「全局配置 + 群开关」双开的面曝光；
-            # 私聊恒不曝光，handler 内再校验一次（防绕过）。
-            names = [name for name in names if name not in HISTORY_TOOLS]
-        if self._builtin_search_active(provider_id):
-            # 内置搜索开启的 provider 会话移除 search_web，避免模型面前
-            # 出现客户端与 provider 原生两条竞争的搜索路径。
-            names = [name for name in names if name != SEARCH_TOOL_NAME]
-        if provider_id:
-            provider = (self.effective_request_provider(provider_id)
-                        if hasattr(self, "effective_request_provider")
-                        else self.config.providers.get(provider_id))
-            if provider is not None and resolve_search_mode(
-                provider, tools_allowed=self.config.runtime.tool_calling_enabled,
-                local_search_enabled=False,
-            ) == "responses_standalone":
-                names.append("web_run")
-        return [name for name in names if self.tool_registry.has_tool(name)]
-
-    def _get_always_loaded_tool_names(
-        self,
-        chat_type: str = "group",
-        *,
-        provider_id: str | None = None,
-        history_enabled: bool = False,
-    ) -> list[str]:
-        configured = list(self.config.tools.always_loaded or DEFAULT_ALWAYS_LOADED_TOOLS)
-        configured.append("web_run")
-        enabled = set(self._get_enabled_tool_names(
-            chat_type=chat_type, provider_id=provider_id, history_enabled=history_enabled
+        manager = self.mcp_manager
+        plan = admit_surface_plan(measure_surface_candidates(
+            self.config, self.tool_registry, provider, model=model, chat_type=chat_type,
+            history_enabled=history_enabled,
+            mcp_bindings=manager.bindings if self.config.mcp.enabled else {},
+            skills=self._skills_catalog_by_name, installed_skill_names=installed,
+            blocked_skill_names=blocked, skills_catalog_block=catalog_block,
         ))
-        names = [
-            name for name in configured if name in enabled and self.tool_registry.has_tool(name)
-        ]
-        if (
-            self._is_tool_discovery_enabled(
-                chat_type, provider_id=provider_id, history_enabled=history_enabled
-            )
-            and TOOL_SEARCH_NAME in enabled
-            and TOOL_SEARCH_NAME not in names
-        ):
-            names.insert(0, TOOL_SEARCH_NAME)
-        return names
-
-    def _is_tool_discovery_enabled(
-        self,
-        chat_type: str = "group",
-        *,
-        provider_id: str | None = None,
-        history_enabled: bool = False,
-    ) -> bool:
-        mode = self.config.tools.discovery_mode
-        if mode == "off":
-            return False
-        # Cache the enabled-names list once — previously this was recomputed
-        # up to 5+ times per call (inside list/set comprehensions), each time
-        # rebuilding the filtered list through tool_registry.has_tool().
-        enabled = self._get_enabled_tool_names(
-            chat_type=chat_type, provider_id=provider_id, history_enabled=history_enabled
-        )
-        if TOOL_SEARCH_NAME not in enabled:
-            return False
-        enabled_set = set(enabled)
-        configured = list(self.config.tools.always_loaded or DEFAULT_ALWAYS_LOADED_TOOLS)
-        configured.append("web_run")
-        always_names = {
-            name for name in configured
-            if name in enabled_set and self.tool_registry.has_tool(name)
-        }
-        if mode == "on":
-            return len(enabled) > len(always_names)
-        deferred_names = enabled_set - always_names
-        if len(deferred_names) > self.config.tools.discovery_min_tools:
-            return True
-        # 体量控线：个数不多但 schema 总量已足以常驻挤占上下文时同样开启
-        min_schema_tokens = self.config.tools.discovery_min_schema_tokens
-        if min_schema_tokens <= 0 or not deferred_names:
-            return False
-        deferred_tokens = sum(
-            estimate_spec_tokens(spec)
-            for spec in self.tool_registry.get_specs(sorted(deferred_names))
-        )
-        return deferred_tokens > min_schema_tokens
-
-    def _resolve_loaded_tool_names(
-        self,
-        chat_type: str = "group",
-        *,
-        provider_id: str | None = None,
-        history_enabled: bool = False,
-        extra_loaded_names: Sequence[str] | None = None,
-    ) -> list[str]:
-        """计算 discovery 开启时当前实际生效的已装载工具名（常驻 + 纪元粘性，受上限截断）。"""
-        names = list(
-            self._get_always_loaded_tool_names(
-                chat_type=chat_type,
-                provider_id=provider_id,
-                history_enabled=history_enabled,
-            )
-        )
-        if not extra_loaded_names:
-            return names
-        enabled_set = set(
-            self._get_enabled_tool_names(
-                chat_type=chat_type,
-                provider_id=provider_id,
-                history_enabled=history_enabled,
-            )
-        )
-        cap = max(1, min(self.config.tools.discovery_max_loaded_tools, 64))
-        seen = set(names)
-        for name in extra_loaded_names:
-            if len(names) >= cap:
-                break
-            if (
-                name in enabled_set
-                and name not in seen
-                and self.tool_registry.has_tool(name)
-            ):
-                names.append(name)
-                seen.add(name)
-        return names
-
-    def _get_enabled_tool_specs(
-        self,
-        chat_type: str = "group",
-        *,
-        provider_id: str | None = None,
-        history_enabled: bool = False,
-        extra_loaded_names: Sequence[str] | None = None,
-    ) -> list[LLMToolSpec]:
-        if self._is_tool_discovery_enabled(
-            chat_type, provider_id=provider_id, history_enabled=history_enabled
-        ):
-            return self.tool_registry.get_specs(
-                self._resolve_loaded_tool_names(
-                    chat_type=chat_type,
-                    provider_id=provider_id,
-                    history_enabled=history_enabled,
-                    extra_loaded_names=extra_loaded_names,
-                )
-            )
-        return self.tool_registry.list_specs(
-            self._get_enabled_tool_names(
-                chat_type=chat_type,
-                provider_id=provider_id,
-                history_enabled=history_enabled,
-            )
-        )
-
-    def _get_deferred_tool_categories(
-        self,
-        chat_type: str = "group",
-        *,
-        provider_id: str | None = None,
-        history_enabled: bool = False,
-    ) -> list[str]:
-        if not self._is_tool_discovery_enabled(
-            chat_type, provider_id=provider_id, history_enabled=history_enabled
-        ):
-            return []
-        loaded = set(self._get_always_loaded_tool_names(
-            chat_type=chat_type, provider_id=provider_id, history_enabled=history_enabled
-        ))
-        categories: list[str] = []
-        for entry in self.tool_registry.list_manifest(
-            self._get_enabled_tool_names(
-                chat_type=chat_type, provider_id=provider_id, history_enabled=history_enabled
-            )
-        ):
-            if entry.name in loaded:
-                continue
-            category = entry.category or entry.source
-            if category and category not in categories:
-                categories.append(category)
-        return categories
-
-    def _get_deferred_tool_names(
-        self,
-        chat_type: str = "group",
-        *,
-        provider_id: str | None = None,
-        history_enabled: bool = False,
-        extra_loaded_names: Sequence[str] | None = None,
-    ) -> list[str]:
-        """discovery 开启时按名延迟加载的工具清单（信封公告用，仅名字）。"""
-        if not self.config.runtime.tool_calling_enabled:
-            # 工具总闸关闭时模型面前没有任何工具，公告会诱导无效调用
-            # （与 tool_specs 的闸门同口径）。
-            return []
-        if not self._is_tool_discovery_enabled(
-            chat_type, provider_id=provider_id, history_enabled=history_enabled
-        ):
-            return []
-        loaded = set(
-            self._resolve_loaded_tool_names(
-                chat_type=chat_type,
-                provider_id=provider_id,
-                history_enabled=history_enabled,
-                extra_loaded_names=extra_loaded_names,
-            )
-        )
-        meta_names = {TOOL_SEARCH_NAME, TOOL_LIST_NAME}
-        return [
-            name
-            for name in self._get_enabled_tool_names(
-                chat_type=chat_type, provider_id=provider_id, history_enabled=history_enabled
-            )
-            if name not in loaded and name not in meta_names
-        ]
+        if record:
+            self.record_mcp_surface(plan, chat_type=chat_type, history_enabled=history_enabled,
+                                    provider_id=provider.id, model=model)
+        return plan
 
     def bind_group_stats_tracker(self, tracker: "GroupStatsTracker | None") -> None:
         self.stats_tracker = tracker
@@ -608,13 +328,87 @@ class ToolMixin(McpLifecycleMixin):
             return "群聊历史查询未启用。"
         return await run_group_history_read(deps, arguments, context)
 
+    async def _tool_use_capability(
+        self, arguments: dict[str, object], context: ToolExecutionContext,
+    ) -> LLMToolOutput:
+        config = self.config
+        settings = config.capability_packs
+        requested = arguments.get("pack")
+        pack_id = requested.strip() if isinstance(requested, str) else ""
+        task = arguments.get("task")
+        note = arguments.get("context", "")
+
+        def output(result: CapabilityPackResult) -> LLMToolOutput:
+            return LLMToolOutput(
+                content=render_capability_result(result, settings.report_max_tokens),
+                images=result.images,
+                is_error=result.status not in ("completed", "partial"),
+            )
+
+        def failure(code: CapabilityPackError) -> LLMToolOutput:
+            return output(CapabilityPackResult(pack_id, "failed", code))
+
+        if (not pack_id or not isinstance(task, str) or not task.strip()
+                or not isinstance(note, str) or arguments.keys() - {"pack", "task", "context"}):
+            return failure("invalid_arguments")
+        if context.trigger_kind in PASSIVE_TRIGGER_KINDS and not settings.allow_passive:
+            return failure("passive_forbidden")
+        pack = next((item for item in settings.packs if item.id == pack_id), None)
+        if pack is None:
+            return failure("unknown_pack")
+        if not self.is_live_pack_enabled(pack_id, context.trigger_kind):
+            return failure("pack_disabled")
+        surface = context.surface_plan
+        snapshot = surface.pack_snapshots.get(pack_id) if surface else None
+        manager = self.mcp_manager
+        if snapshot is None:
+            available = any(b.server_id == pack.mcp_server_id for b in manager.bindings.values())
+            available = available or any(
+                status.id == pack.mcp_server_id and status.connected
+                for status in manager.get_statuses()
+            )
+            return failure("no_tools_available" if available else "pack_unavailable")
+        if not self._live_auth.skills_enabled and snapshot.bound_skills:
+            snapshot = replace(snapshot, bound_skills=())
+        bindings = [
+            binding for fingerprint in snapshot.binding_fingerprints
+            if (binding := self.authorized_mcp_binding(
+                manager, fingerprint, pack_id=pack_id, trigger_kind=context.trigger_kind,
+            )) is not None
+        ]
+        if not bindings:
+            return failure("binding_revoked")
+
+        provider_id = settings.provider_id or context.provider_id
+        model = settings.model or (context.model if provider_id == context.provider_id else "")
+        try:
+            provider = resolve_model_provider(config, provider_id, model)
+        except ValueError:
+            return failure("provider_error")
+        model = provider.aliases.get(model, model or provider.default_model)
+        scope_key = self._context_scope_key(context)
+        pool = self._capability_pack_pool
+        if not pool.try_acquire(scope_key, settings):
+            return output(CapabilityPackResult(pack_id, "busy", "busy"))
+        try:
+            result = await run_capability_pack(
+                config=config, pack=pack, mcp_manager=manager, bindings=bindings,
+                provider=provider, model=model, parent_context=context, scope_key=scope_key,
+                task=task.strip()[:2000], context_note=note[:4000],
+                image_preprocessor=self.image_preprocessor, pack_snapshot=snapshot,
+                live_auth_checker=lambda fingerprint: self.authorized_mcp_binding(
+                    manager, fingerprint, pack_id=pack_id, trigger_kind=context.trigger_kind,
+                ) is not None,
+            )
+        finally:
+            pool.release(scope_key)
+        return output(result)
+
     def _resolve_investigation_model(self, context: ToolExecutionContext):
         """调查执行器模型解析：专用覆盖 > 父请求路由；无效覆盖显式报错。
 
         返回 (provider, model) 或错误字符串。
         """
-        from quickquip.llm.config_document import resolve_model_provider
-
         overrides = self.config.group_history
         provider_id = overrides.investigation_provider_id or context.provider_id
         provider = self.config.providers.get(provider_id)
@@ -804,166 +598,12 @@ class ToolMixin(McpLifecycleMixin):
                 lines.append(f"  备注：{entry.note}")
         return "\n".join(lines)
 
-    async def _tool_search_tools(
-        self, arguments: dict[str, object], context: ToolExecutionContext
-    ) -> str:
-        query = str(arguments.get("query", "")).strip()
-        category = str(arguments.get("category", "")).strip()
-        raw_limit = arguments.get("limit", self.config.tools.discovery_search_limit)
-        try:
-            limit = int(raw_limit or self.config.tools.discovery_search_limit)
-        except (TypeError, ValueError):
-            limit = self.config.tools.discovery_search_limit
-        limit = max(1, min(limit, self.config.tools.discovery_search_limit))
-        # 与循环侧启用集同口径（service 注入的 context.history 即裁决结果）：
-        # 双开群必须能在此搜到/点名历史工具，否则与信封公告自相矛盾
-        history_enabled = bool(getattr(context, "history", None))
-        current_enabled = self._get_enabled_tool_names(
-            chat_type=context.chat_type, provider_id=context.provider_id,
-            history_enabled=history_enabled,
-        )
-        loaded_names = set(
-            self._get_always_loaded_tool_names(
-                chat_type=context.chat_type, provider_id=context.provider_id,
-                history_enabled=history_enabled,
-            )
-        )
-
-        explicit = resolve_explicit_tool_names(query, current_enabled)
-        if explicit is not None:
-            # select:/裸名点名：可用（常驻或下一轮加载）与未找到分组回报；
-            # 点名已可用工具是无害 no-op，不构成错误（防模型重试打转）。
-            enabled_set = set(current_enabled)
-            available: list[str] = []
-            missing: list[str] = []
-            for name in explicit:
-                if name in enabled_set and self.tool_registry.has_tool(name):
-                    available.append(name)
-                else:
-                    missing.append(name)
-            lines = ["工具加载请求："]
-            if available:
-                lines.append(
-                    "- "
-                    + "、".join(
-                        f"{name}（{'已常驻' if name in loaded_names else '将于下一轮可用'}）"
-                        for name in available
-                    )
-                )
-            if missing:
-                lines.append(f"- 未找到：{'、'.join(missing)}（可用 tool_list 查看工具目录）")
-            lines.append("下一轮请直接调用已加载的工具名。")
-            return "\n".join(lines)
-        matches = self.tool_registry.search_manifest(
-            query,
-            enabled_names=current_enabled,
-            exclude_names=[TOOL_SEARCH_NAME],
-            category=category,
-            limit=limit,
-        )
-        if not matches:
-            suffix = f"（类别：{category}）" if category else ""
-            return f"没有找到与“{query}”匹配的可用工具{suffix}。"
-
-        lines = ["工具搜索结果："]
-        for item in matches:
-            state = "已常驻" if item.name in loaded_names else "将于下一轮可用"
-            args = f"；参数：{', '.join(item.argument_names)}" if item.argument_names else ""
-            category_part = f"；类别：{item.category}" if item.category else ""
-            lines.append(f"- {item.name}（{state}{category_part}{args}）：{item.description}")
-        lines.append("如需使用其中某个工具，请在下一轮直接调用对应工具名。")
-        return "\n".join(lines)
-
-    async def _tool_list_tools(
-        self, arguments: dict[str, object], context: ToolExecutionContext
-    ) -> str:
-        mode = str(arguments.get("mode", "")).strip().lower()
-        group = str(arguments.get("group", "")).strip()
-        try:
-            page = int(arguments.get("page", 1) or 1)
-        except (TypeError, ValueError):
-            page = 1
-        try:
-            limit = int(arguments.get("limit", 20) or 20)
-        except (TypeError, ValueError):
-            limit = 20
-        page = max(1, page)
-        limit = max(1, min(limit, 50))
-        enabled_names = self._get_enabled_tool_names(
-            chat_type=context.chat_type, provider_id=context.provider_id,
-            history_enabled=bool(getattr(context, "history", None)),
-        )
-
-        if mode == "groups":
-            groups = self.tool_registry.list_groups(enabled_names)
-            if not groups:
-                return "当前没有可用工具组。"
-            lines = ["工具组列表："]
-            for item in groups:
-                samples = "、".join(item["sample_tools"])
-                suffix = f"；示例：{samples}" if samples else ""
-                lines.append(f"- {item['name']}：{item['tool_count']} 个工具{suffix}")
-            lines.append("可用 tool_list mode=\"group\" 并传入 group 查看某组工具。")
-            return "\n".join(lines)
-
-        if mode in {"names", "summaries", "group"}:
-            entries, total = self.tool_registry.list_manifest_page(
-                enabled_names=enabled_names,
-                group=group,
-                page=page,
-                limit=limit,
-            )
-            group_part = f"（组：{group}）" if group else ""
-            if not entries:
-                return f"没有找到可列出的工具{group_part}。"
-            header_mode = "工具摘要" if mode in {"summaries", "group"} else "工具名称"
-            start = (page - 1) * limit + 1
-            end = start + len(entries) - 1
-            lines = [f"{header_mode}{group_part}：第 {page} 页，{start}-{end}/{total}"]
-            for item in entries:
-                if mode in {"summaries", "group"}:
-                    args = (
-                        f"；参数：{', '.join(item.argument_names)}"
-                        if item.argument_names
-                        else ""
-                    )
-                    category = f"；组：{item.category}" if item.category else ""
-                    lines.append(f"- {item.name}{category}{args}：{item.description}")
-                else:
-                    lines.append(f"- {item.name}")
-            if end < total:
-                lines.append(f"还有更多工具，可用 page={page + 1} 继续查看。")
-            if mode != "names":
-                lines.append("如需加载某些工具，可用 tool_list mode=\"load\" 并传入 names。")
-            return "\n".join(lines)
-
-        if mode == "load":
-            raw_names = arguments.get("names", [])
-            if not isinstance(raw_names, list):
-                return "names 必须是工具名数组。"
-            requested = [str(name).strip() for name in raw_names if str(name).strip()]
-            if not requested:
-                return "请在 names 中提供要加载的工具名。"
-            enabled_set = set(enabled_names)
-            valid = [
-                name for name in requested[: self.config.tools.discovery_search_limit]
-                if name in enabled_set and self.tool_registry.has_tool(name)
-            ]
-            invalid = [name for name in requested if name not in valid]
-            lines = ["工具加载请求："]
-            if valid:
-                lines.append(f"- 将于下一轮可用：{', '.join(valid)}")
-            if invalid:
-                lines.append(f"- 未加载（不存在或未启用）：{', '.join(invalid)}")
-            lines.append("下一轮请直接调用已加载的工具名。")
-            return "\n".join(lines)
-
-        return "未知 mode。可用 mode：groups、names、summaries、group、load。"
-
     async def _tool_search_web(
         self, arguments: dict[str, object], context: ToolExecutionContext
-    ) -> str:
+    ) -> str | LLMToolOutput:
         _ = context
+        if not self.config.auto_search.enabled:
+            return LLMToolOutput(content="本地联网搜索（auto_search）当前未启用。", is_error=True)
         query = str(arguments.get("query", "")).strip()
         topic = str(arguments.get("topic", "general")).strip() or "general"
         response = await SearXNGSearchClient().search(query, topic=topic, max_results=5)
@@ -1116,3 +756,20 @@ class ToolMixin(McpLifecycleMixin):
         return await self.format_health(
             context.group_id, chat_type=context.chat_type, verbose=verbose
         )
+
+
+def builtin_surface_registry(config: LLMConfig):
+    """Use the runtime declarations for local configuration preflight."""
+    from quickquip.llm.service_parts.draw_svg import DrawSvgToolMixin
+    from quickquip.llm.service_parts.quote_tools import QuoteToolMixin
+    from quickquip.llm.service_parts.schedule_messages_tool import ScheduleMessagesToolMixin
+    from quickquip.llm.tool_registry import ToolRegistry
+
+    class BuiltinTools(DrawSvgToolMixin, QuoteToolMixin, ScheduleMessagesToolMixin, ToolMixin):
+        pass
+
+    tools = BuiltinTools()
+    tools.config = config
+    tools.tool_registry = ToolRegistry()
+    tools._register_builtin_tools()
+    return tools.tool_registry

@@ -224,53 +224,61 @@ def test_gemini_recovery_settings_work_with_pre_feature_schema_4(tmp_path, monke
     assert effective.gemini_empty_response_recovery_max_output_tokens == 32768
 
 
-def test_discovery_schema_tokens_works_with_pre_feature_tools_settings(tmp_path, monkeypatch):
-    """既有配置库的 tools_settings 列集不含体量控线字段,初始化不得判为
-    schema 漂移;字段经文档式存储(DOCUMENT_ONLY_SETTINGS)保存与重载。"""
+def test_group_concurrency_works_with_pre_feature_schema_4(tmp_path, monkeypatch):
+    import quickquip.llm.config_document as config_document
     import quickquip.llm.config_fields as config_fields
-    from quickquip.llm.config_document import compile_document
+    import quickquip.llm.config_service as config_service
     from quickquip.llm.config_store import expected_schema_objects, projection_consistent
 
+    field = "group_max_concurrency"
     current_registry = config_fields.field_registry
 
     def pre_feature_registry():
         registry = current_registry()
-        registry["settings"]["tools"] = {
-            k: v for k, v in registry["settings"]["tools"].items()
-            if k != "discovery_min_schema_tokens"
-        }
+        registry["settings"]["runtime"].pop(field)
         return registry
+
+    def pre_feature_document():
+        document = empty_document()
+        document["settings"]["runtime"].pop(field)
+        return document
 
     service = ConfigService(tmp_path / "config.db")
     with monkeypatch.context() as patch:
         patch.setattr(config_fields, "field_registry", pre_feature_registry)
+        patch.setattr(config_document, "empty_document", pre_feature_document)
+        patch.setattr(config_service, "empty_document", pre_feature_document)
         expected_schema_objects.cache_clear()
         original = service.initialize()
     expected_schema_objects.cache_clear()
-    with sqlite3.connect(service.path) as connection:
-        original_schema = connection.execute(
-            "SELECT name,sql FROM sqlite_master ORDER BY name"
-        ).fetchall()
-        tools_columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(tools_settings)")
-        }
-    assert "discovery_min_schema_tokens" not in tools_columns
 
-    # 现行注册表下重复初始化必须接受既有库结构(不判 unsupported_schema)
-    assert service.initialize() == original
-    document = service.read()["document"]
-    document["settings"]["tools"]["discovery_min_schema_tokens"] = 800
-    saved = service.replace(document, original["revision"])
-    service.store.verify()
     with service.store.connect() as connection:
+        schema = connection.execute("SELECT schema_version FROM config_meta").fetchone()
+        assert schema[0] == 4
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(runtime_settings)")}
+        assert field not in columns
         projection_consistent(connection)
-        assert [tuple(row) for row in connection.execute(
-            "SELECT name,sql FROM sqlite_master ORDER BY name"
-        )] == original_schema
-    loaded = ConfigService(service.path).read()
-    assert loaded == saved
-    compiled = compile_document(loaded["document"], tmp_path)
-    assert compiled.tools.discovery_min_schema_tokens == 800
+    assert service.initialize() == service.read() == original
+    assert field not in original["document"]["settings"]["runtime"]
+    default = config_document.compile_document(original["document"], tmp_path)
+    assert default.runtime.group_max_concurrency == 3
+    publish(service, original["revision"], "apply-pre-feature-runtime")
+    assert service.read("published") == original
+
+    updated = service.read()
+    updated["document"]["settings"]["runtime"][field] = 6
+    saved = service.replace(updated["document"], updated["revision"])
+    publish(service, saved["revision"], "apply-group-concurrency")
+    reloaded = ConfigService(service.path)
+    assert reloaded.initialize() == reloaded.read("published") == saved
+    assert config_document.compile_document(
+        saved["document"], tmp_path,
+    ).runtime.group_max_concurrency == 6
+    with reloaded.store.connect() as connection:
+        assert {row[1] for row in connection.execute("PRAGMA table_info(runtime_settings)")} == (
+            columns
+        )
+        projection_consistent(connection)
 
 
 def test_persona_few_shot_parameter_works_with_pre_feature_db(tmp_path, monkeypatch):
@@ -361,6 +369,28 @@ def configured_provider(service):
     ]
     service.replace(draft["document"], draft["revision"])
     return service.read()
+
+
+def test_moderation_patterns_round_trip_without_schema_4_columns(service):
+    key = "moderation_rejection_patterns"
+    draft = configured_provider(service)
+    provider = draft["document"]["providers"][0]
+    provider["parameters"] = {key: ["custom rule"]}
+    provider["models"][0]["parameters"] = {key: []}
+
+    saved = service.replace(draft["document"], draft["revision"])
+    reopened = ConfigService(service.path)
+    reopened.store.verify()
+    assert reopened.read() == saved
+    persisted = reopened.read()["document"]["providers"][0]
+    assert persisted["parameters"][key] == ["custom rule"]
+    assert persisted["models"][0]["parameters"][key] == []
+    with reopened.store.connect() as connection:
+        assert connection.execute("SELECT schema_version FROM config_meta").fetchone()[0] == 4
+        for table in ("provider_parameters", "model_parameters"):
+            fields = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+            assert "temperature" in fields
+            assert key not in fields
 
 
 def test_interrupted_probe_is_failed_without_replay(service):

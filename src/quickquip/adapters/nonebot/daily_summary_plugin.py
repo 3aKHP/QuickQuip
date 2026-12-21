@@ -43,6 +43,8 @@ from quickquip.adapters.nonebot._scheduling import (
 )
 from quickquip.adapters.nonebot.long_messages import send_long_group_message
 from quickquip.common.bot_action_trace import bot_action_trace
+from quickquip.llm.summarize import ReportBlocked
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 
 logger = logging.getLogger(__name__)
 
@@ -52,13 +54,13 @@ _RULE_NAME = "daily_summary"
 # Per-group manual trigger cooldown: group_id -> last trigger timestamp.
 _last_manual_trigger: dict[str, float] = {}
 
-async def _send_long_message(bot, group_id: int, content: str) -> None:
-    await send_long_group_message(
+async def _send_long_message(bot, group_id: int, content: str) -> bool:
+    return await send_long_group_message(
         bot,
         group_id,
         content,
         node_name="群聊日报",
-        log_name="daily_summary",
+        log_name="daily_summary", report=True,
     )
 
 
@@ -137,10 +139,11 @@ async def send_daily_summary_now(
     min_messages = svc.config.daily_summary.min_messages
     if len(messages) < min_messages:
         raise DailySummaryInsufficientMessagesError(len(messages), min_messages)
-    result = await summary_jobs.run_summary_generation(
-        group_key, start_dt.timestamp(), now.timestamp(), date_label,
-        svc=svc, collector=chat_archive, stats_tracker=stats_tracker,
-    )
+    with provider_call_priority(CallPriority.EXPLICIT):
+        result = await summary_jobs.run_summary_generation(
+            group_key, start_dt.timestamp(), now.timestamp(), date_label,
+            svc=svc, collector=chat_archive, stats_tracker=stats_tracker,
+        )
     if result is None:
         raise DailySummaryGenerationFailedError("summary generation skipped or failed")
 
@@ -156,12 +159,13 @@ async def send_daily_summary_now(
         rule_name=_RULE_NAME,
         chat_type="group",
         group_id=group_key,
-        reply_preview=content,
         llm_used=model_used != "fallback",
         model=model_used,
         source="daily_summary.manual",
     ):
-        await _send_long_message(bot, int(group_key), content)
+        delivered = await _send_long_message(bot, int(group_key), content)
+    if delivered is False:
+        raise ReportBlocked()
     return {"model_used": model_used, "char_count": len(content)}
 
 
@@ -187,7 +191,7 @@ async def _job_publish_summaries() -> None:
         logger.warning("daily_summary: bot not available at publish time")
         return
 
-    async def _send(row: dict) -> None:
+    async def _send(row: dict) -> bool:
         group_id = row["group_id"]
         with bot_action_trace(
             trigger_kind="scheduled",
@@ -196,12 +200,11 @@ async def _job_publish_summaries() -> None:
             rule_name=_RULE_NAME,
             chat_type="group",
             group_id=group_id,
-            reply_preview=row["content"],
             llm_used=str(row.get("model_used", "")) != "fallback",
             model=str(row.get("model_used", "")),
             source="daily_summary.scheduled_publish",
         ):
-            await _send_long_message(bot, int(group_id), row["content"])
+            return await _send_long_message(bot, int(group_id), row["content"])
 
     await summary_jobs.publish_summaries_job(
         store=daily_store,
@@ -346,6 +349,8 @@ def register_daily_summary_commands(on_command) -> None:
                     f"当前窗口消息数不足（{exc.current} 条，"
                     f"至少需要 {exc.minimum} 条），无法生成总结。"
                 )
+            except ReportBlocked as exc:
+                await summary_cmd.finish(str(exc))
             except DailySummaryGenerationFailedError:
                 await summary_cmd.finish("总结生成失败，请查看日志。")
             await summary_cmd.finish()
@@ -413,7 +418,7 @@ async def _job_publish_period_reports(period_type: str) -> None:
 
     node_name = "群周报" if period_type == PERIOD_WEEKLY else "群月报"
 
-    async def _send(row: dict) -> None:
+    async def _send(row: dict) -> bool:
         group_id = row["group_id"]
         with bot_action_trace(
             trigger_kind="scheduled",
@@ -422,15 +427,14 @@ async def _job_publish_period_reports(period_type: str) -> None:
             rule_name=_PERIOD_RULE_NAMES[period_type],
             chat_type="group",
             group_id=group_id,
-            reply_preview=row["content"],
             llm_used=str(row.get("model_used", "")) != "fallback",
             model=str(row.get("model_used", "")),
             source=f"period_report.scheduled_publish.{period_type}",
         ):
-            await send_long_group_message(
+            return await send_long_group_message(
                 bot, int(group_id), row["content"],
                 node_name=node_name,
-                log_name=f"period_report_{period_type}",
+                log_name=f"period_report_{period_type}", report=True,
             )
 
     await summary_jobs.publish_period_reports_job(
@@ -527,10 +531,11 @@ async def send_period_report_now(
     now = datetime.now(tz=_LOCAL_TZ)
     start_ts, end_ts, _, period_label = compute_period_window(period_type, now)
     _ensure_llm_bindings()
-    result = await summary_jobs.run_period_generation(
-        group_key, period_type, start_ts, end_ts, period_label,
-        svc=get_llm_service(), collector=chat_archive, stats_tracker=stats_tracker,
-    )
+    with provider_call_priority(CallPriority.EXPLICIT):
+        result = await summary_jobs.run_period_generation(
+            group_key, period_type, start_ts, end_ts, period_label,
+            svc=get_llm_service(), collector=chat_archive, stats_tracker=stats_tracker,
+        )
     if result is None:
         raise PeriodReportGenerationFailedError("period report generation skipped or failed")
 
@@ -547,16 +552,17 @@ async def send_period_report_now(
         rule_name=_PERIOD_RULE_NAMES[period_type],
         chat_type="group",
         group_id=group_key,
-        reply_preview=content,
         llm_used=model_used != "fallback",
         model=model_used,
         source=f"period_report.manual.{period_type}",
     ):
-        await send_long_group_message(
+        delivered = await send_long_group_message(
             bot, int(group_key), content,
             node_name=node_name,
-            log_name=f"period_report_{period_type}",
+            log_name=f"period_report_{period_type}", report=True,
         )
+    if delivered is False:
+        raise ReportBlocked()
     return {"model_used": model_used, "char_count": len(content)}
 
 
@@ -619,6 +625,8 @@ async def _handle_period_subcommand(
             await summary_cmd.finish(f"本群未开启{kind_word}，请先使用 /summary {head} on 开启。")
         except PeriodReportCooldownError:
             await summary_cmd.finish("操作过于频繁，请稍后再试（每分钟限一次）。")
+        except ReportBlocked as exc:
+            await summary_cmd.finish(str(exc))
         except PeriodReportGenerationFailedError:
             await summary_cmd.finish(f"{kind_word}生成失败，请查看日志。")
         await summary_cmd.finish()

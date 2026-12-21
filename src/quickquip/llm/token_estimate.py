@@ -42,6 +42,9 @@ NATIVE_ENCRYPTED_TOKENS_BY_EFFORT = {
 # ASCII 字符全量折算会高估 ~30×，击穿默认重放预算。小签名按字符估，大
 # 签名按单块上限封顶，保持 ~2–3× 保守余量而不触发误精简。
 NATIVE_THOUGHT_SIGNATURE_MAX_TOKENS = 256
+# Claude web_search_tool_result 内每条 web_search_result 的 encrypted_content
+# 独立估算下限：单次搜索可返回多条结果，不应逐条承担 reasoning effort 档位预留。
+NATIVE_SEARCH_RESULT_ENCRYPTED_FLOOR_TOKENS = 64
 # 每个原生块的结构开销（块类型、id、字段名的 wire 折算下界）。
 _NATIVE_BLOCK_STRUCTURE_TOKENS = 8
 # 按字段名固定档计量的载荷（媒体 base64），避免全量字符折算；密文
@@ -62,6 +65,11 @@ def encrypted_payload_flat_tokens(effort: str | None, payload_chars: int) -> int
         (effort or "").strip().lower(), NATIVE_ENCRYPTED_TOKENS_DEFAULT
     )
     return max(tier, payload_chars // 4)
+
+
+def encrypted_search_result_tokens(payload_chars: int) -> int:
+    """单条搜索结果加密载荷的估算：下限与字符折算（b64 字符数/4）取大。"""
+    return max(NATIVE_SEARCH_RESULT_ENCRYPTED_FLOOR_TOKENS, payload_chars // 4)
 
 
 def thought_signature_tokens(signature: str) -> int:
@@ -106,10 +114,15 @@ def estimate_native_block_tokens(block: Any, *, effort: str | None = None) -> in
     if not isinstance(block, dict):
         return estimate_tokens(str(block)) + _NATIVE_BLOCK_STRUCTURE_TOKENS
     total = _NATIVE_BLOCK_STRUCTURE_TOKENS
+    is_search_result = block.get("type") == "web_search_result"
     for key, value in block.items():
         if key == "encrypted_content":
             chars = len(value) if isinstance(value, str) else 0
-            total += encrypted_payload_flat_tokens(effort, chars)
+            total += (
+                encrypted_search_result_tokens(chars)
+                if is_search_result
+                else encrypted_payload_flat_tokens(effort, chars)
+            )
             continue
         if key in ("thoughtSignature", "thought_signature"):
             total += (

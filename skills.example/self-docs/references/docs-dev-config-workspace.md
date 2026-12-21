@@ -2,11 +2,11 @@
 
 # qqconf 本地配置工作副本契约
 
-本文面向配置工具维护者，说明 `qqconf` 工作副本的目录契约、TOML 值编码、三方合并规则及崩溃恢复机制。日常命令用法与受管文件清单见[管理员指南](../admin/config-workspace.md)，架构决策依据见 [ADR-0022](adr/0022-local-configuration-workspace-cli.md)。
+本文面向配置工具维护者，说明 `qqconf` 工作副本的目录契约、TOML 值编码、三方合并规则及崩溃恢复机制。日常命令用法与受管文件清单见[管理员指南](../admin/config-workspace.md)，现行架构决策依据见 [ADR-0024](adr/0024-directional-configuration-deployment.md)。
 
 ## 职责与布局
 
-`quickquip.config_workspace` 提供命令行工具 `qqconf unpack|refresh|pack` 及等价的 Python 模块入口，用于在本地真实配置与人类可读的工作副本之间双向转换；远端同步工具 `qqsync` 只读取真实配置或候选目录，不直接消费工作副本。受管配置中，`config/managed/config.db`（SQLite schema 4）的可编辑业务内容会拆分为工作副本 `db/` 目录下的多份 TOML 文件，其余独立配置文件保持原有的相对路径和文件格式。受管配置项由 `quickquip.configuration.inventory` 统一发现，工作副本内的目录映射由 `config_workspace.layout` 管理，新增受管项无需逐文件手工登记。
+`quickquip.config_workspace` 提供命令行工具 `qqconf unpack|refresh|pack` 及等价的 Python 模块入口，用于在本地真实配置与人类可读的工作副本之间双向转换；远端同步工具 `qqsync` 只读取真实配置或候选目录，不直接消费工作副本。受管配置中，`config/managed/config.db`（SQLite schema 4，Format v3 配置文档）的可编辑业务内容会拆分为工作副本 `db/` 目录下的多份 TOML 文件（包含 `db/llm/settings/capability_packs.toml`、`db/llm/settings/tools.toml` 等各设置域及渠道／风格／定价／路由、作用域和游戏文案文件），其余独立配置文件保持原有的相对路径和文件格式。受管配置项由 `quickquip.configuration.inventory` 统一发现，工作副本内的目录映射由 `config_workspace.layout` 管理，新增受管项无需逐文件手工登记。
 
 职责划分上，`quickquip.configuration` 负责构建配置逻辑快照、执行字段级合并、保留原格式文本及安装持久化文件；`quickquip.config_workspace` 独立负责工作副本的 TOML 值编码、目录布局、编辑基线维护与本地事务恢复。
 
@@ -33,7 +33,7 @@
 
 ## 三方合并与基线
 
-执行同步时，工具以共同基线 `B`、工作副本树 `W` 与真实配置来源 `R` 执行三方合并，生成目标快照 `T`：
+执行同步时，工具先将共同基线 `B`、工作副本树 `W` 与真实配置来源 `R` 统一归一到当前 Format v3 文档结构（按基线原 `format_version` 调用 `upgrade_document()`，并经 `restore_runtime_defaults()` 补齐旧快照缺失的 `group_max_concurrency`、`capability_packs` 及渠道默认 `max_concurrency` 等字段，防止跨版本新增默认项被误判为手工改动或合并冲突），再执行三方合并生成目标快照 `T`：
 
 - 两端做出相同修改或仅单侧发生修改时，直接采纳修改结果；字典映射递归下探到叶子字段。
 - 集合元素按业务身份对齐：渠道与循环定时任务按 `id`、模型按 `model`、别名按 `alias`、价格按 `(provider_id, model)` 匹配。同一对象内不同字段的独立修改可自动合并；路由候选级联与普通数组作为有序整体比较。

@@ -4,7 +4,7 @@
 
 本教程面向了解 Python 字符串和函数调用的初学者，通过 QuickQuip 的回复规则学习正则匹配、捕获和替换。
 
-项目规则在 `config/chat_rules.toml` 中配置，公开示例见 [`config/chat_rules.toml.example`](../../config/chat_rules.toml.example)，匹配引擎位于 `src/quickquip/chat/text_rules.py`。§1–§5 学习语法，§6 介绍如何把正则配置成机器人规则。
+项目规则在 `config/chat_rules.toml` 中配置，注释版基础格式模板见 [`config/chat_rules.toml.example`](../../config/chat_rules.toml.example)，可选主题规则预设见 [`config/presets/three_kingdoms.toml`](../../config/presets/three_kingdoms.toml)，匹配引擎位于 `src/quickquip/chat/text_rules.py`。§1–§5 学习语法，§6 介绍如何把正则配置成机器人规则。
 
 ### 先运行一个练习
 
@@ -150,7 +150,7 @@ pattern2 = r"\d+"     # ✅ 推荐写法，所见即所得
 r"神临"      # 匹配文本中出现的“神临”二字
 ```
 
-QuickQuip 中大量“梗触发”使用的就是这种简单匹配。现行配置里它长这样（TOML，摘自 `config/chat_rules.toml.example`）：
+QuickQuip 中大量“梗触发”使用的就是这种简单匹配。按现行 TOML 规则格式编写时结构如下（教学示例）：
 
 ```toml
 [[rules]]
@@ -239,7 +239,7 @@ r"\$(\d+)"     # 匹配 $ 符号后跟数字，如 $1、$23
 
 ## 4. 从简单到复杂：逐步拆解项目实例
 
-下面按照从简单到复杂的顺序，逐一拆解 QuickQuip 规则集中每条正则的设计思路。示例均为现行 `config/chat_rules.toml.example` 中的真实配置。
+下面按照从简单到复杂的顺序，逐一拆解按 QuickQuip 规则格式编写的正则实例：其中 `play_target` 在 `config/chat_rules.toml.example` 中以注释片段提供，`ntk_gongxi` 摘自可选预设 `config/presets/three_kingdoms.toml`，`good_girl_chain` 来自引擎源码，其余为按真实配置字段编写的教学示例。
 
 ### 4.1 纯文字匹配——`divine_arrival` 规则
 
@@ -275,7 +275,7 @@ priority       = 60
 
 **正则分析：**
 
-```
+```text
 ^我喜欢(.+)$
 │       │  │
 │       │  └─ $ 锚定结尾
@@ -308,6 +308,8 @@ print(m.group(1))  # “打游戏”（第一个捕获组）
 
 ### 4.3 非贪婪匹配 + 命名捕获组——`play_target` 规则
 
+`config/chat_rules.toml.example` 提供了这条规则的注释模板（下例去掉注释并微调限流桶与优先级以便对照）：
+
 ```toml
 [[rules]]
 name           = 'play_target'
@@ -319,7 +321,7 @@ priority       = 85
 
 **正则分析：**
 
-```
+```text
 玩(?P<target>.+?)玩的
 │  │              │
 │  │              └─ 非贪婪量词 +?
@@ -360,7 +362,7 @@ priority       = 80
 
 **正则分析：**
 
-```
+```text
 ^([\u4e00-\u9fa5])(\1)你的$
 │ │               ││
 │ │               │└─ \1 反向引用：必须与第 1 组相同
@@ -402,7 +404,7 @@ priority       = 75
 
 **正则分析：**
 
-```
+```text
 ^([\u4e00-\u9fa5])(.{2,})\1的$
 │ │                │      │
 │ │                │      └─ \1 反向引用：与开头汉字相同
@@ -434,6 +436,8 @@ print(m.group(2))  # "红茶"
 
 ### 4.6 多捕获组协同——`ntk_gongxi` 规则
 
+本例摘自可选主题预设 `config/presets/three_kingdoms.toml`：
+
 ```toml
 [[rules]]
 name           = 'ntk_gongxi'
@@ -445,7 +449,7 @@ priority       = 87
 
 **正则分析：** 这条新三国规则展示了三种捕获方式的协同——命名捕获组 `(?P<person>...)` 提取人名，分支 `(称帝|撑地)` 是一个普通捕获组（第 2 组），模板里 `{person}` 与 `$2` 混用，各自引用。
 
-```
+```text
 恭喜(?P<person>.+?)可以(称帝|撑地)了
 │    │                │
 │    │                └─ (A|B) 分支结构，同时是第 2 个捕获组
@@ -481,7 +485,7 @@ verb = [
 
 **正则分析：**
 
-```
+```text
 ^我(?P<verb>[\u4e00-\u9fa5]{2})[！!。，,？?]*$
 │   │                          │              │
 │   │                          │              └─ $ 结尾
@@ -517,7 +521,7 @@ GOOD_GIRL_START_PATTERN = re.compile(r"^(.+?)是好(.+?)吗[？?]*$")
 
 **正则分析：**
 
-```
+```text
 ^(.+?)是好(.+?)吗[？?]*$
 │ │        │     │     │
 │ │        │     │     └─ $ 结尾
@@ -560,7 +564,7 @@ priority       = 95
 
 **正则分析：**
 
-```
+```text
 ^(.+?)[，,]\s*启动[！!]*$
 │ │    │   │       │    │
 │ │    │   │       │    └─ $ 结尾
@@ -617,7 +621,7 @@ template = "还在$1"
 
 **`re.sub` 回调的正则本身：**
 
-```
+```text
 \$(\d+)
 │  │
 │  └── (\d+) 捕获一个或多个数字
@@ -771,7 +775,7 @@ weight   = 1
 - `regex_context`：`context_conditions` 是上下文条件正则列表，需要在最近 `context_window` 条消息（默认 5）里搜到任意一条匹配才放行。**留空视为不放行**（该规则永不触发，模块加载时会打 warning）。
 - `llm_context`：`llm_judge_prompt` 让 LLM 结合最近群聊记录判断语境，输出包含布尔值 `trigger` 的 JSON，例如 `{"trigger": true}`；`llm_timeout`（默认 2.0s，超时视为不触发）与 `llm_cache_ttl`（按规则+群+文本缓存判定结果，默认 60s）控制成本。
 
-字段细节与示例见 `config/chat_rules.toml.example` 的 `[[context_rules]]` 段（新三国梗里有 7 条实战配置可参考）。
+字段细节与注释示例见 `config/chat_rules.toml.example` 的 `[[context_rules]]` 段，新三国主题的 7 条完整实战语境规则位于 [`config/presets/three_kingdoms.toml`](../../config/presets/three_kingdoms.toml)。
 
 ### 6.5 `[[chain_games]]` 接龙游戏
 
@@ -832,7 +836,7 @@ recompile_patterns()         ← text_rules.py，_COMPILED_PATTERNS[:] 原地重
 
 ## 7. 项目中的正则表达式全景索引
 
-**配置侧的完整规则清单见 [`config/chat_rules.toml.example`](../../config/chat_rules.toml.example)**，包括普通规则、新三国语境判定与接龙示例。下面列出引擎与代码侧模式，方便继续阅读实现：
+**配置侧的格式注释模板见 [`config/chat_rules.toml.example`](../../config/chat_rules.toml.example)**（含基础规则、语境规则与接龙注释模板），完整的新三国主题规则与 7 条语境判定预设见 [`config/presets/three_kingdoms.toml`](../../config/presets/three_kingdoms.toml)。下面列出引擎与代码侧模式，方便继续阅读实现：
 
 | 位置 | 正则 | 用途 |
 |------|------|------|
@@ -1081,14 +1085,14 @@ def match_text_rule(text, user_id, sender_name, now=None):
     return best_match
 ```
 
-**问题：** 假设两条规则均已通过匹配和概率检查，一条消息同时命中了 `divine_arrival`（priority=100，配置文件中靠前）和 `ntk_nizoule`（priority=100，配置文件中靠后），最终会触发哪条规则？为什么？
+**问题：** 假设两条规则均已写入 `config/chat_rules.toml` 且同时通过匹配和概率检查，一条消息同时命中了排在文件靠前位置的 `divine_arrival`（priority=100）和排在后面的 `ntk_nizoule`（priority=100，来自 `config/presets/three_kingdoms.toml`），最终会触发哪条规则？为什么？
 
 <details>
 <summary>参考答案</summary>
 
 触发 `divine_arrival`。
 
-排序键是 `(-priority, rule_index)`：priority 相同时，`rule_index` 小的排前——即**配置文件里写在前面的规则胜出**。`divine_arrival` 在 `.example` 模板里位于新三国规则段之前，`rule_index` 更小。
+排序键是 `(-priority, rule_index)`：priority 相同时，`rule_index` 小的排前——即**配置文件里写在前面的规则胜出**。当 `divine_arrival` 位于新三国规则段之前时，其 `rule_index` 更小。
 
 这也解释了为什么“拦截型”规则（想抢占某类消息的规则）要么写更高的 `priority`，要么写在配置文件更前面。
 
@@ -1137,6 +1141,6 @@ def match_text_rule(text, user_id, sender_name, now=None):
 
 > **文档信息**
 >
-> - 项目规则案例依据实际源码与 `config/chat_rules.toml.example`；入门演示与练习题为教学示例
+> - 项目规则案例依据实际源码、[`config/chat_rules.toml.example`](../../config/chat_rules.toml.example) 注释模板与 [`config/presets/three_kingdoms.toml`](../../config/presets/three_kingdoms.toml) 主题预设；其余规则、入门演示与练习题为教学示例
 > - 适用 Python 版本：≥ 3.11
-> - 最后核对：2026-10-14
+> - 最后核对：2026-12-21

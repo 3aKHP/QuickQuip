@@ -59,7 +59,7 @@ def format_sources(
     lines.append(f"功能开关：{'ON' if config.enabled else 'OFF'}")
     if not config.forum_keywords:
         lines.append("当前未配置任何贴吧来源")
-        lines.append("请在 .env 中设置 TIEBA_FORUM_KEYWORDS 或 TIEBA_FORUM_KEYWORD")
+        lines.append("请在 config/tieba.toml 中设置 forum_keywords")
         return "\n".join(lines)
 
     lines.append(f"已配置来源：{len(config.forum_keywords)} 个")

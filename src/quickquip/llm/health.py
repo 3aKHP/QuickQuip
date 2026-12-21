@@ -105,6 +105,8 @@ async def build_health_report(
     image_preprocessor_bound: bool = False,
     sensitive_filter: SensitiveFilter | None = None,
     sensitive_filter_path: Path = CONFIG_SENSITIVE_WORDS_TOML,
+    surface_details: dict | None = None,
+    mcp_surface_details: dict | None = None,
 ) -> HealthReport:
     started = time.monotonic()
     items: list[HealthCheckItem] = []
@@ -225,15 +227,16 @@ async def build_health_report(
         )
     )
 
-    enabled_tool_count = len(tool_names)
-    tool_status = "ok" if not config.runtime.tool_calling_enabled or enabled_tool_count else "warn"
+    enabled_tool_count = (surface_details or {}).get("admitted_count", len(tool_names))
+    tool_status = "warn" if (surface_details or {}).get("warnings") else "ok"
     items.append(
         HealthCheckItem(
             "tools",
             tool_status,
             f"工具调用 {'开启' if config.runtime.tool_calling_enabled else '关闭'}，"
             f"可用工具 {enabled_tool_count} 个",
-            {"enabled": config.runtime.tool_calling_enabled, "tools": tool_names},
+            {"enabled": config.runtime.tool_calling_enabled, "tools": tool_names,
+             **(surface_details or {})},
         )
     )
 
@@ -242,22 +245,37 @@ async def build_health_report(
             "mcp",
             "ok" if not mcp_enabled or mcp_tool_count else "warn",
             mcp_status_summary,
-            {"enabled": mcp_enabled, "tool_count": mcp_tool_count},
+            {"enabled": mcp_enabled, "tool_count": mcp_tool_count, **(mcp_surface_details or {})},
         )
     )
 
     search_env = os.getenv("SEARXNG_BASE_URL", "").strip()
     # 与同一报告区分 enabled/disabled 的口径一致：被禁用的 provider 不能
     # 提供内置搜索覆盖，否则 SearXNG 缺失时误判 ok。
+    from quickquip.llm.responses_capabilities import RESPONSES_HOSTED_TOOLS
+
+    hosted_search_disabled = bool(
+        provider is not None
+        and provider.enabled
+        and provider.protocol == "openai_responses"
+        and "web_search" in RESPONSES_HOSTED_TOOLS.get(provider.responses_profile, ())
+        and not provider.responses_hosted_search
+    )
     search_mode = (resolve_search_mode(
         provider, tools_allowed=config.runtime.tool_calling_enabled,
         local_search_enabled=config.auto_search.enabled,
     ) if provider is not None and provider.enabled else "none")
     builtin_covered = search_mode in BUILTIN_SEARCH_MODES
-    search_needed = config.auto_search.enabled or "search_web" in tool_names
+    search_needed = (
+        (config.auto_search.enabled and not hosted_search_disabled)
+        or "search_web" in tool_names
+    )
     if search_mode == "responses_standalone":
         search_status = "warn"
         search_summary = "已选择独立搜索；推理探测不验证 alpha/search，请单独验收搜索端点"
+    elif hosted_search_disabled:
+        search_status = "ok"
+        search_summary = "当前 provider 已显式关闭 Responses 托管搜索"
     elif search_env:
         search_status = "ok"
         search_summary = "搜索后端已配置"
@@ -282,6 +300,7 @@ async def build_health_report(
                 "needed": search_needed,
                 "base_url_configured": bool(search_env),
                 "builtin_search_covered": builtin_covered,
+                "hosted_search_disabled": hosted_search_disabled,
                 **({"endpoint_probe": "not_run", "requires_namespace": True}
                    if search_mode == "responses_standalone" else {}),
             },

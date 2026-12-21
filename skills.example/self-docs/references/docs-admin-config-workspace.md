@@ -90,16 +90,18 @@ qqconf pack
 
 ### 1. 从数据库提取出的 TOML 配置（`db/` 目录）
 
-数据库内容提取自 `config/managed/config.db` 中的可编辑配置。工作副本中编辑的是 **LLM 草稿**（配置的历史修订记录仍保留在当前环境的数据库中）。
+数据库内容提取自 `config/managed/config.db` 中的可编辑配置，按当前 LLM 交换格式（Format v3）展开为分段 TOML。工作副本中编辑的是 **LLM 草稿**（配置的历史修订记录仍保留在当前环境的数据库中）。
 
 | 工作副本路径 | 对应的配置内容 |
 |---|---|
 | `db/llm/providers/*.toml` | 每个 LLM 供应商、模型列表、别名和请求参数 |
-| `db/llm/settings/*.toml`、`db/llm/styles/*.toml` | LLM 全局/功能设置与回复风格 |
+| `db/llm/settings/*.toml`、`db/llm/styles/*.toml` | LLM 全局与功能设置（按分段拆分为 `runtime.toml`、`tools.toml`、`capability_packs.toml`、`mcp.toml`、`skills.toml`、`group_history.toml`、`triggers.toml`、`auto_search.toml`、`quick_judge.toml`、`image_preprocessing.toml` 及各报告设置）与回复风格 |
 | `db/llm/routes.toml`、`db/llm/pricing.toml` | 路由级联策略与模型价格 |
 | `db/scopes/groups/*.toml`、`db/scopes/private/*.toml` | 群聊和私聊的参数覆盖 |
 | `db/games/niuniu.toml` | 群级游戏文案选择 |
 | `.qqconf/` | `qqconf` 内部维护的共同基线与故障恢复资料（请勿手动删除） |
+
+读写工作副本与执行三路比较时，工具会自动将历史格式（Format v1 / v2）基线升级至 Format v3，并补齐新增的运行默认字段（如 `group_max_concurrency` 与 `capability_packs`），跨版本升级后无需手动重做基线，也不会因新增默认值误报差异或冲突。
 
 ### 2. 按原样路径映射的普通配置文件
 
@@ -108,7 +110,7 @@ qqconf pack
 | 真实文件或目录 | 纳入工作副本的内容 |
 |---|---|
 | 根目录 `.env` | 应用环境变量（保存时保留原始 `${变量}` 引用格式） |
-| `config/` | `generation.toml`、`chat_rules.toml`、`games.toml`、`awakening.toml`、`sensitive_words.toml`、`admins.toml`、`niuniu_text.toml`、`niuniu_text_safe.toml` |
+| `config/` | `generation.toml`、`chat_rules.toml`、`games.toml`、`awakening.toml`、`tieba.toml`、`sensitive_words.toml`、`admins.toml`、`niuniu_text.toml`、`niuniu_text_safe.toml` |
 | `config/personas/`、`config/client_profiles/` | 目录下的所有 TOML 文件（支持在工作区直接新建或删除文件） |
 | `llm_about/` 及其数字群子目录 | `vocab.yaml`、`identities.yaml` |
 | `data/` | `rule_switch.json`、`daily_summary_groups.json`、`daily_briefing_groups.json`、`weekly_report_groups.json`、`monthly_report_groups.json`、`awakening_boredom_groups.json` |

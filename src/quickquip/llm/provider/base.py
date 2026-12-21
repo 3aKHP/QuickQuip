@@ -10,7 +10,8 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import json
 import logging
@@ -23,11 +24,18 @@ import httpx
 
 from quickquip.llm.config import ProviderConfig
 from quickquip.llm.agent_records import ResponseOwner
+from quickquip.llm.loop_budget import LoopBudgetExceeded, current_loop_budget, limit_loop_time
 from quickquip.llm.provider.media_guard import (
     MAX_IMAGE_BYTES,
     InlineMediaBudget,
 )
+from quickquip.llm.provider.metrics import current_provider_metrics, provider_request_metrics
 from quickquip.llm.provider.retry import RetryPolicy, backoff_delay
+from quickquip.llm.provider.scheduler import (
+    EndpointCoolingDown,
+    _ProviderSlotPool,
+    provider_slot_pool,
+)
 from quickquip.llm.sanitize import MAX_SAFE_ERROR_LENGTH, sanitize_error_message
 from quickquip.llm.tools import (
     LLMConversationMessage,
@@ -38,6 +46,7 @@ from quickquip.llm.tools import (
 from quickquip.llm.provider.trace import (
     begin_http_trace,
     finish_http_trace,
+    trace_active,
     trace_request_session,
 )
 from quickquip.llm.usage import _schedule_usage_record
@@ -151,8 +160,10 @@ def _parse_sse_and_measure(raw: str) -> tuple[list[dict[str, Any]], int]:
     return _parse_sse_text(raw), len(raw.encode("utf-8"))
 
 
-def _is_sse_done_line(line: str) -> bool:
+def _is_sse_done_line(line: str, *, strip_bom: bool = False) -> bool:
     content = line.rstrip("\r\n")
+    if strip_bom and content.startswith("\ufeff"):
+        content = content[1:]
     return content.startswith("data:") and content[5:].strip() == "[DONE]"
 
 
@@ -185,8 +196,9 @@ class _SSETextCapture:
         self._pending += "".join(self._tail) + chunk
         self._tail.clear()
         while line := self._take_line():
+            is_first = not self._raw_parts
             self._raw_parts.append(line)
-            if _is_sse_done_line(line):
+            if _is_sse_done_line(line, strip_bom=is_first):
                 blank = self._take_line()
                 if blank is not None and not blank.rstrip("\r\n"):
                     self._raw_parts.append(blank)
@@ -295,6 +307,8 @@ class LLMRequest:
     builtin_search: bool = False
     session: SessionIdentity | None = None
     epoch_id: str | None = None
+    allow_hosted_tools: bool = True
+    pack_cache_scope: str | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)
@@ -324,6 +338,11 @@ class LLMResponse:
     # reasoning 密文），白名单深拷贝。Chat Completions 无此结构（reasoning
     # 单块已由 thinking_blocks 承载）。供执行记录的 native_state 持久化。
     native_blocks: list[dict[str, Any]] | None = None
+    # 仅供当前工具循环内续接的协议原生块（不入持久层、不参与跨用户回合重放）。
+    # Claude 启用内置 web_search 时在此保留原序 server_tool_use /
+    # web_search_tool_result（含加密结果）及带 citations 的 text，避免同循环
+    # 下一步推理重复触发搜索；持久层仍只读 native_blocks。
+    continuation_blocks: list[dict[str, Any]] | None = None
 
 
 def _text_from_block_list(content: Any) -> str:
@@ -470,11 +489,16 @@ class BaseProviderClient:
     def _client_kwargs(self, *, stream_read: bool = False) -> dict[str, Any]:
         """Build httpx.AsyncClient kwargs honoring proxy and timeout config.
 
-        ``stream_read=True`` disables the read timeout so SSE long-lived
-        streams are not killed mid-response (mirrors the mcp.py pattern).
+        Unbudgeted SSE streams have no read timeout. A passive deadline
+        bounds the read timeout as well as the other timeout phases.
         """
         timeout: httpx.Timeout | float
-        if stream_read:
+        budget = current_loop_budget()
+        if budget is not None:
+            remaining = budget.check_deadline()
+            configured = min(self.config.timeout_seconds, remaining)
+            timeout = httpx.Timeout(configured, read=remaining if stream_read else configured)
+        elif stream_read:
             timeout = httpx.Timeout(self.config.timeout_seconds, read=None)
         else:
             timeout = self.config.timeout_seconds
@@ -536,27 +560,33 @@ class BaseProviderClient:
         每次尝试内部已含 fallback_urls 链，退避等待发生在链与链之间；
         被重试吸收的失败不产生额外 usage 记录（明细见 HTTP trace）。
         """
-        if self.single_dispatch:
-            from quickquip.llm.client_fingerprints.retry_context import retry_context
-            with retry_context(0):
-                return await dispatch(request)
+        from quickquip.llm.client_fingerprints.retry_context import retry_context
+
+        budget = current_loop_budget()
         policy = self.retry_policy
         attempt = 0
         while True:
+            if budget is not None:
+                budget.check_attempt_available()
             try:
-                from quickquip.llm.client_fingerprints.retry_context import retry_context
                 with retry_context(attempt):
-                    return await dispatch(request)
+                    async with limit_loop_time(budget):
+                        return await dispatch(request)
             except LLMProviderError as exc:
                 attempt += 1
-                if attempt >= policy.max_attempts or not _is_retryable(exc):
+                if self.single_dispatch or attempt >= policy.max_attempts or not _is_retryable(exc):
                     raise
+                if budget is not None:
+                    budget.check_attempt_available()
                 delay = backoff_delay(attempt - 1, policy)
+                if budget is not None and delay >= budget.check_deadline():
+                    raise LoopBudgetExceeded("retry_backoff_deadline") from exc
                 logger.warning(
                     "LLM call failed (attempt %d/%d), retrying in %.1fs: %s",
                     attempt, policy.max_attempts, delay, exc,
                 )
-                await asyncio.sleep(delay)
+                async with limit_loop_time(budget):
+                    await asyncio.sleep(delay)
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """Dispatch and meter with the explicit request identity bound for tracing."""
@@ -568,7 +598,7 @@ class BaseProviderClient:
             tracing = uses_attempt_bindings(self.config)
         except ConfigError as exc:
             raise LLMProviderError(f"{exc.code}: {exc.message}") from exc
-        with (trace_request_session(request.session),
+        with (provider_request_metrics(), trace_request_session(request.session),
               request_context(request, tracing=tracing)):
             return await self._complete_with_usage(request)
 
@@ -592,7 +622,7 @@ class BaseProviderClient:
             if self.config.stream_enabled:
                 try:
                     response = await self._dispatch_with_retry(self._complete_stream, request)
-                except LLMProviderError:
+                except (LLMProviderError, LoopBudgetExceeded):
                     raise
                 except Exception:
                     if self.single_dispatch:
@@ -601,7 +631,7 @@ class BaseProviderClient:
                     response = await self._dispatch_with_retry(self._complete_non_stream, request)
             else:
                 response = await self._dispatch_with_retry(self._complete_non_stream, request)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, LoopBudgetExceeded):
             _schedule_usage_record(self, request, None, started, stream_used, "cancelled")
             raise
         except Exception as exc:
@@ -769,16 +799,27 @@ class BaseProviderClient:
         失败的可重试错误切换下一候选；不可重试立即抛。调用方用返回的
         URL 构造实际 owner，不共享可变"最后成功端点"字段。
         """
-        if self.single_dispatch or not self.config.fallback_urls:
-            return await fn(url, headers, payload), url
+        candidates = [url] if self.single_dispatch else list(self._candidate_urls(url))
+        pool = provider_slot_pool(self.config.id, self.config.max_concurrency)
+        budget = current_loop_budget()
         last_exc: LLMProviderError | None = None
-        for candidate in self._candidate_urls(url):
+        while candidates:
+            if budget is not None:
+                budget.check_attempt_available()
             try:
-                return await fn(candidate, headers, payload), candidate
+                with pool.attempt_wait() as wait:
+                    while True:
+                        candidate = await pool.select_endpoint(candidates, wait)
+                        try:
+                            return await fn(candidate, headers, payload), candidate
+                        except EndpointCoolingDown:
+                            # A concurrent 429 can invalidate a candidate while queued.
+                            continue
             except LLMProviderError as exc:
                 if not _is_retryable(exc):
                     raise
                 last_exc = exc
+                candidates.remove(candidate)
         raise last_exc  # type: ignore[misc]
 
     async def _post_json_with_fallback(
@@ -821,35 +862,69 @@ class BaseProviderClient:
         combined_response = json.dumps(combined, ensure_ascii=False, indent=2)
         return combined_response, len(combined_response.encode("utf-8"))
 
+    @asynccontextmanager
+    async def _physical_post(
+        self, url: str, request_bytes: int, *, stream: bool = False,
+    ) -> AsyncIterator[tuple[httpx.AsyncClient, _ProviderSlotPool]]:
+        pool = provider_slot_pool(self.config.id, self.config.max_concurrency)
+        budget = current_loop_budget()
+        async with (
+            limit_loop_time(budget),
+            pool.post_slot(url),
+            httpx.AsyncClient(**self._client_kwargs(stream_read=stream)) as client,
+        ):
+            if budget is not None:
+                budget.start_attempt()
+            metrics = current_provider_metrics()
+            started = time.monotonic()
+            try:
+                yield client, pool
+            finally:
+                if metrics is not None:
+                    metrics.physical_attempts += 1
+                    metrics.request_bytes += request_bytes
+                    metrics.upstream_http_ms += (time.monotonic() - started) * 1000
+
     async def _post_json(
         self, url: str, headers: dict[str, str], payload: dict[str, Any]
     ) -> dict[str, Any]:
         attempt = self._prepare_http_attempt(url, headers, payload, stream=False)
         headers, payload, body = attempt.headers, attempt.payload, attempt.body
-        request_headers = _headers_to_text(headers)
         started = time.monotonic()
-        call_id = await begin_http_trace(
+        trace_values = dict(
             provider_id=self.config.id,
             protocol=self.config.protocol,
             model=_trace_model(url, payload),
             stream=False,
             method="POST",
             url=url,
-            request_headers=request_headers,
+            request_headers=_headers_to_text(headers),
             request_text=body.decode("utf-8"),
             request_bytes=len(body),
         )
         response_status: int | None = None
         response_headers = ""
         raw = ""
+        call_id = None
+        trace_task = None
 
         try:
-            async with httpx.AsyncClient(**self._client_kwargs()) as client:
-                response = await client.post(url, content=body, headers=headers)
-                response_status = response.status_code
-                response_headers = _headers_to_text(response.headers)
-                raw = response.text
-                response.raise_for_status()
+            try:
+                async with self._physical_post(url, len(body)) as (client, pool):
+                    started = time.monotonic()
+                    # Trace storage can progress while the POST is in flight.
+                    if trace_active():
+                        trace_task = asyncio.create_task(begin_http_trace(**trace_values))
+                    response = await client.post(url, content=body, headers=headers)
+                    response_status = response.status_code
+                    if response_status == 429:
+                        pool.note_rate_limit(url, response.headers.get("retry-after"))
+                    response_headers = _headers_to_text(response.headers)
+                    raw = response.text
+                    response.raise_for_status()
+            finally:
+                if trace_task is not None:
+                    call_id = await asyncio.shield(trace_task)
             try:
                 result = json.loads(raw)
             except json.JSONDecodeError as exc:
@@ -866,6 +941,8 @@ class BaseProviderClient:
                 )
                 raise LLMProviderError(f"响应非 JSON：{raw[:120]}") from exc
         except asyncio.CancelledError:
+            if trace_task is not None and call_id is None:
+                call_id = await asyncio.shield(trace_task)
             await asyncio.shield(
                 finish_http_trace(
                     call_id,
@@ -938,13 +1015,20 @@ class BaseProviderClient:
         )
         return result
 
+    def _decode_sse_text(self, raw: str) -> Any:
+        """Internal SSE decoder hook; default path preserves legacy parsing for other protocols."""
+        return _parse_sse_text(raw)
+
+    def _decode_sse_and_measure(self, raw: str) -> tuple[Any, int]:
+        return self._decode_sse_text(raw), len(raw.encode("utf-8"))
+
     async def _post_stream_sse(
         self, url: str, headers: dict[str, str], payload: dict[str, Any]
     ) -> list[dict[str, Any]]:
         attempt = self._prepare_http_attempt(url, headers, payload, stream=True)
         headers, payload, body = attempt.headers, attempt.payload, attempt.body
         started = time.monotonic()
-        call_id = await begin_http_trace(
+        trace_values = dict(
             provider_id=self.config.id,
             protocol=self.config.protocol,
             model=_trace_model(url, payload),
@@ -959,26 +1043,37 @@ class BaseProviderClient:
         raw = ""
         response_status: int | None = None
         response_headers = ""
+        call_id = None
+        trace_task = None
         try:
-            async with httpx.AsyncClient(**self._client_kwargs(stream_read=True)) as client:
-                async with client.stream("POST", url, content=body, headers=headers) as response:
-                    response_status = response.status_code
-                    response_headers = _headers_to_text(response.headers)
-                    # Read the error body before raise_for_status so the HTTPStatusError
-                    # handler can access exc.response.text (streamed responses are not
-                    # pre-read; accessing .text on an unread stream raises ResponseNotRead).
-                    if response.status_code >= 400:
-                        await response.aread()
-                        raw = response.text
-                    response.raise_for_status()
-                    capture = _SSETextCapture()
-                    try:
-                        async for chunk in response.aiter_text():
-                            if capture.feed(chunk):
-                                break
-                    finally:
-                        raw = capture.text()
+            try:
+                async with self._physical_post(url, len(body), stream=True) as (client, pool):
+                    started = time.monotonic()
+                    if trace_active():
+                        trace_task = asyncio.create_task(begin_http_trace(**trace_values))
+                    async with client.stream("POST", url, content=body, headers=headers) as res:
+                        response_status = res.status_code
+                        if response_status == 429:
+                            pool.note_rate_limit(url, res.headers.get("retry-after"))
+                        response_headers = _headers_to_text(res.headers)
+                        # HTTPStatusError handling needs the streamed error body.
+                        if response_status >= 400:
+                            await res.aread()
+                            raw = res.text
+                        res.raise_for_status()
+                        capture = _SSETextCapture()
+                        try:
+                            async for chunk in res.aiter_text():
+                                if capture.feed(chunk):
+                                    break
+                        finally:
+                            raw = capture.text()
+            finally:
+                if trace_task is not None:
+                    call_id = await asyncio.shield(trace_task)
         except asyncio.CancelledError:
+            if trace_task is not None and call_id is None:
+                call_id = await asyncio.shield(trace_task)
             await asyncio.shield(
                 finish_http_trace(
                     call_id,
@@ -1042,7 +1137,10 @@ class BaseProviderClient:
 
         # 解析与终态序列化放线程池执行（性能背景见 _SSETextCapture docstring）。
         try:
-            events, raw_bytes = await asyncio.to_thread(_parse_sse_and_measure, raw)
+            if type(self)._decode_sse_text is BaseProviderClient._decode_sse_text:
+                events, raw_bytes = await asyncio.to_thread(_parse_sse_and_measure, raw)
+            else:
+                events, raw_bytes = await asyncio.to_thread(self._decode_sse_and_measure, raw)
             try:
                 combined_response, combined_bytes = await asyncio.to_thread(
                     self._dump_stream_trace, events, _trace_model(url, payload)

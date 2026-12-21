@@ -1,13 +1,14 @@
 ---
 status: Superseded
-superseded_by:
-  - 0023-online-and-offline-configuration-publication.md
+superseded_by: [0023-online-and-offline-configuration-publication.md]
 ---
 
 # ADR-0001：通过不可变快照发布配置
 
 - 记录日期：2026-10-23
 - 原始决策日期：未确认；配置数据库实现于 2026-10-13 经 PR #287 合并
+
+后续决定见 [ADR-0023：通过不可变快照完成在线与停服发布](0023-online-and-offline-configuration-publication.md)。
 
 ## 背景
 
@@ -41,3 +42,4 @@ LLM 配置集中到 SQLite。编辑作用于带修订号的草稿，应用或探
 - [客户端 Profile 与运行快照](0014-client-fingerprint-profiles.md)
 - [配置存储](../../../src/quickquip/llm/config_store.py)、[运行时配置](../../../src/quickquip/llm/config_runtime.py)
 - [配置术语](../../glossary.md#config-draft)
+- [ADR-0023：通过不可变快照完成在线与停服发布](0023-online-and-offline-configuration-publication.md)

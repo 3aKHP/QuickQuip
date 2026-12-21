@@ -1,10 +1,11 @@
 {
-  "format_version": 2,
+  "format_version": 3,
   "providers": [
     {
       "enabled": true,
       "headers": {},
       "fallback_urls": [],
+      "max_concurrency": null,
       "proxy": "",
       "auth_method": "api_key",
       "aliases": [],
@@ -48,6 +49,7 @@
       "enabled": true,
       "headers": {},
       "fallback_urls": [],
+      "max_concurrency": null,
       "proxy": "",
       "auth_method": "api_key",
       "aliases": [],
@@ -91,6 +93,7 @@
       "enabled": true,
       "headers": {},
       "fallback_urls": [],
+      "max_concurrency": null,
       "proxy": "",
       "auth_method": "api_key",
       "aliases": [],
@@ -129,6 +132,7 @@
       "enabled": true,
       "headers": {},
       "fallback_urls": [],
+      "max_concurrency": null,
       "proxy": "",
       "auth_method": "api_key",
       "aliases": [],
@@ -166,6 +170,7 @@
       "enabled": true,
       "headers": {},
       "fallback_urls": [],
+      "max_concurrency": null,
       "proxy": "",
       "auth_method": "api_key",
       "aliases": [],
@@ -282,6 +287,7 @@
   "settings": {
     "runtime": {
       "enabled": true,
+      "group_max_concurrency": 3,
       "memory_enabled": true,
       "default_provider": "openai-main",
       "default_persona": "quickquip-default",
@@ -342,22 +348,24 @@
     "tools": {
       "enabled": [],
       "enabled_mode": "append",
-      "discovery_mode": "auto",
-      "discovery_min_tools": 6,
-      "discovery_min_schema_tokens": 2000,
-      "discovery_search_limit": 5,
-      "discovery_max_loaded_tools": 12,
-      "always_loaded": [
-        "tool_search",
-        "tool_list",
-        "get_identity",
-        "list_memories",
-        "read_memory",
-        "write_memory",
-        "delete_memory",
-        "search_web",
-        "activate_skill"
-      ]
+      "pinned_packs": [],
+      "max_main_tools": 48,
+      "max_main_schema_tokens": 12000
+    },
+    "capability_packs": {
+      "enabled": false,
+      "provider_id": "",
+      "model": "",
+      "timeout_seconds": 90,
+      "max_model_calls": 8,
+      "max_tool_calls": 20,
+      "max_input_tokens": 32000,
+      "max_total_tokens": 120000,
+      "max_concurrent_global": 4,
+      "max_concurrent_per_scope": 2,
+      "report_max_tokens": 2000,
+      "allow_passive": false,
+      "packs": []
     },
     "skills": {
       "enabled": true,

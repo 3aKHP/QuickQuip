@@ -4,7 +4,7 @@
 
 - ``store: false`` + 每轮全量回放：请求不携带 ``previous_response_id``，
   历史由 input items 数组完整表达（与 QuickQuip 历史投影/冻结契约对齐）。
-- ``instructions`` 折叠 system；工具结果 ``function_call_output`` 按
+- 系统提示按配置写入 instructions 或前置 developer 消息；工具结果按
   call_id 关联；工具产出图片不能挂 output item，完整工具批次结束后经
   合成 user 消息统一 flush（对齐 openai.py 现做法）。
 - call_id 记账 fail-closed：未声明先输出/重复声明/重复应答/声明无应答
@@ -23,6 +23,9 @@ from copy import deepcopy
 from typing import Any
 
 from quickquip.llm.config import ProviderConfig
+from quickquip.llm.responses_capabilities import (
+    normalize_responses_instructions_placeholder,
+)
 from quickquip.llm.provider.base import (
     LLMImageInput,
     LLMProviderError,
@@ -102,8 +105,14 @@ def _append_hosted_tools(
     return [*tools, *appended]
 
 
-def _serialize_tools(
-    request: LLMRequest, profile: ResponsesProfile
+def serialize_responses_tools(
+    specs,
+    profile: ResponsesProfile,
+    *,
+    builtin_search: bool,
+    allow_hosted_tools: bool,
+    image_generation: bool = True,
+    wire_model: str = "",
 ) -> list[dict[str, Any]]:
     """function specs 序列化 + profile.hosted_tools 的 hosted 工具声明。"""
     tools: list[dict[str, Any]] = [
@@ -115,16 +124,22 @@ def _serialize_tools(
             # 保留工具的可选参数，避免上游自动转为严格模式。
             "strict": False,
         }
-        for spec in request.tools
+        for spec in specs
     ]
-    hosted = profile.hosted_tools
-    if not request.builtin_search:
-        hosted = hosted - {"web_search"}
-    from quickquip.search.responses_web import PROFILE_ID, TOOL_NAME, namespace_spec
+    if not allow_hosted_tools:
+        return tools
+    from quickquip.llm.responses_capabilities import (
+        RESPONSES_STANDALONE_SEARCH, effective_hosted_tools,
+    )
+    from quickquip.search.responses_web import TOOL_NAME, namespace_spec
 
-    if profile.profile_id == PROFILE_ID:
-        tools = [namespace_spec() if spec.name == TOOL_NAME else tool
-                 for spec, tool in zip(request.tools, tools, strict=True)]
+    hosted = effective_hosted_tools(
+        profile.hosted_tools, builtin_search=builtin_search, image_generation=image_generation,
+    )
+    if profile.profile_id in RESPONSES_STANDALONE_SEARCH:
+        web_ns = namespace_spec(wire_model=wire_model, profile_id=profile.profile_id)
+        tools = [web_ns if spec.name == TOOL_NAME else tool
+                 for spec, tool in zip(specs, tools, strict=True)]
     return _append_hosted_tools(tools, hosted)
 
 
@@ -134,7 +149,16 @@ def build_responses_payload(
     *,
     stream: bool,
     prepared_images: list[list[LLMImageInput]],
+    instructions_placeholder: str | None = None,
 ) -> dict[str, Any]:
+    if instructions_placeholder is None:
+        try:
+            instructions_placeholder = normalize_responses_instructions_placeholder(
+                config.responses_instructions_placeholder,
+                protocol=config.protocol,
+            )
+        except ValueError as exc:
+            raise LLMProviderError(str(exc)) from exc
     profile = resolve_profile(config.responses_profile)
     search_enabled = (request.allow_tool_calls and request.builtin_search
                       and "web_search" in profile.hosted_tools)
@@ -161,9 +185,20 @@ def build_responses_payload(
     if request.allow_tool_calls and request.builtin_search and "web_search" in profile.hosted_tools:
         payload["include"].append("web_search_call.action.sources")
     if request.system_prompt:
-        payload["instructions"] = request.system_prompt
+        if config.responses_system_prompt_placement == "developer_input":
+            payload["instructions"] = instructions_placeholder
+            payload["input"].insert(0, {"role": "developer", "content": request.system_prompt})
+        else:
+            payload["instructions"] = request.system_prompt
     if request.allow_tool_calls:
-        tools = _serialize_tools(request, profile)
+        from quickquip.llm.provider.owner import resolve_wire_model
+
+        tools = serialize_responses_tools(
+            request.tools, profile, builtin_search=request.builtin_search,
+            allow_hosted_tools=request.allow_hosted_tools,
+            image_generation=config.responses_image_generation,
+            wire_model=resolve_wire_model(config, request.model),
+        )
         if tools:
             payload["tools"] = tools
             # tool_choice/parallel 仅在 function specs 存在时发送；裸请求的
@@ -237,7 +272,7 @@ def serialize_input_items(
             for item in items:
                 if item.get("type") == "function_call":
                     _declare(item.get("call_id"))
-            input_items.extend(deepcopy(item) for item in items)
+            input_items.extend(_prepare_native_input_item(item) for item in items)
             continue
         if message.role == "tool":
             call_id = message.tool_call_id
@@ -256,14 +291,17 @@ def serialize_input_items(
         if message.role == "assistant" and message.tool_calls:
             if message.content:
                 input_items.append({"role": "assistant", "content": message.content})
+            from quickquip.llm.responses_capabilities import RESPONSES_STANDALONE_SEARCH
+
             for call in message.tool_calls:
                 input_items.append(
                     {
                         "type": "function_call",
                         "call_id": _declare(call.id),
                         **({"name": "run", "namespace": "web"}
-                           if call.name == "web_run" and profile_id ==
-                           "codex-relay-standalone-search" else {"name": call.name}),
+                           if call.name == "web_run"
+                           and profile_id in RESPONSES_STANDALONE_SEARCH
+                           else {"name": call.name}),
                         "arguments": call.arguments_json or "{}",
                     }
                 )
@@ -289,3 +327,18 @@ def serialize_input_items(
         first = sorted(unanswered)[0]
         raise _fail(f"function call_id {first} 没有对应结果。")
     return input_items
+
+
+def _prepare_native_input_item(item: dict[str, Any]) -> dict[str, Any]:
+    copied = deepcopy(item)
+    # Responses API 输入契约中 web_search_call.action 及其可选列表字段均为
+    # 可选而非显式 nullable：发送副本省略显式 None，避免上游拒绝 null。
+    if copied.get("type") == "web_search_call":
+        action = copied.get("action")
+        if "action" in copied and action is None:
+            del copied["action"]
+        elif isinstance(action, dict):
+            for key in ("queries", "sources"):
+                if key in action and action[key] is None:
+                    del action[key]
+    return copied

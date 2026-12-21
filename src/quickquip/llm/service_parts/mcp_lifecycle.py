@@ -3,7 +3,7 @@
 Extracted from ``tools.py`` (v1.12.1 P9) so the MCP connection lifecycle —
 dirty tracking, the background startup task, shutdown drain, and re-registering
 MCP tool aliases into the tool registry — has a single owner, separate from
-builtin tool declarations, discovery policy, and tool handlers.
+builtin tool declarations and tool handlers.
 
 MRO contract: McpLifecycleMixin reads only host-owned public attributes —
 ``self.mcp_manager``, ``self.config``, ``self.tool_registry`` (all initialised
@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from quickquip.llm.tools import LLMToolSpec
+from quickquip.llm.tools import LLMToolOutput
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,7 @@ class McpLifecycleMixin:
         return frozenset(self._mcp_tool_names)
 
     def is_mcp_dirty(self) -> bool:
-        return self._mcp_dirty
+        return self._mcp_dirty or self.mcp_manager.needs_refresh
 
     def mark_mcp_dirty(self) -> None:
         self._mcp_dirty = True
@@ -55,36 +55,65 @@ class McpLifecycleMixin:
         return self._is_mcp_initializing()
 
     def _clear_mcp_tools(self) -> None:
-        for name in self._mcp_tool_names:
-            self.tool_registry.unregister(name)
+        self.tool_registry.unregister_by_source("mcp:")
         self._mcp_tool_names.clear()
 
     def _register_mcp_tools(self) -> None:
+        from quickquip.llm.surface_plan import mcp_tool_spec
+
         self._clear_mcp_tools()
         manager = self.mcp_manager
-        for binding in self.mcp_manager.bindings.values():
-            async def _handler(arguments, context, *, alias=binding.alias):
+        if not self.config.mcp.enabled:
+            return
+        for binding in manager.bindings.values():
+            async def handler(arguments, context, *, alias=binding.alias):
+                plan = context.surface_plan
+                frozen = plan.mcp_bindings.get(alias) if plan else None
+                if self.authorized_mcp_binding(manager, frozen) is None:
+                    return LLMToolOutput('{"error":"binding_revoked"}', is_error=True)
                 return await manager.execute(alias, arguments, context)
 
             self.tool_registry.register(
-                LLMToolSpec(
-                    name=binding.alias,
-                    description=f"[MCP/{binding.server_id}] {binding.description}",
-                    input_schema=binding.input_schema,
-                ),
-                _handler,
-                source=f"mcp:{binding.server_id}",
-                category=f"mcp:{binding.server_id}",
-                keywords=[binding.server_id, binding.tool_name, "mcp"],
+                mcp_tool_spec(binding), handler, source=f"mcp:{binding.server_id}",
             )
             self._mcp_tool_names.add(binding.alias)
 
+    def record_mcp_surface(self, plan, *, chat_type, history_enabled, provider_id, model):
+        manager = self.mcp_manager
+        live = self._live_auth
+        if live.manager is not manager or self._runtime_snapshot.config is not self.config:
+            return
+        surface = {
+            "revision": live.revision, "chat_type": chat_type, "provider": provider_id,
+            "model": model, "history_enabled": history_enabled,
+            "admitted_count": plan.admitted_count,
+            "mcp_admitted_count": len(plan.mcp_bindings),
+            "estimated_schema_tokens": plan.estimated_schema_tokens,
+            "admitted_aliases": sorted(plan.mcp_bindings),
+            "active_pack_count": len(plan.capability_catalog_packs),
+            "skipped_groups": list(plan.skipped_groups), "warnings": list(plan.warnings),
+        }
+        if manager.surface_status == surface:
+            return
+        for warning in plan.warnings:
+            if warning == "surface_budget_exceeded:core_builtins":
+                logger.error("Main tool surface exceeds budget for core tools (%s/%s)",
+                             provider_id, model)
+            else:
+                logger.warning("Main tool surface (%s/%s): %s", provider_id, model, warning)
+        manager.surface_status = surface
+        manager.write_status_file()
+
     async def ensure_mcp_ready(self, force: bool = False, force_pull: bool = False) -> None:
         async with self._mcp_lock:
-            if not force and not self._mcp_dirty:
+            if not force and not self.is_mcp_dirty():
                 self._register_mcp_tools()
                 return
-            await self.mcp_manager.sync(self.config.mcp, force_pull=force_pull)
+            manager = self.mcp_manager
+            if force and manager.needs_refresh:
+                await manager.sync(self.config.mcp, force_pull=force_pull, force=True)
+            else:
+                await manager.sync(self.config.mcp, force_pull=force_pull)
             self._register_mcp_tools()
             self._mcp_dirty = False
 
@@ -131,7 +160,8 @@ class McpLifecycleMixin:
         """重连所有 MCP 服务器，对 docker transport 强制 pull 最新镜像。"""
         if hasattr(self, "_runtime_snapshot"):
             base = self._runtime_snapshot
-            snapshot = self.prepare_configuration(self.config, force_mcp=True)
+            base.resources.manager.invalidate_all_tools()
+            snapshot = self.prepare_configuration(base.config, force_mcp=True)
             try:
                 if not background:
                     with self.configuration_view(snapshot):
@@ -150,6 +180,7 @@ class McpLifecycleMixin:
                     await self._close_resources(snapshot.resources)
                 raise
             return
+        self.mcp_manager.invalidate_all_tools()
         self._mcp_dirty = True
         if background:
             self.start_mcp_background(force=True, force_pull=True)

@@ -33,10 +33,15 @@ Agent 执行记录可以保存协议层的原生状态块，例如思维签名�
 
 每次实际发出的 HTTP 请求独立计入用量统计与诊断日志；降级重试仅在命中历史原生结构或签名校验拒绝时触发一次，鉴权错误、配额耗尽与常规网络异常直接按标准失败路径返回。
 
+## 后续演进
+
+- **Responses 前缀放置纳入归属指纹（[PR #407](https://github.com/3aKHP/QuickQuip/pull/407)、[PR #427](https://github.com/3aKHP/QuickQuip/pull/427)）**：OpenAI Responses 渠道启用 `responses_system_prompt_placement = "developer_input"` 时，该放置参数纳入 `profile_fingerprint`（默认 `instructions` 沿用既有指纹）；用于兼容中转端点的 `responses_instructions_placeholder` 不参与归属指纹计算，微调占位不打断既有原生回放。
+- **托管搜索关闭与不完整动作降级（[PR #412](https://github.com/3aKHP/QuickQuip/pull/412)、[PR #419](https://github.com/3aKHP/QuickQuip/pull/419)）**：Responses 渠道关闭 `responses_hosted_search` 后，包含历史托管搜索记录的会话按 `native_search_disabled` 降级为结构化文本投影；缺少已知动作类型的 `web_search_call` 条目同样在跨轮回放时降级为通用投影并保留有界来源摘要。
+
 ## 依据与相关契约
 
-- [PR #251：Responses 跨轮原生回放](https://github.com/3aKHP/QuickQuip/pull/251)
-- [当前历史投影与协议归属](../llm-module.md#42-llm-短期会话)
+- [PR #251：Responses 跨轮原生回放](https://github.com/3aKHP/QuickQuip/pull/251)、[PR #407：Responses 系统提示词放置](https://github.com/3aKHP/QuickQuip/pull/407)、[PR #412：Responses 托管搜索动作兼容](https://github.com/3aKHP/QuickQuip/pull/412)、[PR #419：Responses 托管搜索开关](https://github.com/3aKHP/QuickQuip/pull/419)
+- [当前历史投影与协议归属](../llm-module.md#42-llm-短期会话)、[联网搜索路由契约](../llm-module.md#67-联网搜索路由契约)
 - [归属匹配](../../../src/quickquip/llm/provider/owner.py)、[历史投影](../../../src/quickquip/llm/history_projection.py)
 - [Responses 发送前检查](../../../src/quickquip/llm/provider/openai_responses/replay_guard.py)
 - [执行记录、投影与交付](0004-agent-execution-replay-delivery.md)、[纪元冻结](0003-epoch-history-freezing.md)

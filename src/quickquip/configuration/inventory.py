@@ -15,6 +15,7 @@ APP_FILES = {
         "chat_rules",
         "games",
         "awakening",
+        "tieba",
         "sensitive_words",
         "admins",
         "niuniu_text",

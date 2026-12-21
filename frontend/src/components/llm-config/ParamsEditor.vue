@@ -37,7 +37,7 @@
               :value="String(valueFor(name) ?? '')"
               @change="setParam(name, ($event.target as HTMLSelectElement).value)"
             >
-              <option v-for="option in metaFor(name)!.enum!" :key="String(option)" :value="String(option)">{{ option === '' ? '（不发送）' : option }}</option>
+              <option v-for="option in metaFor(name)!.enum!" :key="String(option)" :value="String(option)">{{ optionLabel(name, String(option)) }}</option>
             </select>
             <textarea
               v-else-if="metaFor(name)?.type === 'object'"
@@ -45,6 +45,15 @@
               spellcheck="false"
               :value="jsonText(name)"
               @change="onJsonChange(name, $event)"
+            />
+            <textarea
+              v-else-if="metaFor(name)?.type === 'array'"
+              rows="2"
+              spellcheck="false"
+              :aria-label="labelFor(name).label"
+              :value="arrayText(name)"
+              placeholder="每行一条匹配特征；留空表示关闭"
+              @change="onArrayChange(name, $event)"
             />
             <input
               v-else-if="isNumeric(name)"
@@ -126,6 +135,7 @@ const PROTOCOL_SPECIFIC_PARAMS: Record<string, string[]> = {
   gemini_empty_response_recovery: ['gemini'],
   gemini_empty_response_recovery_max_output_tokens: ['gemini'],
   responses_profile: ['openai_responses'],
+  responses_system_prompt_placement: ['openai_responses'],
 }
 
 /** 覆盖态判定：键存在且非 null 即为覆盖；null/缺失都表示跟随上层 */
@@ -143,6 +153,13 @@ function valueFor(name: string): JsonValue {
 function metaFor(name: string): FieldMetadata | undefined {
   return props.metadata[name]
 }
+function optionLabel(name: string, value: string) {
+  if (name === 'responses_system_prompt_placement') {
+    if (value === 'instructions') return '顶层 instructions（默认）'
+    if (value === 'developer_input') return '首条 developer 消息（前缀缓存）'
+  }
+  return value || '（不发送）'
+}
 function labelFor(name: string) {
   return PARAM_LABELS[name] || { label: name }
 }
@@ -158,6 +175,7 @@ function initialValue(name: string): JsonValue {
   if (meta?.type === 'boolean') return true
   if (isNumeric(name)) return meta?.minimum ?? 0
   if (meta?.type === 'object') return {}
+  if (meta?.type === 'array') return []
   return ''
 }
 
@@ -202,6 +220,14 @@ function onNumberCommit(name: string, event: Event) {
 function jsonText(name: string) {
   const value = props.modelValue[name]
   return value === null || value === undefined ? '' : JSON.stringify(value, null, 2)
+}
+function arrayText(name: string) {
+  const value = valueFor(name)
+  return Array.isArray(value) ? value.join('\n') : ''
+}
+function onArrayChange(name: string, event: Event) {
+  const text = (event.target as HTMLTextAreaElement).value
+  setParam(name, text.split('\n').map(line => line.trim()).filter(Boolean))
 }
 function onJsonChange(name: string, event: Event) {
   const text = (event.target as HTMLTextAreaElement).value.trim()

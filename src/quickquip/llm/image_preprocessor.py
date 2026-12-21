@@ -7,6 +7,7 @@ import asyncio
 from dataclasses import dataclass
 import logging
 
+from quickquip.llm.loop_budget import LoopBudgetExceeded, current_loop_budget
 from quickquip.llm.tools import LLMConversationMessage, LLMInlineImage
 from quickquip.llm.provider import LLMRequest, LLMProviderError
 from quickquip.llm.usage import usage_scope
@@ -140,6 +141,8 @@ class VisionImagePreprocessor(ImagePreprocessor):
 
             descriptions: list[ImageDescription] = []
             for i, result in enumerate(results):
+                if isinstance(result, LoopBudgetExceeded):
+                    raise result
                 if isinstance(result, BaseException):
                     descriptions.append(ImageDescription(
                         source_url=bounded_urls[i],
@@ -172,6 +175,8 @@ class VisionImagePreprocessor(ImagePreprocessor):
             )
             descriptions: list[ImageDescription] = []
             for image, result in zip(bounded_images, results, strict=True):
+                if isinstance(result, LoopBudgetExceeded):
+                    raise result
                 if isinstance(result, BaseException):
                     descriptions.append(ImageDescription(
                         source_url=image.source_label,
@@ -202,6 +207,9 @@ class VisionImagePreprocessor(ImagePreprocessor):
                 temperature=self._temperature,
                 max_output_tokens=self._max_tokens,
             )
+            budget = current_loop_budget()
+            if budget is not None:
+                budget.start_model_call()
             response = await self._client.complete(request)
             text = response.text.strip()
             if not text:
@@ -216,6 +224,8 @@ class VisionImagePreprocessor(ImagePreprocessor):
                 text_description=text,
                 success=True,
             )
+        except LoopBudgetExceeded:
+            raise
         except LLMProviderError as exc:
             return ImageDescription(
                 source_url=image_url,
@@ -251,6 +261,9 @@ class VisionImagePreprocessor(ImagePreprocessor):
                 temperature=self._temperature,
                 max_output_tokens=self._max_tokens,
             )
+            budget = current_loop_budget()
+            if budget is not None:
+                budget.start_model_call()
             response = await self._client.complete(request)
             text = response.text.strip()
             if not text:
@@ -265,6 +278,8 @@ class VisionImagePreprocessor(ImagePreprocessor):
                 text_description=text,
                 success=True,
             )
+        except LoopBudgetExceeded:
+            raise
         except LLMProviderError as exc:
             return ImageDescription(
                 source_url=image.source_label,

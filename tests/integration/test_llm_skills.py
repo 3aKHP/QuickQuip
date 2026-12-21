@@ -7,7 +7,7 @@
 - 合规接缝（D6）：skill 工具产出与 search_web 结果同门槛过敏感词扫描
   （tool_result_pipeline 统一接缝：长文标记 scrub、短文/多命中整段丢弃）。
 - 热部署（D3）：首轮空目录 → 放入 skill → 次轮 catalog 块出现，且扫描/
-  惰性注册先于 specs 计算（prepare_skill_catalog_for_turn），4 个工具
+  惰性注册先于 specs 计算（prepare_surface_skills），4 个工具
   当轮即进广告 specs、activate 当轮可执行。
 
 预置资产照单测先例复制 skills.example/ 到临时目录（忽略 __pycache__），
@@ -375,15 +375,11 @@ def _patch_pipeline_filter(monkeypatch, tmp_path) -> None:
 
 
 def _assert_scrubbed(message: LLMConversationMessage, *, preserved_marker: str) -> None:
-    """长文单命中：标记 scrub（占位符替换、骨架保留），与 search_web 同门槛。
-
-    scrub 产物取归一化形态（casefold、空格剔除），骨架标记按同一口径断言。
-    """
+    """长文单命中时标记 scrub，并保留原始输出结构。"""
     assert message.is_tool_error
     assert SCRUB_PLACEHOLDER in message.content
     assert "blocked" not in message.content
-    normalized_marker = preserved_marker.casefold().replace(" ", "").replace("\t", "")
-    assert normalized_marker in message.content
+    assert preserved_marker in message.content
 
 
 class _BlockedSearchClient:

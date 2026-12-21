@@ -40,6 +40,7 @@ from quickquip.chat.daily_briefing import (
     normalize_period,
 )
 from quickquip.llm.briefing import generate_daily_briefing
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 from quickquip.llm.runtime_snapshot import leased_service
 
 logger = logging.getLogger(__name__)
@@ -172,7 +173,8 @@ async def send_daily_briefing_now(
         bot = nonebot.get_bot()
     if before_generate is not None:
         await before_generate(selected_period)
-    content, model_used = await _render_briefing(group_key, selected_period)
+    with provider_call_priority(CallPriority.EXPLICIT):
+        content, model_used = await _render_briefing(group_key, selected_period)
     with bot_action_trace(
         trigger_kind="command",
         reason_code=f"command.briefing.now.{selected_period}",

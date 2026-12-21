@@ -40,6 +40,8 @@ from quickquip.chat.history_query import (
     HistoryQueryService,
     HistorySession,
 )
+from quickquip.llm.config import ProviderConfig
+from quickquip.llm.loop_budget import LoopBudgetExceeded, current_loop_budget
 from quickquip.llm.provider import LLMRequest
 from quickquip.llm.provider.base import LLMConversationMessage
 from quickquip.llm.provider.trace import (
@@ -512,10 +514,18 @@ class _CountingClient:
     """包装子任务 provider client：模型调用计数、请求输入帽与累计估算、
     会话快照（修复调用需要带完整上下文重问）。"""
 
-    def __init__(self, inner, state: _RunnerState, input_token_cap: int | None = None):
+    def __init__(
+        self,
+        inner,
+        state: _RunnerState,
+        input_token_cap: int | None = None,
+        *,
+        provider: ProviderConfig | None = None,
+    ):
         self._inner = inner
         self._state = state
         self._input_cap = input_token_cap or SUB_INPUT_TOKEN_CAP
+        self._provider = provider
         self.last_messages: list[LLMConversationMessage] = []
 
     async def complete(self, request: LLMRequest):
@@ -528,7 +538,9 @@ class _CountingClient:
         # R04：权威估算器口径（system/tools/正文/工具参数/thinking/原生块
         # 全计），并与渠道输入预算取小后执行
         estimate = estimate_request_tokens(
-            request, effort=getattr(request, "reasoning_effort", None)
+            request,
+            effort=getattr(request, "reasoning_effort", None),
+            provider=self._provider,
         )
         state.cumulative_tokens += estimate
         if estimate > self._input_cap:
@@ -609,12 +621,24 @@ async def run_history_investigation(
     limits = limits or InvestigationLimits()
     group_key = str(group_id)
     started = time.monotonic()
-    state = _RunnerState(deadline=started + limits.timeout_seconds, limits=limits)
+    parent_budget = current_loop_budget()
+    own_deadline = started + limits.timeout_seconds
+    deadline = own_deadline
+    if parent_budget is not None:
+        parent_budget.check_model_available()
+        deadline = min(deadline, parent_budget.deadline_monotonic)
+    parent_limited = parent_budget is not None and deadline == parent_budget.deadline_monotonic
+    state = _RunnerState(
+        deadline=deadline,
+        limits=limits,
+    )
     parent_check = _make_parent_check(parent_cancel_check)
 
     def _guard_activity() -> None:
         if parent_check is not None:
             parent_check()
+        if parent_budget is not None:
+            parent_budget.check_deadline()
         if time.monotonic() > state.deadline:
             raise InvestigationDeadline("timeout")
         if state.tool_calls > limits.max_tool_calls:
@@ -755,9 +779,12 @@ async def run_history_investigation(
             allow_tool_calls=True,
         )
 
-        counting_client = _CountingClient(None, state, input_token_cap)  # inner 由工厂闭包注入
+        counting_client = _CountingClient(
+            None, state, input_token_cap, provider=provider,
+        )  # inner 由工厂闭包注入
 
         def _sub_build_client(prov):
+            counting_client._provider = prov
             counting_client._inner = build_provider_client(prov)
             return counting_client
 
@@ -765,10 +792,12 @@ async def run_history_investigation(
         parsed = None
         error: str | None = None
         parent_loop_id = current_agent_loop_id()
+        remaining = state.deadline - time.monotonic()
+        investigation_timeout = asyncio.timeout(max(0 if parent_limited else 0.05, remaining))
         try:
             # R05：真实 deadline 包住完整调查（含 provider 等待与重试）；
             # 父失效看门狗在等待期每 2 秒复核一次，取消传播
-            async with asyncio.timeout(max(0.05, state.deadline - time.monotonic())):
+            async with investigation_timeout:
                 with agent_loop_trace_boundary(parent_loop_id), _sub_usage_scope(parent_scope_key):
                     response = await run_with_parent_watchdog(
                         run_tool_call_loop(
@@ -782,17 +811,6 @@ async def run_history_investigation(
                         search_tool_name="search_web",  # 受限面内不存在，仅占位
                         search_failsafe_max_rounds=limits.max_model_calls + 2,
                         search_failsafe_max_calls_per_round=SUB_BATCH_CALLS_PER_ROUND,
-                        tool_discovery_enabled=False,
-                        enabled_tool_names=[
-                            SEARCH_GROUP_HISTORY_SPEC.name,
-                            READ_GROUP_HISTORY_SPEC.name,
-                            COUNT_GROUP_HISTORY_SPEC.name,
-                        ],
-                        initial_tool_names=[
-                            SEARCH_GROUP_HISTORY_SPEC.name,
-                            READ_GROUP_HISTORY_SPEC.name,
-                            COUNT_GROUP_HISTORY_SPEC.name,
-                        ],
                         on_provider_activity=_guard_activity,
                     ),
                         parent_check,
@@ -841,6 +859,8 @@ async def run_history_investigation(
                             # 监控（原来只有工具循环被看护，修复等待期间
                             # 父会话清空不能及时取消），修复完成后补一次
                             # 显式复查再进交付路径
+                            if parent_budget is not None:
+                                parent_budget.start_model_call()
                             repaired = await run_with_parent_watchdog(
                                 counting_client.complete(repair_request),
                                 parent_check,
@@ -850,12 +870,14 @@ async def run_history_investigation(
                                 parent_check()
                             parsed = _parse_report(repaired.text or "")
                             error = _validate_report(parsed, recording)
-                        except (InvestigationDeadline, ParentCancelled):
+                        except (InvestigationDeadline, ParentCancelled, LoopBudgetExceeded):
                             raise
                         except Exception as exc:
                             log.warning("history investigation repair failed: %s", exc)
                             error = f"修复调用失败：{exc}"
-        except TimeoutError:
+        except TimeoutError as exc:
+            if parent_limited and investigation_timeout.expired():
+                raise LoopBudgetExceeded("deadline") from exc
             log.info("history investigation timed out after %.0fs", limits.timeout_seconds)
             return _result(
                 "partial",
@@ -874,7 +896,7 @@ async def run_history_investigation(
                 stop_reason=str(exc),
                 detail="调查因预算触顶中止；以下为已读证据。",
             )
-        except ParentCancelled:
+        except (ParentCancelled, LoopBudgetExceeded):
             raise
         except Exception as exc:  # provider/协议层异常：失败返回
             log.warning("history investigation failed: %s", exc)

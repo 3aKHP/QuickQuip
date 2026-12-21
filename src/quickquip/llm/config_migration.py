@@ -18,6 +18,7 @@ from quickquip.llm.config_document import (
     _secrets,
     empty_document,
     upgrade_document,
+    RETIRED_TOOL_FIELDS,
     validate_document,
 )
 from quickquip.llm.config_fields import PARAMETER_TYPES, RANGES
@@ -195,6 +196,9 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
             value = asdict(getattr(legacy, name))
             value.pop("model_cascade", None)
             doc["settings"][name] = value
+        doc["settings"]["tools"].update({
+            key: raw["tools"][key] for key in RETIRED_TOOL_FIELDS if key in raw.get("tools", {})
+        })
         doc["style_profiles"] = dict(legacy.style_profiles)
         doc["settings"]["tools"]["enabled_mode"] = legacy.tools.enabled_mode
         if "enabled_mode" not in raw.get("tools", {}):
@@ -263,6 +267,12 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                 "enabled",
                 "headers",
                 "fallback_urls",
+                "max_concurrency",
+                "responses_capability_pack_cache",
+                "responses_hosted_search",
+                "responses_image_generation",
+                "responses_web_run_token_budget",
+                "responses_instructions_placeholder",
                 "proxy",
                 "auth_method",
                 "models",
@@ -270,6 +280,8 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                 "non_vision_models",
                 "model_context_windows",
             }
+            if provider.responses_capability_pack_cache:
+                known.add("client_fingerprint")
             for key in original_provider.keys() - known:
                 report["warnings"].append(
                     {"field_path": f"providers.{pid}.{key}", "code": "unrecognized_legacy_field"}
@@ -284,6 +296,22 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
                     "enabled": provider.enabled,
                     "headers": provider.headers,
                     "fallback_urls": provider.fallback_urls,
+                    "max_concurrency": provider.max_concurrency,
+                    **({"responses_capability_pack_cache": True,
+                        "client_fingerprint": provider.client_fingerprint}
+                       if provider.responses_capability_pack_cache else {}),
+                    **({"responses_hosted_search": False}
+                       if not provider.responses_hosted_search else {}),
+                    **({"responses_image_generation": False}
+                       if not provider.responses_image_generation else {}),
+                    **({"responses_web_run_token_budget": provider.responses_web_run_token_budget}
+                       if provider.responses_web_run_token_budget is not None else {}),
+                    **(
+                        {"responses_instructions_placeholder": (
+                            provider.responses_instructions_placeholder
+                        )}
+                        if provider.responses_instructions_placeholder else {}
+                    ),
                     "proxy": provider.proxy,
                     "auth_method": provider.auth_method,
                     "parameters": request,
@@ -304,9 +332,8 @@ def migrate_legacy(path: str | Path) -> tuple[dict, dict]:
         for key, rates in legacy.pricing.items():
             doc["pricing"].append({"provider_id": None, "model": key, **asdict(rates)})
         doc["format_version"] = 1
-        doc, pricing_changes = upgrade_document(doc)
-        for change in pricing_changes:
-            report["changes"].append({**change, "field_path": "pricing." + change["model"]})
+        doc, changes = upgrade_document(doc)
+        report["changes"].extend(changes)
         report["source_counts"] = {
             "providers": len(raw_providers),
             "models": sum(len(p.models) for p in legacy.providers.values()),

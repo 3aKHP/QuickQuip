@@ -1,101 +1,36 @@
-# LLM 工具发现实现说明
+# LLM 主面冻结与派发契约
 
-本文面向开发者，说明 QuickQuip 本地工具发现的数据流、启用条件、检索与点名规则、会话纪元粘性边界以及回归测试入口。
+主面编译将本轮可用的工具声明、只读能力包目录（`<capability_catalog>`）、Skill 目录及版本、联网搜索模式与 MCP 执行绑定固定为不可变的 `SurfacePlan`。同一轮请求的工具循环、预算降级重装与上游审核剥离重试均复用该计划，不再在循环中途动态增删工具。管理员操作入口见[主面工具与能力包配置](../admin/tool-discovery.md)。
 
----
+## 编译与准入预算
 
-## 1. 设计目标
+`src/quickquip/llm/surface_plan.py` 按以下顺序组装主面并执行协议侧预算检查：
 
-QuickQuip 在服务层维护统一的工具目录，OpenAI Chat、Claude、Gemini 与 OpenAI Responses 四类协议适配器共用同一套工具发现结果，再按各自协议格式序列化工具定义与调用：
+1. **候选过滤与严格空名单**：先从完整 `ToolRegistry` 解析本轮候选工具，结合 `settings.tools.enabled` 与 `enabled_mode` 筛选。`enabled_mode = "replace"` 且 `enabled = []` 构成严格空名单，关闭主面全部工具声明（包含 `use_capability` 与 `web_run`），不会回退到默认集合；在 `replace` 模式下需使用能力包委派时须显式列入 `use_capability`。
+2. **分组与实测计量**：候选拆分为内置工具、固定到主面的能力包（`pinned_packs`）与直挂 MCP 服务三类。在线请求与离线配置预检共用同一套 `measure_protocol_tools()` 计量路径，按实际生效的渠道协议、模型与客户端指纹投影调用协议序列化器，统计实际下发的函数声明数、托管工具数（如原生搜索与托管生图）与 Schema 估算 token 数。
+3. **协议硬顶与逐组准入**：所有协议共享单请求 128 枚工具硬顶（`_PROTOCOL_TOOL_LIMIT = 128`，含函数与托管工具），并叠加 `settings.tools.max_main_tools` 与 `settings.tools.max_main_schema_tokens` 预算。运行时优先保留内置工具，再按顺序逐组准入固定能力包与直挂 MCP 服务；固定能力包因预算不足被跳过时，其成员工具继续留在对应能力包的委派面，不丢失调用入口。
 
-- 请求初始阶段仅下发常驻工具（`always_loaded`）与当前会话纪元已动态装载的粘性工具，避免大体积工具 Schema 挤占上下文
-- 模型通过 `tool_search` 按能力关键词检索工具清单，或通过 `select:` 语法按工具名精确批量加载
-- 搜索未命中时，模型可调用 `tool_list` 分组浏览工具目录、查看摘要或按精确名称兜底加载
-- 工具循环将新命中的工具加入下一轮 `LLMRequest.tools`，并在回合结束时按序写回当前会话纪元供后续轮次复用
+## 冻结与实时授权
 
----
+进入会话时先捕获当前历史发布水位；异步预处理（识图、语录／记忆准备等）结束后，`EpochManager.bind_surface()` 在同步代码段中将编译完成的 `SurfacePlan` 绑定到当前纪元。只要 `SurfacePlan.fingerprint` 发生变化，纪元即保留既有历史锚点、轮换纪元 UUID 并记录 `surface` 事件。失去共享历史所有权的请求改用独立只读视图，不改写共享纪元状态；诊断告警（`warnings`）与被跳过的分组（`skipped_groups`）不参与指纹哈希计算。
 
-## 2. 关键文件
+每个准入的 MCP 工具在计划内以不可变的 `MCPBindingFingerprint` 记录五元组指纹：`alias`、`server_id`、`tool_name`、`schema_sha256`（规范化 JSON Schema 的 16 位十六进制摘要）与 `generation`（服务列举代际）。无论是主模型的直接 MCP 工具调用，还是能力包私有子循环中的工具调用，在真正派发给 `MCPClientManager.execute()` 前都会核对冻结指纹与当前实时授权是否一致：
 
-| 文件 | 职责 |
-|------|------|
-| `src/quickquip/llm/tools.py` | 定义 `LLMToolSpec` 与工具目录条目 `ToolManifestEntry` |
-| `src/quickquip/llm/tool_registry.py` | 保存真实工具定义与执行函数，生成工具目录清单并执行关键词打分检索 |
-| `src/quickquip/llm/service_parts/tools.py` | 注册内置工具与 `tool_search` / `tool_list` 元工具 handler，计算当前会话的已启用工具集合、常驻集合、已装载集合与延迟池按名公告 |
-| `src/quickquip/llm/tool_discovery.py` | 维护单次工具循环内的已加载工具列表（`loaded_names`），解析 `select:` 与裸工具名显式点名请求 |
-| `src/quickquip/llm/epoch.py` | 在 `EpochState.loaded_tool_names` 中按会话纪元（`scope × provider × model`）跨轮粘性保留动态加载的工具 |
-| `src/quickquip/llm/reply_chain.py` | 组装首轮与预算降级请求时合并当前纪元的粘性已加载工具，并同步更新当轮信封中的延迟工具公告 |
-| `src/quickquip/llm/tool_loop.py` | 编排多轮工具调用循环，拦截未装载工具调用，并将新加载的工具带入下一轮请求 |
-| `src/quickquip/llm/prompting.py` | 在工具发现开启时渲染静态发现引导与当轮信封尾部的延迟工具按名公告 |
-| `src/quickquip/llm/config.py`、`config_document.py` | 定义、校验并编译 `settings.tools` 下的工具白名单与工具发现参数 |
+- 当远端服务推送 `notifications/tools/list_changed` 通知、发生连接失效或配置热应用替换了对应绑定时，旧列举代际立即失效；在途调用在派发前被原子拦截并返回 `{"error":"binding_revoked"}`（能力包子任务同步以 `binding_revoked` 终止）。
+- 服务完成重新列举并建立新绑定后，新进入的请求编译新主面即可恢复调用。配置热应用与重连后的实时授权判定独立于在途请求持有的旧资源租约，确保已被撤权的工具无法借旧租约继续执行。
 
----
+持久化历史保留当时的工具名与调用结果配对；回放已关闭的旧 Loop 时，历史调用仅作为对话消息序列化，当前工具循环始终只执行本轮 `SurfacePlan` 声明且通过授权检查的工具。
 
-## 3. 数据流
+## 能力包执行契约
 
-1. `LLMService` 启动时注册内置工具；MCP 同步完成后将外部 MCP 工具桥接进同一个 `ToolRegistry`。
-2. `ToolRegistry.register()` 记录每个工具的 `LLMToolSpec`、执行 handler、来源（`source`）、分组（`category`）与检索关键词（`keywords`）。
-3. `_get_enabled_tool_names()` 结合群聊／私聊作用域、Skill 开关、群历史查询开关与搜索路由，算出当前会话允许使用的已启用工具集合。
-4. `_is_tool_discovery_enabled()` 根据 `discovery_mode`、可延迟工具数量及 Schema 估算体积判断是否开启工具发现。
-5. 开启发现后，请求组装器合并 `always_loaded` 常驻工具与当前会话纪元 `EpochState.loaded_tool_names` 中的粘性工具，生成首轮 `LLMRequest.tools`（静态 `system_prompt` 仍仅渲染 `always_loaded` 常驻工具，确保前缀缓存稳定）。
-6. 当轮 `user` 消息头部的 `【轮次上下文】` 信封附带当前尚未装载的可延迟工具名称列表。
-7. 模型调用 `tool_search`（关键词检索或 `select:` 批量点名），或调用 `tool_list` 浏览目录并加载工具。
-8. `ToolDiscovery` 将新加载且未超上限的工具追加进 `loaded_names`，下一轮 `LLMRequest.tools` 立即携带这些真实工具定义供模型调用。
-9. 本轮对话完成后，新装载的工具按序记入当前会话纪元的 `loaded_tool_names`，在同一纪元的后续对话轮次中继续生效。
+`src/quickquip/llm/capability_pack.py` 提供 `use_capability(pack, task, context?)` 工具，将已审核的只读 MCP 工具组下沉至专用模型执行，把繁杂的工具探索留在私有子循环中，只向主对话返回有界报告与证据：
 
----
+- **工具隔离**：子循环仅注册目标能力包在 `allowed_tools`（受 `settings.tools` 的 `replace` 模式约束且不超过 `pack.max_tools`）中匹配到的同服务 MCP 工具，强制关闭托管工具（`allow_hosted_tools = False`），并禁止嵌套注册 `use_capability`、`investigate_group_history`、Skill 工具、写／删记忆、定时消息与 `draw_svg`。
+- **提示与 Skill 下沉**：能力包在编译主面时冻结经过敏感词检查的 `instructions` 与绑定 Skill 的 `<skill_sop>` 正文快照（`soft` 命中就地脱敏，`block` 命中跳过该条目并记录告警）；执行前再按子模型输入预算裁剪，避免单包指令挤占调用上下文。
+- **预算与父会话联动**：每次委派受 `max_tool_calls`、`max_model_calls`、`timeout_seconds`、`report_max_tokens` 与子模型输入窗口共同约束，并与外层被动唤醒预算及父会话取消看门狗联动。工具调用触及上限后追加收口提示，允许子模型基于已有资料生成最终报告；若在途发生 MCP 撤权则立即以 `binding_revoked` 终止。
+- **证据回传与缓存亲和**：成功工具结果按单条预算摘录为文本证据，并最多收集 2 张校验后的内联图片（`_MAX_EVIDENCE_IMAGES = 2`）回传给主模型推理（禁止通过子任务直接外发群图）。当子模型渠道启用 `responses_capability_pack_cache` 时，请求按会话作用域、能力包 ID 与冻结绑定指纹列表计算跨任务前缀缓存键，详见[请求指纹与协议转换实现](client-fingerprints.md#codex-profilecodex--openai-responses-默认)与 [ADR-0033](adr/0033-pack-cache-affinity.md)。
 
-## 4. 检索与显式点名策略
+## 验收入口
 
-`ToolRegistry.search_manifest()` 采用轻量字符串权重打分：
-
-- 工具名称精确命中或子串命中权重最高，`keywords` 与 `description` 命中次之，参数名、`category` 与 `source` 命中作为补充；支持按 `enabled_names` 白名单、`exclude_names` 排除项及 `category`（如 `mcp:github`）过滤范围。
-- `tool_search` 的 `query` 参数支持 `select:名称1,名称2` 逗号分隔批量精确加载，使模型能够在单次工具回合内一次装载多个所需工具；当 `query` 恰好无歧义匹配某个已启用工具名时，同样走精确按名加载快路径（精确大小写匹配优先，仅在小写形式唯一命中时做大小写容错）。重复点名已装载工具视作幂等空操作；若触及 `discovery_max_loaded_tools` 上限或点名了未启用的工具，工具返回文本会追加纠正提示，明确列出未能装载的名称。
-
-启用工具发现时，当轮 `【轮次上下文】` 信封末尾会附带一行**延迟池按名公告**（仅列出工具名称，不下发 Schema），使模型无需盲搜即可获知“当前还有哪些可延迟加载的工具”，配合 `select:` 一轮完成按名装载。公告名单等于已启用工具集合减去常驻工具集合、当前纪元已粘性加载工具及两个发现元工具；剩余名称超过 20 项时截断展示。
-
-`tool_list` 提供五种目录兜底模式：
-
-- `mode="groups"`：列出所有工具分组及每组代表工具
-- `mode="names"`：分页列出工具名称
-- `mode="summaries"`：分页列出工具名称、参数名与简短说明
-- `mode="group"`：列出指定分组下的工具摘要
-- `mode="load"`：按 `names` 数组精确加载指定工具
-
----
-
-## 5. 模式语义
-
-工具发现策略位于 `settings.tools`，经草稿保存与应用任务生效：
-
-- `discovery_mode = "off"`：关闭按需发现，当前会话全部已启用工具直接随 `LLMRequest.tools` 下发。
-- `discovery_mode = "on"`：只要已启用工具集合多于常驻工具集合，即开启按需发现。
-- `discovery_mode = "auto"`（默认）：统计不在 `always_loaded` 中的可延迟工具；当可延迟工具数量大于 `discovery_min_tools`（默认 `6`），或者这些可延迟工具的协议中立 Schema 估算体积总和大于 `discovery_min_schema_tokens`（默认 `2000`，设为 `0` 可关闭按体积触发）时开启按需发现；两者均未超过阈值的小工具集直接全量下发。
-
-全局工具调用总开关 `settings.runtime.tool_calling_enabled` 默认关闭，开启后才会向模型暴露工具。若自定义 `settings.tools.enabled` 白名单（尤其是 `enabled_mode = "replace"`）排除了 `tool_search`，按需发现会自动停用；配置严格工具白名单时应同时保留 `tool_search` 与 `tool_list`。
-
----
-
-## 6. 边界与限制
-
-- `tool_search` 与 `tool_list` 只负责检索和装载工具定义，模型需在装载完成后的后续轮次发起目标工具调用；若模型直接调用尚未装载的工具，工具循环会拦截调用并返回未装载提示。
-- 动态加载的工具在当前会话纪元（`scope × provider × model`）内跨轮粘性保留在进程内存中，不写入 SQLite 数据库；当发生纪元推进或重建、切换模型（`/llm use`）、切换人格（`/llm persona use`）、清空上下文（`/llm clear_context`）或进程重启时自动清空。
-- 每次新增装载工具时，系统将常驻工具与动态工具合并计数并与 `discovery_max_loaded_tools`（上限钳制在 `1..64`）比较；达到上限后停止接纳新工具，已装载集合保持不变。
-- 本地 `search_web`、群历史查询与群语录查询各自的调用次数或 Token 额度由对应工具的执行器独立控制。
-
----
-
-## 7. 测试覆盖
-
-核心回归测试入口：
-
-- `tests/unit/llm/test_tool_registry.py`：验证工具目录打分排序，以及 `enabled` / `excluded` / `category` / `limit` 过滤与 Schema 体积估算。
-- `tests/unit/llm/test_epoch.py` 与 `tests/integration/test_llm_service.py`：验证同一会话纪元内的动态工具跨轮粘性保留、延迟池公告扣除以及切换人格／清空会话／纪元推进时的清理行为。
-- `tests/integration/test_llm_mcp.py`：验证外部 MCP 工具经 `tool_search`（含 `select:` 批量加载）或 `tool_list`（`groups` / `group` / `load`）动态装载并在下一轮成功调用。
-- `tests/unit/llm/test_config_document.py` 与 `tests/unit/llm/test_config_env_expand.py`：验证 `settings.tools` 字段约束与旧版 TOML 迁移兼容。
-
-修改工具发现相关实现后，建议至少运行：
-
-```bash
-.venv/bin/python -m pytest tests/unit/llm tests/integration/test_llm_service.py tests/integration/test_llm_search.py tests/integration/test_llm_mcp.py
-```
+- `tests/unit/llm/`：覆盖主面预算准入、Format v2→v3 配置迁移、纪元主面绑定与 MCP 列举代际撤权。
+- `tests/integration/test_capability_pack.py`：覆盖四类协议工具声明计量、能力包子任务证据回传与在途 `binding_revoked` 拦截。

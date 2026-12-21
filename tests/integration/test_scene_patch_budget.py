@@ -76,7 +76,9 @@ async def test_budget_rebuild_preserves_scene(scene_service, monkeypatch, budget
         assert result["llm_used"] is False
 
 
-async def test_history_added_during_preprocessing_deduplicates_snapshot(scene_service, monkeypatch):
+async def test_history_published_during_preprocessing_stays_outside_entry_watermark(
+    scene_service, monkeypatch,
+):
     service, client = scene_service
     original = service._preprocess_images_for_model
 
@@ -90,4 +92,5 @@ async def test_history_added_during_preprocessing_deduplicates_snapshot(scene_se
     await _reply(service)
     text = "\n".join(message.content for message in client.requests[0].messages)
     assert text.count("UNSERVED_SCENE") == 1
-    assert "【现场】" not in client.requests[0].messages[-1].content
+    assert "【现场】" in client.requests[0].messages[-1].content
+    assert all("UNSERVED_SCENE" not in msg.content for msg in client.requests[0].messages[:-1])

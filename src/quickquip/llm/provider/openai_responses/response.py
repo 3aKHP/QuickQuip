@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+from functools import partial
+import logging
 from typing import Any
 
 from quickquip.llm.provider.base import (
@@ -20,9 +22,18 @@ from quickquip.llm.provider.base import (
 )
 from quickquip.llm.tools import LLMToolCall
 from quickquip.llm.provider.openai_responses.profiles import ResponsesProfile
+from quickquip.llm.provider.openai_responses.tool_integrity import validate_tool_terminal
 from quickquip.llm.provider.openai_responses.web_search import (
-    cited_text_and_spans, search_report, validate_search_item,
+    KNOWN_SEARCH_ACTION_TYPES,
+    cited_text_and_spans,
+    search_item_replay_valid,
+    search_report,
+    validate_search_item,
 )
+
+logger = logging.getLogger(__name__)
+_MAX_LOGGED_UNKNOWN_SEARCH_ACTIONS = 8
+_MAX_LOGGED_ACTION_TYPE_LENGTH = 128
 
 # image_generation_call.output_format → media_type（未知格式按 image/<fmt> 透传）
 _IMAGE_OUTPUT_FORMATS = {
@@ -88,7 +99,12 @@ def validate_output_items(
                 raise _malformed("Provider 返回未支持的 namespace。", provider_id)
             call_id = item.get("call_id")
             name = item.get("name")
-            if not isinstance(call_id, str) or not call_id or not name:
+            if (
+                not isinstance(call_id, str)
+                or not call_id.strip()
+                or not isinstance(name, str)
+                or not name.strip()
+            ):
                 raise _malformed(
                     "Provider 响应包含畸形 function_call item。", provider_id
                 )
@@ -113,9 +129,11 @@ def validate_output_items(
 def blocks_replay_valid(blocks: list) -> bool:
     """持久化原生批次的跨轮回放资格（历史投影调用，bool 语义）。
 
-    结构校验复用终态校验；附加回放安全条件——``reasoning`` item 必须携带
-    非空 ``encrypted_content``：store:false 手动上下文下缺密文的 reasoning
-    不具备原生回放资格，投影层降级走通用重建。
+    结构校验复用终态校验；附加回放安全条件：
+    - ``reasoning`` item 必须携带非空 ``encrypted_content``（store:false 手动
+      上下文下缺密文的 reasoning 不具备原生回放资格）；
+    - ``web_search_call`` item 必须携带已知类型的 ``action``（缺省、null 或
+      未知动作仅放行当轮交付与循环内续接，跨轮降级走通用重建）。
     """
     for block in blocks:
         if not isinstance(block, dict):
@@ -123,6 +141,8 @@ def blocks_replay_valid(blocks: list) -> bool:
         if block.get("type") == "reasoning" and not str(
             block.get("encrypted_content") or ""
         ).strip():
+            return False
+        if block.get("type") == "web_search_call" and not search_item_replay_valid(block):
             return False
     try:
         validate_output_items(
@@ -227,6 +247,7 @@ def parse_responses_body(
             status_code=400,
         )
 
+    validate_tool_terminal(body["output"], status, partial(_malformed, provider_id=provider_id))
     generated_images, stripped_items = _extract_generated_images(body["output"])
     allow_plaintext = bool(profile and profile.allow_plaintext_reasoning)
     items = validate_output_items(
@@ -234,6 +255,7 @@ def parse_responses_body(
         provider_id=provider_id,
         allow_plaintext_reasoning=allow_plaintext,
     )
+    _log_unknown_search_actions(items, provider_id=provider_id)
     citation_spans: list[tuple[int, int]] = []
     opaque_spans: list[tuple[int, int]] = []
     text = _message_text(items, citation_spans=citation_spans, opaque_spans=opaque_spans)
@@ -243,7 +265,8 @@ def parse_responses_body(
             id=str(item["call_id"]),
             name=("web_run" if item.get("namespace") == "web"
                   and item["name"] == "run" else str(item["name"])),
-            arguments_json=_arguments_json(item["arguments"]),
+            # A blank argument stays invalid when the registry applies its empty-string default.
+            arguments_json=item["arguments"].strip() or " ",
         )
         for item in items
         if item.get("type") == "function_call"
@@ -372,13 +395,32 @@ def _plaintext_reasoning_text(items: list[dict[str, Any]]) -> str:
     return "".join(parts)
 
 
-def _arguments_json(raw: Any) -> str:
-    text = str(raw).strip()
-    return text or "{}"
-
-
 def _optional_int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _log_unknown_search_actions(items: list[dict[str, Any]], *, provider_id: str) -> None:
+    logged: set[str] = set()
+    for item in items:
+        if item.get("type") != "web_search_call":
+            continue
+        action = item.get("action")
+        if not isinstance(action, dict):
+            continue
+        action_type = action.get("type")
+        if (
+            isinstance(action_type, str)
+            and action_type not in KNOWN_SEARCH_ACTION_TYPES
+            and action_type not in logged
+            and len(logged) < _MAX_LOGGED_UNKNOWN_SEARCH_ACTIONS
+        ):
+            logged.add(action_type)
+            logger.warning(
+                "[%s] Accepting opaque web_search_call action type %r; "
+                "cross-turn native replay will demote to structured",
+                provider_id,
+                action_type[:_MAX_LOGGED_ACTION_TYPE_LENGTH],
+            )
 
 
 def _malformed(message: str, provider_id: str) -> LLMProviderError:

@@ -22,6 +22,7 @@ CONFIG_GENERATION_TOML = CONFIG_DIR / "generation.toml"
 CONFIG_GAMES_TOML = CONFIG_DIR / "games.toml"
 CONFIG_SENSITIVE_WORDS_TOML = CONFIG_DIR / "sensitive_words.toml"
 CONFIG_AWAKENING_TOML = CONFIG_DIR / "awakening.toml"
+CONFIG_TIEBA_TOML = CONFIG_DIR / "tieba.toml"
 CONFIG_ADMINS_TOML = CONFIG_DIR / "admins.toml"
 
 LLM_CONFIG_DB_PATH = CONFIG_DIR / "managed" / "config.db"

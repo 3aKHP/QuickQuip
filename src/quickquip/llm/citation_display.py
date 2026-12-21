@@ -121,6 +121,56 @@ def _citation_ranges(fragment: str, offset: int) -> list[tuple[int, int]]:
     return result
 
 
+def removed_source_ranges(
+    text: str,
+    citation_spans: list[tuple[int, int]],
+    opaque_spans: list[tuple[int, int]],
+    removed_sources: dict[str, str],
+) -> list[tuple[int, int]]:
+    """Locate dropped URLs and their protocol-confirmed citation syntax."""
+    removed: list[tuple[int, int]] = []
+    opaque_start = {end: start for start, end in opaque_spans}
+    wrappers = {("(", ")"), ("（", "）")}
+    for start, end in citation_spans:
+        fragment = text[start:end]
+        bare = fragment.strip()
+        url = bare[1:-1] if (bare[:1], bare[-1:]) in wrappers else bare
+        if url in removed_sources:
+            removed.append((opaque_start.get(start, start), end))
+            continue
+
+        links = list(_LINK.finditer(fragment))
+        for link in links:
+            if link[2] not in removed_sources:
+                continue
+            label = link[1].strip()
+            if not label or label == removed_sources[link[2]] or _STUB.fullmatch(label):
+                left, right = link.span()
+                if (fragment[left - 1:left], fragment[right:right + 1]) in wrappers:
+                    left -= 1
+                    right += 1
+                removed.append((start + left, start + right))
+            else:
+                removed.extend([
+                    (start + link.start(), start + link.start(1)),
+                    (start + link.end(1), start + link.end()),
+                ])
+        for match in _URL.finditer(fragment):
+            if _overlaps(*match.span(), [link.span() for link in links]):
+                continue
+            url = match[0]
+            if url not in removed_sources:
+                url = url.rstrip(".,;，。；")
+            if url in removed_sources:
+                left = match.start()
+                right = left + len(url)
+                if (fragment[left - 1:left], fragment[right:right + 1]) in wrappers:
+                    left -= 1
+                    right += 1
+                removed.append((start + left, start + right))
+    return _merge(removed)
+
+
 def project_citations(
     text: str,
     citation_spans: list[tuple[int, int]] | tuple[tuple[int, int], ...] = (),

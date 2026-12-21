@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from quickquip.llm.surface_plan import SurfacePlan
+    from quickquip.llm.skills import LoadedSkill, SkillActivationState
 
 
 @dataclass(slots=True)
@@ -73,17 +78,6 @@ class LLMToolResult:
 
 
 @dataclass(slots=True)
-class ToolManifestEntry:
-    name: str
-    description: str
-    source: str = "builtin"
-    category: str = ""
-    keywords: list[str] = field(default_factory=list)
-    argument_names: list[str] = field(default_factory=list)
-    always_loaded: bool = False
-
-
-@dataclass(slots=True)
 class ToolExecutionContext:
     group_id: int | str
     user_id: int | str
@@ -104,9 +98,18 @@ class ToolExecutionContext:
     web_search: object | None = None
     # Per-request cumulative token budget for query_group_quotes (#343).
     quote_query_tokens_used: int = 0
+    skill_activations: SkillActivationState | None = None
+    skill_catalog: dict[str, LoadedSkill] | None = None
+    surface_plan: SurfacePlan | None = None
     # 工具产出、需要直接发给用户的外发图片（与回喂模型的 images 语义相反）。
     # 每次请求新建的 context 即累加器，service 在工具循环结束后统一收进回复结果。
     outbound_images: list[LLMInlineImage] = field(default_factory=list)
+    # 模型产出图片被超限 / 限流 / 数量上限丢弃的原因码记录，供回复收尾区分
+    # 「模型未产出正文」与「图片全部被过滤」。
+    generated_image_drops: list[str] = field(default_factory=list)
+    trigger_kind: object | None = None
+    parent_cancel_check: Callable[[], None] | None = None
+    persona_id: str | None = None
 
 
 # 单次回复允许携带的工具外发图片上限，防 prompt injection 驱动的刷图

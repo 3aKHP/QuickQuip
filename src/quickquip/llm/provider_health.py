@@ -68,6 +68,7 @@ async def probe_provider(
     """
     set_usage_scope("health")
     from quickquip.llm.provider import LLMRequest, RetryPolicy, build_provider_client
+    from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
     from quickquip.llm.tools import LLMConversationMessage
 
     probe_model = _resolve_probe_model(provider, model)
@@ -75,11 +76,20 @@ async def probe_provider(
     if not _api_key_set(provider):
         return ProviderHealth(provider.id, probe_model, "skipped", error="api_key_missing")
 
+    probe_system_prompt = (
+        "Reply briefly."
+        if (
+            provider.protocol == "openai_responses"
+            and provider.responses_system_prompt_placement == "developer_input"
+            and provider.responses_instructions_placeholder
+        )
+        else ""
+    )
     request = LLMRequest(
         session=create_session_identity(),
         epoch_id=create_epoch_id(),
         model=probe_model,
-        system_prompt="",
+        system_prompt=probe_system_prompt,
         messages=[LLMConversationMessage(role="user", content="hi")],
         temperature=provider.temperature,
         max_output_tokens=_PROBE_MAX_TOKENS,
@@ -91,7 +101,8 @@ async def probe_provider(
     )
     started = time.monotonic()
     try:
-        await asyncio.wait_for(client.complete(request), timeout=timeout)
+        with provider_call_priority(CallPriority.BACKGROUND):
+            await asyncio.wait_for(client.complete(request), timeout=timeout)
         latency_ms = round((time.monotonic() - started) * 1000, 1)
         return ProviderHealth(provider.id, probe_model, "ok", latency_ms=latency_ms)
     except asyncio.TimeoutError:

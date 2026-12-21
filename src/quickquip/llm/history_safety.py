@@ -97,7 +97,11 @@ def _requires_archive(loop: LoadedLoop, sensitive: SensitiveFilter) -> bool:
     if blocked(_strings({key: loop.user_row.get(key) for key in ("content", "raw_content")})):
         return True
     for turn in loop.turns:
-        if sensitive.scan(turn.text).blocked or blocked(_native_text(turn)):
+        if (
+            sensitive.scan(turn.text).blocked
+            or blocked(_native_text(turn))
+            or (turn.search_summary is not None and blocked(_strings(turn.search_summary)))
+        ):
             return True
         for tool in turn.tools:
             if sensitive.scan(tool.tool_name).blocked or blocked(_strings(tool.result)):
@@ -135,7 +139,13 @@ def prepare_safe_history(
             if isinstance(user_row.get(field), str):
                 user_row[field] = sensitive.scrub(user_row[field])
         turns = tuple(
-            replace(turn, text=sensitive.scrub(turn.text), native_state=None, owner=None)
+            replace(
+                turn,
+                text=sensitive.scrub(turn.text),
+                native_state=None,
+                owner=None,
+                search_summary=None,
+            )
             for turn in loop.turns
         )
         prepared.append(replace(loop, user_row=user_row, turns=turns))

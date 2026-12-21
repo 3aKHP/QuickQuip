@@ -28,6 +28,7 @@ from quickquip.adapters.nonebot._llm_reply import (
     make_group_bot_sink,
     mention_cooldown_seconds,
     record_final_receipt,
+    send_final_reply,
     reply_interval_ms,
 )
 from quickquip.adapters.nonebot._safe_send import send_group_text
@@ -135,6 +136,9 @@ async def _fire_llm_task(bot, job: ScheduledMessage, group_id: str, job_id: str)
     message = build_llm_reply_message(
         result, Message, MessageSegment, resolve_mention=mention_resolver
     )
+    async def send(outbound):
+        return await bot.send_group_msg(group_id=int(group_id), message=outbound)
+
     with bot_action_trace(
         trigger_kind="scheduled",
         reason_code="scheduled_message_llm",
@@ -145,7 +149,10 @@ async def _fire_llm_task(bot, job: ScheduledMessage, group_id: str, job_id: str)
         reply_preview=reply_text[:100],
         source="scheduler.scheduled_message",
     ):
-        resp = await bot.send_group_msg(group_id=int(group_id), message=message)
+        resp = await send_final_reply(
+            svc, result, scope_key=str(group_id), send=send, message=message,
+            Message=Message, MessageSegment=MessageSegment,
+        )
     sent_msg_id = str(resp.get("message_id", "") or "").strip() if isinstance(resp, dict) else ""
     if sent_msg_id and mention_resolver is not None:
         commit_mentions(

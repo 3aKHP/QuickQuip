@@ -6,12 +6,15 @@ store 层（epoch_series）与路由层（直调路由函数 + monkeypatch store
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 from quickquip.app.web.routes import epochs as route
-from quickquip.llm.epoch import ROW_OVERHEAD_TOKENS
+from quickquip.llm.epoch import ROW_OVERHEAD_TOKENS, estimate_rows_budget
 from quickquip.llm.store import LLMStore
 from quickquip.llm.usage_store import LLMUsageStore
+from tests.fixtures.agent_loop import seed_out_of_order_loops
 
 _GROUP = "123456789"
 
@@ -106,6 +109,31 @@ async def test_timeline_dedups_per_loop_and_merges_events(monkeypatch, tmp_path)
     assert result["events"][0]["new_anchor_id"] == 42
 
 
+async def test_timeline_keeps_floor_fields_optional_for_old_events(monkeypatch, tmp_path):
+    _route_usage(monkeypatch, tmp_path)
+    store = _route_llm_db(monkeypatch, tmp_path)
+    store.record_epoch_event(
+        scope_key=_GROUP, provider_id="p1", model="m1", reason="cold",
+        old_anchor_id=1, new_anchor_id=2,
+    )
+    # Read the older table without opening a writable store from the Web process.
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("ALTER TABLE epoch_events DROP COLUMN old_floor_seq")
+        conn.execute("ALTER TABLE epoch_events DROP COLUMN new_floor_seq")
+
+    [legacy] = (await route.epoch_timeline(group_key=_GROUP))["events"]
+    assert (legacy["old_floor_seq"], legacy["new_floor_seq"]) == (None, None)
+
+    upgraded = LLMStore(store.path)
+    upgraded.record_epoch_event(
+        scope_key=_GROUP, provider_id="p1", model="m1", reason="rows",
+        old_anchor_id=2, new_anchor_id=1, old_floor_seq=4, new_floor_seq=5,
+    )
+    before, after = (await route.epoch_timeline(group_key=_GROUP))["events"]
+    assert before == legacy
+    assert (after["old_floor_seq"], after["new_floor_seq"]) == (4, 5)
+
+
 async def test_timeline_filters_events_by_provider(monkeypatch, tmp_path):
     _route_usage(monkeypatch, tmp_path)
     llm_store = _route_llm_db(monkeypatch, tmp_path)
@@ -177,11 +205,47 @@ async def test_window_maps_roles_and_caps_before(monkeypatch, tmp_path):
     assert result["out_total_rows"] == 0
 
 
+async def test_window_uses_commit_order_for_metadata_and_counts(monkeypatch, tmp_path):
+    store = _route_llm_db(monkeypatch, tmp_path)
+    fast, slow = seed_out_of_order_loops(store, _GROUP)
+    fast_ids = [fast.anchor_row_id, fast.turns[0].message_row_id]
+    slow_ids = [slow.anchor_row_id, slow.turns[0].message_row_id]
+    assert slow_ids[0] < fast_ids[0]
+    early_close = "2020-01-02T00:00:00+00:00"
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE conversation_messages SET created_at = '2020-01-01T00:00:00+00:00'")
+        conn.executemany("UPDATE agent_loops SET closed_at = ? WHERE loop_id = ?", [
+            (early_close, fast.loop_id), ("2020-01-03T00:00:00+00:00", slow.loop_id),
+        ])
+
+    published = await route.epoch_window(
+        group_key=_GROUP, anchor_id=fast.anchor_row_id, floor_seq=fast.commit_seq,
+    )
+    assert [row["id"] for row in published["window"]] == fast_ids + slow_ids
+    assert published["out"] == [] and published["out_total_rows"] == 0
+
+    trimmed = await route.epoch_window(
+        group_key=_GROUP, anchor_id=slow.anchor_row_id, floor_seq=slow.commit_seq,
+    )
+    assert trimmed["floor_seq"] == slow.commit_seq
+    assert [row["id"] for row in trimmed["window"]] == slow_ids
+    assert [row["id"] for row in trimmed["out"]] == list(reversed(fast_ids))
+    assert trimmed["out_total_rows"] == 2
+    assert trimmed["out_total_tokens"] == estimate_rows_budget([
+        {"content": "Question B"}, {"content": "Answer B"},
+    ])
+
+    historical = await route.epoch_window(
+        group_key=_GROUP, anchor_id=fast.anchor_row_id, floor_seq=fast.commit_seq,
+        before_ts=early_close,
+    )
+    assert [row["id"] for row in historical["window"]] == fast_ids
+    assert historical["out_total_rows"] == 0
+
+
 async def test_window_before_ts_bounds_head(monkeypatch, tmp_path):
     store = _route_llm_db(monkeypatch, tmp_path)
     _seed_conversation(store, 6)
-    import sqlite3
-
     with sqlite3.connect(store.path) as conn:
         conn.execute(
             "UPDATE conversation_messages SET created_at = ? WHERE id <= 3",

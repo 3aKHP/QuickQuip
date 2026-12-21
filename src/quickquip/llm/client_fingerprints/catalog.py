@@ -54,6 +54,8 @@ class ClientFingerprintProfile:
     bindings: tuple[tuple[str, str], ...]
     protocols: tuple[tuple[str, ProtocolFingerprint], ...]
 
+    supports_pack_cache: bool = False
+
     def for_protocol(self, protocol: str) -> ProtocolFingerprint:
         for name, fingerprint in self.protocols:
             if name == protocol:
@@ -235,12 +237,14 @@ def _load_catalog(config_dir: Path) -> tuple[ClientFingerprintProfile, ...]:
     bundled = files(__package__).joinpath("defaults")
     contents = {p.name[:-5]: p.read_text(encoding="utf-8")
                 for p in bundled.iterdir() if p.name.endswith(".toml")}
+    overridden = set()
     directory = Path(config_dir) / "client_profiles"
     try:
         if directory.exists():
             for path in sorted(directory.glob("*.toml")):
                 if not _IDENTIFIER.fullmatch(path.stem):
                     raise ConfigError("invalid_profile", "Invalid Profile filename")
+                overridden.add(path.stem)
                 contents[path.stem] = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise ConfigError("invalid_profile", "Cannot read Profile files") from exc
@@ -263,7 +267,14 @@ def _load_catalog(config_dir: Path) -> tuple[ClientFingerprintProfile, ...]:
             if len(set(names)) != len(names):
                 raise ConfigError("invalid_profile", "Duplicate referenced Header")
             entries.append((protocol, entry))
-        result.append(replace(profile, protocols=tuple(entries)))
+        # An override of either end of the bundled reference is user-owned.
+        supports = (
+            profile.id in {"codex", "default"}
+            and not overridden.intersection({profile.id, "codex"})
+            and (profile.id == "codex"
+                 or profile.for_protocol("openai_responses").protocol_ref == "codex")
+        )
+        result.append(replace(profile, protocols=tuple(entries), supports_pack_cache=supports))
     return tuple(result)
 
 
@@ -277,5 +288,6 @@ def resolve_profile(ident: str, protocol: str, config_dir: Path = CONFIG_DIR):
 
 
 def profile_metadata(config_dir: Path = CONFIG_DIR) -> list[dict]:
-    return [{"id": p.id, "label": p.label, "protocols": [n for n, _ in p.protocols]}
+    return [{"id": p.id, "label": p.label, "supports_pack_cache": p.supports_pack_cache,
+             "protocols": [n for n, _ in p.protocols]}
             for p in get_catalog(config_dir)]

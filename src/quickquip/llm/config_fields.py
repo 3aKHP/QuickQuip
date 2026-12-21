@@ -19,6 +19,7 @@ SETTINGS = {
     "tools": c.ToolsConfig,
     "skills": c.SkillsConfig,
     "group_history": c.GroupHistoryConfig,
+    "capability_packs": c.CapabilityPacksConfig,
     "mcp": c.MCPConfig,
     "daily_summary": c.DailySummaryConfig,
     "daily_briefing": c.DailyBriefingConfig,
@@ -38,6 +39,12 @@ PROVIDER_FIXED = {
     "header_templates",
     "headers",
     "fallback_urls",
+    "max_concurrency",
+    "responses_capability_pack_cache",
+    "responses_hosted_search",
+    "responses_image_generation",
+    "responses_web_run_token_budget",
+    "responses_instructions_placeholder",
     "proxy",
     "auth_method",
     "models",
@@ -55,6 +62,8 @@ PARAMETER_TYPES = {
 PARAMETER_TYPES["style_profile"] = str
 # Numeric minima from request guard and legacy parser; values are rejected on new writes.
 RANGES = {
+    "max_concurrency": (1, 128),
+    "responses_web_run_token_budget": (256, 32_768),
     "timeout_seconds": (0.01, None),
     "temperature": (0, 2),
     "max_output_tokens": (1, None),
@@ -71,6 +80,7 @@ RANGES = {
     "request_input_token_budget": (1, None),
     "max_inline_media_bytes": (0, None),
     "agent_replay_loop_tokens": (512, 4_194_304),
+    "runtime.group_max_concurrency": (1, 16),
     "runtime.tool_max_rounds": (1, 16),
     "runtime.tool_max_calls_per_round": (1, 32),
     "runtime.history_limit": (0, None),
@@ -92,13 +102,20 @@ RANGES = {
     "auto_search.search_max_calls_per_round": (1, 32),
     "quick_judge.timeout": (0.5, None),
     "quick_judge.max_tokens": (8, None),
-    "tools.discovery_min_tools": (1, None),
-    "tools.discovery_min_schema_tokens": (0, None),
-    "tools.discovery_search_limit": (1, 20),
-    "tools.discovery_max_loaded_tools": (1, 64),
     "group_history.investigation_timeout_seconds": (1, 3600),
     "group_history.investigation_max_calls": (1, 32),
     "group_history.investigation_tool_calls": (1, 128),
+    "capability_packs.timeout_seconds": (1, 600),
+    "capability_packs.max_model_calls": (1, 24),
+    "capability_packs.max_tool_calls": (1, 64),
+    "capability_packs.max_input_tokens": (1024, 262_144),
+    "capability_packs.max_total_tokens": (2048, 2_000_000),
+    "capability_packs.max_concurrent_global": (1, 32),
+    "capability_packs.max_concurrent_per_scope": (1, 16),
+    "capability_packs.report_max_tokens": (128, 8192),
+    "tools.max_main_tools": (8, 128),
+    "tools.max_main_schema_tokens": (1000, 64000),
+    "capability_packs.pack.max_tools": (1, 64),
     "skills.script_timeout_ms": (1, MAX_SCRIPT_TIMEOUT_MS),
     "image_preprocessing.max_tokens": (80, c.MAX_IMAGE_PREPROCESSING_TOKENS),
     "daily_summary.summary_length_hint": (100, None),
@@ -108,13 +125,18 @@ RANGES = {
     "monthly_report.length_hint": (200, None),
     "monthly_report.input_char_budget": (8_000, None),
 }
+
+MAX_LENGTHS = {
+    "responses_instructions_placeholder": c.MAX_RESPONSES_INSTRUCTIONS_PLACEHOLDER_CHARS,
+}
+PROVIDER_CONCURRENCY_TYPE = get_type_hints(c.ProviderConfig)["max_concurrency"]
 ENUMS = {
     "reasoning_effort": ("", *c.REASONING_EFFORT_CHOICES),
     "responses_profile": tuple(sorted(c.RESPONSES_PROFILE_IDS)),
+    "responses_system_prompt_placement": c.RESPONSES_PROMPT_PLACEMENTS,
     "cache_ttl": ("", "5m", "1h"),
     "persona_few_shot": ("auto", "on", "off"),
     "tools.enabled_mode": ("append", "replace"),
-    "tools.discovery_mode": ("off", "on", "auto"),
     "mcp.transport": ("stdio", "http", "sse", "docker"),
     "mcp.negotiation": ("legacy", "auto", "modern"),
     "mcp.pull_policy": ("always", "missing", "never"),
@@ -186,6 +208,10 @@ def check_fields(raw: Any, cls: type, path: str, *, exclude=()) -> dict:
     return raw
 
 
+def check_provider_concurrency(value: Any, path: str) -> None:
+    check_value(value, PROVIDER_CONCURRENCY_TYPE, path, "max_concurrency")
+
+
 def parameters(raw: Any, path: str) -> dict:
     if not isinstance(raw, dict):
         reject(path, "参数需要对象")
@@ -193,6 +219,9 @@ def parameters(raw: Any, path: str) -> dict:
         if key not in PARAMETER_TYPES:
             reject(f"{path}.{key}", "渠道固定字段不能作为请求参数覆盖")
         check_value(value, PARAMETER_TYPES[key], f"{path}.{key}", key, inherit=True)
+    managed = {"tools", "tool_choice", "functions", "function_call", "toolConfig", "tool_config"}
+    for key in sorted(managed & (raw.get("extra_body") or {}).keys()):
+        reject(f"{path}.extra_body.{key}", "工具字段由运行时管理")
     return raw
 
 
@@ -221,11 +250,17 @@ def field_metadata(annotation: Any, rule: str, *, default: Any = None, inherit=F
         result["enum"] = ENUMS[rule]
     elif rule.rsplit(".", 1)[-1] in ENUMS:
         result["enum"] = ENUMS[rule.rsplit(".", 1)[-1]]
+    if rule in MAX_LENGTHS:
+        result["maxLength"] = MAX_LENGTHS[rule]
+    elif rule.rsplit(".", 1)[-1] in MAX_LENGTHS:
+        result["maxLength"] = MAX_LENGTHS[rule.rsplit(".", 1)[-1]]
     return result
 
 
 def field_registry() -> dict:
     """Static field constraints, independent of deployment assets."""
+    from quickquip.llm.config_document import FORMAT_VERSION
+
     settings = {}
     for name, cls in SETTINGS.items():
         defaults = asdict(cls())
@@ -241,7 +276,25 @@ def field_registry() -> dict:
         elif f.default_factory is not MISSING:
             parameter_defaults[f.name] = f.default_factory()
     return {
-        "format_version": 2,
+        "format_version": FORMAT_VERSION,
+        "provider_fields": {
+            "responses_capability_pack_cache": field_metadata(
+                bool, "responses_capability_pack_cache", default=False,
+            ),
+            "responses_hosted_search": field_metadata(
+                bool, "responses_hosted_search", default=True,
+            ),
+            "responses_image_generation": field_metadata(
+                bool, "responses_image_generation", default=True,
+            ),
+            "responses_web_run_token_budget": field_metadata(
+                int | None, "responses_web_run_token_budget", default=None,
+            ),
+            "responses_instructions_placeholder": field_metadata(
+                str | None, "responses_instructions_placeholder", default="",
+            ),
+            "max_concurrency": field_metadata(PROVIDER_CONCURRENCY_TYPE, "max_concurrency"),
+        },
         "settings": settings,
         "parameters": {
             k: {

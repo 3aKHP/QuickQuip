@@ -56,9 +56,9 @@ NoneBot2 event → tz_tracker_plugin matcher
 6. `build_timezone_reply()` — 时区猜测
 7. STS `card_le` — “xxx了”公式，位于规则链末尾。`resolve_reply()` 中的 `match_card_le` 分支先执行“X了”正则快筛、规则开关、限频预检和概率掷骰，通过后再发起 LLM 判定
 
-规则回复经过群级 `rule_switch.is_enabled()` 检查，管理员可切换的规则由 `SWITCHABLE_RULES` 登记；内置游戏的操作与停用范围见[游戏管理](../admin/game-config.md#配置范围)。单条消息在整条回复链路中最多执行一次触发概率掷骰：已在匹配器内部完成掷骰的分支（`text_reply_rules`、`context_rules` 以及快筛通过后的 `card_le`）会在候选结果中写入 `PROBABILITY_CHECKED` 标记，使 `resolve_reply()` 出口跳过二次掷骰；复读、接龙、游戏和时区猜测则统一在 `resolve_reply()` 出口按对应限流桶键掷骰；显式 LLM、群聊被动唤醒和无聊唤醒在各自发送路径独立掷骰，私聊按用户隔离状态。未配置概率的规则默认放行回复。
+规则回复经过群级 `rule_switch.is_enabled()` 检查，管理员可切换的规则由 `SWITCHABLE_RULES` 登记；内置游戏的操作与停用范围见[游戏管理](../admin/game-config.md#2-群管理员开关与后台金币管理)。单条消息在整条回复链路中最多执行一次触发概率掷骰：已在匹配器内部完成掷骰的分支（`text_reply_rules`、`context_rules` 以及快筛通过后的 `card_le`）会在候选结果中写入 `PROBABILITY_CHECKED` 标记，使 `resolve_reply()` 出口跳过二次掷骰；复读、接龙、游戏和时区猜测则统一在 `resolve_reply()` 出口按对应限流桶键掷骰；显式 LLM、群聊被动唤醒和无聊唤醒在各自发送路径独立掷骰，私聊按用户隔离状态。未配置概率的规则默认放行回复。
 
-消息实际外发前，由 `rate_limit.allow()` 检查限流、`stats_tracker` 记录消息统计与规则触发次数；普通文本与超长消息转长图（`long_messages.py`，含日报、周期报告与人物志在合并转发不可用时的单张长图自动降级）均经过 `sensitive_filter` 扫描，最终由适配层的全局 OneBot 出站守卫（`outbound_guard.py`）在协议 API 调用出口统一拦截违规内容。
+消息实际外发前，由 `rate_limit.allow()` 检查限流、`stats_tracker` 记录消息统计与规则触发次数；普通文本与超长消息转长图（`long_messages.py`，含日报、周期报告与人物志在合并转发不可用时的单张长图自动降级）均经过 `sensitive_filter` 双轨敏感词扫描，最终由适配层的全局 OneBot 出站守卫（`outbound_guard.py`）在协议 API 调用出口统一拦截违规内容。
 
 ### 依赖方向与组合根
 
@@ -112,6 +112,7 @@ QuickQuip/
 ├── SECURITY.md             # 安全政策与漏洞上报
 ├── CODE_OF_CONDUCT.md      # 行为准则
 ├── CLAUDE.md               # AI 协作入口文档
+├── THIRD-PARTY-NOTICES.md  # 第三方开源组件许可声明
 ├── LICENSE                 # 许可证
 └── README.md               # 项目入口与快速开始
 ```
@@ -124,16 +125,16 @@ QuickQuip/
 
 ```text
 src/quickquip/
-├── chat/                    # 框架无关的聊天业务（时区猜测、复读、彩蛋规则、接龙、统计、规则开关、语境规则、聊天归档与只读历史查询、群语录、离线留言、每日总结/播报与周期报告编排、唤醒、词云、节日检测）
-├── common/                  # 通用基础组件（限流、持久化、消息去重、最近消息缓冲、敏感词过滤器、共享成员身份与结构化记录正文）
+├── chat/                    # 框架无关的聊天业务（时区猜测、复读、彩蛋规则、接龙、统计、规则开关、语境规则、聊天归档与只读历史查询、群语录、离线留言、每日总结/播报与周期报告编排、报告阻断发布、唤醒、词云、节日检测）
+├── common/                  # 通用基础组件（限流、持久化、消息去重、最近消息缓冲、双轨敏感词过滤器、共享成员身份与结构化记录正文）
 ├── configuration/           # 受管配置归属、逻辑快照、字段合并、原格式文本保留、进程监管与持久写入
 ├── config_sync/             # qqsync 单向配置同步、远端安装、SSH/Compose 协调与部署恢复事务
 ├── config_workspace/        # qqconf 本地可编辑工作副本编码、布局、候选生成与崩溃恢复
 ├── environment/             # env-agent 只写根环境变量存储、静态消费目录投影与私有套接字通信
-├── games/                   # 游戏模块（registry、scores、economy、config、各游戏实现）
-├── llm/                     # LLM 运行时（四协议 provider、客户端指纹、会话与纪元窗口、Persona v3 编译、工具调用与发现、群历史/语录/记忆工具、Skill、MCP 客户端、健康检查、用量计费、quick_judge、single_shot；服务门面拆至 service_parts/）
+├── games/                   # 游戏模块（registry、scores、economy、config、identity 显示名解析与各游戏实现）
+├── llm/                     # LLM 运行时（四协议 provider、渠道并发调度与审核拦截分类、客户端指纹与能力包缓存亲和、会话与纪元窗口、Persona v3 编译、主面冻结与只读能力包委派、群历史/语录/记忆工具、Skill、MCP 客户端、健康检查、用量计费、quick_judge、single_shot；服务门面拆至 service_parts/）
 ├── generation/              # 多模态输入/产出（图片/TTS/音乐渠道调用、ASR 语音转写、受限子进程 SILK/AMR 原始语音转码、本地 resvg 子进程沙箱 SVG 渲染）
-├── tieba/                   # 贴吧爬虫与帖子池
+├── tieba/                   # 贴吧配置加载（config/tieba.toml 与环境变量回退）、Playwright 爬虫与 SQLite 帖子池
 ├── search/                  # 项目内 SearXNG 搜索客户端，以及 Responses web.run 独立搜索命令 Schema 与结果解析
 ├── sts/                     # 杀戮尖塔公式化回复（lexicon、formulas/card_le、formulas/defectify）
 ├── adapters/
@@ -180,16 +181,22 @@ Web Admin 前端是独立的 pnpm 工程（`quickquip-admin-v2`），技术栈�
 | `generation.toml` | 自用层（gitignore） | 真实图片／TTS／ASR／音乐／SVG 配置 |
 | `awakening.toml.example` | 分发层（追踪） | 群聊唤醒模块配置模板 |
 | `awakening.toml` | 自用层（gitignore） | 真实唤醒阈值、兴趣话题和按群覆盖 |
+| `tieba.toml.example` | 分发层（追踪） | 贴吧来源、同步、抽帖与浏览器配置模板 |
+| `tieba.toml` | 自用层（gitignore） | 部署者的贴吧配置 |
 | `sensitive_words.toml.example` | 分发层（追踪） | 敏感词过滤器配置模板 |
 | `sensitive_words.toml` | 自用层（gitignore） | 部署者填充的敏感词词表 |
-| `chat_rules.toml.example` | 分发层（追踪） | 文字回复规则格式示例 |
+| `chat_rules.toml.example` | 分发层（追踪） | 文字回复规则与作息检测注释模板 |
 | `chat_rules.toml` | 自用层（gitignore） | 部署专用的彩蛋规则（群内私有梗） |
+| `presets/` | 分发层（追踪） | 可选主题规则预设（如 `presets/three_kingdoms.toml`） |
+| `admins.toml.example` | 分发层（追踪） | 全局管理员名单模板 |
+| `admins.toml` | 自用层（gitignore） | 部署者的全局管理员 QQ 号名单 |
+| `client_profiles/` | 自用层（gitignore） | 本地自定义或覆盖的客户端指纹 Profile TOML 目录 |
 | `games.toml.example` | 分发层（追踪） | 游戏参数配置模板 |
 | `games.toml` | 自用层（gitignore） | 游戏参数（金币倍率、CD、赌注上限等） |
 | `niuniu_text.toml.example` | 分发层（追踪） | 牛牛自定义文案模板 |
 | `niuniu_text.toml` | 分发层（追踪） | 默认自定义牛牛文案（勿写入私有内容） |
 | `niuniu_text_safe.toml.example` | 分发层（追踪） | 牛牛和谐版文案模板 |
-| `niuniu_text_safe.toml` | 分发层（gitignore 除外，追踪） | 默认和谐版牛牛文案（勿写入私有内容） |
+| `niuniu_text_safe.toml` | 分发层（追踪） | 默认和谐版牛牛文案（勿写入私有内容） |
 | `personas.example/` | 分发层（追踪） | Persona 配置格式示例（含 v3 三段式与共享准则） |
 | `personas/` | 自用层（gitignore） | 真实 Persona 定义（含角色设定、声腔、百科等） |
 
@@ -211,9 +218,11 @@ data/
 ├── rule_switch.json                # 群规则开关状态
 ├── pending_scheduled_messages.json # 一次性定时消息待办队列
 ├── client_identity.json            # 部署级随机客户端安装身份
-├── llm.db                          # LLM 对话历史、会话身份、长期记忆、执行记录与群历史查询开关（SQLite）
+├── llm.db                          # LLM 对话历史、会话身份、长期记忆、Agent 执行记录（schema 7）与群历史查询开关（SQLite）
 ├── daily_summaries.db              # 每日群聊总结存档（SQLite）
 ├── period_reports.db               # 周期报告（周报/月报）存档（SQLite）
+├── daily_summary_groups.json       # 已启用每日总结的群列表
+├── daily_briefing_groups.json      # 已启用每日播报的群列表
 ├── weekly_report_groups.json       # 已启用周报的群列表
 ├── monthly_report_groups.json      # 已启用月报的群列表
 ├── web_admin_sessions.db           # Web Admin 会话记录（SQLite）
@@ -222,6 +231,8 @@ data/
 ├── llm_trace.db                    # LLM HTTP 调用索引与请求/响应报文（SQLite，保留 14 天）
 ├── trace_blobs/                    # LLM Trace 剥离的内联 base64 媒体内容寻址存储
 ├── config_runtime.db               # 发布指针、控制任务固定输入、执行状态与 Bot 心跳（SQLite）
+├── qqconf/                         # qqconf 事务日志与原生进程监管控制文件（services/）
+├── config-sync/                    # qqsync 同步会话、接收端事务记录与跨端共同基线（qqsync/）
 ├── environment/                    # env-agent 只写环境变量版本、待删除标记与进程快照
 ├── llm_usage.db                    # LLM Token 用量与成本统计（SQLite）
 ├── mcp_status.json                 # MCP 服务装载状态快照
@@ -238,7 +249,7 @@ data/
 ├── logs/                           # loguru 文件日志（保留 14 天）
 ├── fonts/                          # 中文字体文件（手动放置，词云 / SVG 渲染 / 长消息转长图共用）
 ├── tieba/
-│   ├── pool.json                   # 贴吧帖子池
+│   ├── pool.db                     # 贴吧帖子池（SQLite WAL）
 │   └── storage_state.json          # 贴吧登录态（Playwright 导出）
 └── searxng/                        # SearXNG 运行缓存
 ```
@@ -321,8 +332,11 @@ Compose 挂载与部署脚本共用上述统一路径。
 | `config/llm.*.local.toml` | 旧部署的本地覆盖资产 |
 | `config/generation.toml` | 含真实多模态 provider 配置 |
 | `config/awakening.toml` | 含真实唤醒阈值、兴趣话题和群覆盖 |
+| `config/tieba.toml` | 含部署者的贴吧配置 |
 | `config/sensitive_words.toml` | 含部署者填充的敏感词词表 |
 | `config/chat_rules.toml` | 含私有群梗规则 |
+| `config/admins.toml` | 含全局管理员真实 QQ 号名单 |
+| `config/client_profiles/` | 含本地自定义或覆盖的客户端指纹模板 |
 | `config/games.toml` | 含游戏参数配置 |
 | `config/personas/` | 含真实 Persona 定义 |
 | `skills/` | 部署者安装的运行期 Skill 包（`skills.example/` 除外） |

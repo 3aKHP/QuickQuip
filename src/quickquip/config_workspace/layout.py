@@ -5,12 +5,13 @@ from dataclasses import dataclass
 import re
 from pathlib import Path
 from dataclasses import asdict
+from quickquip.llm.config import RuntimeConfig
 from quickquip.llm.config import PricingRates
 
 from quickquip.configuration.errors import ConfigError
 from quickquip.config_workspace.codec import decode, encode, parse, render_table
 from quickquip.configuration.inventory import read_files, safe_path, entry
-from quickquip.llm.config_document import empty_document
+from quickquip.llm.config_document import empty_document, upgrade_document
 
 
 @dataclass
@@ -68,7 +69,7 @@ def _names(values, original):
     return result
 
 
-def read_tree(directory):
+def read_tree(directory, *, baseline_format_version=None):
     directory = Path(directory)
     for folder in (
         "db",
@@ -86,6 +87,8 @@ def read_tree(directory):
             "legacy_workspace", "Keep the old workspace and unpack into a new directory"
         )
     document = empty_document()
+    if baseline_format_version in (1, 2):
+        document["format_version"] = baseline_format_version
     paths, providers, styles, scopes = {}, {}, {}, {}
     for group in ("providers", "styles"):
         folder = directory / f"db/llm/{group}"
@@ -120,6 +123,7 @@ def read_tree(directory):
             "client_fingerprint": "default",
             "headers": {},
             "fallback_urls": [],
+            "max_concurrency": None,
             "proxy": "",
             "auth_method": "api_key",
             "aliases": [],
@@ -175,6 +179,7 @@ def read_tree(directory):
                 "Unknown database configuration file",
                 path.relative_to(directory).as_posix(),
             )
+    document, _ = upgrade_document(document)
     snapshot = {
         "document": document,
         "scopes": scopes,
@@ -217,7 +222,15 @@ def render_tree(snapshot, original=None):
     if "db/llm/order.toml" in original or order["providers"] != provider_order:
         add("db/llm/order.toml", order)
     for name, value in doc["settings"].items():
-        add(f"db/llm/settings/{name}.toml", _omit_nulls(value))
+        path = f"db/llm/settings/{name}.toml"
+        fields = _omit_nulls(value)
+        if (
+            name == "runtime" and path in original
+            and fields.get("group_max_concurrency") == RuntimeConfig().group_max_concurrency
+            and "group_max_concurrency" not in decode(parse(original[path], path))
+        ):
+            fields.pop("group_max_concurrency")
+        add(path, fields)
     add("db/llm/routes.toml", doc["routes"])
     add("db/llm/pricing.toml", {"rules": _omit_nulls(doc["pricing"])})
     for scope, value in snapshot["scopes"].items():

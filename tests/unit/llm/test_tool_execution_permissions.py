@@ -11,9 +11,8 @@ from quickquip.llm.tools import LLMToolCall, LLMToolSpec, ToolExecutionContext
 
 
 @pytest.mark.parametrize("protocol", ["openai", "claude", "gemini", "openai_responses"])
-@pytest.mark.parametrize("discovery", [False, True])
 @pytest.mark.parametrize("declare_local", [False, True])
-async def test_only_currently_declared_functions_can_execute(protocol, discovery, declare_local):
+async def test_only_currently_declared_functions_can_execute(protocol, declare_local):
     effects = []
     registry = ToolRegistry()
     allowed = LLMToolSpec(name="allowed", description="enabled", input_schema={"type": "object"})
@@ -43,8 +42,7 @@ async def test_only_currently_declared_functions_can_execute(protocol, discovery
         build_provider_client=lambda config: Client(), tool_registry=registry,
         runtime_config=RuntimeConfig(tool_max_rounds=2), logger=logging.getLogger(__name__),
         search_tool_name="search_web", search_failsafe_max_rounds=4,
-        search_failsafe_max_calls_per_round=3, tool_discovery_enabled=discovery,
-        enabled_tool_names=["allowed"] if declare_local else [],
+        search_failsafe_max_calls_per_round=3,
     )
     assert effects == (["allowed"] if declare_local else [])
     results = [message for message in requests[1].messages if message.role == "tool"]

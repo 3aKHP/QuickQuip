@@ -30,7 +30,7 @@ QuickQuip（双 Q 谐音 = QQ + Quip／妙语）是一套面向个人与熟人�
 
 ### LLM 对话、工具与多模态
 
-- **多协议群聊 Agent** — 兼容 OpenAI / Claude / Gemini / OpenAI Responses 四类协议，支持按群切换渠道、模型与人格（含 Persona v3 拓扑与按需角色百科），提供长期记忆、MCP 桥接、Skill 扩展包、联网搜索（SearXNG 及 Gemini / Claude / Responses 原生搜索）、本群历史与语录按需检索。详见 [docs/dev/llm-module.md](docs/dev/llm-module.md)
+- **多协议群聊 Agent** — 兼容 OpenAI / Claude / Gemini / OpenAI Responses 四类协议，支持按群切换渠道、模型与人格（含 Persona v3 拓扑与按需角色百科），提供长期记忆、MCP 桥接、只读能力包委派、Skill 扩展包、联网搜索（SearXNG 及 Gemini / Claude / Responses 原生搜索）、本群历史与语录按需检索。详见 [docs/dev/llm-module.md](docs/dev/llm-module.md)
 - **思考档位与客户端 Profile** — `/llm effort` 按群或私聊调整思考深度；会话身份跨轮次和重启自动延续，四类协议均支持可编辑的[请求指纹 Profile](docs/admin/client-fingerprints.md) 与 HTTP 调用追踪
 - **自然的群聊交互节奏** — AI 回复默认引用触发消息，`@名字` 在身份唯一匹配时转为真实艾特（带防打扰冷却）；支持 `/llm delivery` 控制工具过程消息与长回复分段，以及按群配置[低频主动唤醒](docs/admin/configuration.md#configawakeningtoml--群聊低频主动唤醒)
 - **多模态输入与创作** — 支持图片理解（含引用与合并转发图片）、语音消息自动转写，以及图片生成、语音合成、写词成曲与 SVG 矢量图本地渲染（统一在 `config/generation.toml` 配置）
@@ -126,7 +126,7 @@ QuickQuip（双 Q 谐音 = QQ + Quip／妙语）是一套面向个人与熟人�
 
    用 `WEB_ADMIN_PASSWORD` 登录后台，按[首次启用 LLM](docs/admin/llm-configuration.md#首次启用-llm)添加渠道与模型、选定默认人格，保存草稿并点击“应用到 Bot”。待状态条显示已加载新版本后，由群管理员在群内发送 `/llm on`，再发送 `/ai 请回复“测试成功”` 验证对话（会发起真实模型请求并按渠道计费）。
 
-内置 SearXNG 联网搜索、多模态生成与语音识别（`config/generation.toml`）、群聊主动唤醒（`config/awakening.toml`）及贴吧搬运等可选能力的开启方式见[完整配置参考](docs/admin/configuration.md)。
+内置 SearXNG 联网搜索、多模态生成与语音识别（`config/generation.toml`）、群聊主动唤醒（`config/awakening.toml`）及贴吧搬运（`config/tieba.toml`）等可选能力的开启方式见[完整配置参考](docs/admin/configuration.md)。
 
 ### Windows 懒人包
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -151,7 +152,7 @@ async def test_empty_and_budget_exhausted_and_media_placeholder(tmp_path: Path):
     media = await run_group_quote_query({"seq": 1}, ctx, deps)
     assert "[图片]" in media.content
     assert "CQ:image" not in media.content
-    assert "-20" not in media.content and ":" in media.content
+    assert re.search(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]", media.content)
     assert ctx.quote_query_tokens_used > 0
 
     ctx.quote_query_tokens_used = QUOTE_LOOP_BUDGET_TOKENS
@@ -178,7 +179,7 @@ def test_redact_quote_arguments_drops_raw_keyword_and_speaker():
 
 
 @pytest.mark.asyncio
-async def test_llm_service_registers_quote_tool_with_ephemeral_and_discovery(tmp_path: Path):
+async def test_llm_service_registers_quote_tool_with_ephemeral_group_surface(tmp_path: Path):
     paths = write_llm_config_bundle(tmp_path)
     service = LLMService(**paths)
     store = GroupQuoteStore(tmp_path / "quotes.db")
@@ -187,12 +188,11 @@ async def test_llm_service_registers_quote_tool_with_ephemeral_and_discovery(tmp
 
     assert service.tool_registry.has_tool(QUERY_GROUP_QUOTES_TOOL_NAME)
     assert service.tool_registry.retention_of(QUERY_GROUP_QUOTES_TOOL_NAME) == "ephemeral"
-    assert QUERY_GROUP_QUOTES_TOOL_NAME in service._get_enabled_tool_names(chat_type="group")
-    assert QUERY_GROUP_QUOTES_TOOL_NAME not in service._get_enabled_tool_names(chat_type="private")
-
-    # 按需发现可命中
-    service.config.tools.discovery_mode = "on"
-    assert QUERY_GROUP_QUOTES_TOOL_NAME in service._get_deferred_tool_names(chat_type="group")
+    provider = service.config.providers["openai-main"]
+    group = service.compile_surface_plan(provider, chat_type="group", record=False)
+    private = service.compile_surface_plan(provider, chat_type="private", record=False)
+    assert QUERY_GROUP_QUOTES_TOOL_NAME in group.tool_names
+    assert QUERY_GROUP_QUOTES_TOOL_NAME not in private.tool_names
 
     result = await service.tool_registry.execute(
         LLMToolCall(id="c1", name=QUERY_GROUP_QUOTES_TOOL_NAME, arguments_json='{"seq": 1}'),

@@ -14,6 +14,8 @@ from quickquip.llm.personas import (
     _read_personas as _personas_read,
 )
 from quickquip.llm.skills import MAX_SCRIPT_TIMEOUT_MS
+from quickquip.llm.config_document import parse_capability_packs
+from quickquip.llm.config_fields import check_provider_concurrency, check_value
 from quickquip.llm.config import (
     TriggerConfig,
     AutoSearchConfig,
@@ -41,8 +43,14 @@ from quickquip.llm.config import (
     AGENT_REPLAY_LOOP_TOKENS_CEILING,
     DEFAULT_MAX_INLINE_MEDIA_BYTES,
     RESPONSES_PROFILE_IDS,
+    RESPONSES_PROMPT_PLACEMENTS,
     REASONING_EFFORT_CHOICES,
     DEFAULT_RESPONSES_PROFILE_ID,
+)
+
+from quickquip.llm.responses_capabilities import (
+    normalize_responses_instructions_placeholder,
+    prompt_override_conflict,
 )
 
 logger = logging.getLogger(__name__)
@@ -88,7 +96,14 @@ def _read_providers(
     style_profiles = style_profiles or {}
     providers: dict[str, ProviderConfig] = {}
     for entry in raw_providers:
-        entry = expand_env_value(entry)
+        has_placeholder = "responses_instructions_placeholder" in entry
+        raw_placeholder = entry.get("responses_instructions_placeholder")
+        entry = expand_env_value(
+            {k: v for k, v in entry.items() if k != "responses_instructions_placeholder"}
+            if has_placeholder else entry
+        )
+        if has_placeholder:
+            entry["responses_instructions_placeholder"] = raw_placeholder
         provider_id = str(entry.get("id", "")).strip()
         if not provider_id:
             continue
@@ -135,13 +150,60 @@ def _parse_single_provider(
             continue
         aliases[k] = v
 
+    cache = entry.get("responses_capability_pack_cache", False)
+    if not isinstance(cache, bool) or (
+        cache and str(entry.get("protocol", "")).strip().lower() != "openai_responses"
+    ):
+        raise ValueError(f"providers.{provider_id}.responses_capability_pack_cache 配置无效")
+    hosted_search = entry.get("responses_hosted_search", True)
+    if not isinstance(hosted_search, bool) or (
+        not hosted_search and str(entry.get("protocol", "")).strip().lower() != "openai_responses"
+    ):
+        raise ValueError(f"providers.{provider_id}.responses_hosted_search 配置无效")
+    image_generation = entry.get("responses_image_generation", True)
+    if not isinstance(image_generation, bool) or (
+        not image_generation
+        and str(entry.get("protocol", "")).strip().lower() != "openai_responses"
+    ):
+        raise ValueError(f"providers.{provider_id}.responses_image_generation 配置无效")
+    web_run_budget = entry.get("responses_web_run_token_budget")
+    if web_run_budget is not None and (
+        isinstance(web_run_budget, bool)
+        or not isinstance(web_run_budget, int)
+        or web_run_budget < 256
+        or web_run_budget > 32_768
+        or str(entry.get("protocol", "")).strip().lower() != "openai_responses"
+    ):
+        raise ValueError(f"providers.{provider_id}.responses_web_run_token_budget 配置无效")
+    protocol = str(entry.get("protocol", "")).strip().lower()
+    try:
+        placeholder = normalize_responses_instructions_placeholder(
+            entry.get("responses_instructions_placeholder"),
+            protocol=protocol,
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"providers.{provider_id}.responses_instructions_placeholder 配置无效：{exc}"
+        ) from exc
+    fingerprint = entry.get("client_fingerprint", "default") if cache else "default"
+    if fingerprint not in ("codex", "default"):
+        raise ValueError(f"providers.{provider_id}.client_fingerprint 不支持能力包缓存复用")
+    max_concurrency = entry.get("max_concurrency")
+    check_provider_concurrency(max_concurrency, f"providers.{provider_id}.max_concurrency")
     return ProviderConfig(
         id=provider_id,
-        protocol=str(entry.get("protocol", "")).strip().lower(),
+        protocol=protocol,
         base_url=str(entry.get("base_url", "")).strip(),
         api_key_env=str(entry.get("api_key_env", "")).strip(),
         default_model=str(entry.get("default_model", "")).strip(),
         models=models,
+        max_concurrency=max_concurrency,
+        responses_capability_pack_cache=cache,
+        responses_hosted_search=hosted_search,
+        responses_image_generation=image_generation,
+        responses_web_run_token_budget=web_run_budget,
+        responses_instructions_placeholder=placeholder,
+        client_fingerprint=fingerprint,
         enabled=as_bool(entry.get("enabled", True), default=True),
         non_vision_models=[
             str(item).strip() for item in entry.get("non_vision_models", []) if str(item).strip()
@@ -172,10 +234,21 @@ def _parse_single_provider(
         gemini_empty_response_recovery_max_output_tokens=int(
             entry.get("gemini_empty_response_recovery_max_output_tokens", 65536)
         ),
+        moderation_rejection_patterns=(
+            [
+                str(item).strip()
+                for item in entry["moderation_rejection_patterns"] if str(item).strip()
+            ]
+            if isinstance(entry.get("moderation_rejection_patterns"), list)
+            else None
+        ),
         responses_profile=(
             str(entry.get("responses_profile", DEFAULT_RESPONSES_PROFILE_ID)).strip().lower()
             or DEFAULT_RESPONSES_PROFILE_ID
         ),
+        responses_system_prompt_placement=str(
+            entry.get("responses_system_prompt_placement", "instructions")
+        ).strip().lower(),
         reasoning_effort=str(entry.get("reasoning_effort", "")).strip().lower(),
         epoch_context_tokens=_as_optional_int(entry.get("epoch_context_tokens")),
         epoch_cold_idle_seconds=_as_optional_int(entry.get("epoch_cold_idle_seconds")),
@@ -424,6 +497,13 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
     personas = load_personas_only(config_path)
 
     runtime_raw = expand_env_value(as_dict(data.get("runtime")))
+    group_max_concurrency = runtime_raw.get(
+        "group_max_concurrency", RuntimeConfig().group_max_concurrency,
+    )
+    check_value(
+        group_max_concurrency, int, "runtime.group_max_concurrency",
+        "runtime.group_max_concurrency",
+    )
     # 【现场】补丁两键防护：非法取值静默通过会让 budget=0 的「关停」意图
     # 实际仍服役最新 1 条且无告警——与相邻 epoch_* 键的回退范式对齐
     recent_context_token_budget = int(runtime_raw.get("recent_context_token_budget", 800))
@@ -444,6 +524,7 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
     tools_raw = expand_env_value(as_dict(data.get("tools")))
     skills_raw = expand_env_value(as_dict(data.get("skills")))
     group_history_raw = expand_env_value(as_dict(data.get("group_history")))
+    capability_packs_raw = expand_env_value(data.get("capability_packs", {}))
     mcp_raw = expand_env_value(as_dict(data.get("mcp")))
     daily_summary_raw = expand_env_value(as_dict(data.get("daily_summary")))
     daily_briefing_raw = expand_env_value(as_dict(data.get("daily_briefing")))
@@ -496,6 +577,7 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
         logger.debug("[runtime] agent_delivery_enabled 已被两枚新键取代，忽略旧键")
     config = LLMConfig(
         runtime=RuntimeConfig(
+            group_max_concurrency=group_max_concurrency,
             claude_code_device_id=str(runtime_raw.get("claude_code_device_id", "")).strip(),
             enabled=as_bool(runtime_raw.get("enabled", False), default=False),
             memory_enabled=as_bool(runtime_raw.get("memory_enabled", True), default=True),
@@ -599,20 +681,9 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
         tools=ToolsConfig(
             enabled=_enabled_tools,
             enabled_mode=_enabled_mode,
-            discovery_mode=str(tools_raw.get("discovery_mode", "auto")).strip().lower() or "auto",
-            discovery_min_tools=max(1, int(tools_raw.get("discovery_min_tools", 6))),
-            discovery_min_schema_tokens=max(
-                0, int(tools_raw.get("discovery_min_schema_tokens", 2000))
-            ),
-            discovery_search_limit=max(1, min(int(tools_raw.get("discovery_search_limit", 5)), 20)),
-            discovery_max_loaded_tools=max(
-                1, min(int(tools_raw.get("discovery_max_loaded_tools", 12)), 64)
-            ),
-            always_loaded=[
-                str(item).strip()
-                for item in tools_raw.get("always_loaded", [])
-                if str(item).strip()
-            ],
+            pinned_packs=list(tools_raw.get("pinned_packs", [])),
+            max_main_tools=int(tools_raw.get("max_main_tools", 48)),
+            max_main_schema_tokens=int(tools_raw.get("max_main_schema_tokens", 12000)),
         ),
         group_history=GroupHistoryConfig(
             enabled=as_bool(group_history_raw.get("enabled", False), default=False),
@@ -630,6 +701,7 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
                 1, min(int(group_history_raw.get("investigation_tool_calls", 30)), 128)
             ),
         ),
+        capability_packs=parse_capability_packs(capability_packs_raw),
         skills=SkillsConfig(
             enabled=as_bool(skills_raw.get("enabled", True), default=True),
             catalog_dir=str(skills_raw.get("catalog_dir", "")).strip(),
@@ -814,8 +886,6 @@ def _validate_and_fix_config(config: LLMConfig) -> None:
         config.runtime.default_persona = fallback
 
     # -- tools --
-    if config.tools.discovery_mode not in {"off", "on", "auto"}:
-        config.tools.discovery_mode = "auto"
 
     # -- per-provider validation: collect and prune --
     bad_providers: list[str] = []
@@ -826,6 +896,11 @@ def _validate_and_fix_config(config: LLMConfig) -> None:
         # openai_responses 专属键的词表校验（模块级常量单源，供
         # provider/openai_responses 反向引用与守护测试对齐）。
         if provider.protocol == "openai_responses":
+            placement = provider.responses_system_prompt_placement
+            if placement not in RESPONSES_PROMPT_PLACEMENTS:
+                provider_errors.append("非法 responses_system_prompt_placement")
+            if key := prompt_override_conflict(placement, provider.extra_body):
+                provider_errors.append(f"developer_input 模式禁止覆盖 extra_body.{key}")
             if provider.responses_profile not in RESPONSES_PROFILE_IDS:
                 provider_errors.append(
                     f"非法 responses_profile {provider.responses_profile!r}"

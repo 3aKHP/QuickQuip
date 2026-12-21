@@ -55,6 +55,7 @@ from quickquip.chat.awakening.triggers import (
     _RULE_RELEVANCE,
     is_in_dnd_window,
 )
+from quickquip.common.sensitive_filter import SCRUB_PLACEHOLDER, SensitiveFilter
 
 
 
@@ -1018,7 +1019,10 @@ class TestCheckQA:
         settings = _make_settings(qa_threshold=0.5)
         svc = MagicMock()
         svc.quick_judge_detailed = AsyncMock(return_value=_qj('{"trigger": true}'))
-        result = asyncio.run(check_qa("g1", "今天天气真好", settings, svc, s))
+        result = asyncio.run(check_qa(
+            "g1", "今天天气真好", settings, svc, s,
+            recent_messages=[{"text": "请问怎么准备？"}],
+        ))
         assert result is None
         svc.quick_judge_detailed.assert_not_called()
 
@@ -1064,6 +1068,79 @@ class TestCheckQA:
         )
         assert result is not None
         svc.quick_judge_detailed.assert_not_called()
+
+    async def test_contextual_cache_isolates_same_question(self, monkeypatch, tmp_path):
+        config = tmp_path / "test_filter.toml"
+        config.write_text('[block.test]\nwords = ["synthetic-blocked"]\n', encoding="utf-8")
+        sensitive = SensitiveFilter.from_toml(config)
+        monkeypatch.setattr("quickquip.chat.awakening.qa_context.get_filter", lambda: sensitive)
+        state = AwakeningState()
+        settings = _make_settings(qa_threshold=0.5)
+        svc = MagicMock()
+        svc.quick_judge_detailed = AsyncMock(
+            side_effect=[_qj('{"score": 0.9}'), _qj('{"score": 0.1}')]
+        )
+        neighbors = [
+            {"text": "太早的发言", "created_at": 700},
+            {"text": "超出条数上限", "created_at": 970},
+            {"user_id": "3", "sender_name": "机器人", "text": "晚上好", "created_at": 978},
+            {
+                "user_id": "1", "sender_name": "甲\n synthetic-blocked",
+                "text": "@4s 然后我上传是怎么说 synthetic-blocked",
+                "mentioned_qq_ids": ["2"], "created_at": 979,
+            },
+            {"user_id": "2", "sender_name": "4s", "text": "我等会看看", "created_at": 980},
+        ]
+        kwargs = dict(recent_messages=neighbors, user_id="1", bot_self_id="3", now_ts=1000)
+        question = "怎么识别"
+        assert await check_qa("g1", question, settings, svc, state)
+        assert await check_qa("g1", question, settings, svc, state, **kwargs) is None
+        assert await check_qa("g1", question, settings, svc, state)
+        assert await check_qa("g1", question, settings, svc, state, **kwargs) is None
+        assert svc.quick_judge_detailed.await_count == 2
+        prompt = svc.quick_judge_detailed.await_args.args[0]
+        context = json.loads(prompt.split("[待判定内容] ", 1)[1].splitlines()[0])
+        bot, same, other = context["近期消息"]
+        assert bot["发言人"] == "bot"
+        assert same["发言人"] == "当前发言人" and same["距当前秒数"] == 21
+        assert same["@目标"] == ["QQ2", "@4s"]
+        assert "然后我上传是怎么说" in same["内容"] and SCRUB_PLACEHOLDER in same["内容"]
+        assert SCRUB_PLACEHOLDER in same["名字"]
+        assert other["发言人"] == "其他群成员"
+        assert "synthetic-blocked" not in prompt
+        assert "太早的发言" not in prompt and "超出条数上限" not in prompt
+
+    async def test_adjacent_chinese_mention_is_extracted_and_email_is_ignored(self, monkeypatch):
+        monkeypatch.setattr(
+            "quickquip.chat.awakening.qa_context.get_filter", SensitiveFilter.empty,
+        )
+        svc = MagicMock()
+        svc.quick_judge_detailed = AsyncMock(return_value=_qj('{"score": 0.1}'))
+        await check_qa(
+            "g1", "怎么识别", _make_settings(qa_threshold=0.5), svc, AwakeningState(),
+            recent_messages=[{"text": "问一下@4s，邮件是 user@example.com"}],
+        )
+
+        prompt = svc.quick_judge_detailed.await_args.args[0]
+        context = json.loads(prompt.split("[待判定内容] ", 1)[1].splitlines()[0])
+        assert context["近期消息"][0]["@目标"] == ["@4s"]
+
+    async def test_timeout_with_neighbors_is_retried(self):
+        state = AwakeningState()
+        settings = _make_settings(qa_threshold=0.5)
+        svc = MagicMock()
+        svc.quick_judge_detailed = AsyncMock(
+            side_effect=[TimeoutError(), _qj('{"score": 0.9}')]
+        )
+        kwargs = dict(
+            recent_messages=[{"user_id": "1", "text": "[CQ:at,qq=2] 看这里"}],
+            user_id="1",
+        )
+        assert await check_qa("g1", "怎么看？", settings, svc, state, **kwargs) is None
+        assert await check_qa("g1", "怎么看？", settings, svc, state, **kwargs)
+        assert await check_qa("g1", "怎么看？", settings, svc, state, **kwargs)
+        assert svc.quick_judge_detailed.await_count == 2
+        assert '"@目标":["QQ2"]' in svc.quick_judge_detailed.await_args.args[0]
 
 
 # =========================================================================

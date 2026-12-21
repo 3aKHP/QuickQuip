@@ -39,13 +39,17 @@ description: QuickQuip 官方、与部署版本对齐的公开文档副本：群
 | ADR 编写模板 | `references/docs-dev-adr-template.md` |
 | 群聊命令（触发 AI、语录、留言、管理员命令等） | `references/docs-user-group-commands.md` |
 | 群内游戏玩法（金币经济等） | `references/docs-user-group-games.md` |
-| AI 工具发现（用户视角） | `references/docs-user-llm-tool-discovery.md` |
+| 会话工具与群聊历史（用户视角） | `references/docs-user-llm-tool-discovery.md` |
 | AI Skill 扩展能力（用户视角） | `references/docs-user-llm-skills.md` |
 | 私聊命令、私聊与群聊区别 | `references/docs-user-private-commands.md` |
 | 新三国梗触发 | `references/docs-user-three-kingdoms-memes.md` |
+| 安装与部署方式（本机源码、Windows 懒人包、本地与云端 Docker） | `references/docs-admin-installation.md` |
 | 云端部署、安装、启动、升级 | `references/docs-admin-deployment.md` |
+| 配置与运行数据拆分存储迁移、升级与回退 | `references/docs-admin-storage-migration.md` |
+| `qqconf` 本地配置工作副本展开、编辑、预览与打包 | `references/docs-admin-config-workspace.md` |
+| `qqsync` 跨环境配置同步、推拉、字段冲突与恢复 | `references/docs-admin-config-sync.md` |
 | 环境变量在线管理、凭据轮换与 env-agent | `references/docs-admin-environment.md` |
-| 配置项参考（.env 与各 TOML） | `references/docs-admin-configuration.md` |
+| 配置项参考（`.env`、LLM 配置数据库与各 TOML，含 `tieba.toml` 等） | `references/docs-admin-configuration.md` |
 | LLM 配置数据库、迁移、草稿与应用、JSON 交换和备份恢复 | `references/docs-admin-llm-configuration.md` |
 | 请求身份、客户端 Profile 与模板覆盖 | `references/docs-admin-client-fingerprints.md` |
 | 全局管理员配置与权限 | `references/docs-admin-global-admins.md` |
@@ -56,12 +60,17 @@ description: QuickQuip 官方、与部署版本对齐的公开文档副本：群
 | 记录身份迁移与验收 | `references/docs-admin-record-identities.md` |
 | 敏感词过滤器 | `references/docs-admin-sensitive-filter.md` |
 | Skill 系统部署与安全模型 | `references/docs-admin-skills.md` |
-| LLM 工具发现配置 | `references/docs-admin-tool-discovery.md` |
+| 主面工具与能力包配置 | `references/docs-admin-tool-discovery.md` |
+| MCP Server 接入指南、transport 选择、接入清单与排障 | `references/docs-admin-mcp-servers.md` |
 | Web Admin 管理后台 | `references/docs-admin-web-admin.md` |
 | 项目架构与结构 | `references/docs-dev-architecture.md` |
 | LLM 模块实现说明 | `references/docs-dev-llm-module.md` |
 | LLM 配置 API、修订与控制任务 | `references/docs-dev-llm-configuration-api.md` |
+| 配置与运行存储归属、发布执行与事务契约 | `references/docs-dev-configuration-storage.md` |
+| `qqconf` 本地配置工作副本格式、编码、合并与事务契约 | `references/docs-dev-config-workspace.md` |
 | LLM 配置前端契约与验收 | `references/docs-dev-llm-configuration-frontend.md` |
+| 请求指纹与协议转换实现（Header／Body 转换与 Profile 策略） | `references/docs-dev-client-fingerprints.md` |
+| Web Admin 会话、动作队列与实现机制 | `references/docs-dev-web-admin.md` |
 | 开发者文档索引 | `references/docs-dev-readme.md` |
 | 公开文档写作、文风、维护与审查规范 | `references/docs-dev-documenting.md` |
 | 开发工作流、分支与发布 | `references/docs-dev-branching.md` |
@@ -75,12 +84,13 @@ description: QuickQuip 官方、与部署版本对齐的公开文档副本：群
 | Skill 编写与脚本教程 | `references/docs-dev-skill-tutorial.md` |
 | MCP 概念与接入教程 | `references/docs-dev-mcp-tutorial.md` |
 | STS 公式化回复模块 | `references/docs-dev-sts-formula.md` |
-| 工具发现实现说明 | `references/docs-dev-tool-discovery.md` |
+| 主面冻结与派发契约 | `references/docs-dev-tool-discovery.md` |
 | CR 评审流程、独立评审 agent 约定 | `references/claude-agents-quickquip-cr-reviewer.md` |
 | 提 Issue（备忘/Memo 模板） | `references/github-issue_template-memo.md` |
 | 提 PR 怎么写（通用模板、变更分级） | `references/github-pull_request_template.md` |
 | 发布 PR 模板（dev → main） | `references/github-pull_request_template-release.md` |
 | 生产配置模板 | `references/prod.example-readme.md` |
+| 项目脚本总览与目录职责 | `references/scripts-readme.md` |
 | 生产运维脚本、部署事务细节 | `references/scripts-deploy-readme.md` |
 | Bot 在线状态巡检与宿主机指标采集 | `references/scripts-ops-readme.md` |
 | 数据与资产维护 | `references/scripts-maintenance-readme.md` |

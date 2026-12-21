@@ -165,13 +165,18 @@ async def test_matcher_sink_quotes_first_chunk_only():
         matcher, _Message, _Segment,
         scope_key="g-quote", interval_ms=0, reply_to_message_id="12345",
     )
-    receipt1 = await sink("dlv_1", {"text": "第一段"})
-    receipt2 = await sink("dlv_2", {"text": "第二段"})
+    async with sink.turn_batch() as send:
+        receipt1 = await send("dlv_1", {"text": "第一段"})
+        receipt2 = await send("dlv_2", {"text": "第二段"})
+    async with sink.turn_batch() as send:
+        await send("dlv_3", {"text": "下一轮的第一段"})
     assert receipt1.status == DeliveryStatus.SENT
     assert receipt2.status == DeliveryStatus.SENT
     assert _seg_types(matcher.sent[0]) == ["reply", "text"]
     assert matcher.sent[0].segments[0].data["id"] == "12345"
     assert _seg_types(matcher.sent[1]) == ["text"]
+    assert _seg_types(matcher.sent[2]) == ["reply", "text"]
+    assert matcher.sent[2].segments[0].data["id"] == "12345"
 
 
 async def test_reply_segment_action_failed_falls_back_to_plain():
@@ -224,7 +229,7 @@ async def test_record_final_receipt_uses_exact_row_id():
         update_last_assistant_message_id=lambda scope, qq: calls.append(("legacy", scope, qq)),
     )
     svc = types.SimpleNamespace(store=store)
-    record_final_receipt(svc, {"agent_turn_row_id": 42, "scope_key": "1001"}, "qq-7")
+    record_final_receipt(svc, {"assistant_row_id": 42, "scope_key": "1001"}, "qq-7")
     assert calls == [("exact", 42, "qq-7")]
     # 无 row_id 的回退路径（记录器未启用的旧链路）。
     record_final_receipt(svc, {"scope_key": "1001"}, "qq-8")

@@ -98,6 +98,15 @@ def _tieba_relations():
                   action='next_tieba_task')]
 
 
+def _tieba_entry(description, value_type, *, hot=False):
+    relations = _tieba_relations() if hot else [_code('tieba.config', path=_P_TIEBA)]
+    timing = '任务边界热更新' if hot else '进程启动时读取'
+    return _entry(
+        f'{description}；缺少 config/tieba.toml 时使用，{timing}',
+        value_type, ['runtime.tieba'], relations,
+    )
+
+
 CATALOG = {
     # 运行与内置功能 — Bot 与连接
     'DRIVER': _entry('NoneBot 驱动；进程启动时读取', 'string', ['runtime.bot'],
@@ -168,35 +177,17 @@ CATALOG = {
                                  'string', ['runtime.admin'],
                                  [_code('environment.transport', path=_P_TRANSPORT)]),
     # 运行与内置功能 — 贴吧
-    'TIEBA_FORUM_KEYWORD': _entry('贴吧论坛关键词；任务边界热更新', 'string',
-                                  ['runtime.tieba'], _tieba_relations()),
-    'TIEBA_FORUM_KEYWORDS': _entry('贴吧论坛关键词列表；任务边界热更新', 'list',
-                                   ['runtime.tieba'], _tieba_relations()),
-    'TIEBA_ENABLED': _entry('贴吧同步总开关；进程启动时读取', 'bool', ['runtime.tieba'],
-                            [_code('tieba.config', path=_P_TIEBA)]),
-    'TIEBA_SYNC_INTERVAL_SECONDS': _entry('贴吧同步间隔（秒）；进程启动时读取', 'int',
-                                          ['runtime.tieba'],
-                                          [_code('tieba.config', path=_P_TIEBA)]),
-    'TIEBA_MAX_POOL_SIZE': _entry('贴吧浏览器池大小；进程启动时读取', 'int', ['runtime.tieba'],
-                                  [_code('tieba.config', path=_P_TIEBA)]),
-    'TIEBA_DETAIL_FETCH_LIMIT': _entry('贴吧详情抓取上限；进程启动时读取', 'int',
-                                       ['runtime.tieba'],
-                                       [_code('tieba.config', path=_P_TIEBA)]),
-    'TIEBA_RECENT_SENT_LIMIT': _entry('贴吧近期已发跳过上限；进程启动时读取', 'int',
-                                      ['runtime.tieba'],
-                                      [_code('tieba.config', path=_P_TIEBA)]),
-    'TIEBA_RANDOM_AVOID_RECENT': _entry('贴吧随机贴回避近期开关；进程启动时读取', 'bool',
-                                        ['runtime.tieba'],
-                                        [_code('tieba.config', path=_P_TIEBA)]),
-    'TIEBA_PREFER_IMAGE_THREADS': _entry('贴吧优先图文贴开关；进程启动时读取', 'bool',
-                                         ['runtime.tieba'],
-                                         [_code('tieba.config', path=_P_TIEBA)]),
-    'TIEBA_BROWSER_HEADLESS': _entry('贴吧浏览器无头模式；进程启动时读取', 'bool',
-                                     ['runtime.tieba'],
-                                     [_code('tieba.config', path=_P_TIEBA)]),
-    'TIEBA_BROWSER_CHANNEL': _entry('贴吧浏览器通道；进程启动时读取', 'string',
-                                    ['runtime.tieba'],
-                                    [_code('tieba.config', path=_P_TIEBA)]),
+    'TIEBA_FORUM_KEYWORD': _tieba_entry('贴吧论坛关键词', 'string', hot=True),
+    'TIEBA_FORUM_KEYWORDS': _tieba_entry('贴吧论坛关键词列表', 'list', hot=True),
+    'TIEBA_ENABLED': _tieba_entry('贴吧功能总开关', 'bool'),
+    'TIEBA_SYNC_INTERVAL_SECONDS': _tieba_entry('贴吧同步间隔（秒）', 'int'),
+    'TIEBA_MAX_POOL_SIZE': _tieba_entry('单个贴吧的帖子池容量上限', 'int'),
+    'TIEBA_DETAIL_FETCH_LIMIT': _tieba_entry('贴吧详情抓取上限', 'int'),
+    'TIEBA_RECENT_SENT_LIMIT': _tieba_entry('贴吧近期已发记录保留上限', 'int'),
+    'TIEBA_RANDOM_AVOID_RECENT': _tieba_entry('随机抽帖回避近期已发条数', 'int'),
+    'TIEBA_PREFER_IMAGE_THREADS': _tieba_entry('贴吧优先图文贴开关', 'bool'),
+    'TIEBA_BROWSER_HEADLESS': _tieba_entry('贴吧浏览器无头模式', 'bool'),
+    'TIEBA_BROWSER_CHANNEL': _tieba_entry('贴吧浏览器通道', 'string'),
     # 运行与内置功能 — Trace
     'LLM_TRACE_FLAG_FILE': _entry('Trace 启用标记文件路径；模块导入时固定', 'string',
                                   ['runtime.trace'],

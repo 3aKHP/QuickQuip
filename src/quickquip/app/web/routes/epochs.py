@@ -13,13 +13,14 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException
 
 from quickquip.app.web.action_queue import action_queue
 from quickquip.common.paths import LLM_DB_PATH
-from quickquip.llm.epoch import row_budget
+from quickquip.llm.store_parts.epoch_events import read_epoch_events, read_epoch_window
 from quickquip.llm.usage_store import usage_store, window_start
 
 router = APIRouter()
@@ -32,8 +33,6 @@ _RANGES = {"1d": 1, "7d": 7, "30d": 30, "90d": 90}
 # 锚点前采样（构成条"已出窗区"色块）与窗口读的行数上限。
 _MAX_BEFORE_ROWS = 200
 _MAX_WINDOW_ROWS = 1024
-# 出窗区 token 求和的扫描上限（COUNT 精确，token 超限时按截断值标近似）。
-_OUT_TOKENS_SCAN_CAP = 2000
 
 
 def _validate_group_key(group_key: str) -> str:
@@ -105,50 +104,14 @@ def _dedup_per_loop(rows: list[dict]) -> list[dict]:
 def _list_epoch_events_sync(
     group_key: str, cutoff: str, provider: str | None, model: str | None
 ) -> list[dict]:
-    if not _DB.exists():
-        return []
-    clauses = ["scope_key = ?", "ts >= ?"]
-    params: list[object] = [group_key, cutoff]
-    if provider:
-        clauses.append("provider_id = ?")
-        params.append(provider)
-    if model:
-        clauses.append("model = ?")
-        params.append(model)
     try:
-        conn = sqlite3.connect(_DB, timeout=10)
+        with closing(sqlite3.connect(f"{_DB.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            return read_epoch_events(
+                conn, group_key, cutoff=cutoff, provider_id=provider, model=model, limit=2000,
+            )
     except sqlite3.Error:
         return []
-    conn.row_factory = sqlite3.Row
-    try:
-        # 超限保最新（与锯齿 points 的截断方向一致）：内层 DESC 截断，外层回正序
-        rows = conn.execute(
-            f"""
-            SELECT ts, provider_id, model, reason, old_anchor_id, new_anchor_id,
-                   epoch_tokens, evicted_rows, evicted_tokens
-            FROM (
-                SELECT * FROM epoch_events
-                WHERE {' AND '.join(clauses)}
-                ORDER BY id DESC
-                LIMIT 2000
-            )
-            ORDER BY id ASC
-            """,
-            params,
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return []
-    finally:
-        conn.close()
-    return [dict(row) for row in rows]
-
-
-def _map_role(role: str) -> str:
-    if role == "assistant":
-        return "bot"
-    if role == "user":
-        return "user"
-    return "other"
 
 
 def _read_window_sync(
@@ -157,75 +120,17 @@ def _read_window_sync(
     before_ts: str | None,
     before: int,
     limit: int,
+    floor_seq: int | None,
 ) -> dict:
     if not _DB.exists():
         raise HTTPException(status_code=404, detail="conversation store not found")
-    head_clause = "AND created_at <= ?" if before_ts else ""
-    head_params: list[object] = [before_ts] if before_ts else []
-    conn = sqlite3.connect(_DB, timeout=10)
-    conn.row_factory = sqlite3.Row
-    try:
-        window_rows = conn.execute(
-            f"""
-            SELECT id, role, created_at, raw_content, content
-            FROM conversation_messages
-            WHERE group_id = ? AND id >= ? {head_clause}
-            ORDER BY id ASC
-            LIMIT ?
-            """,
-            [group_key, anchor_id, *head_params, limit],
-        ).fetchall()
-        out_rows = conn.execute(
-            f"""
-            SELECT id, role, created_at, raw_content, content
-            FROM conversation_messages
-            WHERE group_id = ? AND id < ? {head_clause}
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            [group_key, anchor_id, *head_params, before],
-        ).fetchall()
-        count_row = conn.execute(
-            f"""
-            SELECT COUNT(*) AS total FROM conversation_messages
-            WHERE group_id = ? AND id < ? {head_clause}
-            """,
-            [group_key, anchor_id, *head_params],
-        ).fetchone()
-        stat_rows = conn.execute(
-            f"""
-            SELECT raw_content, content FROM conversation_messages
-            WHERE group_id = ? AND id < ? {head_clause}
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            [group_key, anchor_id, *head_params, _OUT_TOKENS_SCAN_CAP],
-        ).fetchall()
-    finally:
-        conn.close()
-
-    def _meta(row: sqlite3.Row) -> dict:
-        return {
-            "id": int(row["id"]),
-            "role": _map_role(row["role"]),
-            "tokens": row_budget(
-                {"raw_content": row["raw_content"], "content": row["content"]}
-            ),
-            "ts": row["created_at"],
-        }
-
-    out_total_rows = int(count_row["total"]) if count_row is not None else 0
-    return {
-        "anchor_id": anchor_id,
-        "window": [_meta(row) for row in window_rows],
-        "out": [_meta(row) for row in out_rows],
-        "out_total_rows": out_total_rows,
-        "out_total_tokens": sum(
-            row_budget({"raw_content": row["raw_content"], "content": row["content"]})
-            for row in stat_rows
-        ),
-        "out_tokens_approx": out_total_rows > len(stat_rows),
-    }
+    with closing(sqlite3.connect(f"{_DB.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        return read_epoch_window(
+            conn, group_key, anchor_id, floor_seq=floor_seq, before_ts=before_ts,
+            before=before, limit=limit,
+        )
 
 
 @router.get("/epochs/timeline")
@@ -258,14 +163,17 @@ async def epoch_window(
     before_ts: str | None = None,
     before: int = 26,
     limit: int = 1024,
+    floor_seq: int | None = None,
 ):
     key = _validate_group_key(group_key)
     anchor_id = max(0, anchor_id)
     before = max(0, min(before, _MAX_BEFORE_ROWS))
     limit = max(1, min(limit, _MAX_WINDOW_ROWS))
     normalized_before_ts = _normalize_before_ts(before_ts)
+    if floor_seq is not None:
+        floor_seq = max(0, floor_seq)
     return await asyncio.to_thread(
-        _read_window_sync, key, anchor_id, normalized_before_ts, before, limit
+        _read_window_sync, key, anchor_id, normalized_before_ts, before, limit, floor_seq,
     )
 
 

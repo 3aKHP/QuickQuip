@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 
 from quickquip.llm.config import LLMConfig
 from quickquip.llm.provider import LLMProviderError, LLMRequest, build_provider_client
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 from quickquip.llm.config_document import resolve_model_provider
 from quickquip.llm.usage import configuration_pricing_entry
 from quickquip.llm.tools import LLMConversationMessage
@@ -172,7 +173,7 @@ async def generate_profile(
         raise LLMProviderError(f"Provider 已禁用：{provider_id}（enabled = false）")
     provider_config = resolve_model_provider(llm_config, provider_id, model)
     client = build_provider_client(replace(provider_config, stream_enabled=False))
-    response = await client.complete(LLMRequest(
+    request = LLMRequest(
         session=create_session_identity(),
         epoch_id=create_epoch_id(),
         model=model,
@@ -182,7 +183,9 @@ async def generate_profile(
         max_output_tokens=profile_mode.max_output_tokens,
         tools=[],
         allow_tool_calls=False,
-    ))
+    )
+    with provider_call_priority(CallPriority.EXPLICIT):
+        response = await client.complete(request)
     if not response.text.strip():
         raise LLMProviderError("LLM 返回空文本")
     return response.text.strip(), f"{provider_id}/{model}"

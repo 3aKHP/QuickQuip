@@ -21,6 +21,7 @@ from quickquip.chat.text_rules import (
     select_reply_template,
 )
 from quickquip.common.json_utils import extract_json_object
+from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 from quickquip.llm.usage import usage_scope
 
 logger = logging.getLogger(__name__)
@@ -171,9 +172,11 @@ async def _check_llm_context(
     )
 
     try:
-        with usage_scope(
-            "context_rule_judge",
-            group_id=str(group_id) if group_id is not None else None,
+        with (
+            provider_call_priority(CallPriority.PASSIVE),
+            usage_scope(
+                "context_rule_judge", group_id=str(group_id) if group_id is not None else None,
+            ),
         ):
             # max_tokens 缺省沿用 [triggers.quick_judge] 配置：
             # reasoning 模型需要足够预算容纳思考链后才有可见正文。

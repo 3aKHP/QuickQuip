@@ -1,0 +1,22 @@
+# 启用贴吧同步与随机抽帖。
+enabled = false
+# 采集来源，填写贴吧名称的字符串数组。
+forum_keywords = []
+# 后台同步间隔，单位为秒，最小为 60。
+sync_interval_seconds = 900
+# 每个贴吧在本地帖子池保留的最大帖子数，最小为 20。
+max_pool_size = 240
+# 每次同步单个贴吧时抓取的帖子详情数上限，最小为 1。
+detail_fetch_limit = 18
+# 每个贴吧保留的近期已发送记录数，最小为 1。
+recent_sent_limit = 30
+# 随机抽帖时回避的近期已发条数，设为 0 关闭回避。
+random_avoid_recent = 30
+# 随机抽帖时优先选择带图的帖子。
+prefer_image_threads = true
+
+[browser]
+# 采集浏览器以无头模式运行。
+headless = true
+# Playwright 浏览器通道，留空时使用内置 Chromium。
+channel = ""
