@@ -14,7 +14,7 @@
 - 本版自上一 tag 以来承载的变更与重点。
 - 目标版本、普通累积版本／特殊里程碑，以及发行范围。
 - 目标分支／上一 tag 基线、开发冻结 SHA、最终候选 SHA。
-- 合并与最终 tag 分别等待维护者专门人工审核批准。
+- 合并与最终 tag 默认分别等待维护者专门人工审核批准；经显式 Release `LAND` 授权时按 `docs/dev/workflow.md` 的 SLD 规则执行。
 
 ## Release checklist
 
@@ -54,14 +54,14 @@
 ## 人工合并审核
 
 - [ ] 最终候选 SHA 的 CI 通过，评审结论与该 SHA 对应
-- [ ] 维护者已专门批准该候选合并；批准记录：
+- [ ] 维护者已专门批准该候选合并（或显式授予 Release `LAND`）；批准／授权记录：
 
 候选变化后更新检查与结论，重新提交审核。合并与 tag 分别记录批准。
 
 ## 合并后 / After merge
 
 - [ ] main 合并提交及 CI 核对完成
-- [ ] 维护者单独批准 `vX.Y.Z` 的目标 SHA；批准记录：
+- [ ] 维护者单独批准 `vX.Y.Z` 的目标 SHA（或显式授予 Release `LAND`）；批准／授权记录：
 - [ ] 获批后在 main 创建并推送 tag，触发 release.yml
 - [ ] 核对发行 workflow 构建／smoke、tag、版本、Windows ZIP、镜像 revision/digest 与 Release notes
 - [ ] main 回灌 dev（可快进则 `--ff-only`，否则开 `chore/back-merge-vX.Y.Z` PR）

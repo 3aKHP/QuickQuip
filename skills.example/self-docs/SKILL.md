@@ -73,7 +73,8 @@ description: QuickQuip 官方、与部署版本对齐的公开文档副本：群
 | Web Admin 会话、动作队列与实现机制 | `references/docs-dev-web-admin.md` |
 | 开发者文档索引 | `references/docs-dev-readme.md` |
 | 公开文档写作、文风、维护与审查规范 | `references/docs-dev-documenting.md` |
-| 开发工作流、分支与发布 | `references/docs-dev-branching.md` |
+| 分支模型、变更分级、评审与发布 | `references/docs-dev-branching.md` |
+| 受托推进（SLD）、部署前 CR、SubAgent 并行开发、多 PR 连续推进与依赖审计飘红处置 | `references/docs-dev-workflow.md` |
 | 代码规范与架构原则 | `references/docs-dev-style.md` |
 | 测试纪律、反模式与删留依据 | `references/docs-dev-testing.md` |
 | 版本号约定 | `references/docs-dev-versioning.md` |

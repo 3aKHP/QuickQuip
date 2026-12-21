@@ -2,7 +2,7 @@
 
 # Contributing to QuickQuip
 
-感谢参与！本文件说明贡献者如何搭建环境、准备变更和提交 PR。开发文档导航见 [`docs/dev/README.md`](docs/dev/README.md)，分支与发布流程见 [`docs/dev/branching.md`](docs/dev/branching.md)。代码、测试和公开文档分别遵循 [`style.md`](docs/dev/style.md)、[`testing.md`](docs/dev/testing.md) 和 [`documenting.md`](docs/dev/documenting.md)。
+感谢参与！本文件说明贡献者如何搭建环境、准备变更和提交 PR。开发文档导航见 [`docs/dev/README.md`](docs/dev/README.md)，分支与发布流程见 [`docs/dev/branching.md`](docs/dev/branching.md)，受托推进与并发执行规范见 [`docs/dev/workflow.md`](docs/dev/workflow.md)。代码、测试和公开文档分别遵循 [`style.md`](docs/dev/style.md)、[`testing.md`](docs/dev/testing.md) 和 [`documenting.md`](docs/dev/documenting.md)。
 
 ## 环境搭建
 
@@ -76,7 +76,7 @@ chmod +x .git/hooks/pre-push
 
 项目概念见[术语表](docs/glossary.md)，重要技术选择的记录方式见[ADR 索引](docs/dev/adr/README.md)。新增或调整概念、架构约束时，更新相关条目并在 PR 中关联；参数行为与操作步骤继续维护在领域契约中。
 
-变更按 [`docs/dev/branching.md`](docs/dev/branching.md) 的 Develop direct、Quick PR、Standard PR、Huge PR、Hot-Fix 或 Release 工作流执行。Standard PR 需要未参与实现的独立 CR 与一轮 Bot Review；Huge PR 还需要 Tier 2 Deep-CR。
+变更按 [`docs/dev/branching.md`](docs/dev/branching.md) 的 Develop direct、Quick PR、Standard PR、Huge PR、Hot-Fix 或 Release 分级执行。Quick PR 仅需 CI 全绿即可合并；Standard PR 需要未参与实现的本地 Tier 1 独立 CR 与 CI 全绿；Huge PR 还需要 Tier 2 Deep-CR。外部 Bot Review 为非阻塞补充信号，不构成合并门禁。
 
 PR 描述说明动机、范围、验证方式和未验证项。解决 Issue 时在正文单独使用 `Closes #<issue>`；仅关联工作使用 `Refs #<issue>`。
 
