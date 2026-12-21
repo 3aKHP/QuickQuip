@@ -22,7 +22,7 @@ QuickQuip 是一套基于 NoneBot2 + OneBot V11 的熟人群聊基础设施，�
 |------|------|
 | [user/group-commands.md](user/group-commands.md) | 群内指令速查——AI 对话、联网搜索、故障机器人转写、贴吧搬运、每日总结等全部命令，含常见问题 |
 | [user/group-games.md](user/group-games.md) | 群内游戏指南——数字炸弹、21点、俄罗斯轮盘、牛牛大作战玩法和命令速查 |
-| [user/llm-tool-discovery.md](user/llm-tool-discovery.md) | 会话工具与群聊历史——为什么机器人有时会先找工具，再调用外部能力回答 |
+| [user/llm-tool-discovery.md](user/llm-tool-discovery.md) | 会话工具与群聊历史——AI 可直接调用的工具、只读能力包委派与本群聊天记录按需检索 |
 | [user/llm-skills.md](user/llm-skills.md) | AI Skill 扩展能力说明——Skill 是什么、`/skill list` 查看已装技能与官方预置包体验 |
 | [user/private-commands.md](user/private-commands.md) | 私聊指令速查——会话管理、AI 配置、记忆管理，群聊 vs 私聊功能对比 |
 | [user/three-kingdoms-memes.md](user/three-kingdoms-memes.md) | 新三国梗触发指南——内置电视剧彩蛋的触发词、语境条件和限流说明 |
@@ -39,7 +39,7 @@ QuickQuip 是一套基于 NoneBot2 + OneBot V11 的熟人群聊基础设施，�
 | [admin/config-workspace.md](admin/config-workspace.md) | qqconf 的展开、编辑、只读预览、打包与恢复 |
 | [admin/llm-configuration.md](admin/llm-configuration.md) | LLM 数据库配置管理——迁移、草稿保存与应用、JSON 交换、备份恢复及 1.16.1 回退 |
 | [admin/client-fingerprints.md](admin/client-fingerprints.md) | 请求指纹 Profile——品牌 UA、安装与纪元身份及模板配置 |
-| [admin/configuration.md](admin/configuration.md) | 完整配置参考——`.env` 环境变量、LLM 配置数据库、`generation.toml`、`awakening.toml`、`chat_rules.toml`、`games.toml`、`sensitive_words.toml`、`personas/` 所有可配项 |
+| [admin/configuration.md](admin/configuration.md) | 完整配置参考——`.env` 环境变量、LLM 配置数据库、`generation.toml`、`awakening.toml`、`chat_rules.toml`、`games.toml`、`tieba.toml`、`sensitive_words.toml`、`personas/` 所有可配项 |
 | [admin/environment.md](admin/environment.md) | 环境变量管理——根 `.env` 变量的新增、覆写、删除、凭据热更新与 `env-agent` 接入 |
 | [admin/tool-discovery.md](admin/tool-discovery.md) | 配置主面工具、能力包和 MCP 准入预算 |
 | [admin/mcp-servers.md](admin/mcp-servers.md) | MCP Server 接入指南——本地 echo 首次练习、transport 选择、接入清单与排障 |
@@ -79,7 +79,7 @@ QuickQuip 是一套基于 NoneBot2 + OneBot V11 的熟人群聊基础设施，�
 | [dev/regex-tutorial.md](dev/regex-tutorial.md) | 正则表达式教程——运行第一个练习、上线一条回复规则，再学习基础语法到进阶特性 |
 | [dev/skill-tutorial.md](dev/skill-tutorial.md) | Skill 编写教程——从零开始写自己的 Skill：规范速查、安装激活、无脚本与带脚本实战 |
 | [dev/mcp-tutorial.md](dev/mcp-tutorial.md) | MCP 概念教程——协议概念、QuickQuip 接入模型、四种 transport 实例与配置全解 |
-| [dev/tool-discovery.md](dev/tool-discovery.md) | LLM 工具发现实现说明——manifest、动态加载循环、模式语义和测试覆盖 |
+| [dev/tool-discovery.md](dev/tool-discovery.md) | 主面冻结与派发契约——主面工具计划、预算裁切、能力包委派、MCP 绑定与校验约束 |
 | [dev/sts-formula.md](dev/sts-formula.md) | STS 公式化回复模块——杀戮尖塔词表、card_le / 故障化 / turmfluch 公式的识别与生成链路 |
 
 ---

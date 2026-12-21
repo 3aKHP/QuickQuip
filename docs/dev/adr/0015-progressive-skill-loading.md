@@ -34,10 +34,15 @@ Skill 描述决定发现机会，完整正文与资源按需占用预算。指�
 
 2026-09-26 合并的 PR #268 将内存中的激活登记与会话历史窗口绑定：纪元推进时清空激活登记，窗口读取锚点前移时同步清理已滑出可见窗口的激活记录。这样当早期激活正文滑出窗口后，模型再次调用激活工具即可重新取得完整指令正文，避免仅收到失去上下文依据的“已激活”提示。
 
+## 后续演进：按可见回放派生去重与能力包静态下沉（v1.17.0）
+
+- **模型侧去重按 Loop 动态派生（[PR #402](https://github.com/3aKHP/QuickQuip/pull/402)）**：为适配群级并发与多 Loop 共享读视图，模型侧 `activate_skill` 去重不再共享跨请求进程表，而是按单个 Agent Loop 从当次可见的回放历史动态派生（`visible_skill_activations`），仅在当前可见历史已包含同名同哈希激活正文时返回简短“已激活”提示；进程级 `SkillActivationState` 登记表仅保留用于 `/skill list` 展示。
+- **能力包子模型预算内静态下沉（[PR #405](https://github.com/3aKHP/QuickQuip/pull/405)）**：只读能力包配置了关联 Skill 时，子模型请求不经工具渐进激活，而是在输入预算内将对应正文以 `<skill_sop>` 片段静态下沉注入系统提示，并同步接受敏感词过滤与主面冻结版本管理。
+
 ## 依据与相关契约
 
 - [Skill 系统合并记录](https://github.com/3aKHP/QuickQuip/commit/065b435)
-- [PR #268：激活登记与窗口失效](https://github.com/3aKHP/QuickQuip/pull/268)
-- [Skill 工具面](../../admin/skills.md#工具面)
-- [激活工具](../../../src/quickquip/llm/skills/tools/activate.py)、[激活状态](../../../src/quickquip/llm/skills/state.py)
+- [PR #268：激活登记与窗口失效](https://github.com/3aKHP/QuickQuip/pull/268)、[PR #402：群级并发与提交序回放](https://github.com/3aKHP/QuickQuip/pull/402)、[PR #405：能力包与主面冻结](https://github.com/3aKHP/QuickQuip/pull/405)
+- [Skill 工具面](../../admin/skills.md#工具面)、[主面冻结与派发契约](../tool-discovery.md)
+- [激活工具](../../../src/quickquip/llm/skills/tools/activate.py)、[激活状态](../../../src/quickquip/llm/skills/state.py)、[Skill 服务层](../../../src/quickquip/llm/service_parts/skills.py)、[能力包执行器](../../../src/quickquip/llm/capability_pack.py)
 - [静态前缀与信封](0012-static-prefix-turn-envelope.md)、[脚本信任模型](0016-trusted-skill-execution.md)

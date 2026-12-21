@@ -26,7 +26,6 @@
 | [ADR-0028](0028-write-only-environment-management.md) | 环境变量只写管理与运行时凭据快照 | Superseded | [ADR-0029](0029-opt-in-environment-compatibility.md) |
 | [ADR-0029](0029-opt-in-environment-compatibility.md) | 显式启用环境管理并保留部署兼容性 | Accepted | — |
 | [ADR-0032](0032-swappable-onebot-backend.md) | 协议端作为可替换的部署变量 | Accepted | — |
-| [ADR-0033](0033-pack-cache-affinity.md) | Responses 能力包独立投影缓存标识 | Accepted | — |
 
 ### 配置、会话与模型请求
 
@@ -43,6 +42,7 @@
 | [ADR-0012](0012-static-prefix-turn-envelope.md) | 将动态轮次信息放入当轮信封 | Accepted | — |
 | [ADR-0013](0013-native-replay-compatibility.md) | 按归属与结构校验选择原生回放 | Accepted | — |
 | [ADR-0014](0014-client-fingerprint-profiles.md) | 以客户端 Profile 组织出口请求特征 | Accepted | — |
+| [ADR-0033](0033-pack-cache-affinity.md) | Responses 能力包独立投影缓存标识 | Accepted | — |
 
 ### 执行、工具与扩展
 

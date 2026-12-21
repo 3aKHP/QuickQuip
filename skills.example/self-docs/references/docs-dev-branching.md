@@ -15,10 +15,10 @@
 ## 分支模型
 
 ```text
-feature/fix/refactor/docs/test/chore/* → dev → release PR → main → tag / GitHub Release
-                                      ↑                 │
-                                      └── main back-merge┘
-hotfix/* (仅生产阻断) ────────────────→ main → dev
+feat/fix/refactor/docs/test/chore/perf/* → dev → release PR → main → tag / GitHub Release
+                                        ↑                 │
+                                        └── main back-merge┘
+hotfix/* (仅生产阻断) ──────────────────→ main → dev
 ```
 
 | 分支 | 职责 | 默认落点 |
@@ -121,7 +121,7 @@ Release PR 合并和最终 tag 分别需要维护者专门人工审核批准，�
 | 小型 Python 改动 | `.venv/bin/ruff check .` 与相关 pytest |
 | 小型前端改动 | `pnpm --dir frontend type-check` 与必要的 build/组件检查 |
 | LLM/MCP、持久化、消息管线、Web Admin、配置或部署 | Ruff、相关 pytest、前端 type-check（触及前端时）、示例配置校验与实际边界 smoke |
-| Release 候选 | 完整 pytest、Ruff、示例配置校验、self-docs 与 ID 检查、前端测试/type-check/build、发布说明提取检查；特殊里程碑按冻结清单补验 |
+| Release 候选 | 完整 pytest、Ruff、示例配置校验、self-docs／ID／Issue Seal 与 OneBot Compose 校验、前端测试/type-check/build、发布说明提取检查；特殊里程碑按冻结清单补验 |
 | Tag 后发行 | 发行 workflow 的构建与 smoke；tag、版本、ZIP、镜像 revision/digest 与 Release notes 一致性核对 |
 
 常用命令：
@@ -129,8 +129,13 @@ Release PR 合并和最终 tag 分别需要维护者专门人工审核批准，�
 ```bash
 .venv/bin/ruff check .
 .venv/bin/python scripts/ci/validate_toml_examples.py
+.venv/bin/python scripts/ci/sync_self_docs_references.py --check
+.venv/bin/python scripts/ci/check_id_literals.py
+.venv/bin/python scripts/ci/check_issue_seal.py
+.venv/bin/python scripts/ci/verify_onebot_compose.py
 .venv/bin/python -m pytest -n auto
 pnpm --dir frontend type-check
+pnpm --dir frontend test
 pnpm --dir frontend build
 ```
 

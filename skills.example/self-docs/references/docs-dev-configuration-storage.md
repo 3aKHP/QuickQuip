@@ -10,18 +10,18 @@
 
 | 存储路径 | 内容与所有者 |
 |---|---|
-| `config/managed/config.db` | SQLite schema 4；保存 LLM 配置文档与关系投影、配置修订号与变更历史、群聊／私聊参数覆盖（`scope_settings`）及群级牛牛文案模式（`niuniu_group_text`） |
+| `config/managed/config.db` | SQLite schema 4；保存 Format v3（`format_version = 3`，兼容升级 v1／v2 历史快照）LLM 配置文档与关系投影、配置修订号与变更历史、群聊／私聊参数覆盖（`scope_settings`）及群级牛牛文案模式（`niuniu_group_text`） |
 | `config/managed/scheduled_messages.json` | 循环定时消息定义，由定时消息服务读写 |
 | `data/config_runtime.db` | SQLite schema 1；保存控制任务的不可变执行输入快照、任务队列、已发布版本指针、加载状态与 Bot 心跳 |
-| `data/llm.db` | 对话历史、长期记忆、会话身份、纪元事件及 Agent 执行记录；`agent_scopes.private_chat_active` 保存私聊活跃响应状态，`group_history_flags` 保存群聊历史查询的三态覆盖开关 |
+| `data/llm.db` | 对话历史、长期记忆、会话身份、纪元事件及 Agent 执行记录（schema 7，含全局递增发布序号 `commit_seq`）；`agent_scopes.private_chat_active` 保存私聊活跃响应状态，`group_history_flags` 保存群聊历史查询的三态覆盖开关 |
 | `data/niuniu.db` | 牛牛大作战玩家状态与操作流水 |
 | `data/pending_scheduled_messages.json` | 一次性定时消息待办队列，由定时消息服务消费后更新 |
 
-其余独立配置文件（如 `config/generation.toml`、`config/awakening.toml`、`config/personas/` 等）保持各自的原文件格式。聊天归档、日报与周期报告、消息统计、管理审计、后台登录会话、LLM 用量及 HTTP Trace 等数据均在 `data/` 下由各自领域模块独立建库维护。
+其余独立配置文件（如 `config/generation.toml`、`config/awakening.toml`、`config/tieba.toml`、`config/personas/` 等）保持各自的原文件格式（`config/tieba.toml` 缺失时回退读取环境变量）。聊天归档、日报与周期报告、消息统计、管理审计、后台登录会话、LLM 用量及 HTTP Trace 等数据均在 `data/` 下由各自领域模块独立建库维护。
 
 配置修订号、版本备注与历史快照属于当前环境的本地管理元数据：导入导出或跨环境配置交换只传输可编辑的业务配置内容，目标环境继续按自身的修订序列、历史记录与发布流程演进。
 
-渠道与模型的请求策略参数（如缓存控制、思考档位、原生搜索开关、Gemini 空回复补正开关与额度上限等）统一保存在 LLM 配置文档 JSON 及不可变发布快照中。`config.db` 内的 `provider_parameters` 与 `model_parameters` 关系投影表维持 schema 4 的固定列结构；新增文档级策略字段直接随配置文档投影持久化，无需变更 SQLite 表结构即可通过共享参数注册表参与字段校验、导入导出和渠道／模型继承解析。
+渠道与模型的请求策略参数以及无关系查询需求的设置子域统一保存在 LLM 配置文档 JSON 及不可变发布快照中。`config.db` 内的 `provider_parameters`、`model_parameters` 与各设置关系投影表维持 schema 4 的固定列结构：列入 `DOCUMENT_ONLY_PARAMETERS`（`responses_system_prompt_placement`、`gemini_empty_response_recovery`、`gemini_empty_response_recovery_max_output_tokens`、`moderation_rejection_patterns`、`persona_few_shot`）与 `DOCUMENT_ONLY_SETTINGS`（`runtime` 中的 `claude_code_device_id`／`gemini_cli_install_id`／`group_max_concurrency`、`tools` 中的 `pinned_packs`／`max_main_tools`／`max_main_schema_tokens`、整段 `group_history` 及整段 `capability_packs`）的字段均直接随文档 JSON 持久化，无需变更 SQLite 表结构即可通过共享字段注册表参与校验、导入导出和层级继承解析。
 
 ## 配置读写入口
 
@@ -67,7 +67,7 @@
 
 ## 同步事务与发布布局
 
-`quickquip.config_sync` 将跨环境同步拆分为三个协作子模块：`session` 负责发送端会话协调、传输方向校验与目标服务状态记录；`installation` 负责接收端的维护锁持有、文件安装、完整性校验与异常回滚；`reconciliation` 负责按字段比对合并，并在更新共同基线时仅接纳两端一致的字段值。整个过程中发送端自身配置保持不变；从未发布的草稿向本地回流时，不会推进 `published` 通道的共同基线。
+`quickquip.config_sync` 将跨环境同步拆分为三个协作子模块：`session` 负责发送端会话协调、传输方向校验与目标服务状态记录；`installation` 负责接收端的维护锁持有、文件安装、完整性校验与异常回滚；`reconciliation` 负责按字段比对合并，并在更新共同基线时仅接纳两端一致的字段值。整个过程中发送端自身配置保持不变；从未发布的草稿向本地回流时，不会推进 `published` 通道的共同基线。捕获已发布快照以及在安装、恢复与校验阶段比对存储文档时，系统会先对历史快照执行 `upgrade_document()` 与 `restore_runtime_defaults()` 默认字段归一化（补全旧快照缺失的 `group_max_concurrency`、`capability_packs` 及渠道新增默认字段），避免跨版本新增默认字段导致误判内容漂移或恢复校验失败。
 
 同步传输的逻辑快照涵盖 LLM 配置文档、作用域参数覆盖、游戏文案模式及受管文本配置文件。`config_sync.layout` 负责将逻辑名称映射到部署目录中的物理路径：在多版本目录（`releases/` + `current`）部署布局下，根目录 `.env`、`data/` 下的运行配置、`config/managed/` 以及运维通知密钥位于部署共享根，其余随版本演进的配置模板与静态资产位于目标 release 目录。`ConfigService` 支持显式指定 `data/` 目录路径，使候选版本校验能够结合共享根下的配置数据库与运行数据库一并检查。
 
@@ -78,4 +78,4 @@
 
 无论采用纯 LLM 热应用还是停服全量安装，若安装或校验失败触发回滚，接收端均会在 Bot 与 Web 停服锁保护下按前像还原原有文件与作用域配置、取消本次未完成的热应用控制任务并离线发布原版本快照；历史配置快照、无关控制任务及各业务数据库均保持原样。
 
-发送端会话记录保存在 `data/config-sync/qqsync/client.json`，接收端事务记录保存在 `qqsync/operations/`，跨端共同基线保存在 `qqsync/peers.json`；中断后重跑相同命令会直接读取持久化记录中的路由、目标快照与原服务状态继续收尾。生产部署脚本的分阶段钩子与独立 `qqsync` 命令共用同一套接收端安装实现：代码升级流程在构建新镜像前先暂存候选配置，停服完成离线发布与版本软链切换，待健康检查通过后最终确认同步事务。方向设计与恢复契约见 [ADR-0024](adr/0024-directional-configuration-deployment.md)。
+发送端会话记录保存在 `data/config-sync/qqsync/client.json`，接收端事务记录保存在 `data/config-sync/qqsync/operations/`，跨端共同基线保存在 `data/config-sync/qqsync/peers.json`；中断后重跑相同命令会直接读取持久化记录中的路由、目标快照与原服务状态继续收尾。生产部署脚本的分阶段钩子与独立 `qqsync` 命令共用同一套接收端安装实现：代码升级流程在构建新镜像前先暂存候选配置，停服完成离线发布与版本软链切换，待健康检查通过后最终确认同步事务。方向设计与恢复契约见 [ADR-0024](adr/0024-directional-configuration-deployment.md)。

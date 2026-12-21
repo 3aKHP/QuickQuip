@@ -64,7 +64,7 @@
 - **顶部版本管道状态条**：实时展示 `草稿 (Draft) → 已发布 (Published) → Bot 实际运行 (Loaded)` 的版本号管道与 Bot 心跳状态。
 - **模块 1：渠道与模型**：管理 API 渠道连接、模型清单、模型级参数覆盖与回复风格。在渠道详情内可直接查看最终生效的参数，并一键发起模型探活测试（参数继承关系在界面上统一以“**跟随上层 / 覆盖**”或渠道温度的“**默认不发送**”清晰标示）。
 - **模块 2：对话与上下文**：管理 LLM 全局总开关、默认渠道、默认人格及上下文窗口策略。
-- **模块 3：工具与技能**：管理内置工具、Skill 技能开关，并实时查看外部 MCP 服务的连接状态。
+- **模块 3：工具与技能**：包含“MCP 服务与状态”“能力包”“工具与搜索”和“Skill 运行时”四个分节，用于管理外部 MCP 服务连接与工具过滤、只读能力包委派与全局预算、内置主面工具白名单、自动联网搜索、群历史查询以及 Skill 运行时约束；MCP 与能力包卡片之间支持快捷新建与跳转联动。
 - **模块 4：报告与路由**：管理定时报告生成与多模型级联回退路由（Routes）。
 - **模块 5：模型价格**：按渠道维护各个模型的输入/输出/缓存计费单价。
 - **模块 6：发布与历史**：提供整库配置的 JSON 导入/导出、历史发布快照对比与恢复草稿。
@@ -119,8 +119,8 @@ Web Admin 使用 **`YYYY-MM-DD HH:mm (备注)`** 的格式标记每一个配置�
 
 ### 1. 参数五层继承顺序与覆盖规则
 
-- **渠道级固定属性**：渠道 ID、协议类型、Base URL、认证环境变量、自定义 Header、请求指纹 Profile、备用地址（Fallback URLs）和网络代理，固定在**渠道（Provider）层级**维护。
-- **模型级可覆盖参数**：超时时间、温度（Temperature）、最大输出 Token、流式开关（Stream）、User-Agent、自定义请求体（`extra_body`）、回复风格（`style_profile` / `style_overrides`）、少样本语感示例（`persona_few_shot`）、提示词缓存、原生搜索开关、Gemini 空回复补正、Responses Profile、思考档位（Reasoning Effort）、内联图片字节预算，以及会话纪元水位与输入／重放预算（`request_input_token_budget` / `agent_replay_loop_tokens`）等，均支持在单个模型上覆盖。
+- **渠道级固定属性**：渠道 ID、协议类型、Base URL、认证环境变量、自定义 Header、请求指纹 Profile、备用地址（Fallback URLs）、并发请求上限（`max_concurrency`）、网络代理，以及 OpenAI Responses 专属渠道项（能力包跨任务缓存复用 `responses_capability_pack_cache`、托管联网搜索 `responses_hosted_search`、托管生图 `responses_image_generation`、`web.run` 定向回填预算 `responses_web_run_token_budget` 与顶层占位指令 `responses_instructions_placeholder`），固定在**渠道（Provider）层级**维护。
+- **模型级可覆盖参数**：超时时间、温度（Temperature）、最大输出 Token、流式开关（Stream）、User-Agent、自定义请求体（`extra_body`）、回复风格（`style_profile` / `style_overrides`）、少样本语感示例（`persona_few_shot`）、提示词缓存（`prompt_caching` / `cache_ttl`）、原生搜索开关（`builtin_search`）、Gemini 空回复补正、Responses Profile、Responses 系统指令位置（`responses_system_prompt_placement`）、思考档位（Reasoning Effort）、失败重试策略（`retry_max_attempts` / `retry_base_delay` / `retry_jitter`）、上游内容审核拦截特征（`moderation_rejection_patterns`）、内联图片字节预算，以及会话纪元水位与输入／重放预算（`request_input_token_budget` / `agent_replay_loop_tokens`）等，均支持在单个模型上覆盖。
 - **新建渠道的协议推荐预填**：在 Web Admin 新建尚未保存的渠道并切换协议类型时，界面会自动预填协议推荐参数——选择 `claude` 自动开启 `prompt_caching`（提示词缓存），选择 `gemini` 自动开启 `gemini_empty_response_recovery`（Gemini 空回复补正，触发条件与额度规则见[配置参考](configuration.md#gemini-空回复补正)），保存前可按需修改。
 - **最终生效值的五层优先级（从高到低）**：
   ```text
@@ -151,8 +151,10 @@ Web Admin 使用 **`YYYY-MM-DD HH:mm (备注)`** 的格式标记每一个配置�
   - **免费模型**：请将单价显式填为 `0`。
   - **未定价模型**：没有价格记录的模型视为未定价（在 Web Admin“模型价格”页按渠道分组展示时，未定价模型可点击“补行”，新补行的单价默认留空，填写具体数值后才能保存）。
   - **缓存价格**：若缓存单价设为 `null`（留空），计费时自动按普通输入单价计算。
-- **旧版（`format_version: 1`）价格导入兼容**：
-  导入旧格式 JSON 时，形如 `渠道ID/模型名` 的兜底价格会自动归属到对应渠道；而纯模型名（无渠道前缀）的旧兜底价格，**只有当全库恰好仅有一个尚未定价的渠道配置了该模型时**才会自动归属过去，否则会被移除（导入预览界面会逐条列出每个价格的处理结果）。
+- **JSON 交换格式版本（`format_version: 3`）与历史导入迁移**：
+  当前导出与校验的标准格式版本为 **`format_version: 3`**。导入历史格式（`format_version: 1` 或 `2`）JSON 时，后端会自动升级到版本 `3` 并在导入预览中逐条报告迁移结果：
+  - **工具段升级（`format_version: 1` / `2 → 3`，报告项 `tools_upgraded`）**：自动移除已退役的 6 个 `discovery_*` 字段及名单中的 `tool_search` / `tool_list`，将空名单下的 `enabled_mode = "replace"` 抬升为 `append`，并补齐 `settings.tools` 预算字段与 `settings.capability_packs` 默认结构。
+  - **旧版价格归属（`format_version: 1 → 3`，报告项 `pricing_upgraded`）**：形如 `渠道ID/模型名` 的兜底价格会自动归属到对应渠道；纯模型名（无渠道前缀）的旧兜底价格仅在全库恰好仅有一个尚未定价的渠道配置了该模型时自动归属，其余条目予以移除。
 
 ---
 

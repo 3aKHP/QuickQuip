@@ -10,7 +10,7 @@ Vue 3.5（`<script setup>`）+ TypeScript strict + Vite 8 + vue-router 4（hash 
 
 ```
 src/
-├── views/        # 路由页面（29 个，由 config/nav.ts 派生；登录门 LoginView 由 App.vue 静态引入）
+├── views/        # 路由页面（30 个，由 config/nav.ts 派生；登录门 LoginView 由 App.vue 静态引入）
 ├── components/   # ui/ 设计系统组件 + llm-config 等业务域子目录
 ├── api/          # 后端接口封装，每个领域一个模块；API 响应类型归属此处
 ├── composables/  # 可复用状态与请求编排
@@ -36,8 +36,8 @@ pnpm type-check   # vue-tsc 严格类型检查
 
 | 栈 | 位置 | 运行器 | 适用场景 |
 |---|---|---|---|
-| 存量 harness | `tests/*.test.cjs`（59 例） | `node --test`，自建 vm harness 执行 `<script setup>` 编译产物 | 既有视图与 store 逻辑回归 |
-| vitest | `tests/unit/*.test.ts`（26 例） | vitest + @vue/test-utils + happy-dom，配置在 `vite.config.ts` 的 `test` 字段 | 新组件、composable 与路由测试优先写在这里 |
+| 存量 harness | `tests/*.test.cjs` | `node --test`，自建 vm harness 执行 `<script setup>` 编译产物 | 既有视图与 store 逻辑回归 |
+| vitest | `tests/unit/*.test.ts` | vitest + @vue/test-utils + happy-dom，配置在 `vite.config.ts` 的 `test` 字段 | 新组件、composable 与路由测试优先写在这里 |
 
 ```bash
 pnpm test         # 依次跑两套

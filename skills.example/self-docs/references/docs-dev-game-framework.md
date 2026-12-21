@@ -8,13 +8,14 @@
 
 ## 目录结构
 
-```
+```text
 src/quickquip/games/
 ├── __init__.py           ← 统一 re-export
 ├── registry.py           ← GameRegistry / BaseGame / GameResult
 ├── scores.py             ← GameScores（JSON 持久化）
 ├── economy.py            ← GameEconomyStore（金币 / 签到 / 好感度）
 ├── config.py             ← 游戏参数加载（games.toml → games_config）
+├── identity.py           ← 群内统一显示名渲染与同名消歧（display_name / display_resolver / display_names）
 ├── number_bomb.py        ← 数字炸弹（BaseGame 示例）
 ├── blackjack.py          ← 21 点（BaseGame + 金币）
 ├── russian_roulette.py   ← 俄罗斯轮盘（BaseGame + 金币）
@@ -118,7 +119,7 @@ class MyRPGStore:
 
 ### 配置 dataclass 层次
 
-```
+```text
 GameConfig
 ├── economy: EconomyConfig           ← sign_base_gold, streak_bonus, ...
 ├── number_bomb: NumberBombConfig    ← min/max_number, timeout_seconds
@@ -220,7 +221,7 @@ class GameEconomyStore:
 ### Session 型游戏
 
 1. 在 `src/quickquip/games/` 下创建 `my_game.py`
-2. 继承 `BaseGame`，实现全部方法
+2. 继承 `BaseGame`，实现全部方法（群内可见的玩家称呼统一经 `games/identity.py` 渲染，不直接拼接 QQ 号）
 3. 如需金币：构造函数接收 `economy: GameEconomyStore | None`
 4. 在 `__init__.py` 中导出
 5. 在 `src/quickquip/app/message_pipeline.py` 中注册
@@ -228,7 +229,7 @@ class GameEconomyStore:
 
 ### RPG 系统
 
-1. 在 `src/quickquip/games/` 下创建 store + 逻辑文件
+1. 在 `src/quickquip/games/` 下创建 store + 逻辑文件（存储主键使用 QQ 号字符串，群内文案经 `games/identity.py` 渲染显示名）
 2. 在 `src/quickquip/app/message_pipeline.py` 初始化单例
 3. 在 `src/quickquip/adapters/nonebot/commands.py` 或对应 `command_parts/` 中注册独立命令
 4. 在 `docs/user/group-games.md` 添加玩法说明
@@ -238,11 +239,12 @@ class GameEconomyStore:
 ## 设计原则
 
 1. **游戏数据按群隔离** — 金币账户按用户与群共同定位；BaseGame session 按 `group_id` 定位
-2. **纯文本输出** — 游戏结果提供回复文本，由消息管线发送
-3. **自带超时** — 所有交互式游戏必须有 `expires_at` 机制，防止僵尸 session
-4. **金币 None-safe** — 所有 `self._economy` 调用前检查 `is not None`
-5. **原子操作** — 多用户金币转账用 `transfer_gold` 在同一事务中完成
-6. **单文件原则（session 型）** — session 型游戏一个 `.py` 文件，业务逻辑不跨文件拆分；RPG 系统可按域拆包（如 `niuniu/`）
+2. **身份存储与展示分离（`identity.py`）** — 内部存储、经济与会话一律以 QQ 号字符串为主键；所有群内可见文案（排行榜、对局播报、结算行）经 `games/identity.py` 渲染，降级链为 `群内 canonical_name → 全局 canonical_name → 群内 QQ 昵称 → QQ{号}`（占位值自动跳过）。单条文案用 `display_name()`，整张排行榜用 `display_resolver()` 共享同一份群快照，同帧多人播报用 `display_names()` 自动对同名玩家追加 `（QQ{号}）` 消歧，禁止在文案中直接拼接原始 QQ 号
+3. **纯文本输出** — 游戏结果提供回复文本，由消息管线发送
+4. **自带超时** — 所有交互式游戏必须有 `expires_at` 机制，防止僵尸 session
+5. **金币 None-safe** — 所有 `self._economy` 调用前检查 `is not None`
+6. **原子操作** — 多用户金币转账用 `transfer_gold` 在同一事务中完成
+7. **单文件原则（session 型）** — session 型游戏一个 `.py` 文件，业务逻辑不跨文件拆分；RPG 系统可按域拆包（如 `niuniu/`）
 
 ---
 

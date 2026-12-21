@@ -54,11 +54,13 @@ Web Admin 采用服务端持久化 Session 与 `HttpOnly` Cookie 授权，设计
 |---|---|---|---|
 | **1. 通用动作队列** | `data/web_admin_actions.db`<br>（WAL 模式） | Bot 每 **5 秒**轮询一次<br>（`web_admin_action_queue`） | • **涵盖动作**：运维诊断页运行时重载、LLM 健康检查、上下文清理、唤醒参数重载；对话记录页消息删除；功能群组页立即生成总结／播报／周报／月报；定时消息页任务重注册等。<br>• **查看与清理**：运维诊断页“最近动作”面板展示排队、执行中、成功或失败记录；“清空历史”仅清理已终结记录，保留排队中与执行中任务。<br>• **防挂起保护**：若 Bot 领取任务进入 `running` 状态后意外退出，后续轮询会将超时的 `running` 记录自动收束为失败，防止队列永久阻塞。 |
 | **2. LLM 配置控制任务** | `data/config_runtime.db` | Bot 每 **5 秒**轮询一次 | • **涵盖动作**：承载 LLM 配置快照的在线应用、模型探测、采样请求及运行状态回报。<br>• **状态流转**：任务经历 `queued`、`running`、`succeeded`、`failed`、`cancelled` 五种状态；处于 `queued` 状态的排队任务支持在后台手动取消。 |
-| **3. 独立配置文件热同步** | 各领域 JSON / TOML 文件 | Bot 每 **30 秒**检查文件修改时间<br>（`web_admin_state_sync`） | • **涵盖文件**：`data/rule_switch.json`（群规则开关）、`config/awakening.toml`（唤醒配置）、每日总结／播报群组 JSON、无聊唤醒群组 JSON。<br>• **双通道即时触发**：在后台保存 `config/awakening.toml` 时，除等待 30 秒文件巡检外，Web 后端会同步向通用动作队列投递一条 `awakening_reload` 动作，使 Bot 在 5 秒内完成热重载。 |
+| **3. 独立配置文件热同步** | 各领域 JSON / TOML 文件 | Bot 每 **30 秒**检查文件修改时间<br>（`web_admin_state_sync`） | • **涵盖文件**：`data/rule_switch.json`（群规则开关）、`config/awakening.toml`（唤醒配置）、每日总结／每日播报／周报／月报群组 JSON（`daily_summary_groups.json`、`daily_briefing_groups.json`、`weekly_report_groups.json`、`monthly_report_groups.json`）、无聊唤醒群组 JSON（`awakening_boredom_groups.json`）。<br>• **双通道即时触发**：在后台保存 `config/awakening.toml` 时，除等待 30 秒文件巡检外，Web 后端会同步向通用动作队列投递一条 `awakening_reload` 动作，使 Bot 在 5 秒内完成热重载。 |
+
+贴吧配置（`config/tieba.toml`）采用独立的“持锁直写 + 按需读盘”边界，不进入 `web_admin_state_sync` 定时巡检：Web 后台 `PUT /ops/api/tieba/config` 在 `configuration_write` 配置写锁保护下校验并直接覆写 `config/tieba.toml`，同步重载 Web 进程内的 `tieba_service` 配置并写入审计日志（遇同步维护锁冲突返回 HTTP `409`）；Bot 进程则在每次执行贴吧命令或同步任务前按需调用 `tieba_service.reload_config()` 重新读盘，若 `config/tieba.toml` 尚不存在则回退读取环境变量。
 
 ## Trace 历史清理与索引
 
-- **存量 JSONL 过期清理**：早期版本遗留的 `data/logs/quickquip_trace_YYYY-MM-DD.jsonl` 日志文件无需导入 `data/llm_trace.db`；每当读取 Trace 面板或写入新调用记录时，清理逻辑会按相同的 **14 天保留期**自动删除超期 JSONL 文件。
+- **存量 JSONL 过期清理**：存量 `data/logs/quickquip_trace_YYYY-MM-DD.jsonl` 日志文件无需导入 `data/llm_trace.db`；每当读取 Trace 面板或写入新调用记录时，清理逻辑会按相同的 **14 天保留期**自动删除超期 JSONL 文件。
 - **启动组合索引维护**：`data/llm_trace.db` 初始化时会自动检查并建立“状态 + 开始时间”组合索引，用于检索超过 1 小时的挂起记录而无需扫描大体积请求正文。存量数据库在升级后首次启动时读取一次历史行构建索引，后续启动直接复用。
 
 ## 环境变量管理能力

@@ -30,5 +30,7 @@ superseded_by: []
 
 ## 依据与相关契约
 
-- [客户端指纹](0014-client-fingerprint-profiles.md)
-- [渠道配置](../../admin/client-fingerprints.md)
+- [PR #418：能力包跨任务前缀缓存复用](https://github.com/3aKHP/QuickQuip/pull/418)
+- [客户端指纹 Profile](0014-client-fingerprint-profiles.md)、[业务 Session 身份](0002-business-session-identity.md)
+- [请求指纹开发契约](../client-fingerprints.md)、[主面冻结与派发契约](../tool-discovery.md)、[渠道指纹管理](../../admin/client-fingerprints.md)
+- [缓存键派生实现](../../../src/quickquip/llm/client_fingerprints/pack_cache.py)、[请求投影组装](../../../src/quickquip/llm/client_fingerprints/assembly.py)、[能力包执行器](../../../src/quickquip/llm/capability_pack.py)

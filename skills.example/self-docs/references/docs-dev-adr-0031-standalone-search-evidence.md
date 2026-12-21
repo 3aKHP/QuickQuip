@@ -33,9 +33,13 @@ superseded_by: []
 
 单次搜索结果在首次进入历史时按当轮剩余预算完成裁剪并随纪元冻结；网页附图仅作为当轮多模态输入送入模型，遵循既有的工具图片临时保留边界，聊天窗口内的引用链接净化则统一交由交付显示投影（[ADR-0030](0030-citation-display-projection.md)）处理。后台健康报告明确区分“渠道配置已选用该 Profile”与“搜索端点实测可用”，常规探活不会自动发起产生计费的真实搜索请求。
 
+## 后续演进
+
+[PR #420](https://github.com/3aKHP/QuickQuip/pull/420) 与 [PR #421](https://github.com/3aKHP/QuickQuip/pull/421) 在 `codex-relay-standalone-search` 之外新增了 `codex-relay-hosted-tools-with-webrun` 档位，同样接入 `web.run` 独立搜索管线，并按实际请求模型匹配精简或完整工具描述（保留全部 11 项子命令 Schema）、以渠道级 `responses_web_run_token_budget`（默认 `2400` tokens）独立控制客户端单次回填软预算、在字节裁剪前按来源定向阅读命中行，并对连续重复单目标调用附带切换提示。
+
 ## 依据与相关契约
 
-- [PR #359：Responses 客户端独立搜索](https://github.com/3aKHP/QuickQuip/pull/359)
+- [PR #359：Responses 客户端独立搜索](https://github.com/3aKHP/QuickQuip/pull/359)、[PR #420：webrun 混合中转档位](https://github.com/3aKHP/QuickQuip/pull/420)、[PR #421：裁剪前定向阅读网页证据](https://github.com/3aKHP/QuickQuip/pull/421)
 - [Codex SearchCommands 定义](https://github.com/openai/codex/blob/77873dd0d284aeba7ce849b995b28ee8f4498d73/codex-rs/codex-api/src/search.rs)、[Codex 搜索执行器参考](https://github.com/openai/codex/blob/77873dd0d284aeba7ce849b995b28ee8f4498d73/codex-rs/ext/web-search/src/tool.rs)
-- [LLM 模块说明](../llm-module.md#67-联网搜索路由契约)
+- [LLM 模块说明](../llm-module.md#67-联网搜索路由契约)、[独立搜索执行实现](../../../src/quickquip/llm/standalone_search.py)
 - [原生回放资格](0013-native-replay-compatibility.md)、[纪元冻结](0003-epoch-history-freezing.md)、[来源引用显示投影](0030-citation-display-projection.md)

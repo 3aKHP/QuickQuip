@@ -121,12 +121,22 @@ max_main_schema_tokens = 12000
 enabled = false
 provider_id = ""
 model = ""
+# timeout_seconds = 90          # 单次能力包委派总超时（秒）
+# max_model_calls = 8           # 单次委派最多模型调用轮次
+# max_tool_calls = 20           # 单次委派最多工具调用次数
+# max_input_tokens = 32000      # 单次委派单轮输入 token 上限
+# max_total_tokens = 120000     # 单次委派累计 token 上限
+# max_concurrent_global = 4     # 全局并发委派上限
+# max_concurrent_per_scope = 2  # 单作用域并发委派上限
+# report_max_tokens = 2000      # 能力包返回报告的最大输出 token
+# allow_passive = false         # 是否允许被动唤醒路径调用能力包
 
 # [[capability_packs.packs]]
 # id = "library"
 # mcp_server_id = "library"
 # description = "查询馆藏目录与条目。"
 # allowed_tools = ["search_entries", "read_entry"]
+# enabled = true
 # hide_from_main = true
 # max_tools = 32
 # instructions = "报告中附上条目出处。"
@@ -427,7 +437,7 @@ models = ["claude-sonnet-4-6", "claude-opus-4-5", "claude-sonnet-4-5"]
 style_profile = "claude_family"
 # auth_method = "bearer"      # 认证方式："api_key"=x-api-key 头（默认），"bearer"=Authorization: Bearer
 # prompt_caching = true       # 启用 Anthropic Prompt Caching（需中转站支持 CLI 格式）
-# cache_ttl = "1h"            # Claude prompt cache TTL：留空 = 默认 5min，"1h" = 扩展缓存（仅 prompt_caching 开启时生效）
+# cache_ttl = "1h"            # Claude prompt cache TTL：留空或 "5m" = 默认 5 分钟，"1h" = 扩展缓存（仅 prompt_caching 开启时生效）
 # builtin_search = true       # 声明 Anthropic web_search_20250305 服务端搜索工具（max_uses=5），可与自定义工具共存；开启后该会话移除本地 search_web 工具
 # headers = { x-app = "cli" } # 自定义 HTTP 头；不设置 x-app 时自动补为 "cli"
 # model_context_windows = { "claude-sonnet-4-6" = 200000 }  # wire 模型 → 上下文窗口；未配置的模型按内置家族表解析，中继自定义模型名建议显式声明
@@ -488,7 +498,7 @@ api_key_env = "OPENAI_API_KEY"
 default_model = "gpt-5.2"
 models = ["gpt-5.2", "gpt-5.1"]
 style_profile = "openai_family"
-# responses_profile：OpenAI Responses 后端能力档位，共 5 档可选：
+# responses_profile：OpenAI Responses 后端能力档位，共 6 档可选：
 #   - "openai-public"（默认）：官方 /v1/responses API，发送 service_tier="auto"，思考档位词表 low..xhigh；
 #   - "responses-plaintext-reasoning"：兼容第三方端点返回的明文 reasoning.content（reasoning_text）
 #     及 response.reasoning.{delta,done} 流式事件别名，不发 service_tier，档位词表 low..xhigh；
@@ -499,8 +509,18 @@ style_profile = "openai_family"
 #     模型自主搜索可能产生额外费用，渠道不支持托管工具时请切回 codex-http-relay）；
 #   - "codex-relay-standalone-search"：继承 codex-http-relay 并保留 image_generation 生图，不声明托管
 #     web_search，改用原生 web.run 调用 /alpha/search 独立搜索端点并将搜索材料作为工具结果保存
-#     （需渠道同时支持 namespace 工具和独立搜索端点，受工具调用许可约束）。
+#     （需渠道同时支持 namespace 工具和独立搜索端点，受工具调用许可约束）；
+#   - "codex-relay-hosted-tools-with-webrun"：继承 codex-http-relay 并保留 image_generation 生图，
+#     不声明托管 web_search，改用原生 web.run 调用 /alpha/search 并按 responses_web_run_token_budget
+#     定向裁剪回填（需渠道同时支持 namespace 工具和独立搜索端点，受工具调用许可约束）。
 # responses_profile = "openai-public"
+# 渠道级能力开关（仅 openai_responses 协议生效，默认均为 true）：
+#   responses_hosted_search = false 可在 codex-relay-hosted-tools 档位下停用托管 web_search；
+#   responses_image_generation = false 可在支持生图的 codex-* 档位下停用托管 image_generation。
+# responses_hosted_search = true
+# responses_image_generation = true
+# 渠道级 web.run 定向回填预算（256–32768，省略默认 2400，仅 codex-relay-hosted-tools-with-webrun 生效）：
+# responses_web_run_token_budget = 2400
 # 系统指令默认放在顶层 instructions。GPT-6.2 起可选 developer_input 复用稳定指令前缀。
 # 启用前确认端点接受空 instructions（或配置下方占位指令），并移除 extra_body 中的 input 和 instructions。
 # responses_system_prompt_placement = "instructions"
@@ -515,7 +535,7 @@ style_profile = "openai_family"
 #   - claude：按代际映射为 adaptive effort 或固定 budget_tokens 表；
 #   - gemini：按代际映射为 thinkingLevel 或 thinkingBudget 表；
 #   - openai_responses：按所选 responses_profile 的词表降档——openai-public 与
-#     responses-plaintext-reasoning 超出 xhigh 时降为 xhigh，三个 codex-* 中转档支持 low..max
+#     responses-plaintext-reasoning 超出 xhigh 时降为 xhigh，四个 codex-* 中转档支持 low..max
 #     （ultra 在所有渠道均降为 max）。
 # reasoning_effort = "high"
 # 注意：部分思考系模型只接受默认温度或禁止传入 temperature，留空即可由上游采用默认温度。

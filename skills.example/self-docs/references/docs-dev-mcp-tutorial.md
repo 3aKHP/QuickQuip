@@ -80,9 +80,17 @@ QuickQuip 把 MCP 作为工具后端来源之一：MCP 工具与内置工具进�
 1. 建立连接：每个 server 最多尝试 3 次，间隔 2 秒。认证失败（401/403）、配置类错误与 4xx 直接报告失败；超时、网络错误与 5xx 按瞬态错误重试，可处理 Compose 冷启动时服务尚未就绪的情况；
 2. `tools/list` 拉取工具清单（分页循环），生成工具别名并按 server 级名单过滤（§4.2）；
 3. 桥接注册：`mcp_lifecycle.py` 把每个工具按别名注册进 `ToolRegistry`，来源与分类标记为 `mcp:<server_id>`，描述冠以 `[MCP/<server_id>]` 前缀；
-4. 写出状态文件（`data/mcp_status.json`），供 Web Admin 展示同一份装载结果。
+4. 写出状态文件（`data/mcp_status.json`），包含各服务的连接与协商状态、`discovered_count`、`registered_count`、`unmatched_exclude_tools`、`bindings_pending`、绑定列表（含 `legacy_alias`）以及顶层 `surface` 主面准入摘要，供 Web Admin 展示同一份装载结果。
 
-别名规则：`mcp_<server>_<tool>`（`tool_prefix` 可替换其中的 server 段）。名称里 `[A-Za-z0-9_-]` 之外的字符归一为 `_`；总长超过 64 字符时截断并追加 8 位摘要后缀。两个 server 的工具若归一后撞名，采取 fail-closed：冲突的绑定全部不注册，状态标记为配置错误。
+智能别名与去重规则：工具别名以 `tool_prefix`（缺省为 `server.id`）和远端工具名分别归一化（`[A-Za-z0-9_-]` 之外的字符替换为 `_`）后生成：
+
+- 若归一化后的工具名与前缀同名（大小写不敏感），直接生成 `mcp_<prefix>`；
+- 若工具名已以 `<prefix>_` 或 `<prefix>-` 开头（大小写不敏感），直接生成 `mcp_<tool>`，避免拼出 `mcp_foo_foo_bar` 式的重复前缀；
+- 其余情形生成 `mcp_<prefix>_<tool>`。
+
+总长度超过 64 字符时截断并追加 `_<8位SHA-1摘要>` 后缀。服务级 `include_tools`／`exclude_tools`／`allowed_tools` 过滤同时匹配远端原始工具名、去重后的当前别名以及传统拼接形式 `legacy_alias`（`mcp_<prefix>_<tool>`），保持旧配置兼容。若任意两条绑定归一后撞名，系统采取 fail-closed 策略：冲突绑定整组跳过注册，并将对应服务标记为配置错误。
+
+当远端服务在运行期推送 `notifications/tools/list_changed` 通知时，客户端会立即标记该服务绑定失效（`bindings_pending = true`）并递增绑定列举代际：在途请求中任何尚未派发的旧绑定调用会在执行前被原子拦截并返回 `{"error":"binding_revoked"}`，待重新执行 `tools/list` 刷新后，后续新请求即可使用更新后的工具定义。
 
 ### 2.2 工具可见性的三层过滤
 
@@ -92,9 +100,12 @@ QuickQuip 把 MCP 作为工具后端来源之一：MCP 工具与内置工具进�
 | 全局级 | `settings.tools.enabled` + `enabled_mode` | 组装请求时，决定暴露给模型的工具集合 |
 | 主面预算 | `settings.tools` | 按固定能力包与 MCP 服务分组准入工具 |
 
-模型使用工具前，需开启 `settings.runtime.tool_calling_enabled`，其默认值为 `false`。全局级的行为是：`enabled = []` 时使用默认名单加全部已注册 MCP 工具；非空名单中，`enabled_mode = "append"` 在默认集合上追加所列工具，`enabled_mode = "replace"` 按所列名称精确过滤，MCP 工具同样受该名单约束。空名单在两种模式下都使用默认集合。
+模型使用工具前，需开启 `settings.runtime.tool_calling_enabled`（默认 `false`）。全局级的筛选语义为：
 
-`discovery_mode = "auto"`（默认）在可延迟工具数量超过 `discovery_min_tools` 或可延迟工具 Schema 估算总体积超过 `discovery_min_schema_tokens` 时开启发现机制：首轮请求携带 `always_loaded` 常驻工具与当前会话纪元已加载工具，模型用 `tool_search`（支持关键词搜索与 `select:` 精确批量加载）或 `tool_list` 查看目录并按名加载。新加载的 MCP 工具进入下一轮请求并在同一会话纪元内跨轮保留；小工具集直接发送全部已启用工具。接入大批量 MCP 工具时，先用 server 级 `include_tools` 选择能力，再通过发现机制控制工具定义体积。实现细节见[工具发现说明](tool-discovery.md)。
+- `enabled_mode = "append"`（默认）：在默认内置工具集合与已注册 MCP 工具基础上追加 `enabled` 中显式列出的 opt-in 工具；`enabled = []` 时使用默认集合。
+- `enabled_mode = "replace"`：严格只保留 `enabled` 中列出的工具名称（MCP 工具同样受约束）；`enabled = []` 时关闭主面全部工具，不会回退到默认集合。
+
+工具集合确定后，运行时按主面预算（`settings.tools.max_main_tools`、`settings.tools.max_main_schema_tokens` 以及 128 枚协议硬顶）编译冻结 `SurfacePlan`：优先保留内置工具，再逐组准入固定到主面的能力包（`settings.tools.pinned_packs`）与直挂 MCP 服务。接入工具数量庞大或 Schema 较重的只读 MCP 服务时，先用 server 级 `include_tools`／`exclude_tools` 裁剪范围，再将整组只读工具收拢到能力包（`settings.capability_packs`），由主模型通过 `use_capability` 委派专用模型执行，保持主对话上下文轻量且前缀稳定。实现细节见[主面冻结与派发契约](tool-discovery.md)。
 
 ### 2.3 查看装载结果：`/llm mcp status`
 
