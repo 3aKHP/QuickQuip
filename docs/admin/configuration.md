@@ -556,7 +556,7 @@ QuickQuip 内部统一的 6 个思考档位（`low` → `ultra`）在发送给�
 | `cache_write_per_mtok` | 缓存写入单价（可选；无缓存写入溢价的模型可省略，回退按 `input_per_mtok` 计算） |
 
 - **计费匹配规则**：严格按 **`(provider_id, 本次请求发出的 model 名)`** 精确匹配，上游响应中如果改写了模型名称（如去掉前缀或返回日期快照名）不影响匹配。免费模型请显式填 `0`；未配置价格记录的模型会在“LLM 用量”页标记为“未定价”（成本暂计为 0）。
-- **JSON 格式版本（`format_version: 3`）**：当前导出 JSON 为版本 `3`。导入历史版本（`format_version: 1` 或 `2`）JSON 时，后端会自动升级到版本 `3`：移除已退役的 6 个 `discovery_*` 字段及 `tool_search` / `tool_list`，将空名单下的 `replace` 抬升为 `append`，补齐 `settings.tools` 预算字段与 `settings.capability_packs`；导入版本 `1` 时还会将可唯一归属的旧版全局兜底价转换到具体渠道下。导入预览报告会逐条列出所有价格与工具迁移结果（详见 [LLM 配置管理](llm-configuration.md#模型参数与引用)）。
+- **JSON 格式版本（`format_version: 3`）**：当前导出 JSON 为版本 `3`。导入历史版本（`format_version: 1` 或 `2`）JSON 时，后端会自动升级到版本 `3`：移除已退役的 `discovery_*` 与 `always_loaded`（共 6 个字段）及 `tool_search` / `tool_list`，将空名单下的 `replace` 抬升为 `append`，补齐 `settings.tools` 预算字段与 `settings.capability_packs`；导入版本 `1` 时还会将可唯一归属的旧版全局兜底价转换到具体渠道下。导入预览报告会逐条列出所有价格与工具迁移结果（详见 [LLM 配置管理](llm-configuration.md#模型参数与引用)）。
 
 ---
 

@@ -151,7 +151,7 @@ Web Admin 使用 **`YYYY-MM-DD HH:mm (备注)`** 的格式标记每一个配置�
   - **缓存价格**：若缓存单价设为 `null`（留空），计费时自动按普通输入单价计算。
 - **JSON 交换格式版本（`format_version: 3`）与历史导入迁移**：
   当前导出与校验的标准格式版本为 **`format_version: 3`**。导入历史格式（`format_version: 1` 或 `2`）JSON 时，后端会自动升级到版本 `3` 并在导入预览中逐条报告迁移结果：
-  - **工具段升级（`format_version: 1` / `2 → 3`，报告项 `tools_upgraded`）**：自动移除已退役的 6 个 `discovery_*` 字段及名单中的 `tool_search` / `tool_list`，将空名单下的 `enabled_mode = "replace"` 抬升为 `append`，并补齐 `settings.tools` 预算字段与 `settings.capability_packs` 默认结构。
+  - **工具段升级（`format_version: 1` / `2 → 3`，报告项 `tools_upgraded`）**：自动移除已退役的 `discovery_*` 与 `always_loaded`（共 6 个字段）及名单中的 `tool_search` / `tool_list`，将空名单下的 `enabled_mode = "replace"` 抬升为 `append`，并补齐 `settings.tools` 预算字段与 `settings.capability_packs` 默认结构。
   - **旧版价格归属（`format_version: 1 → 3`，报告项 `pricing_upgraded`）**：形如 `渠道ID/模型名` 的兜底价格会自动归属到对应渠道；纯模型名（无渠道前缀）的旧兜底价格仅在全库恰好仅有一个尚未定价的渠道配置了该模型时自动归属，其余条目予以移除。
 
 ---
