@@ -15,6 +15,7 @@ except ModuleNotFoundError:
     _logger = logging.getLogger(__name__)
 
 
+OUTBOUND_BLOCKED = object()
 _TRACE_MARK = "BOT_ACTION_TRACE"
 _PREVIEW_LIMIT = 120
 
@@ -135,6 +136,8 @@ def build_bot_action_trace_payload(
     messages = data.get("messages")
     chat_type, group_id, user_id = _infer_chat_fields(api, data, active)
     resolved_outcome = outcome if outcome is not None else ("failed" if exception else "sent")
+    if result is OUTBOUND_BLOCKED:
+        resolved_outcome = "blocked"
 
     return {
         "trace_id": active.trace_id,

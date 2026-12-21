@@ -5,7 +5,7 @@ from quickquip.llm.session import create_session_identity
 
 import logging
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from zoneinfo import ZoneInfo
 
 from quickquip.chat.period_serializer import (
@@ -28,10 +28,12 @@ from quickquip.llm.config import (
 from quickquip.llm.context_windows import resolve_context_window
 from quickquip.llm.config_document import resolve_model_provider
 from quickquip.llm.persona_compiler import render_persona_for_task
-from quickquip.llm.provider import LLMProviderError, LLMRequest, build_provider_client
-from quickquip.llm.response_acceptance import is_response_accepted
+from quickquip.llm.provider import LLMRequest, LLMResponse, build_provider_client
+from quickquip.llm.response_acceptance import classify_response
 from quickquip.llm.tools import LLMConversationMessage
-from quickquip.llm.usage import configuration_pricing_entry, new_usage_run_id, set_usage_scope
+from quickquip.llm.usage import (
+    configuration_pricing_entry, new_usage_run_id, report_acceptance, set_usage_scope,
+)
 from quickquip.llm.provider.metrics import measure_provider_request
 from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 
@@ -196,6 +198,45 @@ def _hop_limits(
     return available, output_cap
 
 
+_SENSITIVE_REROLLS = 1
+
+
+class ReportBlocked(RuntimeError):
+    """No deliverable report survived the output checks."""
+
+    def __init__(self) -> None:
+        super().__init__("报告内容未通过安全检查，未发送。")
+
+
+@dataclass
+class _ReportAttempt:
+    group_id: str
+    response: LLMResponse | None = None
+    outcome: str | None = None
+
+    def evaluate(self, response: LLMResponse) -> str:
+        # Production providers meter before returning. Other clients can return directly.
+        if self.response is response and self.outcome is not None:
+            return self.outcome
+        verdict = classify_response(response)
+        if verdict == "accepted":
+            text = response.text.strip()
+            try:
+                scan = scan_and_log(
+                    text, channel="summary_output", scope=self.group_id,
+                    sensitive_filter=get_filter(),
+                )
+            except Exception:
+                logger.error("summary_output: scan failed for group %s", self.group_id)
+                verdict = "discarded_scan_error"
+            else:
+                if scan.blocked or text == DEFAULT_OUTPUT_FALLBACK:
+                    verdict = "discarded_sensitive"
+        self.response = response
+        self.outcome = verdict
+        return verdict
+
+
 @measure_provider_request
 async def _run_summary_cascade(
     feature_label: str,
@@ -217,82 +258,65 @@ async def _run_summary_cascade(
     """
     hops: list[str] = []
     last_error: Exception | None = None
-
+    remaining = _SENSITIVE_REROLLS
     session = create_session_identity()
     epoch_id = create_epoch_id()
     for hop, (provider_id, model, provider_config) in enumerate(resolved, start=1):
         char_budget, output_cap = _hop_limits(provider_config, model, max_output_tokens)
         chat_log, was_truncated = _truncate_chat_log(raw_log, char_budget)
-        user_message = LLMConversationMessage(
-            role="user", content=build_user_content(chat_log, was_truncated)
-        )
+        prompt = build_user_content(chat_log, was_truncated)
         effective_config = replace(provider_config, stream_enabled=False)
-        req = LLMRequest(
-            session=session,
-            epoch_id=epoch_id,
-            model=model,
-            system_prompt=system_prompt,
-            messages=[user_message],
-            temperature=provider_config.temperature if temperature is None else temperature,
-            max_output_tokens=output_cap,
-        )
+        label = f"{provider_id}/{model}"
+        reroll = False
+        while True:
+            req = LLMRequest(
+                session=session, epoch_id=epoch_id, model=model, system_prompt=system_prompt,
+                messages=[LLMConversationMessage(role="user", content=prompt)],
+                temperature=provider_config.temperature if temperature is None else temperature,
+                max_output_tokens=output_cap,
+            )
+            attempt = _ReportAttempt(str(group_id))
+            prefix = (
+                f"{feature_label}: group {group_id} via {label} hop={hop}/{len(resolved)} "
+                f"attempt={len(hops) + 1} reroll={reroll}"
+            )
+            try:
+                client = build_provider_client(effective_config)
+                with (
+                    provider_call_priority(CallPriority.BACKGROUND, default=True),
+                    report_acceptance(attempt.evaluate),
+                ):
+                    response = await client.complete(req)
+            except Exception as exc:
+                hops.append(f"{label}:error={type(exc).__name__}")
+                logger.warning("%s provider error: %s, trying next", prefix, exc)
+                last_error = exc
+                break
 
-        try:
-            client = build_provider_client(effective_config)
-            with provider_call_priority(CallPriority.BACKGROUND, default=True):
-                response = await client.complete(req)
-            text = response.text.strip()
-            finish = (response.finish_reason or "").strip()
+            outcome = attempt.evaluate(response)
             usage_note = (
-                f"in={response.input_tokens} out={response.output_tokens} "
-                f"thinking={response.thinking_tokens}"
+                f"finish={response.finish_reason or 'n/a'} in={response.input_tokens} "
+                f"out={response.output_tokens} thinking={response.thinking_tokens}"
             )
-            hops.append(f"{provider_id}/{model}:finish={finish or 'n/a'}({usage_note})")
-            if is_response_accepted(response):
-                logger.info(
-                    "%s: generated for group %s via %s/%s hop=%d/%d "
-                    "(%d chars, finish=%s, %s)",
-                    feature_label, group_id, provider_id, model, hop, len(resolved),
-                    len(text), finish or "n/a", usage_note,
-                )
-                if hop > 1:
-                    logger.warning("%s: group %s 级联跳数 %d/%d，各跳：%s",
-                                   feature_label, group_id, hop, len(resolved), "; ".join(hops))
-                output_scan = scan_and_log(
-                    text, channel="summary_output", scope=str(group_id),
-                    sensitive_filter=get_filter(),
-                )
-                if output_scan.blocked:
-                    text = DEFAULT_OUTPUT_FALLBACK
-                return text, f"{provider_id}/{model}"
-            if text:
-                logger.warning(
-                    "%s: %s/%s hop=%d/%d non-normal finish_reason=%r "
-                    "(%d chars discarded, %s), trying next",
-                    feature_label, provider_id, model, hop, len(resolved),
-                    response.finish_reason, len(text), usage_note,
-                )
-                last_error = RuntimeError(f"non-normal finish_reason: {response.finish_reason!r}")
-            else:
-                logger.warning(
-                    "%s: %s/%s hop=%d/%d returned empty text (%s), trying next",
-                    feature_label, provider_id, model, hop, len(resolved), usage_note,
-                )
-        except LLMProviderError as exc:
-            hops.append(f"{provider_id}/{model}:error={type(exc).__name__}")
-            logger.warning(
-                "%s: %s/%s hop=%d/%d provider error: %s, trying next",
-                feature_label, provider_id, model, hop, len(resolved), exc,
-            )
-            last_error = exc
-        except Exception as exc:
-            hops.append(f"{provider_id}/{model}:error={type(exc).__name__}")
-            logger.warning(
-                "%s: %s/%s hop=%d/%d unexpected error: %s, trying next",
-                feature_label, provider_id, model, hop, len(resolved), exc,
-            )
-            last_error = exc
+            hops.append(f"{label}:{outcome}({usage_note})")
+            if outcome == "accepted":
+                text = response.text.strip()
+                logger.info("%s generated (%d chars, %s)", prefix, len(text), usage_note)
+                if len(hops) > 1:
+                    logger.warning("%s 各次尝试：%s", prefix, "; ".join(hops))
+                return text, label
+            logger.warning("%s %s (%s)", prefix, outcome, usage_note)
+            if outcome == "discarded_scan_error":
+                raise ReportBlocked()
+            if outcome == "discarded_sensitive" and remaining:
+                remaining -= 1
+                reroll = True
+                continue
+            last_error = RuntimeError(outcome)
+            break
 
+    if remaining < _SENSITIVE_REROLLS:
+        raise ReportBlocked()
     logger.error(
         "%s: group %s 级联全败（%d 跳）：%s；最后错误：%s",
         feature_label, group_id, len(resolved), "; ".join(hops), last_error,

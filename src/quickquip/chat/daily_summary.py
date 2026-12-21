@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from quickquip.chat.report_publication import BLOCKED_PARAMS, BLOCKED_SQL, record_delivery
 from quickquip.common.opt_in_groups import OptInGroupSet
 from quickquip.common.paths import DAILY_SUMMARIES_DB_PATH
 
@@ -112,74 +114,50 @@ class DailySummaryStore:
             conn.close()
 
     def get_unpublished(self) -> list[dict]:
-        """Return all summaries that have not yet been published."""
+        """Return pending summaries eligible for scheduling."""
         if self._unavailable:
             raise RuntimeError("每日总结 数据库不可用")
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT * FROM summaries WHERE published_at IS NULL ORDER BY summary_date, group_id"
+                "SELECT * FROM summaries WHERE published_at IS NULL "
+                f"AND NOT ({BLOCKED_SQL}) ORDER BY summary_date, group_id",
+                BLOCKED_PARAMS,
             ).fetchall()
             return [dict(r) for r in rows]
         finally:
             conn.close()
 
     def mark_published(
-        self,
-        group_id: int | str, summary_date: str,
-        *,
-        replacement_content: str | None = None,
-        expected_content: str | None = None,
+        self, group_id: int | str, summary_date: str,
+        *, expected: dict | None = None,
     ) -> bool:
-        """Record delivery and any replacement together, guarding against a stale row."""
         if self._unavailable:
-            raise RuntimeError("每日总结 数据库不可用")
-        published_at = datetime.now(tz=timezone.utc).isoformat()
-        conn = self._connect()
-        try:
-            cursor = conn.execute(
-                "UPDATE summaries SET published_at = ?, last_publish_error = NULL, "
-                "content = COALESCE(?, content), char_count = COALESCE(?, char_count) "
-                "WHERE group_id = ? AND summary_date = ?"
-                " AND (? IS NULL OR content = ?)",
-                (
-                    published_at, replacement_content,
-                    None if replacement_content is None else len(replacement_content),
-                    str(group_id), summary_date, expected_content, expected_content,
-                ),
-            )
-            conn.commit()
-            return cursor.rowcount > 0
-        finally:
-            conn.close()
+            raise RuntimeError("报告数据库不可用")
+        with closing(self._connect()) as conn:
+            return record_delivery(conn, (str(group_id), summary_date), expected) is not None
+
+    def mark_blocked(
+        self, group_id: int | str, summary_date: str,
+        *, expected: dict,
+    ) -> bool:
+        if self._unavailable:
+            raise RuntimeError("报告数据库不可用")
+        with closing(self._connect()) as conn:
+            return record_delivery(
+                conn, (str(group_id), summary_date), expected, blocked=True,
+            ) is not None
 
     def record_publish_failure(
-        self,
-        group_id: int | str,
-        summary_date: str,
-        error: str,
-    ) -> int:
-        """递增发布失败次数并记录最近一次错误，返回最新尝试次数。"""
+        self, group_id: int | str, summary_date: str,
+        error: str, *, expected: dict | None = None,
+    ) -> int | None:
         if self._unavailable:
-            raise RuntimeError("每日总结 数据库不可用")
-        truncated = str(error)[:500]
-        conn = self._connect()
-        try:
-            conn.execute(
-                "UPDATE summaries "
-                "SET publish_attempts = COALESCE(publish_attempts, 0) + 1, "
-                "    last_publish_error = ? "
-                "WHERE group_id = ? AND summary_date = ?",
-                (truncated, str(group_id), summary_date),
+            raise RuntimeError("报告数据库不可用")
+        with closing(self._connect()) as conn:
+            return record_delivery(
+                conn, (str(group_id), summary_date), expected, failure=error,
             )
-            row = conn.execute(
-                "SELECT publish_attempts FROM summaries WHERE group_id = ? AND summary_date = ?",
-                (str(group_id), summary_date),
-            ).fetchone()
-            conn.commit()
-            return int(row["publish_attempts"]) if row else 0
-        finally:
-            conn.close()
 
 
 class DailySummaryEnabledGroups(OptInGroupSet):

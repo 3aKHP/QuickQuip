@@ -210,3 +210,47 @@ async def test_epoch_snapshot_action_exports_state(monkeypatch, tmp_path, llm_se
     assert envelope["recorded_at"] == 1_000.0
     assert envelope["parts"]["time"] == estimate_tokens("【轮次上下文】")
     assert envelope["total_tokens"] == sum(envelope["parts"].values())
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly", "monthly"])
+@pytest.mark.parametrize("stage", ["generation", "publication"])
+async def test_manual_report_block_fails_queued_action(tmp_path, monkeypatch, kind, stage):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from quickquip.adapters.nonebot import daily_summary_plugin as plugin
+    from quickquip.app.web.action_queue import WebAdminActionQueue
+    from quickquip.chat import summary_jobs
+    from quickquip.llm.summarize import ReportBlocked
+
+    queue = WebAdminActionQueue(tmp_path / "actions.db")
+    monkeypatch.setattr(web_admin_actions, "action_queue", queue)
+    monkeypatch.setattr(web_admin_actions, "_get_bot", object)
+    enabled = SimpleNamespace(contains=lambda gid: True)
+    monkeypatch.setattr(plugin, "daily_enabled_groups", enabled)
+    monkeypatch.setattr(plugin, "_period_enabled_groups", lambda kind: enabled)
+    for prefix in ("", "_period"):
+        monkeypatch.setattr(plugin, f"_on{prefix}_cooldown", lambda gid: False)
+        monkeypatch.setattr(plugin, f"_mark{prefix}_triggered", lambda gid: None)
+    monkeypatch.setattr(plugin, "_ensure_llm_bindings", lambda: None)
+    config = SimpleNamespace(daily_summary=SimpleNamespace(min_messages=1))
+    monkeypatch.setattr(plugin, "get_llm_service", lambda: SimpleNamespace(config=config))
+    monkeypatch.setattr(plugin.chat_archive, "read_window", lambda *args: [{}])
+    generate = AsyncMock(return_value=("正文", "model"))
+    if stage == "generation":
+        generate.side_effect = ReportBlocked()
+    daily = kind == "daily"
+    func = "run_summary_generation" if daily else "run_period_generation"
+    monkeypatch.setattr(summary_jobs, func, generate)
+    send = AsyncMock(return_value=False)
+    monkeypatch.setattr(plugin, "send_long_group_message", send)
+    action = queue.enqueue(
+        "summary_now" if daily else "period_report_now",
+        {"group_id": "10001", "period_type": kind},
+    )
+    await web_admin_actions.process_web_admin_actions()
+    record = queue.get(action["id"])
+    assert record["status"] == "failed"
+    assert "未通过安全检查" in record["error"]
+    assert send.await_count == int(stage == "publication")
+    if send.await_count:
+        assert send.await_args.kwargs["report"] is True

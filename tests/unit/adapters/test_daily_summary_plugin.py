@@ -401,7 +401,9 @@ def _make_publish_deps():
 async def test_publish_one_marks_published_in_order(monkeypatch):
     """钉住发布顺序：send → mark_published；归档永不删除（1.15.2 契约）。"""
     events, fake_send = _make_publish_deps()
-    store = types.SimpleNamespace(mark_published=lambda gid, d: events.append(("mark", gid, d)))
+    store = types.SimpleNamespace(
+        mark_published=lambda gid, d, **kw: events.append(("mark", gid, d)),
+    )
 
     row = {"group_id": "10001", "summary_date": "2026-05-03", "content": "正文", "model_used": "m"}
     await summary_jobs.publish_summary_one(row, store=store, send=fake_send)
@@ -421,7 +423,9 @@ async def test_publish_one_send_failure_keeps_store_and_files(monkeypatch):
         events.append(("send", int(row["group_id"])))
         raise RuntimeError("network down")
 
-    store = types.SimpleNamespace(mark_published=lambda gid, d: events.append(("mark", gid, d)))
+    store = types.SimpleNamespace(
+        mark_published=lambda gid, d, **kw: events.append(("mark", gid, d)),
+    )
 
     row = {"group_id": "10001", "summary_date": "2026-05-03", "content": "正文", "model_used": "m"}
     await summary_jobs.publish_summary_one(row, store=store, send=failing_send)
@@ -440,7 +444,7 @@ async def test_job_publish_summaries_only_publishes_enabled_groups(monkeypatch):
     ]
     store = types.SimpleNamespace(
         get_unpublished=lambda: rows,
-        mark_published=lambda gid, d: events.append(("mark", gid, d)),
+        mark_published=lambda gid, d, **kw: events.append(("mark", gid, d)),
     )
     enabled_groups = types.SimpleNamespace(all_groups=lambda: ["10001"])
 
@@ -478,7 +482,7 @@ async def test_job_publish_summaries_skips_expired_and_exhausted_rows(monkeypatc
     marked: list[tuple[str, str]] = []
     store = types.SimpleNamespace(
         get_unpublished=lambda: rows,
-        mark_published=lambda gid, d: marked.append((gid, d)),
+        mark_published=lambda gid, d, **kw: marked.append((gid, d)),
     )
 
     await summary_jobs.publish_summaries_job(
@@ -520,8 +524,8 @@ async def test_job_publish_summaries_serializes_same_group_and_continues_on_fail
     failures: list[tuple[str, str, str]] = []
     store = types.SimpleNamespace(
         get_unpublished=lambda: rows,
-        mark_published=lambda gid, d: marked.append((gid, d)),
-        record_publish_failure=lambda gid, d, err: (failures.append((gid, d, err)) or 1),
+        mark_published=lambda gid, d, **kw: marked.append((gid, d)),
+        record_publish_failure=lambda gid, d, err, **kw: (failures.append((gid, d, err)) or 1),
     )
 
     await summary_jobs.publish_summaries_job(
@@ -737,7 +741,7 @@ async def test_job_publish_summaries_wiring_matches_signature(monkeypatch):
     )
     monkeypatch.setattr(
         daily_summary_plugin.daily_store, "mark_published",
-        lambda gid, d: marked.append((gid, d)), raising=False,
+        lambda gid, d, **kw: marked.append((gid, d)), raising=False,
     )
     monkeypatch.setattr(
         daily_summary_plugin.daily_enabled_groups,
@@ -782,7 +786,7 @@ async def test_publish_summaries_job_skips_expired_before_max_attempts_warning(c
 
 
 @pytest.mark.parametrize("kind", ["daily", "weekly"])
-async def test_scheduled_publish_stores_the_delivered_filter_fallback(tmp_path, monkeypatch, kind):
+async def test_scheduled_publish_blocks_without_sending_or_overwriting(tmp_path, monkeypatch, kind):
     from quickquip.chat.daily_summary import DailySummaryStore
     from quickquip.chat.period_report import PeriodReportStore
     from quickquip.common.bot_action_trace import current_bot_action_trace
@@ -816,11 +820,18 @@ async def test_scheduled_publish_stores_the_delivered_filter_fallback(tmp_path, 
         monkeypatch.setattr(daily_summary_plugin, "weekly_enabled_groups", enabled_groups)
         await daily_summary_plugin._job_publish_period_reports(kind)
 
-    assert sent == [(10001, DEFAULT_OUTPUT_FALLBACK, DEFAULT_OUTPUT_FALLBACK)]
+    assert sent == []
     stored = store.get(*key)
-    assert stored["published_at"] is not None
-    assert stored["content"] == DEFAULT_OUTPUT_FALLBACK
-    assert stored["char_count"] == len(DEFAULT_OUTPUT_FALLBACK)
+    assert stored["published_at"] is None
+    assert stored["content"] == original
+    assert stored["last_publish_error"] == "sensitive_output_blocked"
+    assert stored["publish_attempts"] == 0
+    args = () if kind == "daily" else (kind,)
+    assert store.get_unpublished(*args) == []
+    store.upsert(*key, DEFAULT_OUTPUT_FALLBACK)
+    assert store.get_unpublished(*args) == []
+    store.upsert(*key, "Clean", "model", "run-id")
+    assert [row["content"] for row in store.get_unpublished(*args)] == ["Clean"]
     assert stored["model_used"] == "model"
     assert stored["run_id"] == "run-id"
 
@@ -842,3 +853,147 @@ async def test_filtered_delivery_does_not_overwrite_a_regenerated_summary(tmp_pa
     current = store.get(*key)
     assert current["content"] == "Regenerated clean text"
     assert current["published_at"] is None
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_report_retries_only_state_write(tmp_path, monkeypatch, delivered):
+    from unittest.mock import AsyncMock
+    from quickquip.chat.daily_summary import DailySummaryStore
+
+    store = DailySummaryStore(tmp_path / "reports.db")
+    key = ("10001", "2026-05-03")
+    store.upsert(*key, "正文")
+    method = "mark_published" if delivered else "mark_blocked"
+    mark = getattr(store, method)
+    attempts = 0
+
+    def intermittent(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise RuntimeError("temporary failure")
+        return mark(*args, **kwargs)
+
+    monkeypatch.setattr(store, method, intermittent)
+    send = AsyncMock(return_value=delivered)
+    await summary_jobs.publish_summary_one(store.get(*key), store=store, send=send)
+    send.assert_awaited_once()
+    assert store.get_unpublished() == []
+    assert bool(store.get(*key)["published_at"]) is delivered
+
+
+@pytest.mark.parametrize("result", [True, False, OSError("offline")])
+async def test_report_write_lock_leaves_event_loop_free(tmp_path, monkeypatch, result):
+    import asyncio
+    from contextlib import closing
+    from unittest.mock import AsyncMock
+    from quickquip.chat.daily_summary import DailySummaryStore
+
+    store = DailySummaryStore(tmp_path / "daily.db")
+    key = ("10001", "2026-05-03")
+    store.upsert(*key, "正文")
+    row = store.get(*key)
+    connect = store._connect
+    loop = asyncio.get_running_loop()
+    writing = asyncio.Event()
+    writes = 0
+
+    def trace(sql):
+        nonlocal writes
+        if sql.startswith("UPDATE"):
+            writes += 1
+            loop.call_soon_threadsafe(writing.set)
+
+    def traced_connect():
+        conn = connect()
+        conn.set_trace_callback(trace)
+        return conn
+
+    send = AsyncMock(side_effect=[result])
+    with closing(connect()) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(store, "_connect", traced_connect)
+        task = asyncio.create_task(summary_jobs.publish_summary_one(row, store=store, send=send))
+        try:
+            # The loop must be able to release the lock during the first UPDATE.
+            await asyncio.wait_for(writing.wait(), timeout=3)
+        finally:
+            lock.rollback()
+            await task
+    assert writes == 1
+    send.assert_awaited_once()
+    saved = store.get(*key)
+    assert bool(saved["published_at"]) is (result is True)
+    assert saved["publish_attempts"] == int(isinstance(result, OSError))
+    assert (saved["last_publish_error"] == "sensitive_output_blocked") is (result is False)
+
+
+async def test_concurrent_daily_reports_isolate_budget_and_persist_only_clean_results(
+    tmp_path, monkeypatch,
+):
+    import asyncio
+    from quickquip.chat.daily_summary import DailySummaryStore
+    from quickquip.llm import summarize, usage
+    from quickquip.llm.config import DailySummaryConfig
+    from quickquip.llm.provider import LLMResponse
+    from quickquip.llm.provider.base import BaseProviderClient
+    from quickquip.llm.usage_store import LLMUsageStore
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+    from quickquip.llm.config import LLMConfig, PersonaConfig, ProviderConfig
+
+    store = DailySummaryStore(tmp_path / "daily.db")
+    usage_db = LLMUsageStore(tmp_path / "usage.db")
+    monkeypatch.setattr("quickquip.llm.usage_store.usage_store", usage_db)
+    sensitive = make_sensitive_filter(tmp_path, "block", "花生")
+    monkeypatch.setattr(summarize, "get_filter", lambda: sensitive)
+    config = LLMConfig(
+        daily_summary=DailySummaryConfig(min_messages=1),
+        providers={"a": ProviderConfig(
+            id="a", protocol="openai", base_url="https://example.test/v1",
+            api_key_env="A_KEY", default_model="m1", models=["m1"],
+        )},
+        personas={"default": PersonaConfig(
+            id="default", display_name="默认", system_prompt="测试",
+        )},
+    )
+    messages = [{"ts": 1600000000.0, "sender": "A", "text": "消息"}]
+    counts = {"10001": 0, "10002": 0}
+    key = "2026-05-03"
+    store.upsert("10002", key, "旧正文", "original", "previous")
+
+    class Client(BaseProviderClient):
+        async def _complete_non_stream(self, request):
+            await asyncio.sleep(0)
+            gid = next(g for g in counts if g in request.messages[0].content)
+            counts[gid] += 1
+            text = "恢复正文" if gid == "10001" and counts[gid] == 2 else "鲜花生长"
+            return LLMResponse(text=text, model=request.model)
+
+    monkeypatch.setattr(summarize, "build_provider_client", Client)
+    svc = types.SimpleNamespace(
+        config=config,
+        get_group_settings=lambda gid: types.SimpleNamespace(
+            provider_id="a", model="m1", persona_id="default",
+        ),
+    )
+    await asyncio.gather(*(
+        summary_jobs.generate_summary_one(
+            gid, 0, 1, gid, key, svc=svc, store=store,
+            collector=types.SimpleNamespace(read_window=lambda *args: messages),
+            stats_tracker=types.SimpleNamespace(get_stats=lambda gid: None),
+        )
+        for gid in counts
+    ))
+    await usage.drain_usage_tasks()
+    assert counts == {"10001": 2, "10002": 2}
+    assert store.get("10001", key)["content"] == "恢复正文"
+    assert store.get("10002", key)["content"] == "旧正文"
+    assert store.get("10002", key)["run_id"] == "previous"
+    with usage_db.connect() as conn:
+        rows = conn.execute(
+            "SELECT group_id, run_id, response_outcome FROM llm_usage_events"
+        ).fetchall()
+    assert len(rows) == 4
+    assert len({r["run_id"] for r in rows}) == 2
+    for row in rows:
+        assert (row["run_id"] == store.get("10001", key)["run_id"]) == (row["group_id"] == "10001")

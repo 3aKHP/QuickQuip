@@ -8,6 +8,9 @@ from fastapi.responses import PlainTextResponse
 
 from quickquip.app.web.audit import audit_logger
 from quickquip.app.web.generation_log import generation_log_response
+from quickquip.chat.report_publication import (
+    BLOCKED_PARAMS, blocked_projection, publication_blocked,
+)
 from quickquip.common.paths import PERIOD_REPORTS_DB_PATH
 
 router = APIRouter()
@@ -59,15 +62,17 @@ def list_period_reports(group_id: str, period_type: str):
         return []
     conn = _connect()
     try:
+        blocked = blocked_projection(conn, "period_reports")
         rows = conn.execute(
-            """SELECT group_id, period_type, period_key, generated_at, published_at,
-                      model_used, char_count
+            f"""SELECT group_id, period_type, period_key, generated_at, published_at,
+                      model_used, char_count,
+                      ({blocked}) AS publication_blocked
                FROM period_reports
                WHERE group_id = ? AND period_type = ?
                ORDER BY period_key DESC""",
-            (group_id, period_type),
+            (*BLOCKED_PARAMS, group_id, period_type),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r, publication_blocked=bool(r["publication_blocked"])) for r in rows]
     finally:
         conn.close()
 
@@ -88,7 +93,9 @@ def get_period_report(group_id: str, period_type: str, period_key: str):
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="period report not found")
-        return dict(row)
+        result = dict(row)
+        result["publication_blocked"] = publication_blocked(result)
+        return result
     finally:
         conn.close()
 
