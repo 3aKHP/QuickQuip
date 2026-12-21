@@ -99,7 +99,7 @@
               :key="item.key"
               class="side-nav__item qq-selectable"
               :class="{ active: section === item.key }"
-              @click="section = item.key"
+              @click="selectSection(item.key)"
             >
               <UiIcon :name="item.icon" :size="15" />
               <span class="side-nav__item-text">{{ item.label }}</span>
@@ -169,8 +169,15 @@
             <StylesPanel v-show="activeSubTab === 'all' || activeSubTab === 'styles'" />
           </template>
           <template v-else-if="section === 'tools'">
-            <McpPanel v-show="activeSubTab === 'all' || activeSubTab === 'mcp'" />
-            <CapabilityPacksPanel v-show="activeSubTab === 'all' || activeSubTab === 'tools'" />
+            <McpPanel
+              v-show="activeSubTab === 'all' || activeSubTab === 'mcp'"
+              @create-pack="onCreatePackFromServer"
+              @open-pack="onOpenPack"
+            />
+            <CapabilityPacksPanel
+              v-show="activeSubTab === 'all' || activeSubTab === 'packs'"
+              ref="capabilityPacksRef"
+            />
             <SettingsGroup v-show="activeSubTab === 'all' || activeSubTab === 'tools'" :blocks="SETTINGS_BLOCKS.tools" />
             <UiCard v-show="activeSubTab === 'all' || activeSubTab === 'tools'" padding="lg" class="group-history-card">
               <h3 class="group-history-card__title">
@@ -241,15 +248,36 @@
       </main>
     </div>
 
-    <div v-if="store.dirty.value && !store.conflict.value" class="unsaved-bar" role="status">
-      <span class="unsaved-bar__text">
-        <span class="unsaved-bar__dot" />
-        草稿有未保存修改（按 Ctrl+S 快速保存）
-      </span>
-      <div class="unsaved-bar__actions">
-        <UiButton size="sm" variant="ghost" :disabled="store.busy.value" @click="reload">放弃修改</UiButton>
-        <UiButton size="sm" variant="primary" icon="Save" :loading="store.saving.value" :disabled="store.busy.value" @click="save">保存草稿</UiButton>
-      </div>
+    <div v-if="store.document.value && !store.conflict.value && (store.dirty.value || (store.status.value !== null && !store.inSync.value) || store.activeOperation.value)" class="unsaved-bar" role="status">
+      <template v-if="store.dirty.value">
+        <span class="unsaved-bar__text">
+          <span class="unsaved-bar__dot" />
+          草稿有未保存修改（按 Ctrl+S 快速保存）
+        </span>
+        <div class="unsaved-bar__actions">
+          <UiButton size="sm" variant="ghost" :disabled="store.busy.value" @click="reload">放弃修改</UiButton>
+          <UiButton size="sm" variant="primary" icon="Save" :loading="store.saving.value" :disabled="store.busy.value" @click="save">保存草稿</UiButton>
+        </div>
+      </template>
+      <template v-else-if="store.activeOperation.value">
+        <span class="unsaved-bar__text">
+          <UiIcon name="Loader2" :size="14" class="spin" />
+          配置任务正在应用到 Bot…
+        </span>
+        <div class="unsaved-bar__actions">
+          <UiButton size="sm" variant="ghost" @click="section = 'publish'">查看进度</UiButton>
+        </div>
+      </template>
+      <template v-else>
+        <span class="unsaved-bar__text">
+          <span class="unsaved-bar__dot unsaved-bar__dot--ready" />
+          草稿已保存（{{ store.draftLabel.value }}），尚未应用到 Bot
+        </span>
+        <div class="unsaved-bar__actions">
+          <UiButton size="sm" variant="ghost" @click="section = 'publish'">查看差异</UiButton>
+          <UiButton size="sm" variant="primary" icon="Rocket" :loading="store.applying.value" :disabled="store.busy.value" @click="apply">应用到 Bot</UiButton>
+        </div>
+      </template>
     </div>
   </div>
 </template>
@@ -285,6 +313,7 @@ const store = getLlmConfigStore(api)
 provideLlmConfigStore(store)
 
 const scrollAreaEl = ref<HTMLElement | null>(null)
+const capabilityPacksRef = ref<InstanceType<typeof CapabilityPacksPanel> | null>(null)
 
 const providerCount = computed(() =>
   Array.isArray(store.document.value?.providers) ? store.document.value.providers.length : 0,
@@ -312,6 +341,8 @@ const SECTION_ALIASES: Record<string, { section: string; subTab?: string }> = {
   context: { section: 'conversation', subTab: 'memory' },
   styles: { section: 'conversation', subTab: 'styles' },
   mcp: { section: 'tools', subTab: 'mcp' },
+  packs: { section: 'tools', subTab: 'packs' },
+  capability_packs: { section: 'tools', subTab: 'packs' },
   skills: { section: 'tools', subTab: 'skills' },
   group_history: { section: 'tools', subTab: 'tools' },
   routes: { section: 'reports' },
@@ -336,10 +367,11 @@ const SUB_TABS: Record<string, { key: string; label: string }[]> = {
     { key: 'styles', label: '回复风格' },
   ],
   tools: [
-    { key: 'all', label: '全部视图' },
     { key: 'mcp', label: 'MCP 服务与状态' },
+    { key: 'packs', label: '能力包' },
     { key: 'tools', label: '工具与搜索' },
     { key: 'skills', label: 'Skill 运行时' },
+    { key: 'all', label: '全部视图' },
   ],
   publish: [
     { key: 'all', label: '全部视图' },
@@ -395,28 +427,47 @@ const route = useRoute()
 const router = useRouter()
 const activeSubTab = ref('all')
 
+const DEFAULT_SUB_TAB: Record<string, string> = {
+  tools: 'mcp',
+}
+
+function defaultSubTabFor(sectionKey: string): string {
+  return DEFAULT_SUB_TAB[sectionKey] || 'all'
+}
+
 function resolveQuerySection(raw: unknown): { section: string; subTab: string } {
   const key = String(raw ?? '')
   const alias = SECTION_ALIASES[key]
-  if (alias) return { section: alias.section, subTab: alias.subTab || 'all' }
-  return { section: VALID_SECTIONS.has(key) ? key : 'providers', subTab: 'all' }
+  if (alias) return { section: alias.section, subTab: alias.subTab || defaultSubTabFor(alias.section) }
+  const target = VALID_SECTIONS.has(key) ? key : 'providers'
+  return { section: target, subTab: defaultSubTabFor(target) }
 }
 
 const initialResolved = resolveQuerySection(route.query.section)
 const section = ref(initialResolved.section)
 activeSubTab.value = initialResolved.subTab
 
+function selectSection(key: string) {
+  section.value = key
+  activeSubTab.value = defaultSubTabFor(key)
+}
+
 watch(
   () => route.query.section,
   next => {
     const resolved = resolveQuerySection(next)
-    if (section.value !== resolved.section) section.value = resolved.section
-    if (resolved.subTab !== 'all') activeSubTab.value = resolved.subTab
+    if (section.value !== resolved.section) {
+      section.value = resolved.section
+      activeSubTab.value = resolved.subTab
+      return
+    }
+    const alias = SECTION_ALIASES[String(next ?? '')]
+    if (alias?.subTab) activeSubTab.value = alias.subTab
   },
 )
 watch(section, value => {
   const validSubs = SUB_TABS[value]?.map(t => t.key) || ['all']
-  if (!validSubs.includes(activeSubTab.value)) activeSubTab.value = 'all'
+  if (!validSubs.includes(activeSubTab.value)) activeSubTab.value = defaultSubTabFor(value)
   if (route.query.section !== value) router.replace({ query: { ...route.query, section: value } })
   // 页面级滚动为主：切分区回到页面顶部（.content 是 App 壳层的页面滚动容器）
   void nextTick(() => {
@@ -424,6 +475,48 @@ watch(section, value => {
     if (scroller instanceof HTMLElement) scroller.scrollTo({ top: 0 })
   })
 })
+
+function onCreatePackFromServer(payload: { serverId: string; toolNames: string[] }) {
+  const settings = store.document.value?.settings
+  const existing = isObject(settings) && isObject(settings.capability_packs) ? settings.capability_packs : {}
+  const currentPacks = Array.isArray(existing.packs) ? existing.packs.filter(isObject) : []
+  const usedIds = new Set(currentPacks.map(pack => String(pack.id ?? '').trim()))
+  const baseId = payload.serverId.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^[^a-z0-9]+/, '').slice(0, 28) || 'pack'
+  let packId = baseId
+  let suffix = 2
+  while (usedIds.has(packId)) {
+    packId = `${baseId.slice(0, 28)}_${suffix++}`
+  }
+  const uniqueTools = [...new Set(payload.toolNames)]
+  const maxTools = Math.min(64, Math.max(32, uniqueTools.length))
+  const nextPacks = [
+    ...currentPacks,
+    {
+      id: packId,
+      description: '',
+      mcp_server_id: payload.serverId,
+      enabled: true,
+      hide_from_main: true,
+      max_tools: maxTools,
+      instructions: '',
+      skills: [],
+      allowed_tools: uniqueTools.slice(0, maxTools),
+    },
+  ]
+  store.updateSettingsSection('capability_packs', { ...existing, packs: nextPacks })
+  activeSubTab.value = 'packs'
+  void nextTick(() => {
+    capabilityPacksRef.value?.selectPackByIndex(nextPacks.length - 1, true)
+    void capabilityPacksRef.value?.refresh()
+  })
+}
+
+function onOpenPack(packId: string) {
+  activeSubTab.value = 'packs'
+  void nextTick(() => {
+    capabilityPacksRef.value?.selectPackById(packId)
+  })
+}
 
 const currentMeta = computed(() => SECTION_META[section.value] || null)
 const currentSubTabs = computed(() => SUB_TABS[section.value] || [])
@@ -1043,6 +1136,10 @@ onUnmounted(() => {
   border-radius: 50%;
   background: var(--qq-warn);
   flex-shrink: 0;
+}
+
+.unsaved-bar__dot--ready {
+  background: var(--qq-primary);
 }
 
 .unsaved-bar__actions {
