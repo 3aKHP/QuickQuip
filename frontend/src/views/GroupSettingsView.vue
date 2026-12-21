@@ -255,7 +255,7 @@
                   <label>
                     思考档位
                     <span v-if="draftTriState.reasoning_effort !== null" class="override-badge">已覆盖</span>
-                    <UiInfoTip text="该会话的思考档位覆盖（等效群内指令 /llm effort）：六档 low/medium/high/xhigh/max/ultra；选「跟随 provider 配置档」即沿用 LLM 配置 中生效 provider 的 reasoning_effort，provider 留空时回模型默认档（不发送思考参数）。若切换后出现 400 等 4xx 错误，说明该渠道或模型不支持此档位，切回「跟随 provider 配置档」（或群内发送 /llm effort default）即可恢复。" />
+                    <UiInfoTip text="该会话的思考档位覆盖（等效会话指令 /llm effort）：六档 low/medium/high/xhigh/max/ultra；选「跟随 provider 配置档」即沿用 LLM 配置 中生效 provider 的 reasoning_effort，provider 留空时回模型默认档（不发送思考参数）。若切换后出现 400 等 4xx 错误，说明该渠道或模型不支持此档位，切回「跟随 provider 配置档」（或在对应会话发送 /llm effort default）即可恢复。" />
                   </label>
                   <select v-model="draftTriState.reasoning_effort">
                     <option :value="null">跟随 provider 配置档（当前：{{ effortFollowHint }}）</option>
