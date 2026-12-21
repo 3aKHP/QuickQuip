@@ -6,6 +6,60 @@
 
 （暂无）
 
+## [1.17.0] - 2026-12-21
+
+本版为 **v1.17「分层工坊／能力编排更新」** 首个正式版本，交付 **只读能力包与版本化冻结主面、群级与渠道级并发调度、OpenAI Responses 中转加固与客户端定向搜索 `web.run`、上游审核拦截容错与敏感词／报告安全防线，以及贴吧 SQLite 帖子池与可视化配置管理**。
+
+> [!IMPORTANT]
+> **1.16.5 → 1.17.0 包含配置格式升级与默认行为变化，升级前请先停服并备份。**
+>
+> 1. **停服与备份**：停止 Bot 与 Web Admin，备份根 `.env`、`config/`（含 `config/managed/config.db`）与 `data/`（含 `data/llm.db`、`data/config_runtime.db` 与 `data/tieba/`）。
+> 2. **LLM 配置升至 Format v3 与主会话工具发现退役**：
+>    - 正式退役主会话 `tool_search`／`tool_list` 与 `settings.tools.discovery_*`／`always_loaded` 配置，改由版本化冻结主面（`pinned_packs`、`max_main_tools`、`max_main_schema_tokens`）与只读能力包委派（`capability_packs`／`use_capability`）承接。
+>    - `config/managed/config.db` 保持 Schema 4，无需离线迁移命令；读取或导入 Format v1／v2 配置时自动升级为 Format v3（移除退役字段与工具名，旧版 `enabled_mode = "replace"` 搭配空名单会自动抬升为 `append`；升级后显式设置 `replace` 搭配空名单将关闭全部主面工具）。接入大量只读 MCP 工具的部署，建议在后台“LLM 配置 → 工具与技能 → 能力包”将其折叠为能力包。
+> 3. **并发、限流、报告重试与贴吧配置默认变化**：
+>    - 群聊默认开启 3 路并发对话（`runtime.group_max_concurrency = 3`，可配 1–16；私聊保持单路串行）；`llm_chat` 显式限流默认改为按群／私聊独立分桶（单群 24 次／分、单人 4 次／分）并附冷却提示。
+>    - 日报、群周报与群月报生成时若命中敏感词拦截，会先由当前模型重生成一次，仍未通过则尝试后续候选模型（额外调用可能产生费用）；发布受阻时保留存档、标注拦截状态并停止自动补发。
+>    - 贴吧运行配置迁入 `config/tieba.toml`（支持后台可视化编辑及 `qqconf`／`qqsync` 同步）；未创建该文件的存量部署继续自动回退读取 `.env` 贴吧变量。
+> 4. **运行库自动迁移与回退至 1.16.5 限制**：
+>    - 启动时自动升级 `data/llm.db`（`agent` schema `5 → 7`，新增提交序表 `conversation_publication`、提交序号与纪元水位列及内置搜索摘要列）、`data/chat_archive.db`（新增发言人检索索引），并将旧 `data/tieba/pool.json` 自动迁入 SQLite（`data/tieba/pool.db`）。
+>    - 如需回退至 `1.16.5`，请停止新版后**使用升级前备份恢复 `data/llm.db`**；若在 `1.17.0` 中初始化、保存或应用过 LLM 配置，须**一并从升级前备份恢复 `config/managed/config.db` 与配套的 `data/config_runtime.db`**（`1.16.5` 严格校验会拒绝 Format v3 配置文档）。
+
+### 新增
+
+- **只读能力包编排与版本化冻结主面**：新增 `capability_packs`／`use_capability` 委派入口与 `<capability_catalog>` 领域目录，可将大型只读 MCP 折叠进独立子循环执行，支持包级 `instructions` 与关联 `skills` 正文下沉及双层工具数量／Schema 体积护栏；主面声明随纪元原子冻结并支持实时原子 MCP 撤权、MCP 工具别名智能去重与 `tools/list_changed` 自动刷新。
+- **群级并发对话与提交序回放**：新增 `runtime.group_max_concurrency`（群聊默认 3 并发、可配 1–16，私聊固定单并发），支持多成员并行提问、同用户单飞排队不占群槽、被动唤醒让路与显式 `@` 抢占；升级对话持久化与回放为按全局单调 `commit_seq` 展开完整已发布单元，并在 2048 行裁剪中保护在途 Loop；同群发送改为逐 Turn 批次串行发送与精确助手行回执回填。
+- **渠道级并发调度与优先级排队**：LLM 渠道新增可选 `max_concurrency` 并发上限（支持 TOML 与 Web Admin 热发布），按物理 HTTP 请求粒度统一调度多群与后台任务，提供优先级排队（显式交互 > 被动唤醒 > 后台任务，含防饥饿晋级）、按端点隔离的 `Retry-After` 429 冷却及分段耗时日志。
+- **上游前置审核拦截容错与错误文案收敛**：首轮请求遇到上游审核拦截（HTTP 400／403）时自动剥离群聊【现场】上下文与近期缓冲图片重试一次，成功后按群与渠道推进污染水位跳过旧消息；收敛群聊与单发命令的上游错误回复文案（隐藏原始错误 JSON 与请求 ID），支持按渠道／模型配置 `moderation_rejection_patterns` 覆写或关闭审核识别。
+- **OpenAI Responses 协议增强与 `web.run` 定向搜索**：
+  - 新增 `codex-relay-hosted-tools-with-webrun` 档位，继承中转原生生图能力并将托管联网搜索替换为客户端 `web.run`，支持按模型匹配工具描述、按来源定向阅读（命中优先与超长行首尾保留切片）、连续无新增证据提示及可选 `responses_web_run_token_budget` 预算配置（默认 2400 tokens）。
+  - 支持按渠道独立开关托管联网搜索（`responses_hosted_search`）与托管生图（`responses_image_generation`）、配置 `responses_system_prompt_placement = "developer_input"` 维持前缀缓存、配置单行顶层占位指令（`responses_instructions_placeholder`），以及开启能力包跨任务缓存复用（`responses_capability_pack_cache`）。
+- **贴吧结构化配置与后台编辑面板**：新增 `config/tieba.toml` 管理采集来源、同步间隔、帖子池与抽帖参数（纳入 `qqconf`／`qqsync` 管理，缺失时自动回退 `.env`），并在 Web Admin 贴吧页新增“贴吧配置”可视化编辑面板。
+
+### 变更
+
+- **退役主会话动态工具发现与 Format v3 升级**：LLM 配置交换格式升级至 Format v3，正式退役主会话 `tool_search`／`tool_list` 与旧 `discovery_*` 字段，并同步更新 `qqconf`、`qqsync` 与 Web Admin 配置表单；修复关闭 `auto_search` 后主面未移除 `search_web` 的问题。
+- **Web Admin MCP 与能力包主从分栏重构**：重构“LLM 配置 → 工具与技能”中的 MCP 服务与能力包面板为主从分栏布局，新增独立“能力包”子分节、底部吸顶“应用到 Bot”操作条、MCP 服务下拉选择、一键生成能力包及工具／Skill 名单批量粘贴录入。
+- **贴吧帖子池迁至 SQLite**：帖子池存储由 `pool.json` 迁至 SQLite WAL（`data/tieba/pool.db`），消除 Bot、Web Admin 与登录脚本并发写互相覆盖的问题，并在启动时自动迁移旧数据。
+- **OpenAI Responses 流式处理诊断与结构整理**：新增脱敏流核验诊断以区分 HTTP 传输与流式响应校验结果，重构证据收集与参数分片累计减少重复拼接，并优化 SSE 逐行扫描为线性时间。
+
+### 修复
+
+- **日报与周期报告敏感词拦截修复**：修复日报、群周报与群月报命中拦截词后误将聊天兜底文案存为待发布正文或误发聊天提示的问题；生成阶段引入限次重生成与候选模型降级，发布受阻时保留存档、停止自动补发并在后台展示拦截状态与生成尝试记录。
+- **敏感词过滤与来源剥离加固**：修复纯 ASCII 敏感词在英文短语与域名中的高频子串误拦截，保留中文去空白子串召回，`scrub()` 改为原文就地替换不破坏空格、大小写与 JSON 工具格式；内置搜索来源标题或 URL 命中敏感词时仅剥离命中来源而保留干净正文；补齐日报与周／月报模型输入预清洗。
+- **OpenAI Responses 流与中转兼容全面修复**：修复中转流事件跳号、正文末尾增量与结束事件同序号、多段思考终态重复回填摘要、`web_search_call` 缺少或空 `action` 导致整次响应（含原生生图）被丢弃的问题；修复特殊换行符（U+2028／U+0085）、UTF-8 BOM 与损坏 SSE 帧的解析边界，并在进入工具循环前严格核验完整批次终态、工具身份与非空白参数；修复后台渠道面板 Responses 开关联动展示。
+- **群聊并发限流、生图上限与 Agent 护栏修复**：调整 `llm_chat` 默认限流至按群／私聊独立分桶并输出带冷却提示；模型原生生图单图上限由 4 MiB 提至 8 MiB 并自动后台压缩（透明图优先 WebP，其余高质量 JPEG），无法送达且无正文时返回明确原因提示；答疑唤醒（`awakening_qa`）补充近 180 秒脱敏邻近上下文与 `@` 目标；被动与无聊唤醒增加全链路执行预算；`search_group_history` 支持仅按发言人检索并补齐归档索引与零命中游标修复。
+- **多协议内置搜索与 `web.run` 阅读修复**：修复 Claude 内置搜索与外部工具混用时同循环内丢失前序搜索结果的问题；修复三协议跨用户回合追问来源时看不到历史内置检索词与链接的问题；修复 `web.run` 定向阅读遗漏长网页后段命中的问题。
+- **配置同步兼容修复**：修复 `qqsync` 在旧版配置库缺失新增默认字段时，安装、回滚与恢复校验误报 `revision_conflict` 的问题。
+
+### 安全
+
+- **前端依赖安全更新**：升级前端 `dompurify` 至无已知高危漏洞版本，通过生产依赖安全审计。
+
+### 预置 Skill 变动
+
+`self-docs` 路由表补齐安装、配置同步／工作副本、存储迁移、MCP 接入等 10 篇公开文档入口，并同步能力编排、Format v3、并发调度、Responses 档位与参数、贴吧配置及 ADR-0033 等全量公开文档副本。已安装副本可通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py` 检查，再加 `--apply` 更新；操作见 [Skill 管理](docs/admin/skills.md)。
+
 ## [1.16.5] - 2026-12-04
 
 本版作为 **v1.16 系列收口定型版**，交付 **Markdown 长期记忆与群归档历史调查、Persona v3 人格体系、原始语音转码、Web Admin 环境变量管理与 7 域信息架构／交互动效重构**，并完成公开部署与 OneBot 协议端解耦、工具发现与四协议兼容性加固以及全局敏感词出口守卫。
@@ -1234,7 +1288,8 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
 - 初始化项目骨架：NoneBot2 + OneBot V11，规则驱动回复
 - 时区猜测、复读检测、好姐姐接龙、文字 meme 回复
 
-[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.16.5...HEAD
+[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.0...HEAD
+[1.17.0]: https://github.com/3aKHP/QuickQuip/compare/v1.16.5...v1.17.0
 [1.16.5]: https://github.com/3aKHP/QuickQuip/compare/v1.16.4...v1.16.5
 [1.16.4]: https://github.com/3aKHP/QuickQuip/compare/v1.16.3...v1.16.4
 [1.16.3]: https://github.com/3aKHP/QuickQuip/compare/v1.16.2...v1.16.3
