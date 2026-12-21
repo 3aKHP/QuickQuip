@@ -95,11 +95,15 @@ async def test_screenshot_quote_name_fallback_and_command_retained(tmp_path, mon
         await matcher.handlers[0](event)
     row = store.get_by_seq(10001, 1)
     assert row["content_display"] == "/remember @可用名称 [图片]"
-    assert "@QQ23456" not in str(matcher.sent[-1])
+    assert matcher.sent[-1].data["text"] == "已收藏（本群共 1 条语录）"
+    assert "/remember" not in matcher.sent[-1].data["text"]
+    assert "@可用名称" not in matcher.sent[-1].data["text"]
     # Literal CQ inside a new text segment is sent as text on historical reads.
     reply.message = Message([MessageSegment.text("[CQ:at,qq=23456]")])
     with pytest.raises(Finished):
         await matcher.handlers[0](event)
+    assert matcher.sent[-1].data["text"] == "已收藏（本群共 2 条语录）"
+    assert "[CQ:" not in matcher.sent[-1].data["text"]
     event.reply = None
     event.get_message = lambda: Message("/quote 2")
     with pytest.raises(Finished):

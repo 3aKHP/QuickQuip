@@ -271,3 +271,57 @@ async def test_rule_switch_not_applied_without_group_id(frozen_now):
     result = await resolve_reply("神临", user_id=123, sender_name="n", now=frozen_now)
     assert result is not None
     assert result["rule_name"] == "itest_arrival"
+
+
+def test_repeat_output_silences_blocked_copy_and_trim(monkeypatch, tmp_path):
+    from quickquip.common import sensitive_filter as sf_module
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    monkeypatch.setattr(
+        sf_module, "get_filter", lambda: make_sensitive_filter(tmp_path, "block", "违禁词")
+    )
+
+    assert message_pipeline.resolve_repeat_reply("包含违禁词", user_id=1, group_id=7201) is None
+    assert message_pipeline.resolve_repeat_reply("包含违禁词", user_id=2, group_id=7201) is None
+
+    assert message_pipeline.resolve_repeat_reply("违禁词尾巴", user_id=1, group_id=7202) is None
+    assert message_pipeline.resolve_repeat_reply("违禁词尾巴", user_id=1, group_id=7202) is None
+
+    # Trailing rich segment may be trimmed instead of text[-1], leaving text intact.
+    fp = "包含违禁词[CQ:face,id=264]"
+    assert message_pipeline.resolve_repeat_reply(
+        "包含违禁词", user_id=1, group_id=7203, repeat_fingerprint=fp
+    ) is None
+    assert message_pipeline.resolve_repeat_reply(
+        "包含违禁词", user_id=1, group_id=7203, repeat_fingerprint=fp
+    ) is None
+
+    assert message_pipeline.resolve_repeat_reply("普通复读", user_id=1, group_id=7204) is None
+    copy_ok = message_pipeline.resolve_repeat_reply("普通复读", user_id=2, group_id=7204)
+    assert copy_ok is not None
+    assert copy_ok["repeat_action"] == RepeatAction.COPY_ORIGINAL
+    assert copy_ok["reply"] == "普通复读"
+
+    assert message_pipeline.resolve_repeat_reply("普通复读啊", user_id=1, group_id=7205) is None
+    trim_ok = message_pipeline.resolve_repeat_reply("普通复读啊", user_id=1, group_id=7205)
+    assert trim_ok is not None
+    assert trim_ok["repeat_action"] == RepeatAction.TRIM_LAST
+    assert trim_ok["reply"] == "普通复读"
+
+
+def test_repeat_output_allows_soft_hit_and_logs_channel(monkeypatch, tmp_path, caplog):
+    from quickquip.common import sensitive_filter as sf_module
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    monkeypatch.setattr(
+        sf_module, "get_filter", lambda: make_sensitive_filter(tmp_path, "soft", "敏感词")
+    )
+
+    with caplog.at_level("INFO", logger=sf_module.__name__):
+        assert message_pipeline.resolve_repeat_reply("包含敏感词", user_id=1, group_id=7206) is None
+        result = message_pipeline.resolve_repeat_reply("包含敏感词", user_id=2, group_id=7206)
+
+    assert result is not None
+    assert result["repeat_action"] == RepeatAction.COPY_ORIGINAL
+    assert result["reply"] == "包含敏感词"
+    assert "sensitive_filter[repeat_output] soft-flagged scope=7206" in caplog.text

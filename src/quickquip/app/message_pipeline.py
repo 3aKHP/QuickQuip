@@ -72,6 +72,7 @@ from quickquip.chat.awakening import (
 )
 from quickquip.chat.offline_messages import OfflineMessageStore
 from quickquip.chat.group_quotes import GroupQuoteStore
+from quickquip.common import sensitive_filter as _sensitive_filter
 from quickquip.common.message_deduper import RecentMessageDeduper
 from quickquip.common.paths import (
     CONFIG_GAMES_TOML,
@@ -286,8 +287,28 @@ def resolve_repeat_reply(
     action = result.get("repeat_action")
     if action == RepeatAction.COPY_ORIGINAL:
         result["reply"] = text
+        if _sensitive_filter.scan_and_log(
+            text, channel="repeat_output", scope=str(group_id)
+        ).blocked:
+            return None
     elif action == RepeatAction.TRIM_LAST:
-        result["reply"] = text[:-1]
+        trimmed = text[:-1]
+        result["reply"] = trimmed
+        if _sensitive_filter.scan_and_log(
+            trimmed, channel="repeat_output", scope=str(group_id)
+        ).blocked:
+            return None
+        # When non-text segments are present, the adapter trims the last
+        # content unit (e.g. a trailing face) rather than text[-1], so the
+        # full projected text may survive intact in the outbound message.
+        if (
+            repeat_fingerprint is not None
+            and repeat_fingerprint.strip() != text.strip()
+        ):
+            full_scan = _sensitive_filter.get_filter().scan(text)
+            if full_scan.blocked:
+                _sensitive_filter.log_hits("repeat_output", str(group_id), full_scan)
+                return None
     return result
 
 
