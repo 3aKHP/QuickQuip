@@ -5,7 +5,7 @@ import StringListEditor from '@/components/llm-config/StringListEditor.vue'
 import McpPanel from '@/components/llm-config/McpPanel.vue'
 import CapabilityPacksPanel from '@/components/llm-config/CapabilityPacksPanel.vue'
 import LlmConfigView from '@/views/LlmConfigView.vue'
-import { createLlmConfigStore, LLM_CONFIG_STORE } from '@/composables/useLlmConfigStore'
+import { createLlmConfigStore, getLlmConfigStore, LLM_CONFIG_STORE } from '@/composables/useLlmConfigStore'
 import type * as llmApi from '@/api/llmConfiguration'
 import type { McpDashboardResponse } from '@/api/mcpDashboard'
 import type { JsonObject } from '@/lib/llmConfig'
@@ -246,6 +246,45 @@ describe('McpPanel master-detail UX', () => {
 
     wrapper.unmount()
   })
+
+  it('keeps filter details open when removing the last filter item and avoids remount on unrelated edits', async () => {
+    fetchMcpDashboardMock.mockResolvedValue({ servers: [], surface: null })
+    const store = makeStore({
+      mcp: {
+        enabled: true,
+        servers: [
+          { id: 'endfield', enabled: true, transport: 'http', url: 'https://example.com/ef', headers: {}, include_tools: ['ef_search'] },
+        ],
+      },
+      capability_packs: { enabled: true, packs: [] },
+    })
+    const wrapper = mount(McpPanel, {
+      global: { provide: { [LLM_CONFIG_STORE as symbol]: store } },
+    })
+    await flushPromises()
+
+    const detailsEl = wrapper.get<HTMLDetailsElement>('.filter-details')
+    expect(detailsEl.attributes('open')).toBeDefined()
+
+    // Add a blank uncommitted KeyValueEditor row, then toggle global MCP enabled and mutate another section
+    const addHeaderBtn = wrapper.findAll('button').find(b => b.text().includes('添加一行'))
+    await addHeaderBtn!.trigger('click')
+    expect(wrapper.findAll('.kv-editor__row')).toHaveLength(1)
+
+    const globalToggle = wrapper.get<HTMLInputElement>('input[role="switch"][aria-label="启用 MCP 工具服务"]')
+    await globalToggle.setValue(false)
+    store.updateSettingsSection('tools', { enabled_mode: 'append' })
+    await flushPromises()
+    // Detail pane was NOT remounted: uncommitted blank header row survives
+    expect(wrapper.findAll('.kv-editor__row')).toHaveLength(1)
+
+    // Removing the last include_tools chip keeps filter-details open mid-edit
+    await wrapper.get('button[aria-label="移除 ef_search"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.filter-details').attributes('open')).toBeDefined()
+
+    wrapper.unmount()
+  })
 })
 
 describe('CapabilityPacksPanel master-detail UX', () => {
@@ -347,6 +386,14 @@ describe('CapabilityPacksPanel master-detail UX', () => {
     expect(confirmSpy).toHaveBeenCalledTimes(2)
     expect(wrapper.findAll('.pack-item')).toHaveLength(1)
 
+    // Toggling global capability_packs.enabled must NOT remount detail pane (preserves toolSearch)
+    const searchInput = wrapper.get<HTMLInputElement>('.tool-picker-bar__search')
+    await searchInput.setValue('ef_search')
+    const globalToggle = wrapper.get<HTMLInputElement>('input[role="switch"][aria-label="启用能力包委派"]')
+    await globalToggle.setValue(false)
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('.tool-picker-bar__search').element.value).toBe('ef_search')
+
     wrapper.unmount()
   })
 })
@@ -441,6 +488,13 @@ describe('LlmConfigView tools sub-tabs and sticky apply bar', () => {
     // Now dirty => sticky bottom bar switches to '保存草稿'
     expect(wrapper.get('.unsaved-bar').text()).toContain('草稿有未保存修改')
     expect(wrapper.get('.unsaved-bar').text()).toContain('保存草稿')
+
+    // Clean draft with null status (before /status resolves or after /status failure) hides sticky bar
+    const singleton = getLlmConfigStore(llmConfigApiMocks as unknown as typeof llmApi)
+    singleton.accept({ revision: 5, document: singleton.document.value! })
+    singleton.status.value = null
+    await flushPromises()
+    expect(wrapper.find('.unsaved-bar').exists()).toBe(false)
 
     wrapper.unmount()
   })

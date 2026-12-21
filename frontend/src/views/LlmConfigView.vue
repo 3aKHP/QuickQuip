@@ -248,7 +248,7 @@
       </main>
     </div>
 
-    <div v-if="store.document.value && !store.conflict.value && (store.dirty.value || !store.inSync.value || store.activeOperation.value)" class="unsaved-bar" role="status">
+    <div v-if="store.document.value && !store.conflict.value && (store.dirty.value || (store.status.value !== null && !store.inSync.value) || store.activeOperation.value)" class="unsaved-bar" role="status">
       <template v-if="store.dirty.value">
         <span class="unsaved-bar__text">
           <span class="unsaved-bar__dot" />

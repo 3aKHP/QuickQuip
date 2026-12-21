@@ -357,7 +357,11 @@
             尚未读取到该服务的已注册工具；新增或修改后点击「保存草稿 → 应用到 Bot」即可拉取。
           </p>
 
-          <details class="filter-details" :open="hasToolFilters(current)">
+          <details
+            class="filter-details"
+            :open="filterDetailsOpen"
+            @toggle="filterDetailsOpen = ($event.target as HTMLDetailsElement).open"
+          >
             <summary class="filter-details__summary">
               <span>工具白名单与排除规则</span>
               <span class="live-meta">{{ filterSummary(current) }}</span>
@@ -485,19 +489,19 @@ function dotClass(s: McpServer): string {
   return 'live-dot--err'
 }
 
-function mcpSection(): JsonObject {
+const mcpSection = computed<JsonObject>(() => {
   const settings = store.document.value?.settings
   return isObject(settings) && isObject(settings.mcp) ? settings.mcp : {}
-}
+})
 
-const mcpEnabled = computed(() => mcpSection().enabled === true)
+const mcpEnabled = computed(() => mcpSection.value.enabled === true)
 function setMcpEnabled(enabled: boolean) {
-  store.updateSettingsSection('mcp', { ...mcpSection(), enabled })
+  store.updateSettingsSection('mcp', { ...mcpSection.value, enabled })
 }
 
 const servers = computed<JsonObject[]>(() => {
-  const mcp = mcpSection()
-  return Array.isArray(mcp.servers) ? mcp.servers.filter(isObject) : []
+  const list = mcpSection.value.servers
+  return Array.isArray(list) ? list.filter(isObject) : []
 })
 
 const packs = computed<JsonObject[]>(() => {
@@ -542,7 +546,8 @@ const EMPTY_OBJ: JsonObject = Object.freeze({})
 let nextServerKey = 1
 const serverKeys = ref<number[]>(servers.value.map(() => nextServerKey++))
 let selfMcpCommit = false
-watch(servers, list => {
+watch(() => mcpSection.value.servers, () => {
+  const list = servers.value
   if (selected.value >= list.length) {
     selected.value = Math.max(0, list.length - 1)
   }
@@ -555,11 +560,25 @@ watch(servers, list => {
   serverKeys.value = list.map(() => nextServerKey++)
 })
 
+const filterDetailsOpen = ref(Boolean(current.value && hasToolFilters(current.value)))
+watch(
+  () => serverKeys.value[selected.value],
+  () => {
+    filterDetailsOpen.value = Boolean(current.value && hasToolFilters(current.value))
+  },
+)
+watch(
+  () => Boolean(current.value && hasToolFilters(current.value)),
+  hasFilters => {
+    if (hasFilters) filterDetailsOpen.value = true
+  },
+)
+
 watch(() => store.status.value?.bot?.loaded_revision, () => { void loadLiveStatus(false) })
 
 function commit(next: JsonObject[]) {
   selfMcpCommit = true
-  store.updateSettingsSection('mcp', { ...mcpSection(), servers: next })
+  store.updateSettingsSection('mcp', { ...mcpSection.value, servers: next })
 }
 function patch(index: number, fields: JsonObject) {
   commit(servers.value.map((server, i) => i === index ? { ...server, ...fields } : server))

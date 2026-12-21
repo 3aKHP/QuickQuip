@@ -365,7 +365,8 @@ const idInputEl = ref<HTMLInputElement | null>(null)
 let nextPackKey = 1
 const packKeys = ref<number[]>(packs.value.map(() => nextPackKey++))
 let selfPackCommit = false
-watch(packs, list => {
+watch(() => section.value.packs, () => {
+  const list = packs.value
   if (selected.value >= list.length) {
     selected.value = Math.max(0, list.length - 1)
   }
