@@ -249,21 +249,21 @@ async def _publish_report(row: dict, key: tuple[str, ...], store, send: SendRow)
     try:
         delivered = await send(row)
     except Exception as exc:
-        _record_failure(store, key, row, exc)
+        await _record_failure(store, key, row, exc)
         return
 
     mark = store.mark_blocked if delivered is False else store.mark_published
     # Retry only the conditional write. A blocked report consumed no delivery attempt.
     for attempt in range(3):
         try:
-            updated = mark(*key, expected=row)
+            updated = await asyncio.to_thread(mark, *key, expected=row)
         except Exception as exc:
             if attempt < 2:
                 await asyncio.sleep(0.1 * (attempt + 1))
                 continue
             logger.exception("report: failed to persist delivery state for %s", key)
             if delivered is not False:
-                _record_failure(store, key, row, exc)
+                await _record_failure(store, key, row, exc)
             return
         if updated:
             if delivered is False:
@@ -273,9 +273,11 @@ async def _publish_report(row: dict, key: tuple[str, ...], store, send: SendRow)
         return
 
 
-def _record_failure(store, key: tuple[str, ...], row: dict, exc: Exception) -> None:
+async def _record_failure(store, key: tuple[str, ...], row: dict, exc: Exception) -> None:
     try:
-        attempts = store.record_publish_failure(*key, str(exc), expected=row)
+        attempts = await asyncio.to_thread(
+            store.record_publish_failure, *key, str(exc), expected=row,
+        )
     except Exception:
         logger.exception("report: failed to record publish failure for %s", key)
         attempts = None

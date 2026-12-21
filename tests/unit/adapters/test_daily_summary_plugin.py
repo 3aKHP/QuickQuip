@@ -882,6 +882,52 @@ async def test_report_retries_only_state_write(tmp_path, monkeypatch, delivered)
     assert bool(store.get(*key)["published_at"]) is delivered
 
 
+@pytest.mark.parametrize("result", [True, False, OSError("offline")])
+async def test_report_write_lock_leaves_event_loop_free(tmp_path, monkeypatch, result):
+    import asyncio
+    from contextlib import closing
+    from unittest.mock import AsyncMock
+    from quickquip.chat.daily_summary import DailySummaryStore
+
+    store = DailySummaryStore(tmp_path / "daily.db")
+    key = ("10001", "2026-05-03")
+    store.upsert(*key, "正文")
+    row = store.get(*key)
+    connect = store._connect
+    loop = asyncio.get_running_loop()
+    writing = asyncio.Event()
+    writes = 0
+
+    def trace(sql):
+        nonlocal writes
+        if sql.startswith("UPDATE"):
+            writes += 1
+            loop.call_soon_threadsafe(writing.set)
+
+    def traced_connect():
+        conn = connect()
+        conn.set_trace_callback(trace)
+        return conn
+
+    send = AsyncMock(side_effect=[result])
+    with closing(connect()) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(store, "_connect", traced_connect)
+        task = asyncio.create_task(summary_jobs.publish_summary_one(row, store=store, send=send))
+        try:
+            # The loop must be able to release the lock during the first UPDATE.
+            await asyncio.wait_for(writing.wait(), timeout=3)
+        finally:
+            lock.rollback()
+            await task
+    assert writes == 1
+    send.assert_awaited_once()
+    saved = store.get(*key)
+    assert bool(saved["published_at"]) is (result is True)
+    assert saved["publish_attempts"] == int(isinstance(result, OSError))
+    assert (saved["last_publish_error"] == "sensitive_output_blocked") is (result is False)
+
+
 async def test_concurrent_daily_reports_isolate_budget_and_persist_only_clean_results(
     tmp_path, monkeypatch,
 ):
