@@ -2,12 +2,12 @@
   一个 PR 只承载一个主要意图（docs/dev/branching.md“硬规则”）。
 
   分级——保留适用的一项（docs/dev/branching.md“变更分级工作流”）：
-    Quick PR        Bot Review 一轮
-    Standard PR     未参与实现的独立 CR + Bot Review，并行
-    Huge PR         先在本地私有工作区写专题计划；全量 Tier 2 Deep-CR
+    Quick PR        CI 全绿即可合并（无强制 CR）
+    Standard PR     未参与实现的本地 Tier 1 独立 CR + CI 全绿
+    Huge PR         先在本地私有工作区写专题计划；全量 Tier 2 Deep-CR + CI 全绿
     Hot-Fix         main/tag 阻断回归；合并后回灌 dev
     Release         dev → main；改用 release 模板
-  （chore/docs 小改动直接在 dev 上提交，不经过 PR。）
+  （chore/docs 小改动直接在 dev 上提交，不经过 PR；外部 Bot Review 为非阻塞信号。）
 
   Issue 关联：解决 Issue 时下方 `Closes #<issue>` 单独一行是权威关闭
   声明；仅关联未完成的用 `Refs #<issue>`，并在 issue 上留跟踪评论。

@@ -101,7 +101,16 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Audit production dependencies
+        id: frontend-audit
         run: pnpm audit --prod --audit-level=high
+
+      - name: Point audit failures to Audit Drift SOP
+        if: failure() && steps.frontend-audit.outcome == 'failure'
+        run: |
+          MESSAGE="pnpm audit failed. Follow docs/dev/workflow.md (CI 依赖审计飘红处置) — if this PR did not change frontend/package.json or frontend/pnpm-lock.yaml, rerunning CI will not recover audit database drift."
+          echo "::warning::$MESSAGE"
+          echo "### Dependency Audit Failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Type check
         run: pnpm type-check

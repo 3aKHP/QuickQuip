@@ -20,7 +20,7 @@
 - `CHANGELOG.md` → `references/root-changelog.md` — Changelog ｜ 关键词：web.run、.env、config/、config/managed/config.db、data/、data/llm.db、data/config_runtime.db、data/tieba/、tool_search、tool_list
 - `CLAUDE.md` → `references/root-claude.md` — CLAUDE.md — AI 协作者说明 ｜ 关键词：docs/dev/documenting.md、docs/dev/、docs/admin/、docs/user/、prod.example/、scripts/deploy/、scripts/ops/、prod/、.venv、uv venv
 - `CODE_OF_CONDUCT.md` → `references/root-code_of_conduct.md` — RFC 325799 — QuickQuip Code of Conduct ｜ 关键词：∀t: Reading(t) → Reading(t)、submit(x) → (User(x) ↔ User(x))、|P| ∈ {0, 1} → ∀p ∈ P: Civil(p, air)、Comply(x) → ¬Violate(x)、Disagree(x) → (C ≡ C)、P(reply) + P(¬reply) = 1
-- `CONTRIBUTING.md` → `references/root-contributing.md` — Contributing to QuickQuip ｜ 关键词：docs/dev/README.md、docs/dev/branching.md、style.md、testing.md、documenting.md、src/、python、pre-push、.node-version、pnpm
+- `CONTRIBUTING.md` → `references/root-contributing.md` — Contributing to QuickQuip ｜ 关键词：docs/dev/README.md、docs/dev/branching.md、docs/dev/workflow.md、style.md、testing.md、documenting.md、src/、python、pre-push、.node-version
 - `README.md` → `references/root-readme.md` — QuickQuip — QQ 群聊妙语机器人 ｜ 关键词：qqconf、qqsync、regex_context、llm_context、config/presets/three_kingdoms.toml、/turmfluch、/roll、/choose、/fortune、/vote
 - `ROADMAP.md` → `references/root-roadmap.md` — ROADMAP ｜ 关键词：roadmap、memo、CHANGELOG.md、README.md、docs/、qqconf、/tts、src/quickquip/adapters/nonebot/
 - `SECURITY.md` → `references/root-security.md` — 安全策略 / Security Policy ｜ 关键词：dev、-dev.N、-rc.N、issue-seal、cccp1945@vip.qq.com、[QuickQuip security]
@@ -68,7 +68,7 @@
 ## 开发文档
 
 - `docs/dev/architecture.md` → `references/docs-dev-architecture.md` — QuickQuip 项目架构与结构 ｜ 关键词：README.md、style.md、.gitignore、pip install -e .、python bot.py、.env、prod/、src/quickquip/、chat、common
-- `docs/dev/branching.md` → `references/docs-dev-branching.md` — QuickQuip 开发工作流与发布流程 ｜ 关键词：dev、main、style.md、testing.md、documenting.md、architecture.md、versioning.md、feat、fix、refactor
+- `docs/dev/branching.md` → `references/docs-dev-branching.md` — QuickQuip 分支模型、变更分级与发布流程 ｜ 关键词：dev、main、workflow.md、style.md、testing.md、documenting.md、architecture.md、versioning.md、commit、push
 - `docs/dev/client-fingerprints.md` → `references/docs-dev-client-fingerprints.md` — 请求指纹与协议转换实现 ｜ 关键词：src/quickquip/llm/client_fingerprints/、defaults/、data/client_identity.json、data/、quickquip、claude、X-Stainless-*、claude-code、opencode2、codex
 - `docs/dev/config-workspace.md` → `references/docs-dev-config-workspace.md` — qqconf 本地配置工作副本契约 ｜ 关键词：qqconf、quickquip.config_workspace、qqconf unpack|refresh|pack、qqsync、config/managed/config.db、db/、db/llm/settings/capability_packs.toml、db/llm/settings/tools.toml、quickquip.configuration.inventory、config_workspace.layout
 - `docs/dev/configuration-storage.md` → `references/docs-dev-configuration-storage.md` — 配置与运行存储 ｜ 关键词：config/managed/、data/、config/managed/config.db、format_version = 3、scope_settings、niuniu_group_text、config/managed/scheduled_messages.json、data/config_runtime.db、data/llm.db、commit_seq
@@ -79,7 +79,7 @@
 - `docs/dev/llm-module.md` → `references/docs-dev-llm-module.md` — QuickQuip LLM 模块说明 ｜ 关键词：/search、LLM_TRACE_FLAG_FILE、data/llm_trace.db、run_tool_call_loop、LLM_TRACE_MEDIA_MIN_BYTES、data:、b64_json、partial_image_b64、data、data/trace_blobs/
 - `docs/dev/mcp-integration.md` → `references/docs-dev-mcp-integration.md` — QuickQuip MCP 集成说明 ｜ 关键词：ToolRegistry、config/managed/config.db、settings.mcp、src/quickquip/llm/mcp/、get_identity、query_group_quotes、search_web、tavily_search、tavily_crawl、tavily_research
 - `docs/dev/mcp-tutorial.md` → `references/docs-dev-mcp-tutorial.md` — 从零理解 MCP —— 以 QuickQuip 项目为例 ｜ 关键词：settings.mcp.servers、llm-module.md、src/quickquip/llm/mcp/、src/quickquip/llm/config_document.py、src/quickquip/llm/service_parts/mcp_lifecycle.py、。配置权威模板为、MCPClient、mcp/client.py、ToolRegistry、mcp_*
-- `docs/dev/README.md` → `references/docs-dev-readme.md` — QuickQuip 开发者文档 ｜ 关键词：docs/dev/、../glossary.md、adr/README.md、documenting.md、architecture.md、style.md、testing.md、branching.md、versioning.md、record-identities.md
+- `docs/dev/README.md` → `references/docs-dev-readme.md` — QuickQuip 开发者文档 ｜ 关键词：docs/dev/、../glossary.md、adr/README.md、documenting.md、architecture.md、style.md、testing.md、branching.md、workflow.md、versioning.md
 - `docs/dev/record-identities.md` → `references/docs-dev-record-identities.md` — 记录正文与成员身份契约 ｜ 关键词：private:<QQ>、common/identity.py、common/identity_sources.py、app/identities.py、llm/identity.py、LLMService.group_identities()、/llm reload、data/stats.json、common/record_content.py、common/record_search.py
 - `docs/dev/regex-tutorial.md` → `references/docs-dev-regex-tutorial.md` — 从零开始学习正则表达式 —— 以 QuickQuip 项目为例 ｜ 关键词：config/chat_rules.toml、config/chat_rules.toml.example、config/presets/three_kingdoms.toml、src/quickquip/chat/text_rules.py、re、python3 --version、py --version、.\python\python.exe --version、regex_practice.py、.py
 - `docs/dev/skill-tutorial.md` → `references/docs-dev-skill-tutorial.md` — 从零开始编写 Skill —— 以 QuickQuip 项目为例 ｜ 关键词：skills/、skills.example/self-docs、skills.example/host-healthcheck、SKILL.md、name + description、activate_skill、references/、<skill_catalog>、name、read_skill_resource
@@ -89,6 +89,7 @@
 - `docs/dev/tool-discovery.md` → `references/docs-dev-tool-discovery.md` — LLM 主面冻结与派发契约 ｜ 关键词：<capability_catalog>、SurfacePlan、src/quickquip/llm/surface_plan.py、ToolRegistry、settings.tools.enabled、enabled_mode、enabled_mode = "replace"、enabled = []、use_capability、web_run
 - `docs/dev/versioning.md` → `references/docs-dev-versioning.md` — QuickQuip 版本号约定 ｜ 关键词：Major.Minor.Patch、branching.md、pyproject.toml、version、frontend/package.json、1.15.1-dev.0、1.15.1-dev.1、1.15.1-rc.1、1.15.1、1.16.0-dev.0
 - `docs/dev/web-admin.md` → `references/docs-dev-web-admin.md` — Web Admin 会话与执行机制 ｜ 关键词：HttpOnly、auth_basic、/ops/api/*、429、/ops/、GET /ops/api/auth/me、WEB_ADMIN_PASSWORD、POST /ops/api/auth/login、Set-Cookie、POST /ops/api/auth/logout
+- `docs/dev/workflow.md` → `references/docs-dev-workflow.md` — QuickQuip 受托推进与并发执行规范 ｜ 关键词：branching.md、dev.N、versioning.md、commit、push、SHIP、Develop direct、dev、LAND、DEPLOY
 
 ## 架构决策记录（含历史）
 
@@ -130,9 +131,9 @@
 
 ## 其他
 
-- `.claude/agents/quickquip-cr-reviewer.md` → `references/claude-agents-quickquip-cr-reviewer.md` — claude-agents-quickquip-cr-reviewer ｜ 关键词：dev、git diff $(git merge-base HEAD dev) HEAD、git diff、docs/dev/branching.md、CLAUDE.md、CONTRIBUTING.md、docs/dev/README.md、docs/dev/documenting.md、docs/dev/style.md、docs/dev/testing.md
+- `.claude/agents/quickquip-cr-reviewer.md` → `references/claude-agents-quickquip-cr-reviewer.md` — claude-agents-quickquip-cr-reviewer ｜ 关键词：dev、git diff $(git merge-base HEAD dev) HEAD、git diff、docs/dev/branching.md、DEPLOY、docs/dev/workflow.md、*.egg-info、dev.N、CLAUDE.md、CONTRIBUTING.md
 - `.github/ISSUE_TEMPLATE/memo.md` → `references/github-issue_template-memo.md` — github-issue_template-memo ｜ 关键词：path/to/file.py
-- `.github/PULL_REQUEST_TEMPLATE/release.md` → `references/github-pull_request_template-release.md` — github-pull_request_template-release ｜ 关键词：pyproject.toml、CHANGELOG.md、Unreleased、skills.example/、scripts/maintenance/sync_preset_skills.py、prod.example/、README.md、docs/dev/branching.md、.venv/bin/ruff check .、.venv/bin/python -m pytest -n auto
+- `.github/PULL_REQUEST_TEMPLATE/release.md` → `references/github-pull_request_template-release.md` — github-pull_request_template-release ｜ 关键词：LAND、docs/dev/workflow.md、pyproject.toml、CHANGELOG.md、Unreleased、skills.example/、scripts/maintenance/sync_preset_skills.py、prod.example/、README.md、docs/dev/branching.md
 - `.github/pull_request_template.md` → `references/github-pull_request_template.md` — github-pull_request_template ｜ 关键词：Closes #<issue>、Refs #<issue>、.venv/bin/ruff check .、.venv/bin/python -m pytest -n auto、.venv/bin/python scripts/ci/check_issue_seal.py、pnpm --dir frontend type-check、pnpm --dir frontend test、pnpm --dir frontend build
 - `prod.example/README.md` → `references/prod.example-readme.md` — 生产配置模板 ｜ 关键词：prod/、prod/docker-compose.yml、.env、sendkey.env.example、prod/sendkey.env、dockerfile: prod/Dockerfile、docker/Dockerfile.prod、docker compose build、prod.example/docker-compose.yml、prod.example/sendkey.env.example
 - `scripts/deploy/README.md` → `references/scripts-deploy-readme.md` — 云端发布与回滚工具（deploy-v4） ｜ 关键词：scripts/deploy/、rsync、flock、root、sudo、tar、pnpm、PATH、deploy-state.py、tarfile

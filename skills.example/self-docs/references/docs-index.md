@@ -63,7 +63,8 @@ QuickQuip 是一套基于 NoneBot2 + OneBot V11 的熟人群聊基础设施，�
 | [dev/style.md](dev/style.md) | 代码规范与架构原则——职责边界、禁止的上帝结构、输入/状态/测试契约 |
 | [dev/testing.md](dev/testing.md) | 测试纪律——保护目标、准入、断言、反模式与删留依据 |
 | [../tests/release/README.md](../tests/release/README.md) | CI 发行物跨版本验收套件——基于 `v1.16.3`（最后一代单库 `schema 3` 基线）验证 Windows 发行包与 Docker 镜像的存储迁移、回退与启动探活 |
-| [dev/branching.md](dev/branching.md) | 开发工作流与发布流程——六级变更分级、评审（含 KHPilot Bot Review 机制与双轨交叉核对）、验证、release 与 hotfix |
+| [dev/branching.md](dev/branching.md) | 分支模型、变更分级与发布流程——六级变更门禁、两级代码评审、Bot Review 非门禁契约、release 与 hotfix |
+| [dev/workflow.md](dev/workflow.md) | 受托推进与并发执行规范——SLD 权限体系（SHIP／LAND／DEPLOY）、部署前 CR、SubAgent 并行开发、多 PR 连续推进与依赖审计飘红处置 |
 | [dev/versioning.md](dev/versioning.md) | 版本号约定——三段式版本、主题更新系列、dev 批次与发布候选规则 |
 | [dev/architecture.md](dev/architecture.md) | 项目架构与结构——三层架构、依赖方向、组合根、目录用途与数据边界 |
 | [dev/adr/README.md](dev/adr/README.md) | 架构决策索引——重要选择的背景、理由、状态、替代关系与编写模板 |
