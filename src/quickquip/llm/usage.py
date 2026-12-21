@@ -13,15 +13,19 @@ import logging
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from inspect import signature
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator
 
 from quickquip.llm.pricing import estimate_cost_components, match_pricing, normalize_usage
+
+if TYPE_CHECKING:
+    from quickquip.llm.provider import LLMResponse
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +42,21 @@ _USAGE_SCOPE: ContextVar[UsageScope | None] = ContextVar(
     "quickquip_llm_usage_scope",
     default=None,
 )
+
+
+_REPORT_ACCEPTANCE: ContextVar[Callable[[LLMResponse], str] | None] = ContextVar(
+    "report_acceptance", default=None,
+)
+
+
+@contextmanager
+def report_acceptance(evaluate: Callable[[LLMResponse], str]) -> Iterator[None]:
+    """Share the caller's per-attempt decision with the usage writer."""
+    token = _REPORT_ACCEPTANCE.set(evaluate)
+    try:
+        yield
+    finally:
+        _REPORT_ACCEPTANCE.reset(token)
 
 
 def new_usage_run_id() -> str:
@@ -348,7 +367,11 @@ async def _record_usage(
             else:
                 from quickquip.llm.response_acceptance import classify_response
 
-                row["response_outcome"] = classify_response(response, feature=scope.feature)
+                evaluate = _REPORT_ACCEPTANCE.get()
+                row["response_outcome"] = (
+                    evaluate(response) if evaluate is not None
+                    else classify_response(response, feature=scope.feature)
+                )
         from quickquip.llm.usage_store import usage_store
 
         await asyncio.to_thread(usage_store.record, row)
@@ -378,6 +401,10 @@ def _schedule_usage_record(
     generated_at 之后，破坏生成日志的时间窗归因。
     """
     finished_at = datetime.now(timezone.utc).isoformat()
+    evaluate = _REPORT_ACCEPTANCE.get()
+    # Snapshot the decision before the writer inherits this attempt's context.
+    if state == "ok" and evaluate is not None and response is not None:
+        evaluate(response)
     task = asyncio.create_task(
         _record_usage(
             client, request, response, started, stream_used, state, error_msg, finished_at

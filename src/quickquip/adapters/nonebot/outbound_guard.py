@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 import logging
 from typing import Any
 
+from quickquip.common.bot_action_trace import OUTBOUND_BLOCKED
 from quickquip.common.sensitive_filter import (
     DEFAULT_OUTPUT_FALLBACK,
     SensitiveFilter,
@@ -16,6 +18,9 @@ _SINGLE_MESSAGE_APIS = frozenset({"send_msg", "send_group_msg", "send_private_ms
 _FORWARD_MESSAGE_APIS = frozenset({"send_group_forward_msg", "send_private_forward_msg"})
 _GUARDED_APIS = _SINGLE_MESSAGE_APIS | _FORWARD_MESSAGE_APIS
 _MAX_EXTRACT_DEPTH = 8
+
+# Only the exact forward payload in this request may cancel instead of replacing.
+report_forward: ContextVar[list | None] = ContextVar("report_forward", default=None)
 
 _installed_guard_hooks: set[str] = set()
 
@@ -164,7 +169,15 @@ def install_nonebot_outbound_guard(BotClass: type[Any]) -> bool:
     async def _quickquip_outbound_guard_hook(
         bot: Any, api: str, data: dict[str, Any]
     ) -> None:
-        guard_outbound_api_call(bot, api, data)
+        report = report_forward.get()
+        cancel = (
+            report is not None and api == "send_group_forward_msg"
+            and data.get("messages") is report
+        )
+        if guard_outbound_api_call(bot, api, data) and cancel:
+            from nonebot.exception import MockApiException
+
+            raise MockApiException(OUTBOUND_BLOCKED)
 
     _installed_guard_hooks.add(key)
     return True

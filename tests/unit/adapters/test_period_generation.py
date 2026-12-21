@@ -456,7 +456,7 @@ async def test_publish_period_one_marks_after_send(monkeypatch):
     """钉住：send 成功后才 mark_published。"""
     events, fake_send = _make_publish_period_deps()
     store = types.SimpleNamespace(
-        mark_published=lambda gid, pt, key: events.append(("mark", gid, pt, key)),
+        mark_published=lambda gid, pt, key, **kw: events.append(("mark", gid, pt, key)),
     )
 
     row = {"group_id": "10001", "period_key": "2026-W18", "content": "正文", "model_used": "m"}
@@ -475,7 +475,7 @@ async def test_publish_period_one_send_failure_not_marked(monkeypatch):
         raise RuntimeError("network down")
 
     store = types.SimpleNamespace(
-        mark_published=lambda gid, pt, key: events.append(("mark", gid, pt, key)),
+        mark_published=lambda gid, pt, key, **kw: events.append(("mark", gid, pt, key)),
     )
 
     row = {"group_id": "10001", "period_key": "2026-W18", "content": "正文", "model_used": "m"}
@@ -494,7 +494,7 @@ async def test_job_publish_period_reports_only_enabled_groups(monkeypatch):
     ]
     store = types.SimpleNamespace(
         get_unpublished=lambda pt: rows,
-        mark_published=lambda gid, pt, key: events.append(("mark", gid, pt, key)),
+        mark_published=lambda gid, pt, key, **kw: events.append(("mark", gid, pt, key)),
     )
     enabled_groups = types.SimpleNamespace(all_groups=lambda: ["10001"])
 
@@ -548,7 +548,7 @@ async def test_job_publish_period_reports_skips_expired_and_exhausted_and_serial
     marked: list[tuple[str, str, str]] = []
     store = types.SimpleNamespace(
         get_unpublished=lambda pt: rows,
-        mark_published=lambda gid, pt, key: marked.append((gid, pt, key)),
+        mark_published=lambda gid, pt, key, **kw: marked.append((gid, pt, key)),
     )
 
     await summary_jobs.publish_period_reports_job(

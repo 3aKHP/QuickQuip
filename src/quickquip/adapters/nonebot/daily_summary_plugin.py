@@ -43,7 +43,7 @@ from quickquip.adapters.nonebot._scheduling import (
 )
 from quickquip.adapters.nonebot.long_messages import send_long_group_message
 from quickquip.common.bot_action_trace import bot_action_trace
-from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK
+from quickquip.llm.summarize import ReportBlocked
 from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 
 logger = logging.getLogger(__name__)
@@ -60,7 +60,7 @@ async def _send_long_message(bot, group_id: int, content: str) -> bool:
         group_id,
         content,
         node_name="群聊日报",
-        log_name="daily_summary",
+        log_name="daily_summary", report=True,
     )
 
 
@@ -165,7 +165,7 @@ async def send_daily_summary_now(
     ):
         delivered = await _send_long_message(bot, int(group_key), content)
     if delivered is False:
-        content = DEFAULT_OUTPUT_FALLBACK
+        raise ReportBlocked()
     return {"model_used": model_used, "char_count": len(content)}
 
 
@@ -349,6 +349,8 @@ def register_daily_summary_commands(on_command) -> None:
                     f"当前窗口消息数不足（{exc.current} 条，"
                     f"至少需要 {exc.minimum} 条），无法生成总结。"
                 )
+            except ReportBlocked as exc:
+                await summary_cmd.finish(str(exc))
             except DailySummaryGenerationFailedError:
                 await summary_cmd.finish("总结生成失败，请查看日志。")
             await summary_cmd.finish()
@@ -432,7 +434,7 @@ async def _job_publish_period_reports(period_type: str) -> None:
             return await send_long_group_message(
                 bot, int(group_id), row["content"],
                 node_name=node_name,
-                log_name=f"period_report_{period_type}",
+                log_name=f"period_report_{period_type}", report=True,
             )
 
     await summary_jobs.publish_period_reports_job(
@@ -557,10 +559,10 @@ async def send_period_report_now(
         delivered = await send_long_group_message(
             bot, int(group_key), content,
             node_name=node_name,
-            log_name=f"period_report_{period_type}",
+            log_name=f"period_report_{period_type}", report=True,
         )
     if delivered is False:
-        content = DEFAULT_OUTPUT_FALLBACK
+        raise ReportBlocked()
     return {"model_used": model_used, "char_count": len(content)}
 
 
@@ -623,6 +625,8 @@ async def _handle_period_subcommand(
             await summary_cmd.finish(f"本群未开启{kind_word}，请先使用 /summary {head} on 开启。")
         except PeriodReportCooldownError:
             await summary_cmd.finish("操作过于频繁，请稍后再试（每分钟限一次）。")
+        except ReportBlocked as exc:
+            await summary_cmd.finish(str(exc))
         except PeriodReportGenerationFailedError:
             await summary_cmd.finish(f"{kind_word}生成失败，请查看日志。")
         await summary_cmd.finish()

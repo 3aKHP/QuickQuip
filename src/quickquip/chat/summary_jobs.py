@@ -7,7 +7,7 @@ LLM 生成 → 入库 / 发布状态机"的纯业务编排，不依赖 NoneBot�
 adapter 负责 bot 获取、bot_action_trace、合并转发节点与 int(group_id) 协议转换。
 
 不变量（T4 characterization 钉住）：
-- 生成编排返回 (content, model_used) 或 None，绝不外抛；多群并发用
+- 生成编排返回 (content, model_used) 或 None，安全拦截单独上报；多群并发用
   gather(return_exceptions=True) 隔离单群失败。
 - 发布闸门顺序：send → mark_published；send 失败不 mark。
   1.15.2 起消息归档永不删除，发布不再清理原始数据。
@@ -23,14 +23,14 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from quickquip.chat.config import BEIJING_TIMEZONE
-from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK
+from quickquip.chat.report_publication import publication_blocked
 from quickquip.llm.runtime_snapshot import leased_service
 from quickquip.chat.period_report import (
     PERIOD_WEEKLY,
     compute_period_window,
 )
 from quickquip.chat.period_serializer import bot_user_ids_from_env
-from quickquip.llm.summarize import generate_daily_summary, generate_period_report
+from quickquip.llm.summarize import ReportBlocked, generate_daily_summary, generate_period_report
 from quickquip.llm.usage import current_usage_run_id
 
 logger = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ MONTHLY_PUBLISH_MAX_AGE_DAYS = 35
 
 # 发送回调契约：接收 store 行（含 group_id/content/model_used 等），送达失败时抛异常。
 # 由 adapter 提供，内部负责 bot_action_trace、合并转发节点与 int(group_id) 转换。
-# False reports that the filter fallback was delivered. None supports older callbacks.
+# False indicates that the filter cancelled delivery. None supports older callbacks.
 SendRow = Callable[[dict], Awaitable[bool | None]]
 
 
@@ -163,6 +163,8 @@ async def run_summary_generation(
             bot_user_ids=bot_user_ids_from_env(),
             identity_resolver=_identity_resolver_from_svc(svc, group_id),
         )
+    except ReportBlocked:
+        raise
     except Exception:
         logger.exception("daily_summary: generation failed for group %s", group_id)
         return None
@@ -181,10 +183,14 @@ async def generate_summary_one(
     stats_tracker,
 ) -> None:
     """Generate and persist a summary for one group. Used by the scheduled job."""
-    result = await run_summary_generation(
-        group_id, start_ts, end_ts, date_label,
-        svc=svc, collector=collector, stats_tracker=stats_tracker,
-    )
+    try:
+        result = await run_summary_generation(
+            group_id, start_ts, end_ts, date_label,
+            svc=svc, collector=collector, stats_tracker=stats_tracker,
+        )
+    except ReportBlocked:
+        logger.warning("report generation blocked for group %s", group_id)
+        return None
     if result is not None:
         content, model_used = result
         store.upsert(group_id, summary_date, content, model_used, run_id=current_usage_run_id())
@@ -234,40 +240,46 @@ async def publish_summary_one(
     1.15.2 起：消息归档永不删除（chat_archive 契约），发布成功只标记状态。
     发送失败时不标记 published_at，并记录失败次数以受重试上限约束。
     """
-    group_id = row["group_id"]
-    summary_date = row["summary_date"]
+    await _publish_report(row, (row["group_id"], row["summary_date"]), store, send)
+
+
+async def _publish_report(row: dict, key: tuple[str, ...], store, send: SendRow) -> None:
+    if publication_blocked(row) or row.get("published_at") is not None:
+        return
     try:
         delivered = await send(row)
-        if delivered is False:
-            updated = store.mark_published(
-                group_id, summary_date,
-                replacement_content=DEFAULT_OUTPUT_FALLBACK,
-                expected_content=row["content"],
-            )
-            if not updated:
-                return
-        else:
-            store.mark_published(group_id, summary_date)
-        logger.info("daily_summary: published for group %s (%s)", group_id, summary_date)
     except Exception as exc:
-        record_failure = getattr(store, "record_publish_failure", None)
-        attempts: int | None = None
-        if callable(record_failure):
-            try:
-                attempts = record_failure(group_id, summary_date, str(exc))
-            except Exception:
-                logger.warning(
-                    "daily_summary: failed to record publish failure for group %s (%s)",
-                    group_id, summary_date,
-                    exc_info=True,
-                )
-        logger.warning(
-            "daily_summary: publish failed for group %s (%s)%s",
-            group_id,
-            summary_date,
-            f" (attempt {attempts})" if attempts is not None else "",
-            exc_info=True,
-        )
+        _record_failure(store, key, row, exc)
+        return
+
+    mark = store.mark_blocked if delivered is False else store.mark_published
+    # Retry only the conditional write. A blocked report consumed no delivery attempt.
+    for attempt in range(3):
+        try:
+            updated = mark(*key, expected=row)
+        except Exception as exc:
+            if attempt < 2:
+                await asyncio.sleep(0.1 * (attempt + 1))
+                continue
+            logger.exception("report: failed to persist delivery state for %s", key)
+            if delivered is not False:
+                _record_failure(store, key, row, exc)
+            return
+        if updated:
+            if delivered is False:
+                logger.warning("report: publication blocked for %s", key)
+            else:
+                logger.info("report: published for %s", key)
+        return
+
+
+def _record_failure(store, key: tuple[str, ...], row: dict, exc: Exception) -> None:
+    try:
+        attempts = store.record_publish_failure(*key, str(exc), expected=row)
+    except Exception:
+        logger.exception("report: failed to record publish failure for %s", key)
+        attempts = None
+    logger.warning("report: publish failed for %s (attempt %s)", key, attempts, exc_info=exc)
 
 
 async def publish_summaries_job(
@@ -403,6 +415,8 @@ async def run_period_generation(
             input_char_budget=getattr(cfg, "input_char_budget", None),
             identity_resolver=_identity_resolver_from_svc(svc, group_id),
         )
+    except ReportBlocked:
+        raise
     except Exception:
         logger.exception("period_report[%s]: generation failed for group %s", period_type, group_id)
         return None
@@ -423,10 +437,14 @@ async def generate_period_one(
         now = datetime.now(tz=_LOCAL_TZ)
     start_ts, end_ts, period_key, period_label = compute_period_window(period_type, now)
 
-    result = await run_period_generation(
-        group_id, period_type, start_ts, end_ts, period_label,
-        svc=svc, collector=collector, stats_tracker=stats_tracker,
-    )
+    try:
+        result = await run_period_generation(
+            group_id, period_type, start_ts, end_ts, period_label,
+            svc=svc, collector=collector, stats_tracker=stats_tracker,
+        )
+    except ReportBlocked:
+        logger.warning("report generation blocked for group %s", group_id)
+        return None
     if result is not None:
         content, model_used = result
         store.upsert(
@@ -468,44 +486,7 @@ async def publish_period_one(
     send: SendRow,
 ) -> None:
     """发送单个周期报告到群里并标记已发布；失败时记录尝试次数。"""
-    group_id = row["group_id"]
-    period_key = row["period_key"]
-    try:
-        delivered = await send(row)
-        if delivered is False:
-            updated = store.mark_published(
-                group_id, period_type, period_key,
-                replacement_content=DEFAULT_OUTPUT_FALLBACK,
-                expected_content=row["content"],
-            )
-            if not updated:
-                return
-        else:
-            store.mark_published(group_id, period_type, period_key)
-        logger.info(
-            "period_report[%s]: published for group %s (%s)",
-            period_type, group_id, period_key,
-        )
-    except Exception as exc:
-        record_failure = getattr(store, "record_publish_failure", None)
-        attempts: int | None = None
-        if callable(record_failure):
-            try:
-                attempts = record_failure(group_id, period_type, period_key, str(exc))
-            except Exception:
-                logger.warning(
-                    "period_report[%s]: failed to record publish failure for group %s (%s)",
-                    period_type, group_id, period_key,
-                    exc_info=True,
-                )
-        logger.warning(
-            "period_report[%s]: publish failed for group %s (%s)%s",
-            period_type,
-            group_id,
-            period_key,
-            f" (attempt {attempts})" if attempts is not None else "",
-            exc_info=True,
-        )
+    await _publish_report(row, (row["group_id"], period_type, row["period_key"]), store, send)
 
 
 async def publish_period_reports_job(
