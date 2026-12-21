@@ -63,9 +63,9 @@ words = ["推广返利"]
 | `/defectify`、`/turmfluch` | 输入命中时中止模型调用，输出命中时替换正文 |
 | 被动“xxx了”的模型判定 | 输入命中时中止模型调用 |
 | `draw_svg` | 可见文本或说明命中时拒绝渲染，返回错误结果 |
-| 全局 OneBot 文本出口守卫（`outbound_api:*`） | 覆盖 `send_msg`、`send_group_msg`、`send_private_msg`、`send_group_forward_msg`、`send_private_forward_msg` 的纯文本与合并转发节点；命中 `block` 时整条（或整包）替换为固定提示，命中 `soft` 仅记录命中日志并放行 |
-| 每日总结、群周报／月报 | 发给模型前清洗群聊记录和成员昵称，保留原始归档。生成正文命中时记录 `summary_output` 并返回固定提示。定时发布时再次检查，若收到的是固定提示，Web Admin 读取的存档也同步更新 |
-| 长文合并转发与长图降级（`outbound_long:*`） | 发送前预扫正文；命中 `block` 时直接发送单条固定提示，不执行合并转发也不降级渲染为 PNG 长图 |
+| 全局 OneBot 文本出口守卫（`outbound_api:*`） | 覆盖 `send_msg`、`send_group_msg`、`send_private_msg`、`send_group_forward_msg`、`send_private_forward_msg` 的纯文本与合并转发节点；命中 `block` 时，日报和周月报取消投递，其他消息整条（或整包）替换为固定提示，命中 `soft` 仅记录命中日志并放行 |
+| 每日总结、群周报／月报 | 发给模型前清洗群聊记录和成员昵称，保留原始归档。生成正文命中时记录 `summary_output`，按[报告级联规则](configuration.md#报告生成与安全检查)重新生成。发布时复检受阻会保留已存的正文并停止自动补发 |
+| 长文合并转发与长图降级（`outbound_long:*`） | 发送前预扫正文；命中 `block` 时日报和周月报取消投递，其他长文直接发送单条固定提示，不执行合并转发也不降级渲染为 PNG 长图 |
 | 词频统计与词云 | 静默跳过命中 `block` 的消息（不额外打印命中日志），同时覆盖群内 `/wordcloud`、Web Admin 词云与每日播报热词统计 |
 
 对于包含工具调用的历史对话，系统会按完整对话轮一并扫描用户提问、模型回复、工具参数与结果以及原生协议块中的可读文本。一旦某轮历史命中拦截词或此前发生过输出替换，本轮请求及后续上下文裁剪都会改用清洗后的纯文本摘要（保留可见正文与工具执行状态，剥离原始工具详情和协议签名块），避免敏感片段随上下文回放再次发往上游。
@@ -82,7 +82,7 @@ words = ["推广返利"]
 WARNING quickquip.common.sensitive_filter sensitive_filter[input] blocked scope=12345 hits=fraud:a1b2c3d4e5f6
 ```
 
-查找命中词时，在服务器本地对照词表计算哈希。群内收到的是对应环节的固定提示；具体词条通过后台日志排查。
+在服务器本地计算对应类别下各词条的哈希，和日志中的前 12 位比对即可定位命中词。
 
 | 现象 | 检查与处理 |
 |---|---|

@@ -9,6 +9,9 @@ from fastapi.responses import PlainTextResponse
 
 from quickquip.app.web.audit import audit_logger
 from quickquip.app.web.generation_log import generation_log_response
+from quickquip.chat.report_publication import (
+    BLOCKED_PARAMS, blocked_projection, publication_blocked,
+)
 from quickquip.common.paths import DAILY_SUMMARIES_DB_PATH
 
 router = APIRouter()
@@ -52,12 +55,14 @@ def list_summaries(group_id: str):
         return []
     conn = _connect()
     try:
+        blocked = blocked_projection(conn, "summaries")
         rows = conn.execute(
-            """SELECT group_id, summary_date, generated_at, published_at, model_used, char_count
+            f"""SELECT group_id, summary_date, generated_at, published_at, model_used, char_count,
+                      ({blocked}) AS publication_blocked
                FROM summaries WHERE group_id = ? ORDER BY summary_date DESC""",
-            (group_id,),
+            (*BLOCKED_PARAMS, group_id),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r, publication_blocked=bool(r["publication_blocked"])) for r in rows]
     finally:
         conn.close()
 
@@ -76,7 +81,9 @@ def get_summary(group_id: str, summary_date: str):
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="summary not found")
-        return dict(row)
+        result = dict(row)
+        result["publication_blocked"] = publication_blocked(result)
+        return result
     finally:
         conn.close()
 

@@ -201,6 +201,11 @@ def test_generation_log_triggers_migration_on_old_schema_db(
         )
     monkeypatch.setattr(summaries_route, "_DB", db_path)
 
+    assert not summaries_route.list_summaries("10001")[0]["publication_blocked"]
+    with sqlite3.connect(db_path) as conn:
+        assert "last_publish_error" not in {
+            col[1] for col in conn.execute("PRAGMA table_info(summaries)")
+        }
     result = summaries_route.summary_generation_log("10001", "2026-05-03")
 
     assert result["ok"] is True
@@ -250,3 +255,40 @@ async def test_usage_ts_stamped_at_schedule_time_not_insert_time(temp_usage_stor
     hops = temp_usage_store.list_generation_hops(run_id="run-ts")
     assert len(hops) == 1
     assert hops[0]["ts"] < "2099"  # 调度时刻打点，未受落库时刻 _utc_now 影响
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly", "monthly"])
+def test_report_block_and_recovery(tmp_path, monkeypatch, kind):
+    from quickquip.app.web.routes import period_reports
+    from quickquip.chat.period_report import PeriodReportStore
+    from quickquip.common.sensitive_filter import DEFAULT_OUTPUT_FALLBACK
+
+    daily = kind == "daily"
+    routes = summaries_route if daily else period_reports
+    db = tmp_path / "report.db"
+    monkeypatch.setattr(routes, "_DB", db)
+    store_type = DailySummaryStore if daily else PeriodReportStore
+    store = store_type(db)
+    args = ("10001",) if daily else ("10001", kind)
+    key = (*args, {"daily": "2026-12-20", "weekly": "2026-W51", "monthly": "2026-12"}[kind])
+    listing = routes.list_summaries if daily else routes.list_period_reports
+    detail = routes.get_summary if daily else routes.get_period_report
+    for content in [DEFAULT_OUTPUT_FALLBACK, "valid when generated"]:
+        store.upsert(*key, content)
+        if content != DEFAULT_OUTPUT_FALLBACK:
+            assert not listing(*args)[0]["publication_blocked"]
+            assert store.mark_blocked(*key, expected=store.get(*key))
+        assert listing(*args)[0]["publication_blocked"] is True
+        assert detail(*key)["publication_blocked"] is True
+        store = store_type(db)
+        assert store.get_unpublished(*args[1:]) == []
+    old = store.get(*key)
+    store.upsert(*key, old["content"])
+    assert not store.mark_blocked(*key, expected=old)
+    assert not store.mark_published(*key, expected=old)
+    assert store.record_publish_failure(*key, "offline", expected=old) is None
+    fresh, = store.get_unpublished(*args[1:])
+    assert fresh["publish_attempts"] == 0
+    assert store.mark_published(*key, expected=fresh)
+    assert not detail(*key)["publication_blocked"]
+    assert listing(*args)[0]["published_at"]
