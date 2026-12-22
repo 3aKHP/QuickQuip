@@ -138,3 +138,56 @@ jobs:
         run: python -m pytest --basetemp "${{ runner.temp }}/quickquip-env-tests" -q tests/unit/environment tests/unit/web/test_environment_routes.py tests/unit/common/test_env.py tests/unit/common/test_config_utils.py
       - name: Validate Windows voice raw audio transcoding
         run: python -m pytest --basetemp "${{ runner.temp }}/quickquip-voice-tests" -q tests/unit/generation/test_audio_transcode.py tests/unit/adapters/test_voice.py
+
+  python-prod-lock:
+    name: Python production lock (3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-prod.txt
+
+      - name: Set up validation tools environment
+        run: |
+          python -m venv /tmp/prod-lock-tools
+          /tmp/prod-lock-tools/bin/python -m pip install --upgrade pip
+          /tmp/prod-lock-tools/bin/pip install packaging pip-audit
+
+      - name: Validate production lockfile
+        run: /tmp/prod-lock-tools/bin/python scripts/ci/check_prod_lock.py
+
+      - name: Install production lockfile in clean venv
+        run: |
+          python -m venv /tmp/prod-lock-venv
+          /tmp/prod-lock-venv/bin/python -m pip install --upgrade pip
+          /tmp/prod-lock-venv/bin/pip install --require-hashes -r requirements-prod.txt
+          /tmp/prod-lock-venv/bin/pip install --no-deps .
+          /tmp/prod-lock-venv/bin/pip check
+
+      - name: Audit production lockfile dependencies
+        id: python-prod-audit
+        run: /tmp/prod-lock-tools/bin/pip-audit -r requirements-prod.txt --no-deps --disable-pip
+
+      - name: Point audit failures to Audit Drift SOP
+        if: failure() && steps.python-prod-audit.outcome == 'failure'
+        run: |
+          MESSAGE="pip-audit failed for requirements-prod.txt. Follow docs/dev/workflow.md (CI 依赖审计飘红处置) — if this PR did not change requirements.txt or requirements-prod.txt, rerunning CI will not recover audit database drift."
+          echo "::warning::$MESSAGE"
+          echo "### Dependency Audit Failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test production venv
+        run: |
+          /tmp/prod-lock-venv/bin/python -c "import quickquip, jieba, filelock; print('filelock:', filelock.__version__)"
+
+      - name: Run filelock regression tests against production lock
+        run: |
+          /tmp/prod-lock-venv/bin/pip install pytest pytest-asyncio
+          /tmp/prod-lock-venv/bin/pytest --basetemp "${{ runner.temp }}/prod-lock-pytest" -q tests/unit/tieba/test_crawler.py tests/unit/scripts/test_release_acceptance.py
