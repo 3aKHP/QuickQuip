@@ -20,7 +20,8 @@ QuickQuip 是基于 NoneBot2 + OneBot V11 的轻量 QQ 群聊机器人。规则�
 | 全仓公开文档写作、维护与审查规范 | [公开文档规范](docs/dev/documenting.md) |
 | 项目术语、概念定义与别名 | [术语表](docs/glossary.md) |
 | 重要技术选择的背景、理由与状态 | [架构决策索引](docs/dev/adr/README.md) |
-| 变更分级、评审与发布流程 | [工作流与发布流程](docs/dev/branching.md) |
+| 分支、变更分级、评审与发布流程 | [分支与发布流程](docs/dev/branching.md) |
+| 受托推进（SLD）、部署前 CR 与并行编排 | [受托推进与并发执行规范](docs/dev/workflow.md) |
 | 部署与运维配置 | `docs/admin/` |
 | 用户向命令与功能说明 | `docs/user/` |
 | 生产配置模板 | `prod.example/` |
@@ -32,7 +33,7 @@ QuickQuip 是基于 NoneBot2 + OneBot V11 的轻量 QQ 群聊机器人。规则�
 - **Linux 环境（WSL2）**。Shell 用 bash，路径分隔符 `/`
 - **环境与依赖用 uv 管理**。`.venv` 由 `uv venv` 创建（Linux 布局 `.venv/bin/`），依赖用 `uv pip install` 安装。**日常运行直接用 `.venv/bin/python`**（或激活 `.venv/bin/activate` 后直接 `python`）；不把 `uv run` 用于日常命令，以免触发 uv 项目模式生成 `uv.lock`（已永久 gitignore）。跨平台 pre-push hook 例外，仍用 `uv run`
 - **项目采用 src layout**：源码位于 `src/quickquip/` 和 `src/plugins/`，首次搭建环境时按下方“常用命令”完成可编辑安装（或设 `PYTHONPATH=src`）
-- **不主动 push**。即使刚 commit 完，也等用户明确说“请推”
+- **不主动 push**。即使刚 commit 完，也等用户明确说“请推”（获得 [`docs/dev/workflow.md`](docs/dev/workflow.md) 显式 SLD 授权时按授权范围执行）
 - **不 squash merge**。合并 PR 用 `gh pr merge --merge`，保留完整分支历史
 
 ### 私有目录边界
@@ -43,7 +44,7 @@ QuickQuip 是基于 NoneBot2 + OneBot V11 的轻量 QQ 群聊机器人。规则�
 
 ## 启动准则
 
-- **需明确指令才 Commit**。讨论中提到“要提交”不算，必须出现“请提交 / 请 commit”这类祈使句
+- **需明确指令才 Commit**。讨论中提到“要提交”不算，必须出现“请提交 / 请 commit”这类祈使句，或明确授予 [`docs/dev/workflow.md`](docs/dev/workflow.md) 的 SLD 权限（`SHIP`／`LAND`／`DEPLOY`）
 
 ### 分支策略
 
@@ -54,7 +55,7 @@ QuickQuip 是基于 NoneBot2 + OneBot V11 的轻量 QQ 群聊机器人。规则�
 - **main 仅接收 release PR 和紧急 hotfix**，禁止直接 push 日常改动
 - 发版时开 `dev → main` 的 release PR，main 打 tag 后 back-merge 回 dev
 
-完整流程、变更分级、release checklist、hotfix 例外条件见 [`docs/dev/branching.md`](docs/dev/branching.md)。chore/docs 小修补可走 Develop direct；其他变更按 Quick PR、Standard PR、Huge PR、Hot-Fix 或 Release 分级执行。分支命名：`<type>/<topic>` 或 `<type>/v<version>-<topic>`，例 `feat/v1.9.0-proxy-support`
+完整流程、变更分级、release checklist、hotfix 例外条件见 [`docs/dev/branching.md`](docs/dev/branching.md)；受托连续推进（SLD 体系）、部署前 CR 与多 PR／SubAgent 编排见 [`docs/dev/workflow.md`](docs/dev/workflow.md)。chore/docs 小修补可走 Develop direct；其他变更按 Quick PR、Standard PR、Huge PR、Hot-Fix 或 Release 分级执行。分支命名：`<type>/<topic>` 或 `<type>/v<version>-<topic>`，例 `feat/v1.9.0-proxy-support`
 
 ## 常用命令
 

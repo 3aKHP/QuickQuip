@@ -200,7 +200,7 @@ def capture_baseline(root: Path, baseline: Path) -> None:
     baseline.mkdir(mode=0o700)
     for name in (
         "src", "config", "llm_about", "frontend/dist", "bot.py", "web_api.py",
-        "pyproject.toml", "requirements.txt", ".dockerignore",
+        "pyproject.toml", "requirements.txt", "requirements-prod.txt", ".dockerignore",
     ):
         source = checked_path(root, name)
         if source.is_dir():

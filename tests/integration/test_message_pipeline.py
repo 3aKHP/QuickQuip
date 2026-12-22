@@ -271,3 +271,185 @@ async def test_rule_switch_not_applied_without_group_id(frozen_now):
     result = await resolve_reply("神临", user_id=123, sender_name="n", now=frozen_now)
     assert result is not None
     assert result["rule_name"] == "itest_arrival"
+
+
+def test_repeat_output_silences_blocked_copy_and_trim(monkeypatch, tmp_path):
+    from quickquip.common import sensitive_filter as sf_module
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    monkeypatch.setattr(
+        sf_module, "get_filter", lambda: make_sensitive_filter(tmp_path, "block", "违禁词")
+    )
+
+    assert message_pipeline.resolve_repeat_reply("包含违禁词", user_id=1, group_id=7201) is None
+    assert message_pipeline.resolve_repeat_reply("包含违禁词", user_id=2, group_id=7201) is None
+
+    assert message_pipeline.resolve_repeat_reply("违禁词尾巴", user_id=1, group_id=7202) is None
+    assert message_pipeline.resolve_repeat_reply("违禁词尾巴", user_id=1, group_id=7202) is None
+
+    # Trailing rich segment may be trimmed instead of text[-1], leaving text intact.
+    fp = "包含违禁词[CQ:face,id=264]"
+    assert message_pipeline.resolve_repeat_reply(
+        "包含违禁词", user_id=1, group_id=7203, repeat_fingerprint=fp
+    ) is None
+    assert message_pipeline.resolve_repeat_reply(
+        "包含违禁词", user_id=1, group_id=7203, repeat_fingerprint=fp
+    ) is None
+
+    assert message_pipeline.resolve_repeat_reply("普通复读", user_id=1, group_id=7204) is None
+    copy_ok = message_pipeline.resolve_repeat_reply("普通复读", user_id=2, group_id=7204)
+    assert copy_ok is not None
+    assert copy_ok["repeat_action"] == RepeatAction.COPY_ORIGINAL
+    assert copy_ok["reply"] == "普通复读"
+
+    assert message_pipeline.resolve_repeat_reply("普通复读啊", user_id=1, group_id=7205) is None
+    trim_ok = message_pipeline.resolve_repeat_reply("普通复读啊", user_id=1, group_id=7205)
+    assert trim_ok is not None
+    assert trim_ok["repeat_action"] == RepeatAction.TRIM_LAST
+    assert trim_ok["reply"] == "普通复读"
+
+
+def test_repeat_output_allows_soft_hit_and_logs_channel(monkeypatch, tmp_path, caplog):
+    from quickquip.common import sensitive_filter as sf_module
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    monkeypatch.setattr(
+        sf_module, "get_filter", lambda: make_sensitive_filter(tmp_path, "soft", "敏感词")
+    )
+
+    with caplog.at_level("INFO", logger=sf_module.__name__):
+        assert message_pipeline.resolve_repeat_reply("包含敏感词", user_id=1, group_id=7206) is None
+        result = message_pipeline.resolve_repeat_reply("包含敏感词", user_id=2, group_id=7206)
+
+    assert result is not None
+    assert result["repeat_action"] == RepeatAction.COPY_ORIGINAL
+    assert result["reply"] == "包含敏感词"
+    assert "sensitive_filter[repeat_output] soft-flagged scope=7206" in caplog.text
+
+
+def _setup_group_repeat_harness(monkeypatch):
+    from types import SimpleNamespace
+    from nonebot.adapters.onebot.v11 import Message, MessageSegment
+    import quickquip.adapters.nonebot.group_messages as gm
+    from quickquip.common.recent_message_buffer import RecentMessageBuffer
+    from quickquip.llm.identity import IdentityIndex
+
+    sent: list = []
+    allow_calls: list = []
+    recorded_triggers: list = []
+
+    class _Matcher:
+        def __init__(self):
+            self.handler = None
+
+        def handle(self):
+            def deco(fn):
+                self.handler = fn
+                return fn
+            return deco
+
+        async def finish(self, message):
+            sent.append(message)
+
+    matcher = _Matcher()
+    idx = IdentityIndex()
+    svc = SimpleNamespace(
+        group_identities=lambda gid: idx,
+        get_group_settings=lambda gid: SimpleNamespace(
+            enabled=False, allow_prefix=False, trigger_prefix="/ai", allow_at=False, persona_id=""
+        ),
+    )
+    monkeypatch.setattr(gm, "_ensure_llm_bindings", lambda: None)
+    monkeypatch.setattr(gm, "get_llm_service", lambda: svc)
+    monkeypatch.setattr(gm, "message_deduper", SimpleNamespace(is_duplicate=lambda *a: False))
+    monkeypatch.setattr(gm, "rate_limiter", SimpleNamespace(
+        allow=lambda *a, **k: allow_calls.append(a) or True, can_allow=lambda *a, **k: True
+    ))
+    monkeypatch.setattr(gm, "rule_switch", global_rule_switch)
+    monkeypatch.setattr(gm, "stats_tracker", SimpleNamespace(
+        record_message=lambda *a, **k: None,
+        record_trigger=lambda *a, **k: recorded_triggers.append(a),
+    ))
+    monkeypatch.setattr(gm, "offline_message_store", SimpleNamespace(pop_pending=lambda *a: None))
+    monkeypatch.setattr(gm, "recent_messages", RecentMessageBuffer())
+    monkeypatch.setattr(gm, "awakening_state", SimpleNamespace(record_message=lambda *a: None))
+    monkeypatch.setattr(gm, "record_chat_message", lambda *a, **k: None)
+    monkeypatch.setattr(gm, "get_sender_name", lambda e: "Alice")
+
+    async def _no_fetch(*a, **k):
+        return {}
+
+    async def _no_transcribe(*a, **k):
+        return []
+
+    async def _no_forward(**k):
+        return "", []
+
+    monkeypatch.setattr(gm, "fetch_mention_names", _no_fetch)
+    monkeypatch.setattr(gm, "transcribe_message_records", _no_transcribe)
+    monkeypatch.setattr(gm, "extract_forward_content", _no_forward)
+    gm.register_message_matcher(lambda **k: matcher, Message, MessageSegment)
+
+    async def send(msg, *, group_id, user_id, msg_id):
+        event = SimpleNamespace(
+            message_type="group", group_id=group_id, user_id=user_id, self_id=999,
+            message_id=msg_id, to_me=False, reply=None, get_message=lambda: msg,
+        )
+        await matcher.handler(None, event)
+
+    return send, sent, allow_calls, recorded_triggers
+
+
+async def test_group_messages_repeat_silences_trailing_space_and_rich_ascii(
+    monkeypatch, tmp_path, caplog,
+):
+    from nonebot.adapters.onebot.v11 import Message, MessageSegment
+    from quickquip.common import sensitive_filter as sf_module
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    path = tmp_path / "sensitive_repeat.toml"
+    path.write_text('[block.test]\nwords = ["违禁词", "badword"]\n', encoding="utf-8")
+    sf = make_sensitive_filter(tmp_path, "block", "placeholder")
+    sf.load_toml(path)
+    monkeypatch.setattr(sf_module, "get_filter", lambda: sf)
+    send, sent, allow_calls, triggers = _setup_group_repeat_harness(monkeypatch)
+
+    with caplog.at_level("WARNING", logger=sf_module.__name__):
+        # Trailing space TRIM_LAST
+        for mid in ("t1", "t2"):
+            await send(
+                Message([MessageSegment.text("包含违禁词 ")]),
+                group_id=7207, user_id=1, msg_id=mid,
+            )
+        # ASCII word separated from prior text by a face segment (rule_text="foobadword")
+        for mid, uid in (("r1", 1), ("r2", 2)):
+            await send(
+                Message([
+                    MessageSegment.text("foo"),
+                    MessageSegment.face(264),
+                    MessageSegment.text("badword"),
+                ]),
+                group_id=7208, user_id=uid, msg_id=mid,
+            )
+
+    assert sent == []
+    assert allow_calls == []
+    assert triggers == []
+    assert "sensitive_filter[repeat_output] blocked scope=7207" in caplog.text
+    assert "sensitive_filter[repeat_output] blocked scope=7208" in caplog.text
+
+
+async def test_disabled_repeat_rule_skips_repeat_output_log(monkeypatch, tmp_path, caplog):
+    from quickquip.common import sensitive_filter as sf_module
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    monkeypatch.setattr(
+        sf_module, "get_filter", lambda: make_sensitive_filter(tmp_path, "block", "违禁词")
+    )
+    global_rule_switch.disable(7210, "repeat_follow_read")
+
+    with caplog.at_level("INFO", logger=sf_module.__name__):
+        assert await resolve_reply("包含违禁词", user_id=1, group_id=7210) is None
+        assert await resolve_reply("包含违禁词", user_id=2, group_id=7210) is None
+
+    assert "repeat_output" not in caplog.text

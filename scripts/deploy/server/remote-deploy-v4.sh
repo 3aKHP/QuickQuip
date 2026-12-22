@@ -591,6 +591,8 @@ mkdir -m 700 "$Release"
 LinkDest=()
 [ -z "$Prev" ] || LinkDest=(--link-dest="$Root/releases/$Prev/")
 rsync -ar --chmod=D755,F644 --exclude=__pycache__ --exclude='*.pyc' \
+    --exclude='*.egg-info' --exclude='*.dist-info' --exclude='*.pyo' \
+    --exclude=.pytest_cache --exclude=.mypy_cache --exclude=.ruff_cache \
     "${LinkDest[@]}" "$Incoming/tree/" "$Release/"
 chmod 700 "$Release"
 mkdir -p "$Release/config/managed"

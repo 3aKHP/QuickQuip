@@ -12,6 +12,8 @@ from quickquip.llm.inputs import extract_llm_input
 from quickquip.llm.message_segments import segment_type_and_data
 from quickquip.llm.rendering import render_message_for_llm
 from quickquip.adapters.nonebot._forward import extract_forward_content
+from quickquip.adapters.nonebot.outbound_guard import _extract_text_parts
+from quickquip.common import sensitive_filter as _sensitive_filter
 from quickquip.adapters.nonebot._llm_reply import (
     build_llm_reply_message,
     check_llm_chat_rate_limit,
@@ -553,6 +555,14 @@ def register_message_matcher(on_message, Message, MessageSegment):
         if reply_message is None:
             remember_current_message()
             return
+        if result.get("repeat_action") in (RepeatAction.COPY_ORIGINAL, RepeatAction.TRIM_LAST):
+            parts = _extract_text_parts(reply_message)
+            if parts:
+                outbound_scan = _sensitive_filter.get_filter().scan("\n".join(parts))
+                if outbound_scan.blocked:
+                    _sensitive_filter.log_hits("repeat_output", str(group_id), outbound_scan)
+                    remember_current_message()
+                    return
         if not rate_limiter.allow(result["rate_limit_key"], user_id, group_id=group_id):
             remember_current_message()
             return

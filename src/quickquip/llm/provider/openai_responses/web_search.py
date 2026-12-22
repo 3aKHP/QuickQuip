@@ -203,7 +203,7 @@ def cited_text_and_spans(
     for annotation in citations(part):
         if annotation["url"] not in text:
             start = len(text)
-            text += "\n" + annotation["url"]
+            text += f"\n({annotation['url']})"
             spans.append((start, len(text)))
     if opaque_spans is not None:
         opaque_spans.extend(markers)

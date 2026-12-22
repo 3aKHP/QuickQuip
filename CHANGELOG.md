@@ -6,6 +6,32 @@
 
 （暂无）
 
+## [1.17.1] - 2026-12-22
+
+本版为 **v1.17「分层工坊／能力编排更新」** 首个累积维护版本，聚焦 **宿主联网搜索与能力包协同裁决、托管搜索显式裸链接分享、复读敏感词与语录回执安全加固，以及生产容器独立虚拟环境与哈希生产依赖锁**。
+
+> [!NOTE]
+> **从 `1.17.0` 升级至 `1.17.1` 无数据库 Schema 或配置格式变更**，支持常规升级与无损回退。使用源码自建生产镜像（`Dockerfile` 或 `docker/Dockerfile.prod`）的部署需重建镜像，以切换至 `/opt/venv` 独立虚拟环境并启用 `requirements-prod.txt` SHA-256 哈希锁定安装。
+
+### 变更
+
+- **宿主联网搜索与能力包协同裁决**：宿主联网搜索通道与 `<capability_catalog>` 能力包目录按生效搜索模式协同裁决——常规开放互联网查询优先使用当前主联网搜索通道（不受单个能力包描述中的通用推荐措辞覆盖），垂直专项领域一手数据源与用户点名工具优先委派对应能力包，主通道结果不足或失败时再回退其他能力包或工具；`tools.enabled_mode = "replace"` 且未启用 `search_web` 时，主面系统提示词同步降级为无本地搜索通道。
+- **Web Admin 群设置思考深度提示补全**：群设置页的思考档位说明补充部分模型不支持该参数可能返回 HTTP `400` 的兼容提示，并明确其按当前群或私聊会话生效。
+
+### 修复
+
+- **托管联网搜索显式裸链接分享修复**：修复托管联网搜索（Gemini、Claude 与 OpenAI Responses 托管搜索）下用户明确索要网页链接时正文裸 URL 被引用投影误删的问题；统一全 5 种联网搜索模式的链接分享指引，仅保留正文独立纯文本裸 URL，继续隐藏括号引用、Markdown 链接与末尾自动来源块，并保持敏感词前置过滤不绕过。
+- **复读敏感词过滤与语录收藏回执加固**：语录收藏回执改为仅提示群内语录总数，不再回显原文片段；群聊自动复读（原样复读与截尾复读）在发送前接入敏感词检测（`repeat_output`），命中拦截词时静默跳过发送且不外发安全兜底提示。
+- **部署打包构建残留排除与 PowerShell 参数修复**：部署打包（`deploy-v4.sh`、`deploy-v4.ps1`、`remote-deploy-v4.sh`）与 `.dockerignore` 统一排除 `*.egg-info`、`*.dist-info` 及常见 Python 工具缓存目录，防止本地构建残留元数据遮蔽容器内已安装版本；修复 `deploy-v4.ps1` 调用 `tar` 时排除参数单引号字面量解析错误，并补充发行包残留审计与跨平台回归测试。
+
+### 安全
+
+- **生产容器独立 `/opt/venv` 与 Python 3.12 哈希生产锁**：新增带 SHA-256 哈希校验的 Linux Python 3.12 生产依赖锁（`requirements-prod.txt`）及 CI 一致性与 `pip-audit` 门禁；`Dockerfile` 与 `docker/Dockerfile.prod` 切换为独立 `/opt/venv` 虚拟环境按哈希校验安装锁定依赖，同时清理基础镜像系统层遗留的旧版 `filelock` 等未使用包，清零已知 Python 运行时依赖漏洞公告；接入第一阶段 Dependabot 定时更新配置（`.github/dependabot.yml`）。
+
+### 预置 Skill 变动
+
+`self-docs` 新增 `docs/dev/workflow.md`（受托推进 SLD 体系、部署前 CR、SubAgent 并行开发、多 PR 推进与 CI 依赖审计漂移处置）参考副本与路由条目，并同步联网搜索与能力包协同、敏感词复读拦截、部署镜像重建触发条件、分支发布规范及 `CHANGELOG.md` 等公开文档快照。已安装副本可通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py` 检查，再加 `--apply` 更新；操作见 [Skill 管理](docs/admin/skills.md)。
+
 ## [1.17.0] - 2026-12-21
 
 本版为 **v1.17「分层工坊／能力编排更新」** 首个正式版本，交付 **只读能力包与版本化冻结主面、群级与渠道级并发调度、OpenAI Responses 中转加固与客户端定向搜索 `web.run`、上游审核拦截容错与敏感词／报告安全防线，以及贴吧 SQLite 帖子池与可视化配置管理**。
@@ -1288,7 +1314,8 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
 - 初始化项目骨架：NoneBot2 + OneBot V11，规则驱动回复
 - 时区猜测、复读检测、好姐姐接龙、文字 meme 回复
 
-[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.0...HEAD
+[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.1...HEAD
+[1.17.1]: https://github.com/3aKHP/QuickQuip/compare/v1.17.0...v1.17.1
 [1.17.0]: https://github.com/3aKHP/QuickQuip/compare/v1.16.5...v1.17.0
 [1.16.5]: https://github.com/3aKHP/QuickQuip/compare/v1.16.4...v1.16.5
 [1.16.4]: https://github.com/3aKHP/QuickQuip/compare/v1.16.3...v1.16.4

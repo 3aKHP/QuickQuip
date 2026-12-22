@@ -152,7 +152,7 @@ if [ "$Mode" = deploy ] || [ "$Mode" = migrate ]; then
         fi
     fi
     if [ "$DryRun" = 1 ]; then
-        tar --exclude=__pycache__ --exclude='*.pyc' --exclude='config/llm.toml' --exclude='config/managed' --exclude='config/managed/**' --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' -cf /dev/null -v -T "$UploadManifest"
+        tar --exclude=__pycache__ --exclude='*.pyc' --exclude='config/llm.toml' --exclude='config/managed' --exclude='config/managed/**' --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='*.egg-info' --exclude='*.dist-info' --exclude='*.pyo' --exclude=.pytest_cache --exclude=.mypy_cache --exclude=.ruff_cache -cf /dev/null -v -T "$UploadManifest"
         printf 'Preview complete; frontend built locally, no remote connection or upload. Shared files: root .env, ops scripts, and present optional assets.\n'
         printf 'Version identity for this release: v%s+build.<server build time>\n' "$Version"
         exit 0
@@ -174,7 +174,7 @@ ssh "${ssh_args[@]}" "$HostAlias" \
 scp "${ssh_args[@]}" "$ScriptDir/server/remote-deploy-v4.sh" "$ScriptDir/server/deploy-state.py" "$HostAlias:$Incoming/"
 if [ "$Mode" = deploy ] || [ "$Mode" = migrate ]; then
     ssh "${ssh_args[@]}" "$HostAlias" "umask 077; mkdir '$Incoming/tree' '$Incoming/shared'"
-    rsync -ar --chmod=D700,F600 --exclude=__pycache__ --exclude='*.pyc' --exclude='config/llm.toml' --exclude='config/managed' --exclude='config/managed/**' --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' "${rsync_args[@]}" \
+    rsync -ar --chmod=D700,F600 --exclude=__pycache__ --exclude='*.pyc' --exclude='config/llm.toml' --exclude='config/managed' --exclude='config/managed/**' --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='*.egg-info' --exclude='*.dist-info' --exclude='*.pyo' --exclude=.pytest_cache --exclude=.mypy_cache --exclude=.ruff_cache "${rsync_args[@]}" \
         --files-from="$UploadManifest" ./ "$HostAlias:$Incoming/tree/"
     Shared=(scripts/ops/check_bot.sh scripts/ops/cron_check_bot.sh)
     if [ "$EnvSource" = local ]; then

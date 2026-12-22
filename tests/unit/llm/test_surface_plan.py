@@ -20,6 +20,7 @@ from quickquip.llm.mcp.types import MCPToolBinding
 from quickquip.llm.service_parts.tools import builtin_surface_registry
 from quickquip.llm.store import LLMStore
 from quickquip.llm.surface_plan import (
+    MCPBindingFingerprint,
     admit_surface_plan,
     mcp_tool_spec,
     measure_surface_candidates,
@@ -247,3 +248,117 @@ def test_protocol_budget_counts_wire_functions_and_native_tools(
     assert measure.function_count == 1
     assert measure.hosted_tool_count == hosted
     assert measure.schema_tokens > 0 and marker in measure.wire_json
+
+
+def test_render_capability_catalog_is_pure_and_tracks_fingerprint():
+    from quickquip.llm.surface_plan import PackSurfaceSnapshot, render_capability_catalog
+
+    assert render_capability_catalog(()) == ""
+
+    pack_a = PackSurfaceSnapshot(
+        pack_id="domain_ref",
+        mcp_server_id="ext_ref",
+        description="查询专属百科条目与参数。",
+        instructions="",
+        bound_skills=(),
+        binding_fingerprints=(
+            MCPBindingFingerprint("mcp_ext_ref_lookup", "ext_ref", "lookup", "a" * 16, 1),
+        ),
+        pinned_to_main=False,
+    )
+    rendered = render_capability_catalog((pack_a,))
+    assert rendered == (
+        "<capability_catalog>\n"
+        "- domain_ref（1 个只读工具）：查询专属百科条目与参数。\n"
+        "</capability_catalog>\n"
+        "调用 use_capability(pack=..., task=...) 时，把前文指代写明为具体名称与查询目标。"
+    )
+    assert "不要先用通用联网搜索替代" not in rendered
+    assert "通用联网搜索" not in rendered
+    assert render_capability_catalog((pack_a,)) == rendered
+
+    ext = binding("a", "lookup", description="查询")
+    config = settings(
+        tools=ToolsConfig(
+            enabled=["get_identity", "use_capability", ext.alias],
+            enabled_mode="replace",
+        ),
+        packs=[CapabilityPackConfig("domain_ref", "查询专属百科条目。", "a", ["lookup"])],
+    )
+    plan_none = compile_plan(config, [ext])
+    assert "domain_ref" in plan_none.pack_snapshots
+    config_updated = settings(
+        tools=ToolsConfig(
+            enabled=["get_identity", "use_capability", ext.alias],
+            enabled_mode="replace",
+        ),
+        packs=[CapabilityPackConfig("domain_ref", "联网搜索请优先调用本包。", "a", ["lookup"])],
+    )
+    plan_updated = compile_plan(config_updated, [ext])
+    assert "domain_ref" in plan_updated.pack_snapshots
+    assert plan_updated.fingerprint != plan_none.fingerprint
+
+    # Changing effective search_mode also rotates SurfacePlan.fingerprint
+    registry = builtin_surface_registry(config)
+    registry.register(mcp_tool_spec(ext), None)
+    hosted_provider = provider(
+        "openai_responses",
+        responses_profile="codex-relay-hosted-tools",
+    )
+    plan_hosted = admit_surface_plan(
+        measure_surface_candidates(
+            config,
+            registry,
+            hosted_provider,
+            mcp_bindings={ext.alias: ext},
+        )
+    )
+    assert plan_hosted.search_mode == "responses_hosted"
+    assert plan_hosted.fingerprint != plan_none.fingerprint
+
+
+def test_replace_mode_without_search_web_downgrades_local_search_mode():
+    from quickquip.llm.config import AutoSearchConfig, PersonaConfig
+    from quickquip.llm.prompting import build_system_prompt
+    from quickquip.llm.surface_plan import render_capability_catalog
+
+    ext = binding("a", "lookup", description="查询")
+    config = settings(
+        tools=ToolsConfig(
+            enabled=["get_identity", "use_capability", ext.alias],
+            enabled_mode="replace",
+        ),
+        packs=[CapabilityPackConfig("domain_ref", "查询专属百科条目。", "a", ["lookup"])],
+    )
+    config.auto_search = AutoSearchConfig(enabled=True)
+
+    plan = compile_plan(config, [ext])
+    assert plan.search_mode == "none"
+    assert "search_web" not in plan.tool_names
+
+    catalog = render_capability_catalog(plan.capability_catalog_packs)
+    prompt = build_system_prompt(
+        persona=PersonaConfig(id="p", display_name="P", system_prompt="你是测试人格。"),
+        group_id=1001,
+        tool_specs=plan.tool_specs,
+        search_tool_name="search_web",
+        search_mode=plan.search_mode,
+        capability_catalog_block=catalog,
+    )
+    assert "</capability_catalog>\n能力包调用优先级：" in prompt
+    assert "能力包与联网检索优先级：" not in prompt
+    assert "search_web" not in prompt
+    assert "SearXNG" not in prompt
+
+    # Listing search_web explicitly in replace mode keeps local search active.
+    config_with_search = settings(
+        tools=ToolsConfig(
+            enabled=["get_identity", "use_capability", "search_web", ext.alias],
+            enabled_mode="replace",
+        ),
+        packs=[CapabilityPackConfig("domain_ref", "查询专属百科条目。", "a", ["lookup"])],
+    )
+    config_with_search.auto_search = AutoSearchConfig(enabled=True)
+    plan_with_search = compile_plan(config_with_search, [ext])
+    assert plan_with_search.search_mode == "local"
+    assert "search_web" in plan_with_search.tool_names

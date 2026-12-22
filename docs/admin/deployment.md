@@ -381,7 +381,7 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 |---|---|---|
 | **仅修改了 `src/quickquip/` 或 `src/plugins/` 下的现有 Python 业务代码** | `docker compose --env-file ../.env restart quickquip web-admin` | **不需要**（重启即生效） |
 | **仅重新构建了 `frontend/dist` 前端静态文件** | `docker restart quickquip-web-admin` | **不需要** |
-| **修改了 `pyproject.toml`、`requirements.txt`、`Dockerfile`、`environment` 模块，或在 `src/` 下新增/删除了文件** | `docker compose --env-file ../.env build quickquip`<br>`docker compose --env-file ../.env up -d` | **需要重建镜像** |
+| **修改了 `pyproject.toml`、`requirements.txt`、`requirements-prod.txt`、`Dockerfile`、`environment` 模块，或在 `src/` 下新增/删除了文件** | `docker compose --env-file ../.env build quickquip`<br>`docker compose --env-file ../.env up -d` | **需要重建镜像** |
 
 ---
 

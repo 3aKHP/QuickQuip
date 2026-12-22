@@ -454,56 +454,6 @@ async function save() {
   box-shadow: inset 0 0 0 1px var(--qq-primary);
 }
 
-.effort-panel {
-  display: flex;
-  flex-direction: column;
-  gap: var(--qq-gap-xs);
-  padding: var(--qq-gap-sm);
-  border: 1px solid var(--qq-border);
-  border-radius: var(--qq-radius-sm);
-  background: var(--qq-surface-strong);
-}
-
-.effort-panel__title {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--qq-text);
-  font-size: var(--qq-text-sm);
-  font-weight: 700;
-}
-
-.effort-row {
-  display: flex;
-  align-items: center;
-  gap: var(--qq-gap-sm);
-}
-
-.effort-row__id {
-  min-width: 140px;
-  color: var(--qq-text);
-  font-family: var(--qq-font-mono);
-  font-size: var(--qq-text-sm);
-  font-weight: 600;
-}
-
-.effort-row__model {
-  flex: 1;
-  min-width: 0;
-  color: var(--qq-text-muted);
-  font-family: var(--qq-font-mono);
-  font-size: var(--qq-text-xs);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.effort-empty {
-  margin: 0;
-  color: var(--qq-text-muted);
-  font-size: var(--qq-text-xs);
-}
-
 .empty-editor {
   flex: 1;
   display: grid;

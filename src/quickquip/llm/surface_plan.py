@@ -287,7 +287,11 @@ def measure_surface_candidates(
         tools_allowed=allow_tools,
         local_search_enabled=config.auto_search.enabled,
     )
-    if strict_empty or (mode == "responses_standalone" and replace and "web_run" not in explicit):
+    if (
+        strict_empty
+        or (mode == "responses_standalone" and replace and "web_run" not in explicit)
+        or (mode == "local" and replace and SEARCH_TOOL_NAME not in explicit)
+    ):
         mode = "none"
     bindings = mcp_bindings or {}
     servers = {server.id: server for server in config.mcp.servers if server.enabled}
@@ -643,8 +647,6 @@ def render_capability_catalog(packs: Sequence[PackSurfaceSnapshot]) -> str:
             "<capability_catalog>",
             *entries,
             "</capability_catalog>",
-            "当问题命中上述某个能力包的领域时，优先通过 use_capability 查一手资料，"
-            "不要先用通用联网搜索替代，也不要在未查阅对应能力包前直接回答无法查询。",
             "调用 use_capability(pack=..., task=...) 时，把前文指代写明为具体名称与查询目标。",
         ]
     )

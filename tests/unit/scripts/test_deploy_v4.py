@@ -1263,3 +1263,48 @@ def test_connection_health_fails_deploy_when_configured_check_bot_reports_offlin
     assert "health FAILED" in failed.stdout
     assert "RECOVERY SUCCEEDED" in failed.stdout
     assert (root / "current").readlink() == Path("releases") / OLD
+
+
+@pytest.mark.parametrize("in_inbox", [False, True])
+def test_release_excludes_packaging_and_cache_residue_from_inbox_and_link_dest(
+    deployment, in_inbox
+):
+    root, inbox, _ = deployment
+    residue = (
+        "src/quickquip.egg-info/PKG-INFO",
+        "src/sample-1.0.dist-info/METADATA",
+        "src/quickquip/legacy.pyo",
+        "src/.pytest_cache/v/cache/nodeids",
+        "src/.mypy_cache/3.12/cache.json",
+        "src/.ruff_cache/content",
+    )
+    old_app = root / "releases" / OLD / "src/quickquip/app.py"
+    old_app.parent.mkdir(parents=True)
+    old_app.write_text("print('ok')\n")
+    old_app.chmod(0o644)
+    new_app = inbox / "tree/src/quickquip/app.py"
+    new_app.parent.mkdir(parents=True)
+    new_app.write_text("print('ok')\n")
+    new_app.chmod(0o644)
+    app_stat = old_app.stat()
+    os.utime(new_app, ns=(app_stat.st_atime_ns, app_stat.st_mtime_ns))
+
+    for rel in residue:
+        stale = root / "releases" / OLD / rel
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        stale.write_text("stale\n")
+        if in_inbox:
+            incoming = inbox / "tree" / rel
+            incoming.parent.mkdir(parents=True, exist_ok=True)
+            incoming.write_text("incoming\n")
+
+    result = run_deploy(deployment)
+    assert result.returncode == 0, result.stdout + result.stderr
+    release = root / "releases" / NEW
+    assert (release / "src/quickquip/app.py").stat().st_ino == old_app.stat().st_ino
+    assert (root / "releases" / OLD / "src/quickquip.egg-info/PKG-INFO").exists()
+    for rel in residue:
+        assert not (release / rel).exists()
+        top_entry = Path(rel).parts[1]
+        if top_entry != "quickquip":
+            assert not (release / "src" / top_entry).exists()

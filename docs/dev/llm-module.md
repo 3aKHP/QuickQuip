@@ -185,7 +185,7 @@ LLM 对话默认仅在三类显式入口触发：
 
 ### 来源引用与显示投影
 
-为兼顾归档可追溯性与群聊阅读体验，保存正文与聊天可见文本采用双层投影（设计依据见 [ADR-0030](adr/0030-citation-display-projection.md)）：数据库保存的正文保留完整规范化引用与自动生成的来源尾块，协议原生块原样留存；发往 QQ 的聊天显示层统一隐藏已确认检索来源的裸 URL、引用角标包装及末尾自动来源块，仅保留自然语言事实陈述与有实际语义的链接标题。当响应不含协议级引用注解时，清洗逻辑仅剥离明确匹配的编号引用、括号域名引用与标准来源尾块，保留常规操作链接、下载地址与代码块内容。
+为兼顾归档可追溯性与群聊阅读体验，保存正文与聊天可见文本采用双层投影（设计依据见 [ADR-0030](adr/0030-citation-display-projection.md)）：数据库保存的正文保留完整规范化引用与自动生成的来源尾块，协议原生块原样留存；发往 QQ 的聊天显示层隐藏已确认检索来源的引用角标、括号包裹链接、Markdown 引用链接、无偏移补尾生成的括号 URL 及末尾自动来源块，保留自然语言事实陈述、有实际语义的链接标题，以及正文中未被括号或 Markdown 链接语法包裹的独立纯文本裸 URL。联网检索提示词同步约定系统不在回复末尾自动附带来源链接：普通查询直接陈述事实，用户明确索要链接、出处或网页直达地址时，在正文中直接给出独立纯文本裸 URL；敏感词 `output_citation` 与正文输出过滤仍在显示投影之前执行。当响应不含协议级引用注解时，清洗逻辑仅剥离明确匹配的编号引用、括号域名引用与标准来源尾块，保留常规操作链接、下载地址与代码块内容。
 
 `reply_presentation.py` 在完整 Turn 文本上计算显示投影：分段切分与发送长度预算均以实际可见的 `display_text` 为准，每段交付记录通过 `source_start`／`source_end` 精确映射回保存正文的字符区间（段间被隐藏的引用归入前一段，首尾隐藏内容分别归入首段和末段）。分段发送、后台预览与发送回执缓存均消费冻结后的 `display_text`；跨轮历史协议回放与纪元前缀计算则读取保存正文，不混入显示层字段或来源元数据。PUA 私有区引用符号替换产出的来源标题使用独立的不透明引用跨度标记，在显示层一并隐藏。
 
@@ -374,6 +374,13 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 5. **Responses 独立搜索（`responses_standalone`）**：`openai_responses` 渠道选择 `responses_profile = "codex-relay-standalone-search"` 或 `"codex-relay-hosted-tools-with-webrun"` 且 `allow_tool_calls = true` 时激活（工具调用关闭时路由为 `none`），要求上游同时支持 namespace 工具与 `/alpha/search` 端点（架构依据见 [ADR-0031](adr/0031-standalone-search-evidence.md)）。运行时注册常驻原生工具 `web_run`（保留 `image_generation`，不声明托管 `web_search`），支持网页搜索、引用阅读、页内查找、链接打开、图片检索、PDF 截图与体育／金融／天气／时间查询。固定命令 Schema 生成自上游 Codex 提交 `77873dd0d284aeba7ce849b995b28ee8f4498d73`（Apache-2.0 许可证随包附于 `src/quickquip/search/`，维护脚本为 `scripts/maintenance/generate_responses_web_schema.py`，未开放实验性文献检索）。执行器保持 `store: false`，按 `session × owner × epoch` 哈希隔离搜索会话 ID（后端引用过期时不自动重连重搜）；单轮最多 3 次工具调用、单次回复累计最多 64 个子命令操作，返回明文经 24 KiB 本地截断与剩余上下文 token 预算裁剪后作为标准函数结果落库冻结，前 5 条白名单来源写入结果元数据 `search`（`version: 1`）；截图命令若未拿到可读图片则明确标记工具失败，搜索图片共享工具内联图片预算且不直接外发到群。`codex-relay-hosted-tools-with-webrun` 档位在此基础上按实际 wire 模型选择精简或完整版 `web.run` 描述（保留全部 11 项 Schema 子命令），将端点 `max_output_tokens` 与客户端单次回填软预算拆开（默认 `2400` tokens，可通过渠道级 `responses_web_run_token_budget` 调整并与真实剩余窗口取较小值），启用按来源定向阅读（优先保留 `find` 与定点 `open` 命中行、超长行切片与非连续跳段标识），并对连续两次相同单目标且无新增证据的重复调用附带切换提示。
 
 **跨轮网页正文恢复边界与来源摘要回放**：在 `store: false` 无状态全量回放契约下，三类服务端托管搜索（`gemini_grounding`、`claude_web_search`、`responses_hosted`）在跨轮历史中不保留未引述的原始网页正文或大体积密文，而是按产生搜索的 provider Turn 在 `agent_turns.search_summary_json` 中独立记录有界来源摘要（`version: 1`，仅含去重后的 `queries` 与 `title`/`url`，受条数与 4 KiB 字节上限约束，不携带正文摘录或密文，遵循与显示投影 `presentation_json` 的隔离边界）。跨回合历史投影（`epoch_history` / `history_projection`）将含有效来源摘要的 Loop 纳入冻结前缀，并按最终送入模型的内容去重补齐遗漏的检索词与来源 URL（`native` 路径附在 Loop 历史触发消息末尾、`structured` 路径附在对应 Turn 助手正文末尾、`archive` 与预算降级档案纳入同一额度并在紧缩时整条省略 URL），同时提示核对网页细节需重新检索；敏感词写入/重放复扫与撤回清理同步覆盖来源摘要。若业务场景需要跨轮直接阅读已检索到的网页正文片段，且 Responses 渠道支持 `/alpha/search`，可选用将明文摘要落库冻结的 `codex-relay-standalone-search`。所有原生与独立搜索的检索费用均由对应上游端点计费，聊天交付层统一隐藏自动来源尾块。
+
+**宿主搜索与能力包协同裁决**：`prompting.py` 先将 `search_mode` 及其别名（`local` → `searxng`、`gemini_grounding` → `builtin`、空值或未知值 → `none`）规范化，再依据冻结的 `SurfacePlan`（能力包目录与非搜索类额外工具态）在静态系统提示词中生成确定性优先级规则，Persona v2 与 v3 共享同一套裁决逻辑并维持跨轮前缀字节稳定：
+
+- 存在能力包目录且生效搜索模式非 `none`：紧跟 `</capability_catalog>` 输出四级规则（明确点名优先 → 垂直专项一手领域包 → 常规开放联网检索首选当前主联网搜索通道且不受单包描述中通用“优先使用／联网搜索”措辞覆盖 → 主通道失败、结果不足或需正文深度提取／专项补充时回退其他能力包或工具）。
+- 存在能力包目录且生效搜索模式为 `none`：紧跟 `</capability_catalog>` 输出两级规则（明确点名优先 → 命中专项领域委派对应能力包），不提及宿主联网通道。
+- 无能力包目录但存在非搜索类额外工具且生效搜索模式非 `none`：在工具规则中输出精简回退提示，将常规开放联网检索路由至当前主联网搜索通道，额外工具用于专项能力或主通道不足时的补充。
+- 其余场景维持既有精简输出。主面目录纯净输出与指纹联动契约见[主面冻结与派发契约](tool-discovery.md#能力包执行契约)。
 
 ---
 
