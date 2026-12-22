@@ -15,6 +15,33 @@ _SOURCE_HEADER = re.compile(
     r"(?:\*\*|__)?[：:]?[ \t]*\n"
 )
 _STUB = re.compile(r"(?:来源|参考|source|\d+|(?:www\.)?[\w-]+(?:\.[\w-]+)+(?:/[^\s]*)?)", re.I)
+_WRAPPERS = frozenset({("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"), ("<", ">")})
+_OPEN_WRAPPERS = frozenset(left for left, _ in _WRAPPERS)
+_CLOSE_WRAPPERS = frozenset(right for _, right in _WRAPPERS)
+
+
+def _is_unwrapped_bare_url_span(text: str, start: int, end: int) -> bool:
+    """Return True when text[start:end] is a standalone bare URL outside wrappers."""
+    fragment = text[start:end]
+    if (
+        not fragment.startswith(("http://", "https://"))
+        or any(ch.isspace() for ch in fragment)
+    ):
+        return False
+    if fragment.endswith(tuple(_CLOSE_WRAPPERS)) and not (
+        fragment.endswith(")") and fragment.count("(") == fragment.count(")")
+    ):
+        return False
+    left, right = start, end
+    while left > 0 and text[left - 1] in " \t":
+        left -= 1
+    while right < len(text) and text[right] in " \t":
+        right += 1
+    before = text[left - 1] if left > 0 else ""
+    after = text[right] if right < len(text) else ""
+    if before in _OPEN_WRAPPERS or after in _CLOSE_WRAPPERS:
+        return False
+    return not any(m.start() <= start and end <= m.end() for m in _LINK.finditer(text))
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,12 +122,12 @@ def _citation_ranges(fragment: str, offset: int) -> list[tuple[int, int]]:
     for start, end in ranges:
         mask[start:end] = [True] * (end - start)
     remaining = "".join(c for i, c in enumerate(fragment) if not mask[i])
-    stub = remaining.strip(" \t\n()（）[]【】,，;；:：-—")
+    stub = remaining.strip(" \t\n()（）[]【】<>,，;；:：-—")
     if not stub:
         return [(offset, offset + len(fragment))]
     # Match wrapper pairs, ignoring deleted URL syntax; never pair '(' with ']'.
     stack: list[int] = []
-    pairs = {"(": ")", "（": "）", "[": "]", "【": "】"}
+    pairs = dict(_WRAPPERS)
     for index, char in enumerate(fragment):
         if mask[index]:
             continue
@@ -200,6 +227,8 @@ def project_citations(
             hidden.extend(_citation_ranges(link.group(), link.start()))
     for start, end in citation_spans:
         if type(start) is int and type(end) is int and 0 <= start < end <= len(text):
+            if _is_unwrapped_bare_url_span(text, start, end):
+                continue
             hidden.extend(
                 (a, b) for a, b in _citation_ranges(text[start:end], start)
                 if not _overlaps(a, b, code)
@@ -233,9 +262,7 @@ def project_citations(
             left -= 1
         while right < len(text) and text[right] in " \t":
             right += 1
-        if left and right < len(text) and (text[left - 1], text[right]) in {
-            ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"),
-        }:
+        if left and right < len(text) and (text[left - 1], text[right]) in _WRAPPERS:
             start, end = left - 1, right + 1
         expanded.append((start, end))
     hidden = _merge(expanded)
