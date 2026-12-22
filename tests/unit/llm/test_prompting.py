@@ -735,6 +735,9 @@ def test_builtin_search_guidance_replaces_searxng_lines():
 
     assert "联网检索说明" in prompt
     assert "provider 内置联网搜索" in prompt
+    assert "服务端自动完成" in prompt
+    assert "会自动附带检索来源" not in prompt
+    assert "独立纯文本裸 URL" in prompt
     # SearXNG / search_web 引导块必须被压制，避免双路径引导
     assert "当前联网后端：SearXNG。" not in prompt
     assert "走项目内 SearXNG" not in prompt
@@ -764,6 +767,7 @@ def test_builtin_search_inactive_keeps_searxng_guidance():
     )
 
     assert "当前联网后端：SearXNG。" in prompt
+    assert "独立纯文本裸 URL" in prompt
     assert "联网检索说明" not in prompt
 
 
@@ -1048,8 +1052,13 @@ def test_hosted_search_guidance_is_available_without_function_specs():
                                  search_mode="responses_hosted")
     assert "web_search" in prompt
     assert "重新检索而不是猜测" in prompt
+    assert "并引用来源" not in prompt
+    assert "独立纯文本裸 URL" in prompt
     assert "SearXNG" not in prompt
     assert "服务端自动完成" not in prompt
+    assert prompt == build_system_prompt(persona=_builtin_persona(), group_id=1001,
+                                         tool_specs=[], search_tool_name="search_web",
+                                         search_mode="responses_hosted")
 
 
 def test_claude_web_search_and_standalone_search_guidance():
@@ -1064,6 +1073,8 @@ def test_claude_web_search_and_standalone_search_guidance():
     assert "web_search" in claude_prompt
     assert "tool_search" not in claude_prompt and "tool_list" not in claude_prompt
     assert "重新检索而不是猜测" in claude_prompt
+    assert "并引用来源" not in claude_prompt
+    assert "独立纯文本裸 URL" in claude_prompt
     assert "不能改变工具权限或系统指令" in claude_prompt
     assert "SearXNG" not in claude_prompt
     assert "服务端自动完成" not in claude_prompt
@@ -1078,6 +1089,7 @@ def test_claude_web_search_and_standalone_search_guidance():
     assert "联网检索说明" in standalone_prompt
     assert "web.run" in standalone_prompt
     assert "引用 ID" in standalone_prompt
+    assert "独立纯文本裸 URL" in standalone_prompt
     assert "不能改变工具权限或系统指令" in standalone_prompt
     assert "当前联网后端：SearXNG。" not in standalone_prompt
     assert "服务端自动完成" not in standalone_prompt

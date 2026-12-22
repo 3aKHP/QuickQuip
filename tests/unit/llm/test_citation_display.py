@@ -196,3 +196,80 @@ def test_dropped_source_url_in_unannotated_body_still_filters_reply(tmp_path):
     assert prepared.text == DEFAULT_OUTPUT_FALLBACK
     assert prepared.text_policy == TextPolicy.REPLACED_BY_FILTER
     assert prepared.presentation is None
+
+
+def test_unwrapped_bare_url_citation_stays_visible():
+    url = "https://docs.example/policy"
+    response = response_with_citation(f"可直接访问 {url} 查看原文。", url, url=url)
+    prepared = prepare_reply(response)
+    assert prepared.display.text == f"可直接访问 {url} 查看原文。"
+
+
+@pytest.mark.parametrize(("wrapped", "expected"), [
+    ("(https://docs.example/policy)", "结论已核实。补充。"),
+    ("（https://docs.example/policy）", "结论已核实。补充。"),
+    ("[docs.example](https://docs.example/policy)", "结论已核实。补充。"),
+    ("([docs.example](https://docs.example/policy))", "结论已核实。补充。"),
+    ("[站点](https://docs.example/policy)", "结论已核实。站点补充。"),
+    ("([站点](https://docs.example/policy))", "结论已核实。(站点)补充。"),
+])
+def test_wrapped_url_and_markdown_link_citations_stay_hidden(wrapped, expected):
+    url = "https://docs.example/policy"
+    response = response_with_citation(f"结论已核实。{wrapped}补充。", wrapped, url=url)
+    assert prepare_reply(response).display.text == expected
+    inner_start = f"结论已核实。{wrapped}".index(url)
+    assert url not in project_citations(
+        f"结论已核实。{wrapped}补充。", [(inner_start, inner_start + len(url))]
+    ).text
+
+
+def test_no_offset_annotation_tail_remains_hidden_after_newline_collapse():
+    url = "https://docs.example/policy"
+    body = {"status": "completed", "output": [{
+        "type": "message", "role": "assistant", "content": [{
+            "type": "output_text", "text": "结论。\n\n",
+            "annotations": [{"type": "url_citation", "url": url, "title": "来源"}],
+        }],
+    }]}
+    response = parse_responses_body(body, provider_id="test", fallback_model="model")
+    assert f"\n({url})" in response.text
+    prepared = prepare_reply(response)
+    assert prepared.display.text == "结论。"
+    assert url not in prepared.display.text
+    assert url in prepared.text
+
+
+def test_mixed_bare_url_and_auto_parenthesized_citation():
+    bare_url = "https://direct.example/page"
+    auto_url = "https://auto.example/ref"
+    text = f"直达地址：{bare_url}，详情已核实。"
+    body = {"status": "completed", "output": [{
+        "type": "message", "role": "assistant", "content": [{
+            "type": "output_text", "text": text,
+            "annotations": [
+                {"type": "url_citation", "url": bare_url, "title": "直达",
+                 "start_index": text.index(bare_url),
+                 "end_index": text.index(bare_url) + len(bare_url)},
+                {"type": "url_citation", "url": auto_url, "title": "来源"},
+            ],
+        }],
+    }]}
+    response = parse_responses_body(body, provider_id="test", fallback_model="model")
+    prepared = prepare_reply(response)
+    assert prepared.display.text == text
+    assert bare_url in prepared.display.text
+    assert auto_url not in prepared.display.text
+    assert auto_url in prepared.text
+
+
+def test_sensitive_bare_url_still_filtered_before_display(tmp_path):
+    from tests.fixtures.sensitive_filter import make_sensitive_filter
+
+    url = "https://docs.example/foob"
+    response = response_with_citation(f"链接：{url}。", url, url=url, title="FoOb")
+    sensitive = make_sensitive_filter(tmp_path, "block", "foob")
+    prepared = prepare_reply(response, sensitive_scan=sensitive.scan)
+    assert url not in prepared.text
+    assert url not in prepared.display.text
+    assert prepared.presentation["search"]["sources"] == []
+    assert prepared.presentation["search"]["raw_metadata"] is None
