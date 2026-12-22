@@ -643,8 +643,6 @@ def render_capability_catalog(packs: Sequence[PackSurfaceSnapshot]) -> str:
             "<capability_catalog>",
             *entries,
             "</capability_catalog>",
-            "当问题命中上述某个能力包的领域时，优先通过 use_capability 查一手资料，"
-            "不要先用通用联网搜索替代，也不要在未查阅对应能力包前直接回答无法查询。",
             "调用 use_capability(pack=..., task=...) 时，把前文指代写明为具体名称与查询目标。",
         ]
     )

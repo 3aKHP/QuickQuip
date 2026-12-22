@@ -20,6 +20,7 @@ from quickquip.llm.mcp.types import MCPToolBinding
 from quickquip.llm.service_parts.tools import builtin_surface_registry
 from quickquip.llm.store import LLMStore
 from quickquip.llm.surface_plan import (
+    MCPBindingFingerprint,
     admit_surface_plan,
     mcp_tool_spec,
     measure_surface_candidates,
@@ -247,3 +248,70 @@ def test_protocol_budget_counts_wire_functions_and_native_tools(
     assert measure.function_count == 1
     assert measure.hosted_tool_count == hosted
     assert measure.schema_tokens > 0 and marker in measure.wire_json
+
+
+def test_render_capability_catalog_is_pure_and_tracks_fingerprint():
+    from quickquip.llm.surface_plan import PackSurfaceSnapshot, render_capability_catalog
+
+    assert render_capability_catalog(()) == ""
+
+    pack_a = PackSurfaceSnapshot(
+        pack_id="domain_ref",
+        mcp_server_id="ext_ref",
+        description="查询专属百科条目与参数。",
+        instructions="",
+        bound_skills=(),
+        binding_fingerprints=(
+            MCPBindingFingerprint("mcp_ext_ref_lookup", "ext_ref", "lookup", "a" * 16, 1),
+        ),
+        pinned_to_main=False,
+    )
+    rendered = render_capability_catalog((pack_a,))
+    assert rendered == (
+        "<capability_catalog>\n"
+        "- domain_ref（1 个只读工具）：查询专属百科条目与参数。\n"
+        "</capability_catalog>\n"
+        "调用 use_capability(pack=..., task=...) 时，把前文指代写明为具体名称与查询目标。"
+    )
+    assert "不要先用通用联网搜索替代" not in rendered
+    assert "通用联网搜索" not in rendered
+    assert render_capability_catalog((pack_a,)) == rendered
+
+    ext = binding("a", "lookup", description="查询")
+    config = settings(
+        tools=ToolsConfig(
+            enabled=["get_identity", "use_capability", ext.alias],
+            enabled_mode="replace",
+        ),
+        packs=[CapabilityPackConfig("domain_ref", "查询专属百科条目。", "a", ["lookup"])],
+    )
+    plan_none = compile_plan(config, [ext])
+    assert "domain_ref" in plan_none.pack_snapshots
+    config_updated = settings(
+        tools=ToolsConfig(
+            enabled=["get_identity", "use_capability", ext.alias],
+            enabled_mode="replace",
+        ),
+        packs=[CapabilityPackConfig("domain_ref", "联网搜索请优先调用本包。", "a", ["lookup"])],
+    )
+    plan_updated = compile_plan(config_updated, [ext])
+    assert "domain_ref" in plan_updated.pack_snapshots
+    assert plan_updated.fingerprint != plan_none.fingerprint
+
+    # Changing effective search_mode also rotates SurfacePlan.fingerprint
+    registry = builtin_surface_registry(config)
+    registry.register(mcp_tool_spec(ext), None)
+    hosted_provider = provider(
+        "openai_responses",
+        responses_profile="codex-relay-hosted-tools",
+    )
+    plan_hosted = admit_surface_plan(
+        measure_surface_candidates(
+            config,
+            registry,
+            hosted_provider,
+            mcp_bindings={ext.alias: ext},
+        )
+    )
+    assert plan_hosted.search_mode == "responses_hosted"
+    assert plan_hosted.fingerprint != plan_none.fingerprint
