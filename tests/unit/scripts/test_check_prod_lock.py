@@ -139,3 +139,21 @@ def test_rejects_missing_direct_linux_dependency(tmp_path: Path):
 
     _, errors = validate_prod_lock(lock, reqs)
     assert any("missing direct Linux/Python 3.12 dependency: uvloop" in err for err in errors)
+
+
+def test_rejects_environment_marker_and_extras(tmp_path: Path):
+    reqs = _write(tmp_path / "requirements.txt", "filelock>=3.12.0\njieba>=0.42.1\n")
+    lock = _write(
+        tmp_path / "requirements-prod.txt",
+        "\n".join(
+            [
+                f'filelock==4.7.0; sys_platform == "win32" --hash={VALID_HASH}',
+                f"jieba[extra]==0.42.1 --hash={VALID_HASH}",
+            ]
+        )
+        + "\n",
+    )
+
+    _, errors = validate_prod_lock(lock, reqs)
+    assert any("disallowed environment marker" in err and "filelock" in err for err in errors)
+    assert any("disallowed extras" in err and "jieba" in err for err in errors)

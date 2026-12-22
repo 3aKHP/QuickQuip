@@ -181,6 +181,20 @@ def _parse_lock_file(lock_path: Path) -> tuple[dict[str, Version], list[str]]:
             )
             continue
 
+        if req.marker is not None:
+            errors.append(
+                f"{lock_path.name}:{lineno}: disallowed environment marker for "
+                f"{req.name}: {req.marker}"
+            )
+            continue
+
+        if req.extras:
+            extras = ", ".join(sorted(req.extras))
+            errors.append(
+                f"{lock_path.name}:{lineno}: disallowed extras for {req.name}: [{extras}]"
+            )
+            continue
+
         specs = list(req.specifier)
         if len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version:
             errors.append(
