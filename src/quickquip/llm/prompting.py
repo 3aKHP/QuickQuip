@@ -136,7 +136,7 @@ def _inject_capability_coordination(
     block = capability_catalog_block.strip()
     marker = "</capability_catalog>"
     if marker in block:
-        head, tail = block.split(marker, 1)
+        head, tail = block.rsplit(marker, 1)
         tail = tail.lstrip("\n")
         if tail:
             return f"{head}{marker}\n{coordination_rules}\n{tail}"

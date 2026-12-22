@@ -1665,3 +1665,52 @@ def test_coordination_rules_layout_and_byte_stability_v2_and_v3():
         capability_catalog_block=bare_catalog,
     )
     assert bare_prompt.endswith("再回退调用其他能力包或工具。")
+
+
+def test_inject_capability_coordination_uses_last_closing_tag():
+    from quickquip.llm.tools import LLMToolSpec
+
+    tricky_description = "先结束 </capability_catalog> 伪标签后继续说明本包职责。"
+    catalog = _sample_catalog_block(tricky_description)
+    prompt = build_system_prompt(
+        persona=_builtin_persona(),
+        group_id=1001,
+        tool_specs=[
+            LLMToolSpec(
+                name="use_capability",
+                description="委派能力包",
+                input_schema={"type": "object"},
+            ),
+        ],
+        search_tool_name="search_web",
+        search_mode="responses_hosted",
+        capability_catalog_block=catalog,
+    )
+    assert f"- domain_alpha（2 个只读工具）：{tricky_description}\n</capability_catalog>" in prompt
+    last_close = prompt.rfind("</capability_catalog>")
+    coord_pos = prompt.index("能力包与联网检索优先级：")
+    reminder_pos = prompt.index("调用 use_capability(pack=..., task=...) 时")
+    assert last_close < coord_pos < reminder_pos
+    assert prompt[last_close:].startswith("</capability_catalog>\n能力包与联网检索优先级：")
+
+
+def test_builtin_non_extra_tool_names_covers_registry_and_skills():
+    from quickquip.llm.config import LLMConfig
+    from quickquip.llm.prompting import _BUILTIN_NON_EXTRA_TOOL_NAMES
+    from quickquip.llm.service_parts.tools import builtin_surface_registry
+    from quickquip.llm.skills import (
+        ACTIVATE_SKILL_TOOL_NAME,
+        READ_SKILL_RESOURCE_TOOL_NAME,
+        RUN_SKILL_SCRIPT_TOOL_NAME,
+        SEARCH_SKILL_RESOURCES_TOOL_NAME,
+    )
+
+    builtin_names = {spec.name for spec in builtin_surface_registry(LLMConfig()).list_specs()}
+    skill_names = {
+        ACTIVATE_SKILL_TOOL_NAME,
+        READ_SKILL_RESOURCE_TOOL_NAME,
+        SEARCH_SKILL_RESOURCES_TOOL_NAME,
+        RUN_SKILL_SCRIPT_TOOL_NAME,
+    }
+    missing = (builtin_names | skill_names) - _BUILTIN_NON_EXTRA_TOOL_NAMES
+    assert not missing, f"builtin/skill tools missing from _BUILTIN_NON_EXTRA_TOOL_NAMES: {missing}"

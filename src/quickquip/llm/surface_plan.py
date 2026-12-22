@@ -287,7 +287,11 @@ def measure_surface_candidates(
         tools_allowed=allow_tools,
         local_search_enabled=config.auto_search.enabled,
     )
-    if strict_empty or (mode == "responses_standalone" and replace and "web_run" not in explicit):
+    if (
+        strict_empty
+        or (mode == "responses_standalone" and replace and "web_run" not in explicit)
+        or (mode == "local" and replace and SEARCH_TOOL_NAME not in explicit)
+    ):
         mode = "none"
     bindings = mcp_bindings or {}
     servers = {server.id: server for server in config.mcp.servers if server.enabled}
