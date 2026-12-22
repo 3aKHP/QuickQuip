@@ -122,6 +122,7 @@ def _setup_deploy_project(tmp_path: Path) -> tuple[Path, Path]:
     (directory / "server").mkdir(parents=True)
     for name in (
         "deploy-v4.sh",
+        "deploy-v4.ps1",
         "deploy-manifest.txt",
         "server/remote-deploy-v4.sh",
         "server/deploy-state.py",
@@ -150,22 +151,28 @@ def _setup_deploy_project(tmp_path: Path) -> tuple[Path, Path]:
 
     binary = tmp_path / "bin"
     binary.mkdir()
-    for name, body in (
-        ("pnpm", "#!/bin/sh\nexit 0\n"),
-        ("python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'),
-        ("scp", "#!/bin/sh\nexit 0\n"),
-        (
-            "ssh",
-            "#!/bin/sh\n"
-            "for last; do :; done\n"
-            'case "$last" in cat\\ *) echo 0 ;; esac\n',
-        ),
-    ):
-        helper = binary / name
-        helper.write_text(body)
-        helper.chmod(0o700)
+    if os.name == "nt":
+        (binary / "pnpm.cmd").write_text("@echo off\nexit /b 0\n")
+        (binary / "python3.cmd").write_text(
+            f'@echo off\n"{sys.executable}" %*\nexit /b %errorlevel%\n'
+        )
+    else:
+        for name, body in (
+            ("pnpm", "#!/bin/sh\nexit 0\n"),
+            ("python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'),
+            ("scp", "#!/bin/sh\nexit 0\n"),
+            (
+                "ssh",
+                "#!/bin/sh\n"
+                "for last; do :; done\n"
+                'case "$last" in cat\\ *) echo 0 ;; esac\n',
+            ),
+        ):
+            helper = binary / name
+            helper.write_text(body)
+            helper.chmod(0o700)
     real_rsync = shutil.which("rsync")
-    if real_rsync:
+    if real_rsync and os.name != "nt":
         rsync_wrapper = binary / "rsync"
         rsync_wrapper.write_text(
             f"#!{sys.executable}\n"
@@ -232,3 +239,38 @@ def test_bash_deploy_excludes_packaging_and_cache_artifacts(tmp_path, dry_run):
             top_entry = Path(rel).parts[1]
             if top_entry != "quickquip":
                 assert not (tree_dest / "src" / top_entry).exists()
+
+
+def test_powershell_deploy_dry_run_excludes_packaging_and_cache_artifacts(tmp_path):
+    pwsh = shutil.which("pwsh")
+    if not pwsh or not shutil.which("tar"):
+        pytest.skip("pwsh or tar is unavailable on this platform")
+    project, binary = _setup_deploy_project(tmp_path)
+    (project / "src/quickquip/foo.pyc").write_text("compiled\n")
+    result = subprocess.run(
+        [
+            pwsh,
+            "-NoProfile",
+            "-File",
+            str(project / "scripts/deploy/deploy-v4.ps1"),
+            "-DryRun",
+        ],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": str(binary) + os.pathsep + os.environ["PATH"],
+            "PYTHONPATH": str(ROOT / "src"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    listing = result.stdout + result.stderr
+    assert "src/quickquip/app.py" in listing
+    assert "foo.pyc" not in listing
+    for rel in EXCLUDED_RESIDUE:
+        assert rel not in listing
+        top_entry = Path(rel).parts[1]
+        if top_entry != "quickquip":
+            assert top_entry not in listing

@@ -121,7 +121,23 @@ try {
         $List = Join-Path $Temp 'manifest.txt'
         $Archive = Join-Path $Temp 'release.tar.gz'
         [System.IO.File]::WriteAllText($List, (($entries -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
-        Invoke-Native 'release archive' { tar --exclude=__pycache__ --exclude='*.pyc' --exclude='config/llm.toml' --exclude='config/managed' --exclude='config/managed/**' --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='*.egg-info' --exclude='*.dist-info' --exclude='*.pyo' --exclude=.pytest_cache --exclude=.mypy_cache --exclude=.ruff_cache -czf $Archive -T $List }
+        $tarExcludes = @(
+            '--exclude=__pycache__',
+            '--exclude=*.pyc',
+            '--exclude=config/llm.toml',
+            '--exclude=config/managed',
+            '--exclude=config/managed/**',
+            '--exclude=*.db',
+            '--exclude=*.db-wal',
+            '--exclude=*.db-shm',
+            '--exclude=*.egg-info',
+            '--exclude=*.dist-info',
+            '--exclude=*.pyo',
+            '--exclude=.pytest_cache',
+            '--exclude=.mypy_cache',
+            '--exclude=.ruff_cache'
+        )
+        Invoke-Native 'release archive' { tar @tarExcludes -czf $Archive -T $List }
         if ($DryRun) {
             Invoke-Native 'archive preview' { tar -tzf $Archive }
             Write-Host 'Preview complete; frontend built locally, temporary archive removed, no remote connection or upload.'
