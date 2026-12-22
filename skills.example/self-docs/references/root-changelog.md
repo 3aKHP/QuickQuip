@@ -28,7 +28,7 @@
 
 ### 安全
 
-- **生产容器独立 `/opt/venv` 与 Python 3.12 哈希生产锁**：新增带 SHA-256 哈希校验的 Linux Python 3.12 生产依赖锁（`requirements-prod.txt`）及 CI 一致性与 `pip-audit` 门禁；`Dockerfile` 与 `docker/Dockerfile.prod` 切换为独立 `/opt/venv` 虚拟环境离线安装锁定依赖，同时清理基础镜像系统层遗留的旧版 `filelock` 等未使用包，清零已知 Python 运行时依赖漏洞公告；接入第一阶段 Dependabot 定时更新配置（`.github/dependabot.yml`）。
+- **生产容器独立 `/opt/venv` 与 Python 3.12 哈希生产锁**：新增带 SHA-256 哈希校验的 Linux Python 3.12 生产依赖锁（`requirements-prod.txt`）及 CI 一致性与 `pip-audit` 门禁；`Dockerfile` 与 `docker/Dockerfile.prod` 切换为独立 `/opt/venv` 虚拟环境按哈希校验安装锁定依赖，同时清理基础镜像系统层遗留的旧版 `filelock` 等未使用包，清零已知 Python 运行时依赖漏洞公告；接入第一阶段 Dependabot 定时更新配置（`.github/dependabot.yml`）。
 
 ### 预置 Skill 变动
 
