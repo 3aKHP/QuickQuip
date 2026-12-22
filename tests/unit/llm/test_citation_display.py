@@ -208,6 +208,7 @@ def test_unwrapped_bare_url_citation_stays_visible():
 @pytest.mark.parametrize(("wrapped", "expected"), [
     ("(https://docs.example/policy)", "结论已核实。补充。"),
     ("（https://docs.example/policy）", "结论已核实。补充。"),
+    ("<https://docs.example/policy>", "结论已核实。补充。"),
     ("[docs.example](https://docs.example/policy)", "结论已核实。补充。"),
     ("([docs.example](https://docs.example/policy))", "结论已核实。补充。"),
     ("[站点](https://docs.example/policy)", "结论已核实。站点补充。"),
@@ -273,3 +274,23 @@ def test_sensitive_bare_url_still_filtered_before_display(tmp_path):
     assert url not in prepared.display.text
     assert prepared.presentation["search"]["sources"] == []
     assert prepared.presentation["search"]["raw_metadata"] is None
+
+
+def test_angle_bracket_and_balanced_paren_urls():
+    url = "https://docs.example/policy"
+    wrapped = f"结论已核实。<{url}>补充。"
+    inner_start = wrapped.index(url)
+    assert project_citations(wrapped, [(inner_start, inner_start + len(url))]).text == (
+        "结论已核实。补充。"
+    )
+    assert prepare_reply(response_with_citation(wrapped, f"<{url}>", url=url)).display.text == (
+        "结论已核实。补充。"
+    )
+
+    wiki = "https://en.wikipedia.org/wiki/Python_(programming_language)"
+    assert prepare_reply(response_with_citation(f"参考 {wiki}。", wiki, url=wiki)).display.text == (
+        f"参考 {wiki}。"
+    )
+    assert prepare_reply(
+        response_with_citation(f"结论已核实。({wiki})补充。", f"({wiki})", url=wiki)
+    ).display.text == "结论已核实。补充。"

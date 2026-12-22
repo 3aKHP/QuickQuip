@@ -122,12 +122,12 @@ def _citation_ranges(fragment: str, offset: int) -> list[tuple[int, int]]:
     for start, end in ranges:
         mask[start:end] = [True] * (end - start)
     remaining = "".join(c for i, c in enumerate(fragment) if not mask[i])
-    stub = remaining.strip(" \t\n()（）[]【】,，;；:：-—")
+    stub = remaining.strip(" \t\n()（）[]【】<>,，;；:：-—")
     if not stub:
         return [(offset, offset + len(fragment))]
     # Match wrapper pairs, ignoring deleted URL syntax; never pair '(' with ']'.
     stack: list[int] = []
-    pairs = {"(": ")", "（": "）", "[": "]", "【": "】"}
+    pairs = dict(_WRAPPERS)
     for index, char in enumerate(fragment):
         if mask[index]:
             continue
@@ -262,9 +262,7 @@ def project_citations(
             left -= 1
         while right < len(text) and text[right] in " \t":
             right += 1
-        if left and right < len(text) and (text[left - 1], text[right]) in {
-            ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"),
-        }:
+        if left and right < len(text) and (text[left - 1], text[right]) in _WRAPPERS:
             start, end = left - 1, right + 1
         expanded.append((start, end))
     hidden = _merge(expanded)
