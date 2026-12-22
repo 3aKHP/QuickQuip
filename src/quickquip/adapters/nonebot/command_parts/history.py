@@ -366,6 +366,4 @@ def register_history_commands(on_command, Message, MessageSegment) -> None:
         except ValueError as exc:
             await quote_cmd.finish(MessageSegment.text(str(exc)))
         total = group_quote_store.count(group_id)
-        content = render(body, prepared_snapshot)
-        preview = content[:30] + ("…" if len(content) > 30 else "")
-        await quote_cmd.finish(MessageSegment.text(f"已收藏「{preview}」（本群共 {total} 条语录）"))
+        await quote_cmd.finish(MessageSegment.text(f"已收藏（本群共 {total} 条语录）"))

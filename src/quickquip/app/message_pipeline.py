@@ -72,6 +72,7 @@ from quickquip.chat.awakening import (
 )
 from quickquip.chat.offline_messages import OfflineMessageStore
 from quickquip.chat.group_quotes import GroupQuoteStore
+from quickquip.common import sensitive_filter as _sensitive_filter
 from quickquip.common.message_deduper import RecentMessageDeduper
 from quickquip.common.paths import (
     CONFIG_GAMES_TOML,
@@ -273,6 +274,8 @@ def resolve_repeat_reply(
     user_id: int | str,
     group_id: int | str | None,
     repeat_fingerprint: str | None = None,
+    *,
+    is_enabled=None,
 ):
     if group_id is None:
         return None
@@ -283,11 +286,28 @@ def resolve_repeat_reply(
     )
     if result is None:
         return None
+    if is_enabled is not None and not is_enabled(result.get("rule_name", "")):
+        return None
     action = result.get("repeat_action")
     if action == RepeatAction.COPY_ORIGINAL:
         result["reply"] = text
+        if _sensitive_filter.scan_and_log(
+            text, channel="repeat_output", scope=str(group_id)
+        ).blocked:
+            return None
     elif action == RepeatAction.TRIM_LAST:
-        result["reply"] = text[:-1]
+        trimmed = text[:-1]
+        result["reply"] = trimmed
+        if _sensitive_filter.scan_and_log(
+            trimmed, channel="repeat_output", scope=str(group_id)
+        ).blocked:
+            return None
+        # Check full projected text unconditionally so trailing whitespace or
+        # rich segments trimmed by the adapter cannot expose a blocked word.
+        full_scan = _sensitive_filter.get_filter().scan(text)
+        if full_scan.blocked:
+            _sensitive_filter.log_hits("repeat_output", str(group_id), full_scan)
+            return None
     return result
 
 
@@ -349,11 +369,14 @@ async def _resolve_reply_chain(
         user_id=user_id,
         group_id=group_id,
         repeat_fingerprint=repeat_fingerprint,
+        is_enabled=(
+            (lambda rule_name: rule_switch.is_enabled(group_id, rule_name))
+            if group_id is not None
+            else None
+        ),
     )
     if repeat_reply:
-        rule_name = repeat_reply.get("rule_name", "")
-        if group_id is None or rule_switch.is_enabled(group_id, rule_name):
-            return repeat_reply
+        return repeat_reply
 
     good_girl_reply = resolve_good_girl_chain_reply(text=text, group_id=group_id)
     if good_girl_reply:

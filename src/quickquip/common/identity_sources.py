@@ -24,10 +24,10 @@ class IdentitySnapshot:
     index: IdentityIndex = field(default_factory=IdentityIndex)
     names: dict[str, str] = field(default_factory=dict)
 
-    def name(self, qq, snapshot="") -> str:
+    def name(self, qq, fallback="") -> str:
         qq = str(qq or "")
         registered = self.index.resolve_user(qq).canonical_name
-        for value in (registered, self.names.get(qq), snapshot):
+        for value in (registered, self.names.get(qq), fallback):
             name = str(value or "").strip()
             if name and name != "未知" and name != qq and name != f"QQ{qq}":
                 return name

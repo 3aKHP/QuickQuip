@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from quickquip.common.identity_sources import _load_index
+from quickquip.common.identity import IdentityEntry, IdentityIndex
+from quickquip.common.identity_sources import IdentitySnapshot, _load_index
 
 # 与部署分发的全局模板同形态：people 段只有一个未填写的占位条目，
 # special_accounts 整段处于注释状态。
@@ -134,3 +135,14 @@ def test_load_index_raises_on_scalar_qq_ids_without_name(tmp_path: Path):
 
     with pytest.raises(ValueError, match="no valid entries"):
         _load_index(path)
+
+
+def test_identity_snapshot_name_uses_fallback_keyword():
+    index = IdentityIndex(entries=[IdentityEntry("标准名", ["12345"])])
+    index._build_indexes()
+    snap = IdentitySnapshot(index=index, names={"23456": "名片名"})
+
+    assert snap.name("12345", fallback="兜底名") == "标准名"
+    assert snap.name("23456", fallback="兜底名") == "名片名"
+    assert snap.name("34567", fallback="兜底名") == "兜底名"
+    assert snap.name("34567", fallback="未知") == "QQ34567"
