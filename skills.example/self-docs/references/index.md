@@ -17,7 +17,7 @@
 
 ## Root 文档
 
-- `CHANGELOG.md` → `references/root-changelog.md` — Changelog ｜ 关键词：web.run、.env、config/、config/managed/config.db、data/、data/llm.db、data/config_runtime.db、data/tieba/、tool_search、tool_list
+- `CHANGELOG.md` → `references/root-changelog.md` — Changelog ｜ 关键词：1.17.0、1.17.1、Dockerfile、docker/Dockerfile.prod、/opt/venv、requirements-prod.txt、<capability_catalog>、tools.enabled_mode = "replace"、search_web、400
 - `CLAUDE.md` → `references/root-claude.md` — CLAUDE.md — AI 协作者说明 ｜ 关键词：docs/dev/documenting.md、docs/dev/、docs/admin/、docs/user/、prod.example/、scripts/deploy/、scripts/ops/、prod/、.venv、uv venv
 - `CODE_OF_CONDUCT.md` → `references/root-code_of_conduct.md` — RFC 325799 — QuickQuip Code of Conduct ｜ 关键词：∀t: Reading(t) → Reading(t)、submit(x) → (User(x) ↔ User(x))、|P| ∈ {0, 1} → ∀p ∈ P: Civil(p, air)、Comply(x) → ¬Violate(x)、Disagree(x) → (C ≡ C)、P(reply) + P(¬reply) = 1
 - `CONTRIBUTING.md` → `references/root-contributing.md` — Contributing to QuickQuip ｜ 关键词：docs/dev/README.md、docs/dev/branching.md、docs/dev/workflow.md、style.md、testing.md、documenting.md、src/、python、pre-push、.node-version

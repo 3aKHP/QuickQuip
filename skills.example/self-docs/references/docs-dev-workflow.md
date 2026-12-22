@@ -109,7 +109,7 @@ QuickQuip 将“**质量门禁**”与“**操作授权**”拆分为两条完�
 
 ## CI 依赖审计飘红处置（Audit Drift）
 
-CI 中的依赖漏洞审计门禁（当前为 `.github/workflows/_tests.yml` 的 `pnpm audit --prod --audit-level=high`，后续引入 Python 生产锁审计如 `pip-audit` 后同样适用）将本地锁文件与持续增长的在线漏洞公告库比对。新公告发布后，未改动任何依赖的 PR 也可能突然在审计步骤变红。
+CI 中的依赖漏洞审计门禁（`.github/workflows/_tests.yml` 中的前端 `pnpm audit --prod --audit-level=high` 与 Python 生产锁 `pip-audit`）将本地锁文件与持续增长的在线漏洞公告库比对。新公告发布后，未改动任何依赖的 PR 也可能突然在审计步骤变红。
 
 ### 1. 三类飘红分流
 
@@ -128,7 +128,7 @@ CI 中的依赖漏洞审计门禁（当前为 `.github/workflows/_tests.yml` 的
 1. **分诊评估**：核实 GHSA／CVE 编号、严重度、直接或传递依赖链，以及受影响代码是否落入生产运行路径（运行时依赖 vs 仅构建／开发依赖），形成真实风险判断。
 2. **独立修复分支与 PR**：新建 `chore/deps-patch-<package>` 分支，严禁将依赖修补混入在途业务 PR 或扩大业务 PR 范围。
    - **前端（pnpm）**：直接依赖按常规升级 `frontend/package.json`；传递依赖通过 `frontend/package.json` 的 `pnpm.overrides` 钉住已修复版本并重新生成 `frontend/pnpm-lock.yaml`。验证 `pnpm --dir frontend audit --prod --audit-level=high`、`type-check`、`test` 与 `build`。
-   - **Python 生产锁（启用后）**：使用固定锁编译流程定向升级受影响包并更新生产锁文件，验证哈希安装、依赖一致性、审计与受影响测试集。
+   - **Python 生产锁（`requirements-prod.txt`）**：使用固定锁编译流程定向升级受影响包并更新生产锁文件，验证哈希安装、依赖一致性（`scripts/ci/check_prod_lock.py`）、`pip-audit` 审计与受影响测试集。
 3. **提交信息与解阻**：Commit 正文写明 GHSA／CVE 编号、依赖链、可达性评估与验证清单。修复 PR 合入 `dev` 后，在途业务 PR rebase 或重跑 CI 即可恢复绿灯。
 
 ### 3. 例外豁免路径（Waiver）
