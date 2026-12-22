@@ -173,7 +173,21 @@ jobs:
 
       - name: Audit production lockfile dependencies
         id: python-prod-audit
-        run: /tmp/prod-lock-tools/bin/pip-audit -r requirements-prod.txt --no-deps --disable-pip
+        run: |
+          # Temporary pip-audit waiver (docs/dev/workflow.md § 例外豁免路径, Refs #451):
+          # - Advisory: CVE-2026-137940 (pillow 13.0.0, upstream fix unreleased on PyPI)
+          # - Unreachability: CWE-190 DoS in PIL.ImageMath (DIV_I/MOD_I on INT32_MIN TIFF);
+          #   QuickQuip and its runtime dependencies have zero PIL.ImageMath call sites.
+          # - Scope: Linux Python 3.12 production lockfile (requirements-prod.txt)
+          # - Owner: 3aKHP | Review by: 2027-01-22 (fail closed once expired)
+          WAIVER_EXPIRES="2027-01-22"
+          TODAY_UTC="$(date -u +%Y-%m-%d)"
+          if [[ "$TODAY_UTC" > "$WAIVER_EXPIRES" ]]; then
+            echo "::error::pip-audit waiver for CVE-2026-137940 expired on $WAIVER_EXPIRES; re-triage or upgrade pillow and remove waiver (see #451)."
+            exit 1
+          fi
+          /tmp/prod-lock-tools/bin/pip-audit -r requirements-prod.txt --no-deps --disable-pip \
+            --ignore-vuln CVE-2026-137940
 
       - name: Point audit failures to Audit Drift SOP
         if: failure() && steps.python-prod-audit.outcome == 'failure'
