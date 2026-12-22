@@ -29,6 +29,7 @@
 - **提示与 Skill 下沉**：能力包在编译主面时冻结经过敏感词检查的 `instructions` 与绑定 Skill 的 `<skill_sop>` 正文快照（`soft` 命中就地脱敏，`block` 命中跳过该条目并记录告警）；执行前再按子模型输入预算裁剪，避免单包指令挤占调用上下文。
 - **预算与父会话联动**：每次委派受 `max_tool_calls`、`max_model_calls`、`timeout_seconds`、`report_max_tokens` 与子模型输入窗口共同约束，并与外层被动唤醒预算及父会话取消看门狗联动。工具调用触及上限后追加收口提示，允许子模型基于已有资料生成最终报告；若在途发生 MCP 撤权则立即以 `binding_revoked` 终止。
 - **证据回传与缓存亲和**：成功工具结果按单条预算摘录为文本证据，并最多收集 2 张校验后的内联图片（`_MAX_EVIDENCE_IMAGES = 2`）回传给主模型推理（禁止通过子任务直接外发群图）。当子模型渠道启用 `responses_capability_pack_cache` 时，请求按会话作用域、能力包 ID 与冻结绑定指纹列表计算跨任务前缀缓存键，详见[请求指纹与协议转换实现](client-fingerprints.md#codex-profilecodex--openai-responses-默认)与 [ADR-0033](adr/0033-pack-cache-affinity.md)。
+- **目录渲染与搜索协同**：`render_capability_catalog()` 只输出纯净的 `<capability_catalog>` 列表与 `use_capability` 调用参数提醒，不包含无条件的反联网搜索指令；宿主联网搜索通道与能力包的优先级规则由 `prompting.py` 基于冻结 `SurfacePlan`（生效 `search_mode`、准入 `tool_specs` 与能力包目录）静态派生并紧跟 `</capability_catalog>` 输出，确保跨轮前缀字节稳定且随主面指纹联动（路由细则见 [LLM 模块说明](llm-module.md#67-联网搜索路由契约)）。
 
 ## 验收入口
 
