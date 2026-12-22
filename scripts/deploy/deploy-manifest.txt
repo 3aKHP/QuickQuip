@@ -6,6 +6,7 @@ bot.py
 web_api.py
 pyproject.toml
 requirements.txt
+requirements-prod.txt
 config
 frontend/dist
 llm_about
