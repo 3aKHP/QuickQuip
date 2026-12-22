@@ -45,6 +45,10 @@ def test_deploy_manifest_includes_requirements_prod() -> None:
     assert "requirements-prod.txt" in entries
 
 
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="server deploy-state.py requires POSIX filesystem semantics",
+)
 @pytest.mark.parametrize("present", [True, False])
 def test_capture_baseline_handles_optional_requirements_prod(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: bool
@@ -59,7 +63,7 @@ def test_capture_baseline_handles_optional_requirements_prod(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _write_fake_docker(bin_dir)
-    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
     baseline = tmp_path / "baseline"
     STATE["capture_baseline"](root, baseline)
@@ -77,4 +81,3 @@ def test_dockerfiles_use_opt_venv_and_hashed_lockfile(rel_path: str) -> None:
     assert "--require-hashes -r requirements-prod.txt" in content
     assert "ENV VIRTUAL_ENV=/opt/venv" in content
     assert 'PATH="/opt/venv/bin:$PATH"' in content
-    assert "/opt/venv" in content

@@ -317,6 +317,13 @@ jobs:
       - name: Smoke test Docker image
         run: |
           docker run --rm quickquip:smoke sh -euxc 'test -f /app/LICENSE && test -f /app/THIRD-PARTY-NOTICES.md && test -f /app/frontend/dist/index.html && test -f /app/llm_about/vocab.yaml.example && docker --version && python -m compileall -q bot.py web_api.py && python -m quickquip.llm.config_cli init && python -m quickquip.llm.config_cli validate config/llm.json.example && python -c "import quickquip, plugins, web_api"'
+          docker run --rm quickquip:smoke sh -euxc '
+            python -c "import os, pathlib, re, sys, filelock, jieba, quickquip; assert sys.prefix == \"/opt/venv\"; assert os.environ.get(\"VIRTUAL_ENV\") == \"/opt/venv\"; m = re.search(r\"^filelock==([^\s\\\\]+)\", pathlib.Path(\"/app/requirements-prod.txt\").read_text(\"utf-8\"), re.M); assert m and filelock.__version__ == m.group(1); print(\"venv ok\", sys.prefix, filelock.__version__)"
+            for py in /usr/bin/python3 /usr/local/bin/python3; do
+              [ -x "$py" ] || continue
+              "$py" -c "import importlib.util; assert importlib.util.find_spec(\"filelock\") is None, \"system filelock remains\""
+            done
+          '
           docker run --rm quickquip:smoke python -c "import asyncio, struct, pilk_nogil; from quickquip.generation.audio_transcode import normalize_audio_for_asr, validate_wav_bytes; silk = pilk_nogil.encode(struct.pack('<4800h', *([1000, -1000] * 2400)), None, pcm_rate=24000, tencent=True); res = asyncio.run(normalize_audio_for_asr(silk, filename='smoke.amr')); assert res.transcoded and validate_wav_bytes(res.data, expected_sample_rate=16000)[3] > 0; print('release docker silk transcode ok')"
           docker run --rm quickquip:smoke sh -euxc 'python scripts/maintenance/reset_niuniu_lengths.py --help && python scripts/maintenance/sync_preset_skills.py --apply --skills-dir /tmp/preset-sync-smoke && python scripts/maintenance/sync_preset_skills.py --check --skills-dir /tmp/preset-sync-smoke'
           # 存活探测：bot.py 必须活到 timeout（退出码 124）——import 冒烟抓不到
