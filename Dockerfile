@@ -50,15 +50,26 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 
 # ── Python deps ───────────────────────────────────────────────────────────
-COPY requirements.txt .
+COPY requirements.txt requirements-prod.txt ./
 RUN set -eux; \
-    _pip_install="pip install --no-cache-dir"; \
     if [ -n "${PIP_INDEX_URL:-}" ]; then \
         printf "[global]\nindex-url = %s\ntrusted-host = %s\n" \
             "${PIP_INDEX_URL}" "${PIP_TRUSTED_HOST}" > /etc/pip.conf; \
     fi; \
-    $_pip_install -r requirements.txt; \
-    rm -f /etc/pip.conf
+    if python3 -m ensurepip --version >/dev/null 2>&1; then \
+        python3 -m venv /opt/venv; \
+    else \
+        virtualenv --no-download --no-setuptools /opt/venv; \
+    fi; \
+    /opt/venv/bin/python -m pip install --no-cache-dir --require-hashes -r requirements-prod.txt; \
+    for pkg in virtualenv filelock distlib platformdirs; do \
+        if python3 -m pip show "$pkg" >/dev/null 2>&1; then \
+            python3 -m pip uninstall -y --break-system-packages "$pkg"; \
+        fi; \
+    done; \
+    rm -rf /root/.local/share/virtualenv /etc/pip.conf
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:$PATH"
 
 COPY --from=docker_cli /usr/local/bin/docker /usr/local/bin/docker
 
