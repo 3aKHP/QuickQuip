@@ -578,3 +578,86 @@ def test_web_run_ref_cache_eviction_is_bounded():
     assert len(run._ref_to_url) == 512
     assert "turn0view0" not in run._ref_to_url
     assert "turn0view599" in run._ref_to_url
+
+
+def test_section_header_regex_is_linear_on_malicious_digits():
+    import time
+    from quickquip.search.responses_web import assess_result, extract_ref_url_map
+
+    # Unclosed cite marker with 20,000 digits must not trigger quadratic backtracking.
+    malicious = "Title (https://example.org/x)\n\ue200cite\ue202turn" + ("0" * 20_000)
+    started = time.monotonic()
+    assess_result({"output": malicious, "results": []})
+    extract_ref_url_map(malicious, [])
+    select_directed_output(
+        malicious, {}, [], token_budget=500, estimate_tokens_fn=estimate_tokens,
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+
+
+def test_many_leading_error_sections_do_not_starve_valid_section():
+    error_blocks = [
+        f"Internal Error ()\n\ue200cite\ue202turn1view{i}\ue201\nerr detail {i}"
+        for i in range(24)
+    ]
+    valid_lines = [
+        f"L{k}: " + ("critical_answer_line" if k == 30 else "noise " * 12)
+        for k in range(60)
+    ]
+    text = (
+        "\n".join(error_blocks)
+        + "\nGood Doc (https://example.org/final)\n\ue200cite\ue202turn1view24\ue201\n"
+        + "\n".join(valid_lines)
+    )
+    res = select_directed_output(
+        text,
+        {"find": [{"ref_id": "turn1view24", "pattern": "critical_answer_line"}]},
+        [],
+        token_budget=300,
+        estimate_tokens_fn=estimate_tokens,
+    )
+    assert "critical_answer_line" in res.text
+    assert "turn1view24" in res.retained_ranges
+    assert "上游错误节已按预算省略" in res.text
+    assert estimate_tokens(res.text) <= 300
+
+
+def test_repeat_notice_clipping_sets_truncated_and_subrange_counts_as_repeat():
+    # Craft a doc that fits inside reading_budget on Turn 1 (unclipped), then gets clipped
+    # only when repeat_notice is appended on Turn 2.
+    lines = [f"L{k}: " + ("hit_here " if k == 5 else "word " * 10) for k in range(20)]
+    doc = "Doc (https://example.org/r)\n\ue200cite\ue202turn0view0\ue201\n" + "\n".join(lines)
+    doc_tokens = estimate_tokens(doc)
+
+    async def fake_post(payload):
+        return {
+            "output": doc,
+            "results": [
+                {"type": "text_result", "ref_id": "turn0view0", "url": "https://example.org/r"}
+            ],
+        }
+
+    # Budget leaves room for doc + sources + 16 reserve, but NOT doc + repeat_notice.
+    run = WebRun(
+        fake_post,
+        "session",
+        "cpa/gpt-6.3-astra",
+        [],
+        directed_reading=True,
+        soft_token_budget=doc_tokens + 65,
+    )
+    cmd = {"find": [{"ref_id": "turn0view0", "pattern": "hit_here"}]}
+    out1 = asyncio.run(run.execute(cmd))
+    assert not out1.search_metadata["truncated"]
+
+    # Turn 2: repeat_notice forces clipping -> truncated flags must flip to True.
+    out2 = asyncio.run(run.execute(cmd))
+    assert "连续重复" in out2.content
+    assert out2.search_metadata["truncated"] is True
+    assert out2.search_metadata["telemetry"]["filtered_budgeted"]["truncated"] is True
+
+    # Turn 3 with tighter budget yielding a strict sub-range must still trigger repeat_notice.
+    run.soft_token_budget = max(120, doc_tokens - 40)
+    out3 = asyncio.run(run.execute(cmd))
+    assert "连续重复" in out3.content

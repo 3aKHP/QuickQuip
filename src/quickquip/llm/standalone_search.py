@@ -188,11 +188,6 @@ class WebRun:
             if status == "partial"
             else ""
         )
-        content = bounded_text
-        if partial_notice:
-            content += partial_notice
-        if sources and len(sources_text.encode()) < 4096:
-            content += "\n[搜索来源元数据]\n" + sources_text
         metadata = {
             "version": 1,
             "mode": "responses_standalone",
@@ -269,7 +264,10 @@ class WebRun:
             if target_key is not None:
                 seen_before = target_key in self._read_history
                 prev_ranges = self._read_history.get(target_key, set())
-                has_new_evidence = (not seen_before) or bool(current_ranges - prev_ranges)
+                has_new_evidence = (not seen_before) or any(
+                    not any(pa <= ca and cb <= pb for pa, pb in prev_ranges)
+                    for ca, cb in current_ranges
+                )
                 if self._last_read_key == target_key and not has_new_evidence:
                     delivered_desc = (
                         ", ".join(f"L{a}-L{b}" for a, b in sorted(prev_ranges))
@@ -288,9 +286,13 @@ class WebRun:
                 if estimate_tokens(reading.text) > trimmed_budget:
                     from quickquip.search.responses_web import _clip_tokens
 
-                    clipped_body, _ = _clip_tokens(
+                    clipped_body, repeat_clipped = _clip_tokens(
                         reading.text, trimmed_budget, estimate_tokens,
                     )
+                    if repeat_clipped:
+                        metadata["truncated"] = True
+                        budget_truncated = True
+                        bounded_text = clipped_body
                     content = (
                         clipped_body + repeat_notice + partial_notice
                         + sources_suffix + media_suffix

@@ -34,12 +34,12 @@ MAX_OPERATIONS = 64
 MAX_RESULT_BYTES = 24_576
 _COMPACT_MODEL_MARKERS = ("gpt-6.2", "gpt-6.3", "sol", "astra")
 _VALID_SECTION_HEADER_RE = re.compile(
-    r"(?m)^[^\n]{0,700}\((https?://[^\n )]+)\)\n\ue200cite\ue202(turn\d+\w+?)\ue201"
+    r"(?m)^[^\n]{0,700}\((https?://[^\n )]+)\)\n\ue200cite\ue202(turn\d\w{1,64})\ue201"
 )
 _SECTION_HEADER_RE = _VALID_SECTION_HEADER_RE
 _ANY_SECTION_HEADER_RE = re.compile(
     r"(?m)^(?:(?P<title>[^\n]{0,700})\((?P<url>https?://[^\n )]+)\)"
-    r"|(?P<err>Internal Error|Error) \(\))\n\ue200cite\ue202(?P<ref>turn\d+\w+?)\ue201"
+    r"|(?P<err>Internal Error|Error) \(\))\n\ue200cite\ue202(?P<ref>turn\d\w{1,64})\ue201"
 )
 _PARSE_ERROR_RE = re.compile(r"(?:^|\n)Error parsing function call:")
 _ITEM_ERROR_RE = re.compile(r"(?:^|\n)(?:Internal Error|Error) \(\)")
@@ -481,16 +481,18 @@ def select_directed_output(
     error_budget_pool = (
         token_budget
         if total_valid_secs == 0
-        else max(16 * total_error_secs, token_budget // _ERROR_SECTIONS_BUDGET_RATIO)
+        else token_budget // _ERROR_SECTIONS_BUDGET_RATIO
     )
     per_error_cap = (
-        max(16, min(_ERROR_SECTION_MAX_TOKENS, error_budget_pool // total_error_secs))
+        min(_ERROR_SECTION_MAX_TOKENS, max(16, error_budget_pool // total_error_secs))
         if total_error_secs
         else 0
     )
 
     remaining_valid = total_valid_secs
     remaining_error = total_error_secs
+    error_used = 0
+    omitted_error_secs = 0
 
     for sec in sections:
         used_tokens = estimate_tokens_fn("\n".join(rendered_sections)) if rendered_sections else 0
@@ -501,7 +503,16 @@ def select_directed_output(
                     16, (token_budget - used_tokens - 16) // max(1, remaining_error + 1)
                 )
             else:
-                sec_budget = max(16, min(per_error_cap, token_budget - used_tokens - 16))
+                error_remaining = error_budget_pool - error_used
+                if error_remaining < 16:
+                    omitted_error_secs += 1
+                    any_truncated = True
+                    continue
+                sec_budget = min(per_error_cap, error_remaining, max(0, token_budget - used_tokens))
+                if sec_budget < 16:
+                    omitted_error_secs += 1
+                    any_truncated = True
+                    continue
             clipped_err, was_clipped = _clip_tokens(
                 (sec["header"] + sec["body"]).rstrip("\n"),
                 sec_budget,
@@ -509,12 +520,12 @@ def select_directed_output(
                 suffix=" …[省略]",
             )
             any_truncated = any_truncated or was_clipped
+            error_used += estimate_tokens_fn(clipped_err)
             rendered_sections.append(clipped_err)
             continue
 
-        reserved_for_errors = min(
-            remaining_error * per_error_cap,
-            token_budget // _ERROR_SECTIONS_BUDGET_RATIO,
+        reserved_for_errors = (
+            max(0, error_budget_pool - error_used) if remaining_error > 0 else 0
         )
         sec_budget = max(
             32,
@@ -642,6 +653,8 @@ def select_directed_output(
             unmet_ops.append({"op": "read", "reason": "local_omission"})
             rendered_sections.append(f"{header}\n[匹配行超出当前预算，请扩大阅读窗口]")
 
+    if omitted_error_secs:
+        rendered_sections.append(f"[另有 {omitted_error_secs} 条上游错误节已按预算省略]")
     joined = "\n".join(rendered_sections)
     final_text, final_clipped = _clip_tokens(
         joined,
