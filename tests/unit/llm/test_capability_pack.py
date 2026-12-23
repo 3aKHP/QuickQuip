@@ -740,3 +740,141 @@ async def test_relay_gap_retries_failure_then_executes_verified_tool_once(
     assert len(requests) == 3
     outputs = [i for i in requests[-1]["input"] if i.get("type") == "function_call_output"]
     assert len(outputs) == 1 and "已取得第一条资料" in outputs[0]["output"]
+
+
+async def test_passive_turn_envelope_forbids_use_capability_without_breaking_prefix(
+    service, monkeypatch,
+):
+    from unittest.mock import AsyncMock
+
+    captured: list = []
+
+    class _CaptureClient:
+        async def complete(self, request):
+            captured.append(request)
+            return LLMResponse(text="收到", model=request.model)
+
+    monkeypatch.setattr(
+        "quickquip.llm.service.build_provider_client",
+        lambda _provider: _CaptureClient(),
+    )
+    monkeypatch.setattr(service, "ensure_mcp_ready", AsyncMock())
+
+    async def _run(trigger_kind: TriggerKind):
+        captured.clear()
+        result = await service.generate_reply(
+            group_id=1001,
+            user_id=1002,
+            prompt="查一下这个设定",
+            sender_name="测试",
+            trigger_kind=trigger_kind,
+        )
+        assert result["reply"] == "收到"
+        assert len(captured) == 1
+        return captured[0]
+
+    # 1. Explicit group turn: no passive restriction in turn envelope.
+    direct_req = await _run(TriggerKind.GROUP_DIRECT)
+    assert USE_CAPABILITY_SPEC.name in [t.name for t in direct_req.tools]
+    assert "不可调用 use_capability" not in direct_req.messages[-1].content
+
+    # 2. Passive group turn & boredom turn with allow_passive=False:
+    #    turn envelope includes prohibition, while static system_prompt & tools stay byte-identical.
+    for kind in (TriggerKind.GROUP_PASSIVE, TriggerKind.BOREDOM):
+        passive_req = await _run(kind)
+        assert "不可调用 use_capability" in passive_req.messages[-1].content
+        assert passive_req.system_prompt == direct_req.system_prompt
+        assert [t.name for t in passive_req.tools] == [t.name for t in direct_req.tools]
+
+    # 3. allow_passive=True disables the prohibition hint.
+    service.config.capability_packs.allow_passive = True
+    service.config = service.config
+    allowed_req = await _run(TriggerKind.GROUP_PASSIVE)
+    assert "不可调用 use_capability" not in allowed_req.messages[-1].content
+
+    # 4. No capability packs exposed on surface -> no prohibition hint on passive turns.
+    service.config.capability_packs.allow_passive = False
+    service.config.capability_packs.enabled = False
+    service.config = service.config
+    no_pack_req = await _run(TriggerKind.GROUP_PASSIVE)
+    assert "不可调用 use_capability" not in no_pack_req.messages[-1].content
+
+
+def test_turn_request_assembler_retains_passive_hint_across_budget_reassembly(service):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    from quickquip.llm.epoch import EpochKey, EpochParams, EpochRead
+    from quickquip.llm.prompting import build_turn_envelope_segments
+    from quickquip.llm.reply_chain import TurnRequestAssembler
+    from quickquip.llm.session import create_session_identity
+
+    frozen_now = datetime(2026, 12, 23, 19, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    vocab_stub = SimpleNamespace(find_matches=lambda _p: [], find_glossary=lambda _p: [])
+    provider = service.config.providers["openai-main"]
+    assembler = TurnRequestAssembler(
+        load_history=lambda **_kw: ([], [], None, {}),
+        collect_mention_profiles=lambda **_kw: [],
+        build_turn_envelope=lambda _gid, chat_type, prompt, memories, **kw: (
+            build_turn_envelope_segments(
+                now=frozen_now,
+                prompt=prompt,
+                memories=memories,
+                vocab=vocab_stub,
+                chat_type=chat_type,
+                **kw,
+            )
+        ),
+        build_messages=service._build_messages,
+        chat_id=1001,
+        chat_type="group",
+        scope_key="1001",
+        session=create_session_identity(),
+        get_epoch_id=lambda: "epoch-1",
+        settings=SimpleNamespace(model="gpt-test", reasoning_effort=None),
+        sensitive=SensitiveFilter(),
+        user_id=1002,
+        sender_name="测试",
+        message_id="m1",
+        quoted_sender_name="",
+        quoted_user_id="",
+        epoch_key=EpochKey("1001", provider.id, "gpt-test"),
+        epoch_params=EpochParams(),
+        provider=provider,
+        scene_patch_snapshot=None,
+        epoch_read=EpochRead(
+            watermark=0,
+            floor_seq=0,
+            epoch_id="epoch-1",
+            history=None,
+            shared_history=None,
+            shared_epoch_id="epoch-1",
+        ),
+        check_session=lambda: None,
+        get_moderation_cutoff=lambda: None,
+        mentioned_qq_ids=None,
+        analysis_prompt="hello",
+        trimmed_prompt="hello",
+        quoted_prompt="",
+        memories=[{"content": "旧记忆"}],
+        effective_image_urls=[],
+        recent_images_source=None,
+        recent_image_snapshot=None,
+        request_quoted_image_urls=[],
+        request_forward_image_urls=[],
+        quoted_is_bot_self=False,
+        forward_text="",
+        image_descriptions=[],
+        include_recent_images=False,
+        is_non_vision=False,
+        surface_plan=_frozen_surface(service),
+        system_prompt="sys",
+        passive_capability_forbidden=True,
+    )
+    req1 = assembler.assemble()
+    assert "不可调用 use_capability" in req1.messages[-1].content
+    # Simulate budget degradation shedding memories and re-assembling.
+    assembler.memories = []
+    req2 = assembler.assemble()
+    assert "不可调用 use_capability" in req2.messages[-1].content

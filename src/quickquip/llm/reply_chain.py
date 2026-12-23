@@ -300,6 +300,7 @@ class TurnRequestAssembler:
     persona: "PersonaConfig | None" = None
     compiled_persona: "PersonaV3Compiled | None" = None
     dialogue_examples: tuple[Any, ...] = ()
+    passive_capability_forbidden: bool = False
 
     def assemble(self) -> LLMRequest:
         """首轮和预算重建复用已消费的补丁，按最新历史重新去重。"""
@@ -353,6 +354,8 @@ class TurnRequestAssembler:
         }
         if matched_lore:
             envelope_kwargs["persona_lore"] = matched_lore
+        if self.passive_capability_forbidden:
+            envelope_kwargs["passive_capability_forbidden"] = True
         self.envelope_parts = self.build_turn_envelope(
             self.chat_id,
             self.chat_type,

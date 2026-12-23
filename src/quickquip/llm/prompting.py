@@ -622,6 +622,10 @@ def build_system_prompt(
 
 
 _WEEKDAY_NAMES = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+_PASSIVE_CAPABILITY_FORBIDDEN_HINT = (
+    "- 本轮限制：当前为被动触发轮次，不可调用 use_capability；"
+    "请仅使用其余可用工具或直接简短回应。"
+)
 
 
 def build_turn_envelope_segments(
@@ -634,6 +638,7 @@ def build_turn_envelope_segments(
     participants: list[dict[str, str]] | None = None,
     mention_profiles: list[dict[str, str]] | None = None,
     persona_lore: Sequence[object] | None = None,
+    passive_capability_forbidden: bool = False,
 ) -> dict[str, str]:
     """当轮上下文信封的分解（键序即拼接序）。
 
@@ -648,6 +653,8 @@ def build_turn_envelope_segments(
         f"- 当前时间：{now:%Y-%m-%d} {_WEEKDAY_NAMES[now.weekday()]} "
         f"{now:%H:%M}（北京时间）"
     )
+    if passive_capability_forbidden:
+        time_lines.append(_PASSIVE_CAPABILITY_FORBIDDEN_HINT)
     parts["time"] = "\n".join(time_lines)
 
     festival_appendix = get_festival_persona_appendix(today=now.date())
@@ -721,6 +728,7 @@ def build_turn_envelope(
     participants: list[dict[str, str]] | None = None,
     mention_profiles: list[dict[str, str]] | None = None,
     persona_lore: Sequence[object] | None = None,
+    passive_capability_forbidden: bool = False,
 ) -> str:
     """渲染当轮上下文信封，由 build_messages prepend 到最终 user 消息头部。
 
@@ -739,6 +747,7 @@ def build_turn_envelope(
         participants=participants,
         mention_profiles=mention_profiles,
         persona_lore=persona_lore,
+        passive_capability_forbidden=passive_capability_forbidden,
     )
     return "\n".join(parts.values())
 

@@ -518,3 +518,202 @@ async def test_successful_description_preserves_partial_media_status():
     assert result.search_metadata["status"] == "partial"
     assert result.search_metadata["media_omitted"] == 1
     assert result.search_metadata["media_state"] == "described"
+
+
+def test_assess_result_distinguishes_completed_partial_and_failed():
+    from quickquip.search.responses_web import assess_result
+
+    # 1. Partial batch with valid results + Internal Error () -> partial (not failed).
+    partial_body = {
+        "output": (
+            "Internal Error ()\n\ue200cite\ue202turn1view0\ue201\nfetch failed\n"
+            "Good Doc (https://example.org/good)\n\ue200cite\ue202turn1view1\ue201\nL0: valid body"
+        ),
+        "results": [
+            {"type": "text_result", "ref_id": "turn1view0", "title": "Internal Error", "url": ""},
+            {
+                "type": "text_result",
+                "ref_id": "turn1view1",
+                "title": "Good Doc",
+                "url": "https://example.org/good",
+            },
+        ],
+    }
+    a_partial = assess_result(partial_body)
+    assert a_partial.status == "partial"
+    assert a_partial.succeeded_count == 1
+    assert a_partial.failed_count == 1
+    # Backward-compatible read_result() still reports non-completed as True.
+    assert read_result(partial_body)[2] is True
+
+    # 2. All-error batch -> failed.
+    full_fail_body = {
+        "output": (
+            "Internal Error ()\n\ue200cite\ue202turn2view0\ue201\nerr0\n"
+            "Internal Error ()\n\ue200cite\ue202turn2view1\ue201\nerr1"
+        ),
+        "results": [
+            {"type": "text_result", "ref_id": "turn2view0", "title": "Internal Error", "url": ""},
+            {"type": "text_result", "ref_id": "turn2view1", "title": "Internal Error", "url": ""},
+        ],
+    }
+    a_full_fail = assess_result(full_fail_body)
+    assert a_full_fail.status == "failed"
+    assert a_full_fail.succeeded_count == 0
+    assert a_full_fail.failed_count == 2
+
+    # 3. Top-level error or parse error overrides valid rows -> failed.
+    assert assess_result({**partial_body, "error": "fatal"}).status == "failed"
+    assert (
+        assess_result(
+            {
+                "output": "Error parsing function call: bad args",
+                "results": partial_body["results"],
+            }
+        ).status
+        == "failed"
+    )
+
+    # 4. Unstructured plaintext without valid headers or results stays failed (fail-safe).
+    unstructured = {"output": "useful\n---\nInternal Error ()\nunavailable", "results": []}
+    assert assess_result(unstructured).status == "failed"
+
+
+async def test_web_run_partial_batch_returns_non_error_with_notice_and_telemetry():
+    from quickquip.llm.tool_result_pipeline import ToolResultPipeline
+    from quickquip.llm.tools import LLMToolResult, ToolExecutionContext
+
+    partial_body = {
+        "output": (
+            "Internal Error ()\n\ue200cite\ue202turn1view0\ue201\nfetch failed\n"
+            "Good Doc (https://example.org/good)\n\ue200cite\ue202turn1view1\ue201\nL0: valid body"
+        ),
+        "results": [
+            {"type": "text_result", "ref_id": "turn1view0", "title": "Internal Error", "url": ""},
+            {
+                "type": "text_result",
+                "ref_id": "turn1view1",
+                "title": "Good Doc",
+                "url": "https://example.org/good",
+            },
+        ],
+    }
+    run = WebRun(
+        AsyncMock(return_value=partial_body),
+        "session",
+        "model",
+        [],
+        directed_reading=True,
+        soft_token_budget=1200,
+    )
+    out = await run.execute({"open": [{"ref_id": "u0"}, {"ref_id": "u1"}]})
+    assert out.is_error is False
+    assert out.search_metadata["status"] == "partial"
+    assert out.search_metadata["telemetry"]["endpoint"]["status"] == "partial"
+    assert out.search_metadata["telemetry"]["filtered_budgeted"]["status"] == "partial"
+    assert "部分子操作失败（成功 1 项，失败 1 项）" in out.content
+    assert "valid body" in out.content
+    assert "Internal Error ()" in out.content
+
+    # ToolResultPipeline preserves partial status when result is not blocked.
+    r = request()
+    pipeline = ToolResultPipeline(
+        provider=provider(),
+        request=r,
+        image_preprocessor=None,
+        context=ToolExecutionContext("scope", "user", "test", "test", r.model),
+    )
+    processed = await pipeline.process_result(
+        LLMToolCall("call1", "web_run", "{}"),
+        LLMToolResult(
+            "call1",
+            "web_run",
+            out.content,
+            is_error=out.is_error,
+            search_metadata=out.search_metadata,
+        ),
+    )
+    assert processed.is_error is False
+    assert processed.search_metadata["status"] == "partial"
+    assert processed.search_metadata["telemetry"]["filtered_budgeted"]["status"] == "partial"
+
+
+async def test_web_run_full_failure_and_missing_screenshot_remain_error():
+    full_fail_body = {
+        "output": "Internal Error ()\n\ue200cite\ue202turn2view0\ue201\nerr0",
+        "results": [
+            {"type": "text_result", "ref_id": "turn2view0", "title": "Internal Error", "url": ""},
+        ],
+    }
+    run = WebRun(AsyncMock(return_value=full_fail_body), "session", "model", [])
+    out = await run.execute({"open": [{"ref_id": "u0"}]})
+    assert out.is_error is True
+    assert out.search_metadata["status"] == "failed"
+    assert "部分子操作失败" not in out.content
+
+    # Partial batch with screenshot request but zero images still escalates to failed.
+    partial_shot = {
+        "output": (
+            "Internal Error ()\n\ue200cite\ue202turn1view0\ue201\nerr\n"
+            "Doc (https://example.org/doc)\n\ue200cite\ue202turn1view1\ue201\nno image here"
+        ),
+        "results": [
+            {"type": "text_result", "ref_id": "turn1view0", "title": "Internal Error", "url": ""},
+            {"type": "text_result", "ref_id": "turn1view1", "title": "Doc", "url": "https://example.org/doc"},
+        ],
+    }
+    shot_run = WebRun(AsyncMock(return_value=partial_shot), "session", "model", [])
+    shot_out = await shot_run.execute({"screenshot": [{"ref_id": "pdf0", "pageno": 0}]})
+    assert shot_out.is_error is True
+    assert shot_out.search_metadata["status"] == "failed"
+
+
+async def test_web_run_retries_once_on_http_429_and_respects_budget():
+    from quickquip.llm.loop_budget import LoopBudget, loop_budget_scope
+    from quickquip.llm.provider.base import LLMProviderError
+
+    # 1. Transient 429 succeeds on single retry without double-charging operations.
+    post = AsyncMock(
+        side_effect=[
+            LLMProviderError("rate limited", status_code=429),
+            {"output": "recovered ok", "results": []},
+        ]
+    )
+    run = WebRun(post, "session", "model", [], _retry_429_delay_s=0.0)
+    out = await run.execute({"open": [{"ref_id": "https://example.test"}]})
+    assert not out.is_error
+    assert "recovered ok" in out.content
+    assert post.await_count == 2
+    assert run.operations == 1
+
+    # 2. Persistent 429 raises after 1 retry (2 total attempts).
+    always_429 = AsyncMock(side_effect=LLMProviderError("rate limited", status_code=429))
+    run2 = WebRun(always_429, "session", "model", [], _retry_429_delay_s=0.0)
+    with pytest.raises(LLMProviderError) as exc_info:
+        await run2.execute({"open": [{"ref_id": "https://example.test"}]})
+    assert exc_info.value.status_code == 429
+    assert always_429.await_count == 2
+
+    # 3. Non-429 errors (e.g. 404) do not retry.
+    post_404 = AsyncMock(side_effect=LLMProviderError("not found", status_code=404))
+    run3 = WebRun(post_404, "session", "model", [], _retry_429_delay_s=0.0)
+    with pytest.raises(LLMProviderError):
+        await run3.execute({"open": [{"ref_id": "https://example.test"}]})
+    assert post_404.await_count == 1
+
+    # 4. Tight LoopBudget skips retry immediately.
+    from time import monotonic
+
+    tight_post = AsyncMock(side_effect=LLMProviderError("rate limited", status_code=429))
+    run4 = WebRun(tight_post, "session", "model", [], _retry_429_delay_s=1.5)
+    tight_budget = LoopBudget(
+        max_tool_rounds=4,
+        max_model_calls=4,
+        max_physical_attempts=4,
+        deadline_monotonic=monotonic() + 1.0,
+    )
+    with loop_budget_scope(tight_budget):
+        with pytest.raises(LLMProviderError) as exc_info:
+            await run4.execute({"open": [{"ref_id": "https://example.test"}]})
+    assert exc_info.value.status_code == 429
+    assert tight_post.await_count == 1
