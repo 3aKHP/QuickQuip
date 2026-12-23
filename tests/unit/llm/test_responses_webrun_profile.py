@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -421,3 +422,159 @@ responses_web_run_token_budget = 2400
     assert load_llm_config(source).providers["p1"].responses_web_run_token_budget == 2400
     migrated, _ = migrate_legacy(source)
     assert migrated["providers"][0]["responses_web_run_token_budget"] == 2400
+
+
+def test_web_run_cross_turn_ref_id_matching_and_repeat_guard():
+    """Turn 0 search_query yields turn0search0; Turn 1 find/open uses turn0search0 while
+    upstream returns a freshly numbered turn1view0 section for the same URL."""
+    search_page = (
+        "Doc A (https://example.org/article/)\n\ue200cite\ue202turn0search0\ue201\n"
+        "summary snippet"
+    )
+    page_lines = [
+        f"L{k}: " + ("deep_evidence_hit" if k == 55 else "pad " * 25)
+        for k in range(90)
+    ]
+    turn1_page = (
+        "Doc A (https://example.org/article#section)\n\ue200cite\ue202turn1view0\ue201\n"
+        + "\n".join(page_lines)
+    )
+    turn2_page = (
+        "Doc A (https://example.org/article)\n\ue200cite\ue202turn2view0\ue201\n"
+        + "\n".join(page_lines)
+    )
+    responses = iter([
+        {
+            "output": search_page,
+            "results": [
+                {
+                    "type": "text_result",
+                    "ref_id": "turn0search0",
+                    "title": "Doc A",
+                    "url": "https://example.org/article/",
+                }
+            ],
+        },
+        {
+            "output": turn1_page,
+            "results": [
+                {
+                    "type": "text_result",
+                    "ref_id": "turn1view0",
+                    "title": "Doc A",
+                    "url": "https://example.org/article#section",
+                }
+            ],
+        },
+        {
+            "output": turn2_page,
+            "results": [
+                {
+                    "type": "text_result",
+                    "ref_id": "turn2view0",
+                    "title": "Doc A",
+                    "url": "https://example.org/article",
+                }
+            ],
+        },
+    ])
+
+    async def fake_post(payload):
+        return next(responses)
+
+    run = WebRun(
+        fake_post,
+        "session",
+        "cpa/gpt-6.3-astra",
+        [],
+        directed_reading=True,
+        soft_token_budget=500,
+    )
+    res0 = asyncio.run(run.execute({"search_query": [{"q": "article"}]}))
+    assert not res0.is_error
+
+    # Turn 1 references turn0search0; upstream responds with turn1view0 + #section anchor.
+    res1 = asyncio.run(
+        run.execute({"find": [{"ref_id": "turn0search0", "pattern": "deep_evidence_hit"}]})
+    )
+    assert not res1.is_error
+    assert "deep_evidence_hit" in res1.content
+    assert "endpoint_missing" not in res1.search_metadata["telemetry"].get("unmet_reasons", [])
+    assert "连续重复" not in res1.content
+
+    # Turn 2 repeats the same target via the newly returned ref_id turn1view0.
+    res2 = asyncio.run(
+        run.execute({"find": [{"ref_id": "turn1view0", "pattern": "deep_evidence_hit"}]})
+    )
+    assert "deep_evidence_hit" in res2.content
+    assert "连续重复" in res2.content
+
+
+def test_directed_reading_handles_leading_and_middle_error_sections():
+    """Leading Internal Error () must not trip untrusted_boundaries or starve valid pages."""
+    valid_lines = [
+        f"L{k}: " + ("valid_page_target" if k == 48 else "filler " * 20)
+        for k in range(80)
+    ]
+    leading_error_output = (
+        "Internal Error ()\n\ue200cite\ue202turn8view0\ue201\n"
+        "Upstream fetch failed for first link\n"
+        "Valid Doc (https://example.org/good)\n\ue200cite\ue202turn8view1\ue201\n"
+        + "\n".join(valid_lines)
+    )
+    res = select_directed_output(
+        leading_error_output,
+        {"find": [{"ref_id": "turn0search1", "pattern": "valid_page_target"}]},
+        [
+            {"type": "text_result", "ref_id": "turn8view0", "title": "Internal Error", "url": ""},
+            {
+                "type": "text_result",
+                "ref_id": "turn8view1",
+                "title": "Valid Doc",
+                "url": "https://example.org/good",
+            },
+        ],
+        token_budget=500,
+        estimate_tokens_fn=estimate_tokens,
+        known_ref_to_url={"turn0search1": "https://example.org/good"},
+    )
+    assert "边界未识别" not in res.text
+    assert "Internal Error ()" in res.text
+    assert "valid_page_target" in res.text
+    assert "turn8view1" in res.retained_ranges
+    assert "turn8view0" not in res.retained_ranges
+    assert not any(u["reason"] == "endpoint_missing" for u in res.unmet_operations)
+
+    # Middle error section must stay separate and not swallow or starve neighboring pages.
+    middle_error_output = (
+        "Doc 0 (https://example.org/p0)\n\ue200cite\ue202turn9view0\ue201\n"
+        + "\n".join(f"L{k}: " + ("hit_zero" if k == 50 else "pad " * 16) for k in range(70))
+        + "\nInternal Error ()\n\ue200cite\ue202turn9view1\ue201\n"
+        "Transient error on middle item\n"
+        "Doc 2 (https://example.org/p2)\n\ue200cite\ue202turn9view2\ue201\n"
+        + "\n".join(f"L{k}: " + ("hit_two" if k == 50 else "pad " * 16) for k in range(70))
+    )
+    res_mid = select_directed_output(
+        middle_error_output,
+        {
+            "find": [
+                {"ref_id": "turn9view0", "pattern": "hit_zero"},
+                {"ref_id": "turn9view2", "pattern": "hit_two"},
+            ]
+        },
+        [],
+        token_budget=600,
+        estimate_tokens_fn=estimate_tokens,
+    )
+    assert "hit_zero" in res_mid.text
+    assert "hit_two" in res_mid.text
+    assert "Internal Error ()" in res_mid.text
+    assert "turn9view1" not in res_mid.retained_ranges
+
+
+def test_web_run_ref_cache_eviction_is_bounded():
+    run = WebRun(AsyncMock(), "session", "model", [])
+    run._remember_refs({f"turn0view{i}": f"https://example.org/{i}" for i in range(600)})
+    assert len(run._ref_to_url) == 512
+    assert "turn0view0" not in run._ref_to_url
+    assert "turn0view599" in run._ref_to_url

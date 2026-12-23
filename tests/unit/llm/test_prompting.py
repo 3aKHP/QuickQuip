@@ -899,6 +899,45 @@ def test_turn_envelope_segment_keys_match_cache_contract(frozen_now):
     assert envelope == "\n".join(parts.values())
 
 
+def test_turn_envelope_passive_capability_forbidden_preserves_segment_contract(frozen_now):
+    from quickquip.llm.envelope_cache import SEGMENT_KEYS
+
+    plain_parts = build_turn_envelope_segments(
+        now=frozen_now,
+        prompt="你好",
+        memories=[],
+        vocab=_vocab_stub(),
+        passive_capability_forbidden=False,
+    )
+    plain_env = build_turn_envelope(
+        now=frozen_now,
+        prompt="你好",
+        memories=[],
+        vocab=_vocab_stub(),
+    )
+    assert "\n".join(plain_parts.values()) == plain_env
+    assert "use_capability" not in plain_env
+
+    passive_parts = build_turn_envelope_segments(
+        now=frozen_now,
+        prompt="你好",
+        memories=[],
+        vocab=_vocab_stub(),
+        passive_capability_forbidden=True,
+    )
+    passive_env = build_turn_envelope(
+        now=frozen_now,
+        prompt="你好",
+        memories=[],
+        vocab=_vocab_stub(),
+        passive_capability_forbidden=True,
+    )
+    assert list(passive_parts.keys()) == [key for key in SEGMENT_KEYS if key in passive_parts]
+    assert passive_env == "\n".join(passive_parts.values())
+    assert "不可调用 use_capability" in passive_parts["time"]
+    assert passive_parts["time"].startswith("【轮次上下文】\n- 当前时间：")
+
+
 def test_turn_envelope_festival_on_injected_date():
     from quickquip.chat.festival import get_active_festival
 

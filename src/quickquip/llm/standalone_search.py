@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import math
 
 import httpx
 from typing import Awaitable, Callable
 
+from quickquip.llm.loop_budget import (
+    LoopBudgetExceeded,
+    current_loop_budget,
+    limit_loop_time,
+)
+from quickquip.llm.provider.base import LLMProviderError
 from quickquip.llm.provider.owner import resolve_wire_model
 from quickquip.llm.responses_capabilities import (
     RESPONSES_STANDALONE_SEARCH,
@@ -23,17 +31,36 @@ from quickquip.search.responses_web import (
     MAX_OPERATIONS,
     MAX_RESULT_BYTES,
     TOOL_NAME,
+    assess_result,
     bound_output,
     command_schema,
+    extract_ref_url_map,
     operation_count,
-    read_result,
     select_directed_output,
     validate_commands,
 )
 
+logger = logging.getLogger(__name__)
 
-def _single_read_target_key(commands: dict) -> tuple[str, str, str] | None:
-    """Return a canonical (ref_id, op, target) key for single-target find/open calls."""
+_MAX_TRACKED_REFS = 512
+_RETRY_429_MAX_RETRIES = 1
+_DEFAULT_RETRY_429_DELAY_S = 1.5
+
+
+def _canonical_target_ref(ref: str, ref_to_url: Mapping[str, str] | None) -> str:
+    if ref_to_url and ref in ref_to_url:
+        return ref_to_url[ref].split("#", 1)[0].rstrip("/")
+    if ref.startswith(("http://", "https://")):
+        return ref.split("#", 1)[0].rstrip("/")
+    return ref
+
+
+def _single_read_target_key(
+    commands: dict,
+    *,
+    ref_to_url: Mapping[str, str] | None = None,
+) -> tuple[str, str, str] | None:
+    """Return a canonical (target, op, arg) key for single-target find/open calls."""
     if operation_count(commands) != 1:
         return None
     finds = commands.get("find")
@@ -41,13 +68,13 @@ def _single_read_target_key(commands: dict) -> tuple[str, str, str] | None:
         ref = str(finds[0].get("ref_id") or "").strip()
         pat = str(finds[0].get("pattern") or "").strip().casefold()
         if ref and pat:
-            return (ref, "find", pat)
+            return (_canonical_target_ref(ref, ref_to_url), "find", pat)
     opens = commands.get("open")
     if isinstance(opens, list) and len(opens) == 1 and isinstance(opens[0], dict):
         ref = str(opens[0].get("ref_id") or "").strip()
         lineno = opens[0].get("lineno")
         if ref and lineno is not None:
-            return (ref, "open", str(lineno))
+            return (_canonical_target_ref(ref, ref_to_url), "open", str(lineno))
     return None
 
 
@@ -64,6 +91,46 @@ class WebRun:
     soft_token_budget: int | None = None
     _read_history: dict[tuple[str, str, str], set[tuple[int, int]]] = field(default_factory=dict)
     _last_read_key: tuple[str, str, str] | None = None
+    _ref_to_url: dict[str, str] = field(default_factory=dict)
+    _retry_429_delay_s: float = _DEFAULT_RETRY_429_DELAY_S
+
+    def _remember_refs(self, mapping: Mapping[str, str]) -> None:
+        for ref, url in mapping.items():
+            if not ref or not url:
+                continue
+            if ref in self._ref_to_url:
+                del self._ref_to_url[ref]
+            self._ref_to_url[ref] = url
+        while len(self._ref_to_url) > _MAX_TRACKED_REFS:
+            oldest = next(iter(self._ref_to_url))
+            del self._ref_to_url[oldest]
+
+    async def _post_with_retry(self, payload: dict) -> dict:
+        attempt = 0
+        while True:
+            try:
+                return await self.post(payload)
+            except LLMProviderError as exc:
+                if exc.status_code != 429 or attempt >= _RETRY_429_MAX_RETRIES:
+                    raise
+                attempt += 1
+                delay = max(0.0, float(self._retry_429_delay_s))
+                budget = current_loop_budget()
+                if budget is not None:
+                    try:
+                        budget.check_attempt_available()
+                        remaining = budget.check_deadline()
+                    except LoopBudgetExceeded:
+                        raise exc from None
+                    if remaining <= delay + 2.0:
+                        raise
+                logger.warning(
+                    "web_run endpoint returned HTTP 429; retrying once in %.1fs",
+                    delay,
+                )
+                if delay > 0:
+                    async with limit_loop_time(budget):
+                        await asyncio.sleep(delay)
 
     async def execute(self, commands: dict) -> LLMToolOutput:
         async with asyncio.timeout(120):
@@ -95,9 +162,12 @@ class WebRun:
             "max_output_tokens": min(4096, self.token_budget),
             "settings": {"external_web_access": True, "allowed_callers": ["direct"]},
         }
-        body = await self.post(payload)
-        text, sources, failed = read_result(body)
-        raw_failed = failed
+        body = await self._post_with_retry(payload)
+        assessment = assess_result(body)
+        text = assessment.text
+        sources = assessment.results
+        raw_status = assessment.status
+        status = raw_status
         # Preserve source DTOs with the returned text; both follow tool retention,
         # filtering and frozen replay. Opaque ciphertext lives only in HTTP audit.
         safe_sources = [
@@ -111,7 +181,16 @@ class WebRun:
         sources_text = json.dumps(safe_sources, ensure_ascii=False)
         byte_truncated = len(text.encode("utf-8")) > MAX_RESULT_BYTES
         bounded_text = bound_output(text)
+        partial_notice = (
+            f"\n[提示：本批搜索部分子操作失败（成功 {assessment.succeeded_count} 项，"
+            f"失败 {assessment.failed_count} 项）；已保留成功结果，"
+            "未成功目标可按需更换来源或重试。]"
+            if status == "partial"
+            else ""
+        )
         content = bounded_text
+        if partial_notice:
+            content += partial_notice
         if sources and len(sources_text.encode()) < 4096:
             content += "\n[搜索来源元数据]\n" + sources_text
         metadata = {
@@ -123,7 +202,8 @@ class WebRun:
             "sources": safe_sources,
         }
         images = []
-        if not failed and any(key in commands for key in ("image_query", "screenshot")):
+        media_notes: list[str] = []
+        if status != "failed" and any(key in commands for key in ("image_query", "screenshot")):
             from quickquip.search.media import fetch_image, image_urls
 
             slots = min(3, max(0, (self.token_budget - 256) // 1200))
@@ -132,29 +212,31 @@ class WebRun:
                     data, mime = await fetch_image(url)
                     images.append(LLMInlineImage(data, mime, f"search_image_{len(images)}"))
                 except (ValueError, OSError, TimeoutError, httpx.HTTPError) as exc:
-                    content += f"\n[搜索图片不可读取：{type(exc).__name__}]"
+                    media_notes.append(f"\n[搜索图片不可读取：{type(exc).__name__}]")
         if "screenshot" in commands and not images:
-            content += "\n[搜索端点未返回可读取的截图图片，仅保留引用信息。]"
-            failed = True
+            media_notes.append("\n[搜索端点未返回可读取的截图图片，仅保留引用信息。]")
+            status = "failed"
+            partial_notice = ""
+        media_suffix = "".join(media_notes)
 
         from quickquip.llm.token_estimate import estimate_tokens
 
         budget = max(0, self.token_budget - len(images) * 1200)
         budget_truncated = False
         unmet_operations: list[dict[str, str]] = []
+        sources_suffix = (
+            "\n[搜索来源元数据]\n" + sources_text
+            if sources and len(sources_text.encode()) < 4096
+            else ""
+        )
+        current_refs = extract_ref_url_map(text, sources)
         if self.directed_reading:
             client_budget = (
                 min(budget, self.soft_token_budget)
                 if self.soft_token_budget is not None
                 else budget
             )
-            sources_suffix = (
-                "\n[搜索来源元数据]\n" + sources_text
-                if sources and len(sources_text.encode()) < 4096
-                else ""
-            )
-            media_suffix = content[len(bounded_text) + len(sources_suffix):]
-            reserved = estimate_tokens(sources_suffix + media_suffix) + 16
+            reserved = estimate_tokens(partial_notice + sources_suffix + media_suffix) + 16
             reading_budget = max(32, client_budget - reserved) if client_budget > 0 else 0
 
             def reading_cost(excerpt: str) -> int:
@@ -168,16 +250,18 @@ class WebRun:
                 sources,
                 token_budget=reading_budget,
                 estimate_tokens_fn=reading_cost,
+                known_ref_to_url=self._ref_to_url,
             )
+            self._remember_refs(current_refs)
             bounded_text = reading.text
-            content = bounded_text + sources_suffix + media_suffix
+            content = bounded_text + partial_notice + sources_suffix + media_suffix
             unmet_operations = reading.unmet_operations
             if reading.truncated:
                 metadata["truncated"] = True
                 budget_truncated = True
 
             # Track consecutive repeated single-target reads without new evidence.
-            target_key = _single_read_target_key(commands)
+            target_key = _single_read_target_key(commands, ref_to_url=self._ref_to_url)
             repeat_notice = ""
             current_ranges: set[tuple[int, int]] = {
                 rng for ranges in reading.retained_ranges.values() for rng in ranges
@@ -207,11 +291,19 @@ class WebRun:
                     clipped_body, _ = _clip_tokens(
                         reading.text, trimmed_budget, estimate_tokens,
                     )
-                    content = clipped_body + repeat_notice + sources_suffix + media_suffix
+                    content = (
+                        clipped_body + repeat_notice + partial_notice
+                        + sources_suffix + media_suffix
+                    )
                 else:
-                    content = reading.text + repeat_notice + sources_suffix + media_suffix
+                    content = (
+                        reading.text + repeat_notice + partial_notice
+                        + sources_suffix + media_suffix
+                    )
             effective_budget = client_budget
         else:
+            self._remember_refs(current_refs)
+            content = bounded_text + partial_notice + sources_suffix + media_suffix
             effective_budget = budget
 
         if estimate_tokens(content) > effective_budget:
@@ -226,7 +318,8 @@ class WebRun:
             content = content[:low] + suffix
             metadata["truncated"] = True
             budget_truncated = True
-        metadata["status"] = "failed" if failed else "completed"
+        is_error = status == "failed"
+        metadata["status"] = status
         from quickquip.llm.search_observability import (
             bound_search_metadata,
             build_web_run_telemetry,
@@ -234,7 +327,8 @@ class WebRun:
 
         metadata["telemetry"] = build_web_run_telemetry(
             raw_text=text,
-            raw_failed=raw_failed,
+            raw_failed=raw_status == "failed",
+            raw_status=raw_status,
             bounded_text=bounded_text,
             byte_truncated=byte_truncated,
             final_text=content,
@@ -247,7 +341,7 @@ class WebRun:
                 item.get("reason", "unknown") for item in unmet_operations
             })
         metadata = bound_search_metadata(metadata)
-        return LLMToolOutput(content, images=images, is_error=failed, search_metadata=metadata)
+        return LLMToolOutput(content, images=images, is_error=is_error, search_metadata=metadata)
 
 
 def prepare_web_run(provider, request, client) -> WebRun | None:

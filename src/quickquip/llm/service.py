@@ -32,7 +32,10 @@ from quickquip.common.sensitive_filter import (
 )
 from quickquip.llm.provider.metrics import provider_request_metrics
 from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
-from quickquip.llm.capability_pack import CapabilityPackConcurrencyPool
+from quickquip.llm.capability_pack import (
+    USE_CAPABILITY_TOOL_NAME,
+    CapabilityPackConcurrencyPool,
+)
 
 from quickquip.llm.config import (
     DISABLED_PROVIDER_REPLY,
@@ -477,6 +480,7 @@ class LLMService(
         participants: list[dict[str, str]] | None = None,
         mention_profiles: list[dict[str, str]] | None = None,
         persona_lore: list[object] | tuple[object, ...] | None = None,
+        passive_capability_forbidden: bool = False,
     ) -> dict[str, str]:
         # 时钟唯一注入点：信封以外的 prompt 组装全链路无时钟。返回分段分解，
         # join 由 TurnRequestAssembler 统一执行（字节口径单点）。
@@ -489,7 +493,7 @@ class LLMService(
             participants=participants,
             mention_profiles=mention_profiles,
             persona_lore=persona_lore,
-
+            passive_capability_forbidden=passive_capability_forbidden,
         )
 
     def _collect_mention_profiles(
@@ -1389,6 +1393,15 @@ class LLMService(
             )
             else ()
         )
+        passive_capability_forbidden = (
+            request.trigger_kind in PASSIVE_TRIGGER_KINDS
+            and not self.config.capability_packs.allow_passive
+            and surface_plan.allow_tool_calls
+            and any(
+                spec.name == USE_CAPABILITY_TOOL_NAME
+                for spec in surface_plan.tool_specs
+            )
+        )
         # 装配对象持有当轮上下文；账本 meter 消费 assemble() 后的最终值。
         assembler = TurnRequestAssembler(
             load_history=self._load_scrubbed_history_and_participants,
@@ -1436,6 +1449,7 @@ class LLMService(
             persona=persona,
             compiled_persona=compiled_persona,
             dialogue_examples=compiled_examples,
+            passive_capability_forbidden=passive_capability_forbidden,
         )
 
         # §8.3 先降级再拒绝：超限时锚点强制缩到热水位（付费 miss 一次），
