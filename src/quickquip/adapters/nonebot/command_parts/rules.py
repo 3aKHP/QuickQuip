@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from quickquip.adapters.nonebot.command_parts.common import (
-    _allow_scope_management,
+from quickquip.adapters.nonebot.command_parts._chat_utils import (
+    _allow_global_management,
+    _global_management_denied_message,
     _is_private_chat,
 )
 from quickquip.app.message_pipeline import (
@@ -59,8 +60,8 @@ def register_rules_commands(on_command, Message, MessageSegment) -> None:
 
     @reload_rules_cmd.handle()
     async def _(event):
-        if not _allow_scope_management(event):
-            await reload_rules_cmd.finish("仅管理员可执行此操作")
+        if not _allow_global_management(event, command="/reload_rules"):
+            await reload_rules_cmd.finish(_global_management_denied_message(event))
         try:
             summary = reload_chat_rules_pipeline()
         except Exception as exc:
@@ -77,8 +78,8 @@ def register_rules_commands(on_command, Message, MessageSegment) -> None:
 
     @reload_personas_cmd.handle()
     async def _(event):
-        if not _allow_scope_management(event):
-            await reload_personas_cmd.finish("仅管理员可执行此操作")
+        if not _allow_global_management(event, command="/reload_personas"):
+            await reload_personas_cmd.finish(_global_management_denied_message(event))
         _ensure_llm_bindings()
         svc = get_llm_service()
         count, error = svc.reload_personas()

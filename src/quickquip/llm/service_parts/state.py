@@ -6,7 +6,7 @@ from quickquip.llm.epoch import EpochKey
 from quickquip.llm.reply_types import ReplyFence
 from quickquip.llm.session import SessionInvalidated
 from quickquip.llm.settings import DeliveryDomain, resolve_group_settings
-from quickquip.llm.store_parts.agent_records import HistoryMutation
+from quickquip.llm.store_parts.agent_records import HistoryMutation, StaleRevision
 
 
 class StateMixin:
@@ -432,8 +432,15 @@ class StateMixin:
 
     def _bump_scope_generation(self, scope_key: str, mutation: str) -> None:
         """generation/revision 屏障（§4.2）：清空后迟到结果不得新建内容。"""
-        _, revision = self.store.agent_scope_state(scope_key)
-        self.store.mutate_history(scope_key, revision, mutation)
+        max_attempts = 5
+        for attempt in range(max_attempts):
+            _, revision = self.store.agent_scope_state(scope_key)
+            try:
+                self.store.mutate_history(scope_key, revision, mutation)
+                return
+            except StaleRevision:
+                if attempt + 1 >= max_attempts:
+                    raise
 
     def clear_group_context(self, group_id: int | str) -> int:
         return self.clear_context(group_id, chat_type="group")
@@ -451,23 +458,22 @@ class StateMixin:
         # 兼容回退：按平台 message_id 匹配主表行（legacy 行/兼容列）。
         rows = self.store.conversation_rows_by_message_id(scope_key, message_id)
         deleted_any = False
+        needs_generation_bump = False
         for row in rows:
             if row["agent_loop_id"] is None:
-                deleted_any = self.store.delete_unrecorded_conversation_row(
-                    scope_key, int(row["id"]),
-                ) or deleted_any
+                if self.store.delete_unrecorded_conversation_row(scope_key, int(row["id"])):
+                    deleted_any = True
+                    needs_generation_bump = True
             elif row["role"] == "user":
-                # 群友撤回触发消息：按整 Loop 删除处理（§9.3）。
-                deleted_any = (
-                    self.store.delete_loop_by_anchor(scope_key, int(row["id"])) or deleted_any
-                )
+                # 群友撤回触发消息：整 Loop 删除已在同一事务内递增 generation（§9.3）。
+                if self.store.delete_loop_by_anchor(scope_key, int(row["id"])):
+                    deleted_any = True
             else:
-                deleted_any = (
-                    self.store.delete_turn_by_message_row(scope_key, int(row["id"]))
-                    or deleted_any
-                )
-        if deleted_any:
-            self._bump_scope_generation(scope_key, HistoryMutation.DELETE)
+                if self.store.delete_turn_by_message_row(scope_key, int(row["id"])):
+                    deleted_any = True
+                    needs_generation_bump = True
+        if needs_generation_bump:
+            self._bump_scope_generation(scope_key, HistoryMutation.RECALL)
         buf_deleted = (
             self.recent_message_buffer.remove_by_message_id(scope_key, message_id)
             if self.recent_message_buffer and not delivery

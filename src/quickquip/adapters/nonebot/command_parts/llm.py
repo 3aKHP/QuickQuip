@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import math
+import time
 from typing import NamedTuple
 
-from quickquip.adapters.nonebot.command_parts.common import (
+from quickquip.adapters.nonebot.command_parts._chat_utils import (
+    _allow_global_management,
     _allow_scope_management,
     _chat_id,
     _chat_label,
     _chat_type,
+    _global_management_denied_message,
+)
+from quickquip.adapters.nonebot.command_parts.common import (
     _parse_preset,
     _parse_resume,
     _strip_command_name,
@@ -16,6 +22,28 @@ from quickquip.llm.config import REASONING_EFFORT_CHOICES
 from quickquip.llm.epoch import DEFAULT_EPOCH_MAX_ROWS
 from quickquip.llm.settings import DeliveryDomain
 from quickquip.search.web_search import SearXNGSearchClient, WebSearchError, format_search_response
+
+
+_PROBE_COOLDOWN_SECONDS = 30.0
+_last_probe_monotonic: float | None = None
+
+
+def _probe_cooldown_remaining() -> float:
+    if _last_probe_monotonic is None:
+        return 0.0
+    elapsed = time.monotonic() - _last_probe_monotonic
+    return max(0.0, _PROBE_COOLDOWN_SECONDS - elapsed)
+
+
+def _mark_probe_started() -> None:
+    global _last_probe_monotonic
+    _last_probe_monotonic = time.monotonic()
+
+
+def reset_probe_cooldown() -> None:
+    """测试隔离用：重置 /llm probe 全局冷却状态。"""
+    global _last_probe_monotonic
+    _last_probe_monotonic = None
 
 
 _DELIVERY_DOMAIN_LABELS = {
@@ -131,8 +159,14 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
             )
 
         if args == "probe":
-            if not _allow_scope_management(event):
-                await llm_cmd.finish("仅管理员可执行此操作")
+            if not _allow_global_management(event, command="/llm probe"):
+                await llm_cmd.finish(_global_management_denied_message(event))
+            remaining = _probe_cooldown_remaining()
+            if remaining > 0:
+                await llm_cmd.finish(
+                    f"探活冷却中，请 {math.ceil(remaining)} 秒后再试"
+                )
+            _mark_probe_started()
             await llm_cmd.send("正在并发探活所有 provider，请稍候…")
             await llm_cmd.finish(await svc.format_provider_probe())
 
@@ -140,11 +174,23 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
             await llm_cmd.finish(svc.format_mcp_status())
 
         if args == "mcp reload":
-            if not _allow_scope_management(event):
-                await llm_cmd.finish("仅管理员可执行此操作")
+            if not _allow_global_management(event, command="/llm mcp reload"):
+                await llm_cmd.finish(_global_management_denied_message(event))
             await llm_cmd.send("正在拉取 MCP 镜像并重连，请稍候…")
             await svc.reload_mcp(background=False)
             await llm_cmd.finish(svc.format_mcp_status())
+
+        if args == "reload":
+            if not _allow_global_management(event, command="/llm reload"):
+                await llm_cmd.finish(_global_management_denied_message(event))
+            svc.reset_chat_history_limit(chat_id, chat_type=chat_type)
+            config = await svc.reload_runtime(background=True)
+            if config.load_error:
+                await llm_cmd.finish(f"LLM 配置重载失败：{config.load_error}")
+            await llm_cmd.send("LLM 配置已重载，正在探活当前 provider/model…")
+            await llm_cmd.finish(
+                await svc.format_current_provider_probe(chat_id, chat_type=chat_type)
+            )
 
         if args == "providers":
             await llm_cmd.finish(svc.format_providers())
@@ -241,18 +287,6 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
             else:
                 svc.set_chat_enabled(chat_id, False, chat_type=chat_type)
                 await llm_cmd.finish(f"{scope_label} LLM 已关闭")
-
-        if args == "reload":
-            if not _allow_scope_management(event):
-                await llm_cmd.finish("仅管理员可执行此操作")
-            svc.reset_chat_history_limit(chat_id, chat_type=chat_type)
-            config = await svc.reload_runtime(background=True)
-            if config.load_error:
-                await llm_cmd.finish(f"LLM 配置重载失败：{config.load_error}")
-            await llm_cmd.send("LLM 配置已重载，正在探活当前 provider/model…")
-            await llm_cmd.finish(
-                await svc.format_current_provider_probe(chat_id, chat_type=chat_type)
-            )
 
         if args == "clear_context":
             deleted = svc.clear_context(chat_id, chat_type=chat_type)

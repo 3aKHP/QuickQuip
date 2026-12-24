@@ -884,6 +884,7 @@ class AgentRecordsStoreMixin:
     def _validate_loop_writable(
         self, conn: sqlite3.Connection, handle: LoopHandle
     ) -> None:
+        self._validate_loop_generation(conn, handle)
         row = conn.execute(
             "SELECT status, closed_at, scope_generation FROM agent_loops WHERE loop_id = ?",
             (handle.loop_id,),
@@ -892,7 +893,16 @@ class AgentRecordsStoreMixin:
             raise LoopNotWritable(f"loop={handle.loop_id} 不存在")
         if row["closed_at"] is not None or row["status"] != LoopStatus.RUNNING:
             raise LoopNotWritable(f"loop={handle.loop_id} 已关闭（{row['status']}）")
-        self._validate_loop_generation(conn, handle)
+
+    def loop_exists(self, loop_id: str) -> bool:
+        """查询 Loop 记录是否仍存在（用于区分撤回删除与其他写异常）。"""
+        if self._unavailable:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM agent_loops WHERE loop_id = ?", (loop_id,)
+            ).fetchone()
+        return row is not None
 
     @staticmethod
     def _validate_loop_generation(conn: sqlite3.Connection, handle: LoopHandle) -> None:
@@ -2046,7 +2056,7 @@ class AgentRecordsStoreMixin:
             conn.close()
 
     def delete_loop_by_anchor(self, scope_key: str, anchor_row_id: int) -> bool:
-        """按 user 触发行删除整个 Loop（§9.3）。"""
+        """按 user 触发行删除整个 Loop，并同事务推进 generation/history_revision（§9.3）。"""
         if self._unavailable:
             raise RuntimeError("LLM存储 数据库不可用")
         conn = self._connect()
@@ -2060,6 +2070,15 @@ class AgentRecordsStoreMixin:
                 conn.commit()
                 return False
             self._delete_whole_loop(conn, row["loop_id"])
+            conn.execute(
+                "INSERT OR IGNORE INTO agent_scopes (scope_key) VALUES (?)", (scope_key,)
+            )
+            conn.execute(
+                "UPDATE agent_scopes "
+                "SET generation = generation + 1, history_revision = history_revision + 1 "
+                "WHERE scope_key = ?",
+                (scope_key,),
+            )
             conn.commit()
             return True
         except BaseException:

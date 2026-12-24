@@ -704,6 +704,24 @@ class LLMService(
             quoted_user_id=quoted_user_id,
         )
 
+    def _loop_missing_or_superseded(self, recorder: TurnRecorder | None) -> bool:
+        if recorder is None or self.store is None:
+            return False
+        handle = recorder.handle
+        try:
+            current_gen, _ = self.store.agent_scope_state(handle.scope_key)
+        except Exception:
+            return False
+        if current_gen != handle.scope_generation:
+            return True
+        loop_exists = getattr(self.store, "loop_exists", None)
+        if callable(loop_exists):
+            try:
+                return not loop_exists(handle.loop_id)
+            except Exception:
+                return False
+        return False
+
     def _begin_agent_recorder(
         self,
         *,
@@ -1718,6 +1736,42 @@ class LLMService(
             if recorder is not None:
                 recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
             raise
+        except ScopeGenerationMismatch as exc:
+            logger.info(
+                "LLM turn cancelled due to scope generation mismatch scope=%s loop=%s",
+                scope_key,
+                recorder.handle.loop_id if recorder is not None else "-",
+            )
+            if recorder is not None:
+                recorder.close(LoopStatus.INTERRUPTED, "scope_generation_mismatch")
+            raise SessionInvalidated("当前会话已撤回、清空或切换") from exc
+        except LoopNotWritable as exc:
+            if self._loop_missing_or_superseded(recorder):
+                logger.info(
+                    "LLM turn cancelled because loop is gone or superseded "
+                    "scope=%s loop=%s: %s",
+                    scope_key,
+                    recorder.handle.loop_id if recorder is not None else "-",
+                    exc,
+                )
+                if recorder is not None:
+                    recorder.close(LoopStatus.INTERRUPTED, "loop_recalled")
+                raise SessionInvalidated("当前会话已撤回、清空或切换") from exc
+            logger.exception(
+                "LLM call raised unexpectedly scope=%s provider=%s model=%s",
+                scope_key, provider.id, llm_request.model,
+            )
+            check_error_session()
+            if recorder is not None:
+                recorder.close(LoopStatus.FAILED, "exception")
+            return reply_result(
+                f"LLM 调用异常：{sanitize_error_message(str(exc))}",
+                llm_used=True,
+                provider_id=provider.id,
+                model=llm_request.model,
+                delivery_fence=fence,
+                images=outbound_images_payload(tool_context),
+            )
         except (LoopBudgetExceeded, asyncio.CancelledError) as exc:
             if recorder is not None:
                 if isinstance(exc, LoopBudgetExceeded) or (
