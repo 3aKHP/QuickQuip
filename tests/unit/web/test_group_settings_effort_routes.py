@@ -47,7 +47,7 @@ def test_options_providers_carry_reasoning_effort(monkeypatch, tmp_path):
         group_history=types.SimpleNamespace(enabled=False),
         load_error=None,
     )
-    monkeypatch.setattr(routes, "compile_document", lambda document, **kwargs: fake_cfg)
+    monkeypatch.setattr(routes, "compile_published_document", lambda document, **kwargs: fake_cfg)
 
     payload = routes.get_options()
     efforts = {p["id"]: p["reasoning_effort"] for p in payload["providers"]}

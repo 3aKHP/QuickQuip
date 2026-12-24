@@ -30,7 +30,7 @@ def test_options_defaults_carry_group_history(monkeypatch):
         group_history=types.SimpleNamespace(enabled=True),
         load_error=None,
     )
-    monkeypatch.setattr(routes, "compile_document", lambda document, **kwargs: fake_cfg)
+    monkeypatch.setattr(routes, "compile_published_document", lambda document, **kwargs: fake_cfg)
     payload = routes.get_options()
     assert payload["defaults"]["history_enabled"] is True
 

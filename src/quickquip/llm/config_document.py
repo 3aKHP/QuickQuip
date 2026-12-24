@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import asdict, replace
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Any, Literal, NotRequired, TypedDict
@@ -55,6 +56,7 @@ __all__ = [
     "upgrade_document",
     "validate_document",
     "compile_document",
+    "compile_published_document",
     "metadata",
     "dependencies",
     "resolve_model_provider",
@@ -857,6 +859,9 @@ def dependencies(document: dict) -> list[dict]:
     return edges
 
 
+logger = logging.getLogger(__name__)
+
+
 def compile_document(
     document: dict,
     config_dir: Path | str | None = None,
@@ -955,6 +960,46 @@ def compile_document(
         )
         config.pricing_references[(price["provider_id"], price["model"])] = rates
     return config
+
+
+def compile_published_document(
+    document: dict,
+    *,
+    config_dir: Path | str | None = None,
+    revision=0,
+) -> c.LLMConfig:
+    """Compile a published snapshot, degrading invalid ``skills.catalog_dir``.
+
+    Published configurations written by older versions may contain a
+    ``catalog_dir`` outside the controlled ``skills/`` root or a dangling
+    symlink. Skipping filesystem checks avoids breaking boot, reload, and
+    read-only Web Admin endpoints; structurally invalid paths are reset with
+    Skills disabled until the operator updates the configuration.
+    """
+    try:
+        return compile_document(
+            document,
+            config_dir=config_dir,
+            revision=revision,
+            check_skills_filesystem=False,
+        )
+    except ConfigError as exc:
+        if exc.field_path != "settings.skills.catalog_dir":
+            raise
+        logger.warning(
+            "已发布配置中的 skills.catalog_dir 无效（%s），将以禁用 Skill 降级启动",
+            exc.message,
+        )
+        fallback_document = deepcopy(document)
+        skills_section = fallback_document.setdefault("settings", {}).setdefault("skills", {})
+        skills_section["enabled"] = False
+        skills_section["catalog_dir"] = ""
+        return compile_document(
+            fallback_document,
+            config_dir=config_dir,
+            revision=revision,
+            check_skills_filesystem=False,
+        )
 
 
 def _style(config: c.LLMConfig, profile: str, append: str) -> str:

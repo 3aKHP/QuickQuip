@@ -15,7 +15,7 @@
 > [!NOTE]
 > **从 `1.17.1` 升级至 `1.17.2` 无数据库 Schema 迁移、无 Docker Compose / 卷契约变更**，支持原地升级与无损回退。升级后请关注以下两项安全行为约束：
 >
-> 1. `settings.skills.catalog_dir` 仅接受空串、`"skills"` 或 `"skills/<子目录>"`（受控 `skills/` 根目录内相对子路径）；若存量已发布配置含非法路径或悬空符号链接，Bot 启动与技能扫描会自动降级为空目录以保障服务与后台应用入口可用。
+> 1. `settings.skills.catalog_dir` 仅接受空串、`"skills"` 或 `"skills/<子目录>"`（受控 `skills/` 根目录内相对子路径）；若存量已发布配置含非法路径，加载已发布配置时会自动禁用 Skill 并将 `catalog_dir` 重置为空串；若含悬空符号链接，配置加载跳过文件系统校验并由技能扫描降级为空技能清单，以保障服务与后台应用入口可用。
 > 2. 私聊执行 `/llm reload`、`/llm probe`、`/llm mcp reload`、`/llm health verbose`（含 `detail`／`full`）、`/reload_rules` 与 `/reload_personas` 须在 `config/admins.toml` 登记全局管理员身份；人格配置与 `config/generation.toml`（除 `provider.headers` 字符串值外）不展开环境变量插值，MCP `stdio`／`docker` 子进程仅继承最小运行环境变量白名单及显式配置项。
 
 ### 变更
@@ -31,7 +31,7 @@
 ### 安全
 
 - **贴吧图片代理、后台 Markdown／CSP 与技能目录边界加固**：`/ops/api/tieba/imgproxy` 收紧为严格域名白名单、公网 IP 校验与连接钉选、禁用重定向、5 MiB 流式上限、位图 MIME 与魔数校验及沙箱 CSP 响应头；Web Admin 全站 CSP 增加 `form-action 'none'`，Markdown 渲染器转义原始 HTML、禁止表单与站内敏感路径（含同源、双重斜杠及百分号编码绕过）并收紧外链属性；`settings.skills.catalog_dir` 约束为受控 `skills/` 根目录内相对子路径，杜绝越界文件读写与删除，并保证失效配置下启动与扫描安全降级。
-- **凭据、诊断与 MCP 运行环境脱敏加固**：移除人格配置与多模态生成配置（除 `provider.headers` 字符串值外）的无限制环境变量插值展开，并同步收敛环境变量消费目录；诊断样本探测结果写入运行状态库（`config_runtime.db`）前统一脱敏认证头与查询凭据并启用历史探测清理，同时为 `llm_traces.db` 及 WAL 伴生文件收紧 `0o600` 权限；将纯标准库脱敏工具收敛至 `quickquip.common.sanitize` 并统一覆盖 LLM 渠道、代理日志、多模态生成、摘要报告、图片预处理、后台动作与 MCP 异常出口；MCP `stdio`／`docker` 子进程与镜像拉取仅继承最小运行环境变量白名单及显式配置项，并脱敏子进程 stderr 日志。
+- **凭据、诊断与 MCP 运行环境脱敏加固**：移除人格配置与多模态生成配置（除 `provider.headers` 字符串值外）的无限制环境变量插值展开，并同步收敛环境变量消费目录；诊断样本探测结果写入运行状态库（`config_runtime.db`）前统一脱敏认证头与查询凭据并启用历史探测清理，同时为 `llm_trace.db` 及 WAL 伴生文件收紧 `0o600` 权限；将纯标准库脱敏工具收敛至 `quickquip.common.sanitize` 并统一覆盖 LLM 渠道、代理日志、多模态生成、摘要报告、图片预处理、后台动作与 MCP 异常出口；MCP `stdio`／`docker` 子进程与镜像拉取仅继承最小运行环境变量白名单及显式配置项，并脱敏子进程 stderr 日志。
 - **私聊全局管理命令权限收口与探活冷却**：私聊执行 `/llm reload`、`/llm probe`、`/llm mcp reload`、`/llm health verbose`（含 `detail`／`full`）、`/reload_rules` 与 `/reload_personas` 须具备 `config/admins.toml` 登记的全局管理员身份并记录 `ADMIN_TRACE` 审计事件（会话级管理命令权限保持不变）；`/llm probe` 与 `/llm health verbose` 共享 30 秒全局冷却，聊天健康详情输出脱敏宿主机文件路径与环境变量名。
 
 ### 预置 Skill 变动

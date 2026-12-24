@@ -64,7 +64,7 @@ AI 在对话中检索资料作答时，会自动隐藏冗长的参考来源长�
 | `/rules` | 本群规则开关一览 |
 | `/llm status` | AI 是否开启、当前模型（`/llm` 不带参数同此） |
 | `/llm current` | 详细配置：provider / 模型 / 人格、记忆与上下文条数 |
-| `/llm health [verbose]` | 各 provider 健康概况；加 `verbose`（或 `detail`、`full`）看逐项细节（需要管理员权限，共享 `/llm probe` 30 秒全局冷却） |
+| `/llm health [verbose]` | 各 provider 健康概况；加 `verbose`（或 `detail`、`full`）输出详细诊断并触发真实探活（需要管理员权限，共享 `/llm probe` 30 秒全局冷却） |
 | `/llm providers`、`/llm models [provider]` | 列出模型来源与模型（provider 即 AI 服务来源，如 Gemini、OpenAI） |
 | `/llm personas` | 列出可用人格 |
 | `/llm memory status` | 记忆注入与长期记忆概况 |

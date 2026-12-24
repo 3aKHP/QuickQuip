@@ -180,11 +180,16 @@ def resolve_catalog_dir(configured: str = "", *, skills_root: Path | None = None
 def read_configured_catalog_dir(config_path: Path) -> str:
     """Read the published Skill directory from the configuration database."""
     from quickquip.llm.config_service import ConfigService
-    from quickquip.llm.config_document import compile_document
+    from quickquip.llm.config_document import compile_published_document
     if not Path(config_path).exists():
         return ""
-    snapshot = ConfigService(config_path).read("published")
-    config = compile_document(snapshot["document"], revision=snapshot["revision"])
+    service = ConfigService(config_path)
+    snapshot = service.read("published")
+    config = compile_published_document(
+        snapshot["document"],
+        config_dir=service.config_dir,
+        revision=snapshot["revision"],
+    )
     return config.skills.catalog_dir
 
 

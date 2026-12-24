@@ -36,7 +36,7 @@ def test_options_defaults_carry_both_delivery_domains(monkeypatch, tmp_path):
         group_history=types.SimpleNamespace(enabled=False),
         load_error=None,
     )
-    monkeypatch.setattr(routes, "compile_document", lambda document, **kwargs: fake_cfg)
+    monkeypatch.setattr(routes, "compile_published_document", lambda document, **kwargs: fake_cfg)
 
     payload = routes.get_options()
     assert payload["defaults"]["agent_delivery_intermediate_enabled"] is True
@@ -50,7 +50,7 @@ def test_options_defaults_empty_when_llm_toml_load_fails(monkeypatch, tmp_path):
     def _boom(document, **kwargs):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(routes, "compile_document", _boom)
+    monkeypatch.setattr(routes, "compile_published_document", _boom)
 
     payload = routes.get_options()
     assert payload["providers"] == []

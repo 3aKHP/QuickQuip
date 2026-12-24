@@ -139,7 +139,7 @@ def test_dashboard_config_only_branch_era_tag_empty(tmp_path, monkeypatch):
     def _fake_load(document, **kwargs):
         return SimpleNamespace(load_error=None, mcp=SimpleNamespace(servers=[server_entry]))
 
-    monkeypatch.setattr(mcp_dashboard, "compile_document", _fake_load)
+    monkeypatch.setattr(mcp_dashboard, "compile_published_document", _fake_load)
 
     server = mcp_dashboard.get_mcp_dashboard()["servers"][0]
 

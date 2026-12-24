@@ -492,3 +492,86 @@ def test_historical_invalid_catalog_dir_degrades_cleanly_at_boot(tmp_path, monke
     assert svc.config.skills.catalog_dir == ""
     assert not svc.tool_registry.has_tool("activate_skill")
     assert any("降级启动" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.parametrize("bad_catalog_dir,expect_degraded", [
+    ("/srv/skills", True),
+    ("skills/dangling", False),
+])
+def test_published_readers_handle_legacy_or_dangling_catalog_dir(
+    tmp_path, monkeypatch, caplog, bad_catalog_dir, expect_degraded
+):
+    from copy import deepcopy
+    from quickquip.app.web.routes import group_settings, mcp_dashboard
+    from quickquip.llm.config_document import compile_published_document
+    from quickquip.llm.config_service import ConfigService
+    from quickquip.llm.skills.catalog import read_configured_catalog_dir
+
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(exist_ok=True)
+    (skills_root / "dangling").symlink_to(tmp_path / "missing-target")
+
+    bundle = write_llm_config_bundle(tmp_path, config_toml=MIN_LLM_CONFIG_TOML)
+    svc = LLMService(**bundle)
+    real_read = ConfigService.read
+
+    def _legacy_read(self, revision="draft"):
+        snapshot = real_read(self, revision)
+        if revision == "published":
+            snapshot = deepcopy(snapshot)
+            snapshot["document"]["settings"]["skills"]["enabled"] = True
+            snapshot["document"]["settings"]["skills"]["catalog_dir"] = bad_catalog_dir
+        return snapshot
+
+    monkeypatch.setattr(ConfigService, "read", _legacy_read)
+    monkeypatch.setattr(group_settings, "get_config_service", lambda: svc.config_service)
+    monkeypatch.setattr(mcp_dashboard, "get_config_service", lambda: svc.config_service)
+    monkeypatch.setattr(mcp_dashboard, "_STATUS_PATH", tmp_path / "missing-mcp-status.json")
+
+    raw_published = svc.config_service.read("published")
+    original_snapshot = deepcopy(raw_published["document"])
+
+    with caplog.at_level(logging.WARNING):
+        compiled = compile_published_document(
+            raw_published["document"],
+            config_dir=svc.config_dir,
+            revision=7,
+        )
+        reloaded = svc.reload_config()
+        configured = read_configured_catalog_dir(svc.config_path)
+        options = group_settings.get_options()
+        dashboard = mcp_dashboard.get_mcp_dashboard()
+
+    assert raw_published["document"] == original_snapshot
+    assert compiled.revision == 7
+    if expect_degraded:
+        assert compiled.skills.enabled is False
+        assert compiled.skills.catalog_dir == ""
+        assert reloaded.skills.enabled is False
+        assert reloaded.skills.catalog_dir == ""
+        assert configured == ""
+        assert any("降级启动" in rec.getMessage() for rec in caplog.records)
+    else:
+        assert compiled.skills.enabled is True
+        assert compiled.skills.catalog_dir == "skills/dangling"
+        assert reloaded.skills.catalog_dir == "skills/dangling"
+        assert configured == "skills/dangling"
+
+    assert options["load_error"] is None
+    assert options["providers"]
+    assert "servers" in dashboard
+
+
+def test_compile_published_document_reraises_unrelated_config_error(tmp_path):
+    from quickquip.llm.config_document import compile_published_document
+    from quickquip.llm.config_errors import ConfigError
+    from quickquip.llm.config_service import ConfigService
+
+    config_service = ConfigService(tmp_path / "config.db")
+    config_service.initialize()
+    document = config_service.read("published")["document"]
+    document["settings"]["runtime"]["history_limit"] = -1
+
+    with pytest.raises(ConfigError) as exc_info:
+        compile_published_document(document, config_dir=config_service.config_dir, revision=3)
+    assert exc_info.value.field_path != "settings.skills.catalog_dir"
