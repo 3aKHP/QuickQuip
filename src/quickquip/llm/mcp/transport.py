@@ -62,6 +62,13 @@ _BASE_ENV_ALLOWLIST = frozenset({
     "COMSPEC",
     "PATHEXT",
     "WINDIR",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROGRAMDATA",
+    "PYTHONUTF8",
 })
 
 _DOCKER_ENV_ALLOWLIST = _BASE_ENV_ALLOWLIST | frozenset({
@@ -76,6 +83,11 @@ _DOCKER_ENV_ALLOWLIST = _BASE_ENV_ALLOWLIST | frozenset({
 
 def _filtered_host_env(allowlist: frozenset[str]) -> dict[str, str]:
     return {key: os.environ[key] for key in allowlist if key in os.environ}
+
+
+def build_docker_host_env() -> dict[str, str]:
+    """Return the minimal host environment allowlist for Docker CLI subprocesses."""
+    return _filtered_host_env(_DOCKER_ENV_ALLOWLIST)
 
 
 def _require_httpx():
@@ -202,7 +214,7 @@ class StdioTransport(Transport):
             command.extend(self.config.docker_args)
             command.append(self.config.image)
             command.extend(self.config.args)
-            env = _filtered_host_env(_DOCKER_ENV_ALLOWLIST)
+            env = build_docker_host_env()
             return command, env, self.config.cwd, dict(self.config.env)
 
         raise MCPError(

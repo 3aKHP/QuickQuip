@@ -518,3 +518,283 @@ async def test_service_unexpected_exception_reply_is_sanitized(llm_service, monk
     assert "[url]" in result["reply"]
     assert "[REDACTED]" in result["reply"]
     await llm_service.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Deep-CR regressions: common leaf, extended redaction, MCP pull, siblings
+# ---------------------------------------------------------------------------
+
+
+def test_common_sanitize_leaf_has_no_llm_import_in_generation():
+    import ast
+    from quickquip.common import sanitize as common_sanitize
+    from quickquip.llm import sanitize as llm_sanitize
+
+    assert llm_sanitize.sanitize_error_message is common_sanitize.sanitize_error_message
+    assert llm_sanitize.sanitize_url is common_sanitize.sanitize_url
+
+    errors_src = Path("src/quickquip/generation/errors.py").read_text(encoding="utf-8")
+    tree = ast.parse(errors_src)
+    imported_modules = [
+        node.module or ""
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+    ]
+    assert "quickquip.common.sanitize" in imported_modules
+    assert all(not mod.startswith("quickquip.llm") for mod in imported_modules)
+
+
+def test_sanitize_url_handles_malformed_port_and_extra_sensitive_params():
+    assert sanitize_url("https://host:notaport/v1?key=SECRET") == "[invalid-url]"
+    assert sanitize_url(
+        "https://api.test/v1?access_key=AK1&app_key=AP2&x_api_key=XK3&auth=AU4&alt=sse"
+    ) == (
+        "https://api.test/v1"
+        "?access_key=[REDACTED]&app_key=[REDACTED]&x_api_key=[REDACTED]&auth=[REDACTED]&alt=sse"
+    )
+
+
+def test_sanitize_headers_redacts_password_passwd_and_sig():
+    raw = (
+        "X-Password: pw1\r\n"
+        "X-Passwd: pw2\r\n"
+        "X-Sig: sig3\r\n"
+        "Content-Type: application/json"
+    )
+    redacted = sanitize_headers_for_persistence(raw)
+    for secret in ("pw1", "pw2", "sig3"):
+        assert secret not in redacted
+    assert "X-Password: [REDACTED]" in redacted
+    assert "X-Passwd: [REDACTED]" in redacted
+    assert "X-Sig: [REDACTED]" in redacted
+    assert "Content-Type: application/json" in redacted
+
+
+def test_sanitize_error_message_redacts_quoted_basic_kv_and_key_prefixes():
+    json_msg = (
+        '{"api_key": "json-ak", "access_token": "json-at", "password": "json-pw", '
+        '"max_tokens": 128, "token_count": 42, "keyword": "cat", "monkey": "ok", "hotkey": "f1"}'
+    )
+    redacted_json = sanitize_error_message(json_msg, limit=500)
+    for secret in ("json-ak", "json-at", "json-pw"):
+        assert secret not in redacted_json
+    for benign in ('"max_tokens": 128', '"token_count": 42', '"keyword": "cat"',
+                   '"monkey": "ok"', '"hotkey": "f1"'):
+        assert benign in redacted_json
+
+    dict_msg = "{'X-Api-Key': 'dict-xak', 'token': 'dict-tok', 'key': 'dict-k'}"
+    redacted_dict = sanitize_error_message(dict_msg, limit=500)
+    for secret in ("dict-xak", "dict-tok", "dict-k"):
+        assert secret not in redacted_dict
+
+    kv_msg = (
+        "x_api_key=kv1 client_token=kv2 auth=kv3 access_key=kv4 "
+        "monkey=keep1 hotkey=keep2 keyword=keep3 max_tokens=10 token_count=5"
+    )
+    redacted_kv = sanitize_error_message(kv_msg, limit=500)
+    for secret in ("kv1", "kv2", "kv3", "kv4"):
+        assert secret not in redacted_kv
+    for benign in ("monkey=keep1", "hotkey=keep2", "keyword=keep3",
+                   "max_tokens=10", "token_count=5"):
+        assert benign in redacted_kv
+
+    basic_msg = "header Authorization: Basic dXNlcjpwYXNz failed"
+    redacted_basic = sanitize_error_message(basic_msg)
+    assert "dXNlcjpwYXNz" not in redacted_basic
+    assert "[REDACTED]" in redacted_basic
+
+    sk_tok = "sk-" + "a1B2c3D4e5F6g7H8i9J0"
+    aiza_tok = "AIza" + "SyA1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6"
+    ghp_tok = "ghp_" + "A1B2C3D4E5F6G7H8I9J0K1L2"
+    pat_tok = "github_pat_" + "A1B2C3D4E5F6G7H8I9J0K1L2"
+    prefixes_msg = f"bad keys {sk_tok} {aiza_tok} {ghp_tok} {pat_tok}"
+    redacted_prefixes = sanitize_error_message(prefixes_msg, limit=500)
+    for secret in (sk_tok, aiza_tok, ghp_tok, pat_tok):
+        assert secret not in redacted_prefixes
+    assert redacted_prefixes.count("[REDACTED]") == 4
+
+
+def test_stdio_and_docker_allowlist_include_windows_vars(monkeypatch):
+    from quickquip.llm.mcp.transport import build_docker_host_env
+
+    windows_vars = {
+        "USERPROFILE": r"C:\Users\tester",
+        "APPDATA": r"C:\Users\tester\AppData\Roaming",
+        "LOCALAPPDATA": r"C:\Users\tester\AppData\Local",
+        "HOMEDRIVE": "C:",
+        "HOMEPATH": r"\Users\tester",
+        "PROGRAMDATA": r"C:\ProgramData",
+        "PYTHONUTF8": "1",
+    }
+    for key, val in windows_vars.items():
+        monkeypatch.setenv(key, val)
+    monkeypatch.setenv("WEB_ADMIN_PASSWORD", "win-secret")
+
+    stdio = StdioTransport(MCPServerConfig(id="w1", transport="stdio", command="uvx"))
+    _cmd, stdio_env, _cwd, _docker_env = stdio._build_command()
+    docker_env = build_docker_host_env()
+    for key, val in windows_vars.items():
+        assert stdio_env[key] == val
+        assert docker_env[key] == val
+    assert "WEB_ADMIN_PASSWORD" not in stdio_env
+    assert "WEB_ADMIN_PASSWORD" not in docker_env
+
+
+async def test_mcp_pull_image_filters_env_and_sanitizes_output(monkeypatch):
+    from quickquip.llm.mcp.client import MCPClientManager
+    from quickquip.llm.mcp.types import MCPError
+
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
+    monkeypatch.setenv("WEB_ADMIN_PASSWORD", "pull-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "pull-openai")
+    captured: dict[str, object] = {}
+
+    class _FakeProc:
+        returncode = 1
+
+        async def communicate(self):
+            return b"error https://registry.test/v2?token=PULLTOK Bearer PULLBEAR", b""
+
+    async def fake_exec(*cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env")
+        return _FakeProc()
+
+    monkeypatch.setattr("quickquip.llm.mcp.client.asyncio.create_subprocess_exec", fake_exec)
+    manager = MCPClientManager()
+    server = MCPServerConfig(id="img", transport="docker", image="example/mcp:latest")
+    try:
+        await manager._pull_image(server)
+    except MCPError as exc:
+        msg = str(exc)
+        assert "PULLTOK" not in msg
+        assert "PULLBEAR" not in msg
+        assert "[url]" in msg
+        assert "[REDACTED]" in msg
+    else:
+        raise AssertionError("expected MCPError")
+
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["PATH"] == "/usr/bin:/bin"
+    assert env["DOCKER_HOST"] == "unix:///var/run/docker.sock"
+    assert "WEB_ADMIN_PASSWORD" not in env
+    assert "OPENAI_API_KEY" not in env
+
+
+async def test_mcp_jsonrpc_reader_loop_sanitizes_error(caplog):
+    from quickquip.llm.mcp.jsonrpc import JsonRpcSession
+
+    class _FailingTransport:
+        async def receive(self):
+            raise RuntimeError("boom https://mcp.test/sse?key=RPCSECRET Bearer RPCTOK")
+            yield {}  # pragma: no cover
+
+    session = JsonRpcSession(_FailingTransport(), server_id="rpc-s1", timeout_seconds=5)
+    loop = session._pending[1] = __import__("asyncio").get_running_loop().create_future()
+    with caplog.at_level(logging.WARNING):
+        await session._reader_loop()
+    assert "RPCSECRET" not in caplog.text
+    assert "RPCTOK" not in caplog.text
+    assert loop.done()
+    exc_text = str(loop.exception())
+    assert "RPCSECRET" not in exc_text
+    assert "RPCTOK" not in exc_text
+    assert "[url]" in exc_text
+    assert "[REDACTED]" in exc_text
+
+
+async def test_image_preprocessor_sanitizes_url_and_error(caplog):
+    from quickquip.llm.epoch import create_epoch_id
+    from quickquip.llm.image_preprocessor import VisionImagePreprocessor
+    from quickquip.llm.session import create_session_identity
+
+    class _FailClient:
+        async def complete(self, request):
+            raise RuntimeError("vision fail https://v.test?key=IMGSECRET Bearer IMGTOK")
+
+    pre = VisionImagePreprocessor(
+        provider_client=_FailClient(),
+        model="vision-m",
+        prompt="desc",
+        temperature=0,
+        max_tokens=32,
+        max_concurrency=1,
+    )
+    img_url = "https://cdn.test/a.png?sig=URLSIG&ok=1"
+    with caplog.at_level(logging.ERROR):
+        desc = await pre._describe_single(img_url, create_session_identity(), create_epoch_id())
+    assert desc.success is False
+    assert "IMGSECRET" not in desc.error
+    assert "IMGTOK" not in desc.error
+    assert "URLSIG" not in caplog.text
+    assert "sig=[REDACTED]" in caplog.text
+
+
+async def test_summarize_cascade_sanitizes_provider_errors(caplog, monkeypatch):
+    from quickquip.llm import summarize
+
+    provider_cfg = protocol_only_config(
+        ProviderConfig(
+            id="sum-p", protocol="openai", base_url="https://api.test/v1",
+            api_key_env="SUM_KEY", default_model="sum-m", models=["sum-m"],
+        )
+    )
+
+    class _FailClient:
+        async def complete(self, request):
+            raise RuntimeError("sum err https://api.test?key=SUMSECRET Bearer SUMTOK")
+
+    monkeypatch.setattr(summarize, "build_provider_client", lambda *a, **kw: _FailClient())
+    with caplog.at_level(logging.WARNING):
+        try:
+            await summarize._run_summary_cascade(
+                feature_label="daily_summary",
+                group_id=123,
+                resolved=[("sum-p", "sum-m", provider_cfg)],
+                system_prompt="sys",
+                raw_log="usr",
+                build_user_content=lambda text, _reroll: text,
+                temperature=0.0,
+                max_output_tokens=64,
+            )
+        except RuntimeError as exc:
+            msg = str(exc)
+            assert "SUMSECRET" not in msg
+            assert "SUMTOK" not in msg
+            assert "[url]" in msg
+            assert "[REDACTED]" in msg
+        else:
+            raise AssertionError("expected RuntimeError")
+    assert "SUMSECRET" not in caplog.text
+    assert "SUMTOK" not in caplog.text
+
+
+async def test_web_admin_actions_sanitizes_failed_error(monkeypatch):
+    from types import SimpleNamespace
+    from quickquip.adapters.nonebot import web_admin_actions
+
+    failed: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        web_admin_actions.action_queue,
+        "claim",
+        lambda limit: [SimpleNamespace(id="act-1")],
+    )
+
+    async def boom(action):
+        raise RuntimeError("act err https://api.test?key=ACTSECRET Bearer ACTTOK")
+
+    monkeypatch.setattr(web_admin_actions, "execute_web_admin_action", boom)
+    monkeypatch.setattr(
+        web_admin_actions.action_queue,
+        "fail",
+        lambda action_id, msg: failed.append((action_id, msg)),
+    )
+    await web_admin_actions.process_web_admin_actions()
+    assert len(failed) == 1
+    assert failed[0][0] == "act-1"
+    assert "ACTSECRET" not in failed[0][1]
+    assert "ACTTOK" not in failed[0][1]
+    assert "[url]" in failed[0][1]
+    assert "[REDACTED]" in failed[0][1]

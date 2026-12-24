@@ -14,7 +14,7 @@ import logging
 from typing import Any
 
 from quickquip.llm.config import MCPConfig, MCPServerConfig
-from quickquip.llm.sanitize import MAX_SAFE_ERROR_LENGTH
+from quickquip.common.sanitize import MAX_SAFE_ERROR_LENGTH, sanitize_error_message
 from quickquip.llm.tools import LLMToolOutput, ToolExecutionContext
 from quickquip.llm.mcp.jsonrpc import JsonRpcSession
 from quickquip.llm.mcp.modern_session import ModernHttpSession
@@ -23,6 +23,7 @@ from quickquip.llm.mcp.transport import (
     StdioTransport,
     StreamableHttpTransport,
     Transport,
+    build_docker_host_env,
 )
 from quickquip.llm.mcp.types import (
     MCPError,
@@ -333,11 +334,15 @@ class MCPClientManager:
             server.docker_command, "pull", server.image,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            env=build_docker_host_env(),
         )
         stdout, _ = await proc.communicate()
         if proc.returncode != 0:
             output = stdout.decode("utf-8", errors="replace").strip() if stdout else ""
-            raise MCPError(f"docker pull {server.image} 失败（exit {proc.returncode}）：{output}")
+            raise MCPError(
+                f"docker pull {server.image} 失败（exit {proc.returncode}）："
+                f"{sanitize_error_message(output)}"
+            )
         logger.info("Pulled image %s for MCP server %s", server.image, server.id)
 
     @staticmethod
@@ -469,7 +474,7 @@ class MCPClientManager:
                 status.error = _sanitize_error_message(exc)
                 if isinstance(exc, MCPError):
                     status.failure_kind = exc.failure_kind
-                logger.warning("Failed to initialize MCP server %s: %s", server.id, exc)
+                logger.warning("Failed to initialize MCP server %s: %s", server.id, status.error)
             self._statuses[server.id] = status
 
         # Detect alias conflicts (fail-closed: conflicting bindings are excluded)

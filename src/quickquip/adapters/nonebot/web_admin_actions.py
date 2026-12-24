@@ -11,6 +11,7 @@ from quickquip.app.message_pipeline import (
 )
 from quickquip.app.web.action_queue import WebAdminAction, action_queue
 from quickquip.chat.daily_briefing import normalize_period
+from quickquip.common.sanitize import sanitize_error_message
 from quickquip.llm.epoch_snapshot import build_epoch_snapshot
 
 _SCOPE_KEY_RE = re.compile(r"^(?:\d{5,12}|private:\d{5,15})$")
@@ -177,6 +178,6 @@ async def process_web_admin_actions(limit: int = 5) -> None:
         try:
             result = await execute_web_admin_action(action)
         except Exception as exc:
-            action_queue.fail(action.id, str(exc))
+            action_queue.fail(action.id, sanitize_error_message(str(exc)))
         else:
             action_queue.complete(action.id, result)

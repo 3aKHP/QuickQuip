@@ -1,4 +1,4 @@
-from quickquip.llm.sanitize import sanitize_error_message
+from quickquip.common.sanitize import sanitize_error_message
 
 
 class GenerationProviderError(Exception):
