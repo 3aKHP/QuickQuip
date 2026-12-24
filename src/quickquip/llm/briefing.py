@@ -15,6 +15,7 @@ from quickquip.llm.provider.metrics import measure_provider_request
 from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 from quickquip.llm.provider import strip_leading_reasoning_content
 from quickquip.llm.response_acceptance import is_response_accepted
+from quickquip.llm.sanitize import sanitize_error_message
 from quickquip.llm.tools import LLMConversationMessage
 from quickquip.llm.usage import configuration_pricing_entry, new_usage_run_id, set_usage_scope
 
@@ -233,7 +234,7 @@ async def generate_daily_briefing(
                 "daily_briefing: %s/%s provider error: %s, trying next",
                 provider_id,
                 model,
-                exc,
+                sanitize_error_message(str(exc)),
             )
             last_error = exc
         except Exception as exc:
@@ -241,8 +242,8 @@ async def generate_daily_briefing(
                 "daily_briefing: %s/%s unexpected error: %s, trying next",
                 provider_id,
                 model,
-                exc,
+                sanitize_error_message(str(exc)),
             )
             last_error = exc
 
-    raise RuntimeError(f"所有模型均调用失败，最后错误：{last_error}")
+    raise RuntimeError(f"所有模型均调用失败，最后错误：{sanitize_error_message(str(last_error))}")

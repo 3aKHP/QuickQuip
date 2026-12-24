@@ -259,6 +259,14 @@ class GenerationConfig:
     source_path: Path | None = None
     source_kind: str = "generation"
 
+def _expand_credential_headers(raw_headers: Any) -> dict[str, str]:
+    """Expand env references once on explicit credential header values only."""
+    return {
+        str(key): expand_env_value(value) if isinstance(value, str) else str(value)
+        for key, value in as_dict(raw_headers).items()
+    }
+
+
 def _read_prompt_blocklist(raw: dict[str, Any]) -> list[str]:
     """从 raw 配置读取 prompt_blocklist，统一做 strip + lower + 去空。"""
     return [
@@ -298,14 +306,16 @@ def _read_generation_section_data(
     models: dict[str, Any] = {}
     raw_providers = raw.get("providers", [])
     for provider_entry in raw_providers if isinstance(raw_providers, list) else []:
-        provider_entry = expand_env_value(provider_entry)
+        if not isinstance(provider_entry, dict):
+            continue
         provider_id = str(provider_entry.get("id", "")).strip()
         if not provider_id:
             continue
 
         model_list: list[Any] = []
         for model_entry in provider_entry.get("models", []) or []:
-            model_entry = expand_env_value(model_entry)
+            if not isinstance(model_entry, dict):
+                continue
             model_id = str(model_entry.get("id", "")).strip()
             model_name = str(model_entry.get("model", "")).strip()
             if not model_id or not model_name:
@@ -354,9 +364,9 @@ def _build_audio_model(entry: dict[str, Any]) -> AudioModelConfig:
         language_boost=str(entry.get("language_boost", "")).strip(),
         subtitle_enable=as_bool(entry.get("subtitle_enable", False), default=False),
         output_format=str(entry.get("output_format", "hex")).strip() or "hex",
-        pronunciation_dict=expand_env_value(as_dict(entry.get("pronunciation_dict"))),
-        voice_modify=expand_env_value(as_dict(entry.get("voice_modify"))),
-        extra_body=expand_env_value(as_dict(entry.get("extra_body"))),
+        pronunciation_dict=as_dict(entry.get("pronunciation_dict")),
+        voice_modify=as_dict(entry.get("voice_modify")),
+        extra_body=as_dict(entry.get("extra_body")),
     )
 
 
@@ -371,7 +381,7 @@ def _build_music_model(entry: dict[str, Any]) -> MusicModelConfig:
         output_format=str(entry.get("output_format", "hex")).strip() or "hex",
         add_watermark=as_bool(entry.get("add_watermark", False), default=False),
         lyrics_optimizer=as_bool(entry.get("lyrics_optimizer", False), default=False),
-        extra_body=expand_env_value(as_dict(entry.get("extra_body"))),
+        extra_body=as_dict(entry.get("extra_body")),
     )
 
 
@@ -383,7 +393,7 @@ def _build_asr_model(entry: dict[str, Any]) -> AsrModelConfig:
         language=str(entry.get("language", "")).strip(),
         prompt=str(entry.get("prompt", "")).strip(),
         response_format=str(entry.get("response_format", "json")).strip() or "json",
-        extra_body=expand_env_value(as_dict(entry.get("extra_body"))),
+        extra_body=as_dict(entry.get("extra_body")),
     )
 
 
@@ -398,9 +408,9 @@ def _image_provider_factory(
         timeout_seconds=float(entry.get("timeout_seconds", 120)),
         default_model=str(entry.get("default_model", "")).strip(),
         models=models,
-        headers={str(k): str(v) for k, v in as_dict(entry.get("headers")).items()},
+        headers=_expand_credential_headers(entry.get("headers")),
         user_agent=str(entry.get("user_agent", "")).strip(),
-        extra_body=expand_env_value(as_dict(entry.get("extra_body"))),
+        extra_body=as_dict(entry.get("extra_body")),
     )
 
 
@@ -415,9 +425,9 @@ def _audio_provider_factory(
         timeout_seconds=float(entry.get("timeout_seconds", 120)),
         default_model=str(entry.get("default_model", "")).strip(),
         models=models,
-        headers={str(k): str(v) for k, v in as_dict(entry.get("headers")).items()},
+        headers=_expand_credential_headers(entry.get("headers")),
         user_agent=str(entry.get("user_agent", "")).strip(),
-        extra_body=expand_env_value(as_dict(entry.get("extra_body"))),
+        extra_body=as_dict(entry.get("extra_body")),
     )
 
 
@@ -432,9 +442,9 @@ def _music_provider_factory(
         timeout_seconds=float(entry.get("timeout_seconds", 180)),
         default_model=str(entry.get("default_model", "")).strip(),
         models=models,
-        headers={str(k): str(v) for k, v in as_dict(entry.get("headers")).items()},
+        headers=_expand_credential_headers(entry.get("headers")),
         user_agent=str(entry.get("user_agent", "")).strip(),
-        extra_body=expand_env_value(as_dict(entry.get("extra_body"))),
+        extra_body=as_dict(entry.get("extra_body")),
     )
 
 
@@ -450,9 +460,9 @@ def _asr_provider_factory(pid: str, entry: dict[str, Any], models: list[Any]) ->
         timeout_seconds=float(entry.get("timeout_seconds", 60)),
         default_model=str(entry.get("default_model", "")).strip(),
         models=models,
-        headers={str(k): str(v) for k, v in as_dict(entry.get("headers")).items()},
+        headers=_expand_credential_headers(entry.get("headers")),
         user_agent=str(entry.get("user_agent", "")).strip(),
-        extra_body=expand_env_value(as_dict(entry.get("extra_body"))),
+        extra_body=as_dict(entry.get("extra_body")),
     )
 
 
@@ -564,12 +574,8 @@ def _read_generation_section(
     legacy_section_name: str,
     reader,
 ):
-    raw_section, path = _select_generation_section(data, section_name, legacy_section_name)
-    section = expand_env_value(raw_section)
-    if path == f"generation.{section_name}":
-        # 嵌套布局原先会先展开 generation，再展开选中的 section。
-        section = expand_env_value(section)
-    return reader(section)
+    raw_section, _path = _select_generation_section(data, section_name, legacy_section_name)
+    return reader(raw_section)
 
 
 def _read_image_generation_section(data: dict[str, Any]) -> ImageGenerationConfig:

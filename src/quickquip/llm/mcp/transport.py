@@ -35,8 +35,47 @@ from quickquip.llm.mcp.types import (
     MCP_FAILURE_TRANSPORT,
     _sanitize_error_message,
 )
+from quickquip.llm.sanitize import sanitize_error_message
 
 logger = logging.getLogger(__name__)
+
+_BASE_ENV_ALLOWLIST = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "WINDIR",
+})
+
+_DOCKER_ENV_ALLOWLIST = _BASE_ENV_ALLOWLIST | frozenset({
+    "DOCKER_HOST",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "DOCKER_CONFIG",
+    "DOCKER_CONTEXT",
+    "DOCKER_API_VERSION",
+})
+
+
+def _filtered_host_env(allowlist: frozenset[str]) -> dict[str, str]:
+    return {key: os.environ[key] for key in allowlist if key in os.environ}
 
 
 def _require_httpx():
@@ -142,7 +181,7 @@ class StdioTransport(Transport):
             if not self.config.command:
                 raise MCPError(f"MCP server {self.config.id} 缺少 command")
             command = [self.config.command, *self.config.args]
-            env = {**os.environ, **self.config.env}
+            env = {**_filtered_host_env(_BASE_ENV_ALLOWLIST), **self.config.env}
             return command, env, self.config.cwd, {}
 
         if self.config.transport == "docker":
@@ -163,7 +202,7 @@ class StdioTransport(Transport):
             command.extend(self.config.docker_args)
             command.append(self.config.image)
             command.extend(self.config.args)
-            env = dict(os.environ)
+            env = _filtered_host_env(_DOCKER_ENV_ALLOWLIST)
             return command, env, self.config.cwd, dict(self.config.env)
 
         raise MCPError(
@@ -215,7 +254,11 @@ class StdioTransport(Transport):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("MCP reader for %s stopped: %s", self.config.id, exc)
+            logger.warning(
+                "MCP reader for %s stopped: %s",
+                self.config.id,
+                _sanitize_error_message(exc),
+            )
         finally:
             self._close_inbox()
 
@@ -305,7 +348,11 @@ class StdioTransport(Transport):
                     break
                 text = line.decode("utf-8", errors="replace").strip()
                 if text:
-                    logger.info("MCP stderr [%s] %s", self.config.id, text)
+                    logger.info(
+                        "MCP stderr [%s] %s",
+                        self.config.id,
+                        sanitize_error_message(text, limit=500),
+                    )
         except asyncio.CancelledError:
             raise
 
@@ -457,7 +504,8 @@ class SseTransport(Transport):
         if self._endpoint_error is not None:
             await self._cancel_sse_task()
             raise MCPError(
-                f"MCP server {self.config.id} SSE 连接失败：{self._endpoint_error}"
+                f"MCP server {self.config.id} SSE 连接失败："
+                f"{_sanitize_error_message(self._endpoint_error)}"
             ) from self._endpoint_error
 
     async def send(self, payload: dict[str, Any]) -> None:
@@ -514,7 +562,11 @@ class SseTransport(Transport):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("MCP SSE stream for %s stopped: %s", self.config.id, exc)
+            logger.warning(
+                "MCP SSE stream for %s stopped: %s",
+                self.config.id,
+                _sanitize_error_message(exc),
+            )
             if not self._endpoint_ready.is_set():
                 self._endpoint_error = exc
                 self._endpoint_ready.set()

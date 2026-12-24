@@ -263,14 +263,18 @@ api_key_env = "SYNTHETIC_API_KEY"
     snapshot["files"]["config/generation.toml"] = entry(generation)
     snapshot["files"]["config/personas/example.toml"] = entry(b'id="${QQCONF_TEST_PERSONA_ID}"\n')
     snapshot["document"]["settings"]["runtime"]["default_persona"] = "target-persona"
+    with pytest.raises(ConfigError, match="Default persona is missing"):
+        content.validate(snapshot)
+    expected = "host-environment-value" if exported else ""
+    assert expand_env_value("${" + persona + "}") == expected
+    snapshot["files"]["config/personas/example.toml"] = entry(b'id="target-persona"\n')
     result = content.validate(snapshot)
     assert body(result["files"]["config/generation.toml"]) == generation
     assert body(result["files"][".env"]) == raw_env
-    expected = "host-environment-value" if exported else ""
     assert expand_env_value("${" + persona + "}") == expected
     snapshot["files"][".env"] = entry(f"{url}=\n{persona}=target-persona\n".encode())
-    with pytest.raises(ConfigError, match="domain configuration"):
-        content.validate(snapshot)
+    # base_url is no longer env-expanded, so clearing target .env does not blank it.
+    content.validate(snapshot)
     assert expand_env_value("${" + persona + "}") == expected
 
 

@@ -38,7 +38,7 @@ def test_svg_section_reads_toggles(tmp_path: Path):
     assert loaded.svg.content_judge is True
 
 
-def test_svg_section_supports_env_expansion(tmp_path: Path, monkeypatch):
+def test_svg_section_does_not_expand_env_references(tmp_path: Path, monkeypatch):
     config_path = tmp_path / "generation.toml"
     config_path.write_text(
         '[svg]\nenabled = "${SVG_ON:-true}"\n', encoding="utf-8"
@@ -47,4 +47,4 @@ def test_svg_section_supports_env_expansion(tmp_path: Path, monkeypatch):
 
     loaded = load_generation_config(config_path)
 
-    assert loaded.svg.enabled is True
+    assert loaded.svg.enabled is False

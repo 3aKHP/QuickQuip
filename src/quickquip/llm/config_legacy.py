@@ -57,7 +57,7 @@ logger = logging.getLogger(__name__)
 
 
 def _read_personas(raw_personas: list[dict[str, Any]]) -> dict[str, PersonaConfig]:
-    return _personas_read(raw_personas, expand_fn=expand_env_value)
+    return _personas_read(raw_personas)
 
 
 def _optional_float(value: object) -> float | None:

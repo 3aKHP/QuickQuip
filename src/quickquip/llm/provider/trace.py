@@ -218,10 +218,12 @@ class LLMTraceStore:
         except Exception:
             conn.close()
             raise
-        try:
-            self.path.chmod(0o600)
-        except OSError:
-            pass
+        for suffix in ("", "-wal", "-shm"):
+            target = self.path if not suffix else Path(f"{self.path}{suffix}")
+            try:
+                target.chmod(0o600)
+            except OSError:
+                pass
         return conn
 
     def _ensure_schema(self) -> None:

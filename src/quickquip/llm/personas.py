@@ -7,8 +7,11 @@ import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from quickquip.common.config_utils import expand_env_value
 from quickquip.llm.config import PersonaConfig
+
+
+def _identity(value: Any) -> Any:
+    return value
 
 logger = logging.getLogger(__name__)
 _KNOWN_PERSONA_KEYS = {
@@ -102,7 +105,7 @@ def _apply_shared_to_entry(entry: dict[str, Any], shared_data: dict[str, str]) -
 def _read_personas(
     raw_personas: list[dict[str, Any]],
     *,
-    expand_fn: Callable[[Any], Any] = expand_env_value,
+    expand_fn: Callable[[Any], Any] = _identity,
 ) -> dict[str, PersonaConfig]:
     personas: dict[str, PersonaConfig] = {}
     for entry in raw_personas:
