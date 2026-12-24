@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 from quickquip.app.web.audit import audit_logger
 from quickquip.common.paths import LLM_DB_PATH
 from quickquip.llm.config import REASONING_EFFORT_CHOICES
-from quickquip.llm.config_document import compile_document
+from quickquip.llm.config_document import compile_published_document
 from quickquip.llm.config_service import get_config_service
 from quickquip.app.web.routes.llm_configuration import ConfigurationRoute
 from quickquip.llm.store import LLMStore
@@ -69,8 +69,13 @@ class GroupSettingsBody(BaseModel):
 @router.get("/group-settings/options")
 def get_options():
     try:
-        published = get_config_service().read("published")
-        cfg = compile_document(published["document"], revision=published["revision"])
+        service = get_config_service()
+        published = service.read("published")
+        cfg = compile_published_document(
+            published["document"],
+            config_dir=service.config_dir,
+            revision=published["revision"],
+        )
     except Exception as e:
         logger.warning("failed to load published LLM configuration: %s", type(e).__name__)
         return {"providers": [], "personas": [], "defaults": {}, "load_error": str(e)}

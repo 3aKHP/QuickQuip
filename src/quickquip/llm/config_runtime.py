@@ -19,6 +19,7 @@ from quickquip.llm.config_document import (
 from quickquip.llm.config_errors import ConfigError
 from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
 from quickquip.llm.provider_health import probe_provider
+from quickquip.llm.sanitize import sanitize_trace_call_for_persistence
 from quickquip.llm.usage import configuration_pricing
 
 logger = logging.getLogger(__name__)
@@ -207,7 +208,8 @@ class ConfigRuntimeWorker:
                     )
                 duration_ms = round((time.monotonic() - started) * 1000, 1)
                 trace_calls = [
-                    detail for call_id in trace_call_ids
+                    sanitize_trace_call_for_persistence(detail)
+                    for call_id in trace_call_ids
                     if (detail := trace_store.get_call(call_id)) is not None
                 ]
                 return {"revision": config.revision, "may_be_billable": True,
@@ -216,7 +218,9 @@ class ConfigRuntimeWorker:
                         "output_tokens": response.output_tokens,
                         "finish_reason": response.finish_reason,
                         "thinking_blocks": response.thinking_blocks,
-                        "duration_ms": duration_ms, "trace_calls": trace_calls}
+                        "duration_ms": duration_ms,
+                        "trace_call_ids": list(trace_call_ids),
+                        "trace_calls": trace_calls}
             result = await probe_provider(provider, model=payload["model"])
         return {"probe": asdict(result), "revision": operation["target_revision"],
                 "may_be_billable": True, "automatic_retries": False}

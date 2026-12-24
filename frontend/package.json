@@ -11,26 +11,26 @@
     "test:unit": "vitest run"
   },
   "dependencies": {
-    "@fontsource-variable/google-sans-flex": "^5.3.2",
-    "@fontsource-variable/noto-sans-sc": "^5.3.1",
-    "@lucide/vue": "^1.59.0",
-    "@vuepic/vue-datepicker": "^14.0.0",
+    "@fontsource-variable/google-sans-flex": "^5.3.5",
+    "@fontsource-variable/noto-sans-sc": "^5.3.2",
+    "@lucide/vue": "^1.91.0",
+    "@vuepic/vue-datepicker": "^14.1.0",
     "date-fns": "^4.4.0",
     "dompurify": "^3.5.1",
     "echarts": "^6.1.0",
-    "marked": "^18.1.1",
-    "vue": "^3.5.44",
-    "vue-router": "^4.6.4"
+    "marked": "^18.4.1",
+    "vue": "^3.5.47",
+    "vue-router": "^4.6.5"
   },
   "devDependencies": {
-    "@vitejs/plugin-vue": "^6.0.10",
-    "@vue/test-utils": "^2.5.1",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "@vue/test-utils": "^2.6.0",
     "@vue/tsconfig": "^0.9.1",
-    "happy-dom": "^21.0.3",
+    "happy-dom": "^21.0.4",
     "typescript": "^6.0.3",
-    "vite": "^8.3.4",
-    "vitest": "^5.0.5",
-    "vue-tsc": "^3.3.13"
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2",
+    "vue-tsc": "^3.4.2"
   },
   "packageManager": "pnpm@10.31.0",
   "pnpm": {

@@ -64,7 +64,7 @@ AI 在对话中检索资料作答时，会自动隐藏冗长的参考来源长�
 | `/rules` | 本群规则开关一览 |
 | `/llm status` | AI 是否开启、当前模型（`/llm` 不带参数同此） |
 | `/llm current` | 详细配置：provider / 模型 / 人格、记忆与上下文条数 |
-| `/llm health [verbose]` | 各 provider 健康概况，加 `verbose` 看逐项细节 |
+| `/llm health [verbose]` | 各 provider 健康概况；加 `verbose`（或 `detail`、`full`）输出详细诊断并触发真实探活（需要管理员权限，共享 `/llm probe` 30 秒全局冷却） |
 | `/llm providers`、`/llm models [provider]` | 列出模型来源与模型（provider 即 AI 服务来源，如 Gemini、OpenAI） |
 | `/llm personas` | 列出可用人格 |
 | `/llm memory status` | 记忆注入与长期记忆概况 |
@@ -163,10 +163,10 @@ AI 在对话中检索资料作答时，会自动隐藏冗长的参考来源长�
 | `/llm clear_context` | 清空本群短期上下文，AI“串台”或记错上下文时用 |
 | `/llm delete_msg` | 引用一条消息发送本命令，或 `/llm delete_msg <消息ID>`，从上下文删除该条 |
 | `/llm reload` | 重载已发布 LLM 配置并重置本群上下文条数覆盖；作用于整个部署，重载后的探活会发一条真实请求，可能产生计费 |
-| `/llm probe` | 并发探活所有 provider，逐个汇报可用性 |
+| `/llm probe` | 并发探活所有 provider，逐个汇报可用性（全局冷却 30 秒；`/llm health verbose` 共享同一管理员门槛与冷却） |
 | `/llm mcp reload` | 拉取 MCP 镜像并重连，完成后返回连接状态 |
 
-私聊中除群聊专属命令外，改动类子命令任何人可用（无管理员判定），详见[私聊指令速查](private-commands.md)。
+私聊中除群聊专属命令外，会话级改动类子命令任何人可用；全局管理类命令（`/llm reload`、`/llm probe`、`/llm mcp reload`、`/llm health verbose`、`/reload_rules`、`/reload_personas`）在私聊中须具备 `config/admins.toml` 登记的[全局管理员](../admin/global-admins.md)身份，详见[私聊指令速查](private-commands.md)。
 
 ### 记忆管理
 

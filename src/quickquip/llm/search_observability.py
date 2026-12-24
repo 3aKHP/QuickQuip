@@ -46,17 +46,19 @@ def build_web_run_telemetry(
     budget_truncated: bool,
     final_status: str,
     commands: Mapping[str, Any],
+    raw_status: str | None = None,
 ) -> dict[str, Any]:
     """Build optional three-stage telemetry for standalone ``web_run`` metadata.
 
     Stage 4 (first continuation request usage) is emitted at the tool-loop level
     when the next model request completes.
     """
+    endpoint_status = str(raw_status) if raw_status else ("failed" if raw_failed else "completed")
     return {
         "endpoint": {
             "bytes": utf8_bytes(raw_text),
             "tokens": estimate_tokens(raw_text),
-            "status": "failed" if raw_failed else "completed",
+            "status": endpoint_status,
         },
         "byte_bounded": {
             "bytes": utf8_bytes(bounded_text),

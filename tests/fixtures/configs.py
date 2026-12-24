@@ -106,9 +106,6 @@ def write_llm_config_bundle(
     db_path = base_dir / "llm.db"
     vocab_path = base_dir / "vocab.yaml"
     identity_path = base_dir / "identities.yaml"
-    if "[skills]" not in config_toml:
-        import json
-        config_toml += "\n[skills]\ncatalog_dir = " + json.dumps(str(base_dir / "skills")) + "\n"
     legacy_path.write_text(config_toml, encoding="utf-8")
     from quickquip.llm.config_service import ConfigService
 
@@ -129,5 +126,10 @@ def llm_config_paths(tmp_path: Path) -> dict[str, Path]:
 
 
 @pytest.fixture
-def llm_service(llm_config_paths: dict[str, Path]) -> LLMService:
+def llm_service(
+    llm_config_paths: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> LLMService:
+    from quickquip.llm.skills import catalog as skill_catalog
+
+    monkeypatch.setattr(skill_catalog, "SKILLS_DIR", tmp_path / "skills")
     return LLMService(**llm_config_paths)

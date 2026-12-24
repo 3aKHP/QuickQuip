@@ -17,7 +17,7 @@
 
 ## Root 文档
 
-- `CHANGELOG.md` → `references/root-changelog.md` — Changelog ｜ 关键词：1.17.0、1.17.1、Dockerfile、docker/Dockerfile.prod、/opt/venv、requirements-prod.txt、<capability_catalog>、tools.enabled_mode = "replace"、search_web、400
+- `CHANGELOG.md` → `references/root-changelog.md` — Changelog ｜ 关键词：web.run、1.17.1、1.17.2、settings.skills.catalog_dir、"skills"、"skills/<子目录>"、skills/、catalog_dir、/llm reload、/llm probe
 - `CLAUDE.md` → `references/root-claude.md` — CLAUDE.md — AI 协作者说明 ｜ 关键词：docs/dev/documenting.md、docs/dev/、docs/admin/、docs/user/、prod.example/、scripts/deploy/、scripts/ops/、prod/、.venv、uv venv
 - `CODE_OF_CONDUCT.md` → `references/root-code_of_conduct.md` — RFC 325799 — QuickQuip Code of Conduct ｜ 关键词：∀t: Reading(t) → Reading(t)、submit(x) → (User(x) ↔ User(x))、|P| ∈ {0, 1} → ∀p ∈ P: Civil(p, air)、Comply(x) → ¬Violate(x)、Disagree(x) → (C ≡ C)、P(reply) + P(¬reply) = 1
 - `CONTRIBUTING.md` → `references/root-contributing.md` — Contributing to QuickQuip ｜ 关键词：docs/dev/README.md、docs/dev/branching.md、docs/dev/workflow.md、style.md、testing.md、documenting.md、src/、python、pre-push、.node-version
@@ -39,7 +39,7 @@
 - `docs/user/group-games.md` → `references/docs-user-group-games.md` — QuickQuip 群内游戏指南 ｜ 关键词：config/games.toml、/game start 数字炸弹、/game start 21点 200、/game start 俄罗斯轮盘 200、/注册牛牛、/签到、/金币、/金币排行、/game list、/game stop
 - `docs/user/llm-skills.md` → `references/docs-user-llm-skills.md` — AI Skill 扩展能力说明 ｜ 关键词：/ai、/skill list、/ai 你的 /quote 命令怎么用？、/ai 你支持什么配置？、/ai 这个报错是什么意思？、/ai 服务器现在负载高吗？、/ai 内存还剩多少？磁盘快满了吗？、/ai 机器人怎么有点卡，是不是内存不足？
 - `docs/user/llm-tool-discovery.md` → `references/docs-user-llm-tool-discovery.md` — 会话工具与群聊历史 ｜ 关键词：/ai 搜一下 Python 3.13 的官方发布公告、/ai 查查群里有没有关于阿桃喜欢什么的记忆、/llm mcp、draw_svg、/ai 用 GitHub 工具列出 3aKHP/QuickQuip 当前仍开放的 issue、/ai 用 draw_svg 画一张架构草图、/skill list、/llm history on、/llm history status、/llm history off
-- `docs/user/private-commands.md` → `references/docs-user-private-commands.md` — QuickQuip 私聊指令速查 ｜ 关键词：/ai、/start_session、/end_session、/resume_session、<尖括号>、[方括号]、/resume_session [N]、/sessions、/delete_session N、/start_session --preset "请用英文回复"
+- `docs/user/private-commands.md` → `references/docs-user-private-commands.md` — QuickQuip 私聊指令速查 ｜ 关键词：/ai、config/admins.toml、/start_session、/end_session、/resume_session、<尖括号>、[方括号]、/resume_session [N]、/sessions、/delete_session N
 - `docs/user/three-kingdoms-memes.md` → `references/docs-user-three-kingdoms-memes.md` — 新三国梗触发指南 ｜ 关键词：config/presets/three_kingdoms.toml、config/chat_rules.toml
 
 ## 管理文档（部署与运维）
@@ -51,7 +51,7 @@
 - `docs/admin/deployment.md` → `references/docs-admin-deployment.md` — QuickQuip 云端 Docker 部署指南 ｜ 关键词：deploy-v4、local、cloud、source、docker、prod.example/、prod/、scripts/deploy/、scripts/ops/、.env
 - `docs/admin/environment.md` → `references/docs-admin-environment.md` — 管理环境变量 ｜ 关键词：.env、PYTHONPATH、QUICKQUIP_ENV_MANAGEMENT_ENABLED=false、env-agent、data/environment/、QUICKQUIP_ENV_MANAGEMENT_ENABLED=true、docker-compose.example.yml、prod.example/docker-compose.yml、prod/docker-compose.yml、depends_on
 - `docs/admin/game-config.md` → `references/docs-admin-game-config.md` — 游戏系统管理 ｜ 关键词：config/games.toml、/game list、/game stop、/rules、/disable <rule_name>、/enable <rule_name>、config/games.toml.example、[economy]、sign_base_gold、10
-- `docs/admin/global-admins.md` → `references/docs-admin-global-admins.md` — 全局管理员 ｜ 关键词：config/admins.toml、config/admins.toml.example、ADMIN_TRACE、registry_loaded、global_admin_unlock、SUPERUSERS
+- `docs/admin/global-admins.md` → `references/docs-admin-global-admins.md` — 全局管理员 ｜ 关键词：/llm reload、/llm probe、/llm mcp reload、/llm health verbose、/reload_rules、/reload_personas、config/admins.toml、config/admins.toml.example、ADMIN_TRACE、registry_loaded
 - `docs/admin/installation.md` → `references/docs-admin-installation.md` — 安装与部署方式 ｜ 关键词：.env、QUICKQUIP_DEPLOY_LOCATION、QUICKQUIP_DEPLOY_RUNTIME、start.bat、ONEBOT_WS_URLS、3001、ONEBOT_ACCESS_TOKEN、QuickQuip-*-windows-x64.zip、python\python.exe、tar -xf
 - `docs/admin/llm-configuration.md` → `references/docs-admin-llm-configuration.md` — LLM 配置数据库操作指南 ｜ 关键词：config/managed/config.db、config/llm.json.example、config/personas.example/、config/personas/、quickquip-default、.env、up -d、my-provider、OPENAI_API_KEY、gpt-4o
 - `docs/admin/mcp-servers.md` → `references/docs-admin-mcp-servers.md` — MCP Server 接入指南 ｜ 关键词：py、echo_server.py、Uvicorn running on http://127.0.0.1:8017、http://127.0.0.1:8017/mcp、legacy、2025-03-26、127.0.0.1、127.0.0.1:8017、host.docker.internal、echo_lab

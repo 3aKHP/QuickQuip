@@ -162,7 +162,7 @@ investigation_tool_calls = 30
 # scripts/），目录名即 name。catalog（name+description 清单）常驻系统提示，
 # 模型经 activate_skill 激活后才能读取正文与资源、运行 scripts/ 脚本。
 # 同时需要 runtime.tool_calling_enabled = true；迁移后在工作台保存应用开关配置。
-# catalog_dir 留空 = 项目根 skills/；相对路径按项目根解析。
+# catalog_dir 留空 = 项目根 skills/；非空仅限受控 skills/ 根目录及其子目录（如 "skills" 或 "skills/custom"）。
 enabled = true
 catalog_dir = ""
 # catalog 字节预算上限：实际预算取 min(模型上下文窗口 2%, 此值)。

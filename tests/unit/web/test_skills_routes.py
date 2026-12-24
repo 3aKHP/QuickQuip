@@ -22,7 +22,6 @@ from pydantic import ValidationError  # noqa: E402
 from quickquip.app.web import skill_import  # noqa: E402
 from quickquip.app.web.routes import skills  # noqa: E402
 from quickquip.app.web.routes.skills import _effective_catalog_dir  # noqa: E402
-from quickquip.common.paths import SKILLS_DIR  # noqa: E402
 from quickquip.llm.skills import preset_sync  # noqa: E402
 
 
@@ -934,18 +933,55 @@ def test_github_inspect_invalid_url_422(catalog_dir, stash_dir):
 # ── 生效目录解析 ────────────────────────────────────────────────────
 
 
-def test_effective_catalog_dir_reads_published_database(config_service, tmp_path):
-    custom = tmp_path / "custom-skills"
+def test_effective_catalog_dir_reads_published_database(config_service, monkeypatch, tmp_path):
+    from quickquip.llm.skills import catalog as skill_catalog
+
+    skills_root = tmp_path / "skills"
+    custom = skills_root / "custom-skills"
+    monkeypatch.setattr(skill_catalog, "SKILLS_DIR", skills_root)
     draft = config_service.read()
-    draft["document"]["settings"]["skills"]["catalog_dir"] = str(custom)
+    draft["document"]["settings"]["skills"]["catalog_dir"] = "skills/custom-skills"
     config_service.replace(draft["document"], 1)
-    assert _effective_catalog_dir() == SKILLS_DIR
+    assert _effective_catalog_dir() == skills_root.resolve()
     submitted = config_service.apply(2, "skills")
     claimed = config_service.tasks.claim("bot")
     assert claimed["id"] == submitted["id"]
     config_service.publish(claimed["id"], claimed["claim_token"])
-    assert _effective_catalog_dir() == custom
+    assert _effective_catalog_dir() == custom.resolve()
+
+
+def test_effective_catalog_dir_rejects_invalid_published_value_422(monkeypatch):
+    from quickquip.llm import config_service as config_service_module
+
+    class _FakeService:
+        def read(self, _stage):
+            return {"document": {"settings": {"skills": {"catalog_dir": "/etc"}}}}
+
+    monkeypatch.setattr(config_service_module, "get_config_service", lambda: _FakeService())
+    with pytest.raises(HTTPException) as exc:
+        _effective_catalog_dir()
+    assert exc.value.status_code == 422
+
+
+def test_delete_skill_rejects_symlink_dir(catalog_dir, tmp_path, audit_trail):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "keep.txt"
+    secret.write_text("safe", encoding="utf-8")
+    (catalog_dir / "linked").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(HTTPException) as exc:
+        skills.delete_skill("linked", _mock_request())
+    assert exc.value.status_code == 404
+    assert secret.exists()
+
+
+def test_delete_skill_allows_broken_skill_dir(catalog_dir, audit_trail):
+    broken = catalog_dir / "broken"
+    broken.mkdir()
+    result = skills.delete_skill("broken", _mock_request())
+    assert result == {"ok": True}
+    assert not broken.exists()
 
 
 def test_effective_catalog_dir_defaults(config_service):
-    assert _effective_catalog_dir() == SKILLS_DIR
+    assert _effective_catalog_dir() == (config_service.config_dir.parent / "skills").resolve()

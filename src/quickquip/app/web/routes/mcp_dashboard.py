@@ -5,7 +5,7 @@ import json
 from fastapi import APIRouter
 
 from quickquip.common.paths import MCP_STATUS_JSON_PATH
-from quickquip.llm.config_document import compile_document
+from quickquip.llm.config_document import compile_published_document
 from quickquip.llm.config_service import get_config_service
 from quickquip.llm.mcp.types import format_mcp_era_tag
 
@@ -77,8 +77,13 @@ def get_mcp_dashboard():
         return {"servers": servers, "surface": surface or None}
 
     # Published configuration describes expected servers; bot status is the runtime authority.
-    published = get_config_service().read("published")
-    config = compile_document(published["document"], revision=published["revision"])
+    service = get_config_service()
+    published = service.read("published")
+    config = compile_published_document(
+        published["document"],
+        config_dir=getattr(service, "config_dir", None),
+        revision=published["revision"],
+    )
     if config.load_error or not config.mcp.servers:
         return {"servers": []}
 

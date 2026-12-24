@@ -7,12 +7,13 @@ through codex-tools JsonSchema; metadata absent from that wire type is dropped.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from importlib.resources import files
 import json
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 TOOL_NAME = "web_run"
 PROFILE_ID = "codex-relay-standalone-search"
@@ -32,10 +33,65 @@ COMPACT_DESCRIPTION = (
 MAX_OPERATIONS = 64
 MAX_RESULT_BYTES = 24_576
 _COMPACT_MODEL_MARKERS = ("gpt-6.2", "gpt-6.3", "sol", "astra")
-_SECTION_HEADER_RE = re.compile(
-    r"(?m)^[^\n]{0,700}\((https?://[^\n )]+)\)\n\ue200cite\ue202(turn\d+\w+?)\ue201"
+_VALID_SECTION_HEADER_RE = re.compile(
+    r"(?m)^[^\n]{0,700}\((https?://[^\n )]+)\)\n\ue200cite\ue202(turn\d\w{1,64})\ue201"
 )
+_SECTION_HEADER_RE = _VALID_SECTION_HEADER_RE
+_ANY_SECTION_HEADER_RE = re.compile(
+    r"(?m)^(?:(?P<title>[^\n]{0,700})\((?P<url>https?://[^\n )]+)\)"
+    r"|(?P<err>Internal Error|Error) \(\))\n\ue200cite\ue202(?P<ref>turn\d\w{1,64})\ue201"
+)
+_PARSE_ERROR_RE = re.compile(r"(?:^|\n)Error parsing function call:")
+_ITEM_ERROR_RE = re.compile(r"(?:^|\n)(?:Internal Error|Error) \(\)")
 _NUMBERED_LINE_RE = re.compile(r"^L(\d+):(.*)$")
+_ERROR_SECTION_MAX_TOKENS = 80
+_ERROR_SECTIONS_BUDGET_RATIO = 5  # At most 1/5 of total budget reserved for error sections.
+
+WebResultStatus = Literal["completed", "partial", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class WebResultAssessment:
+    """Structured outcome of one ``/alpha/search`` endpoint response."""
+
+    text: str
+    results: list[dict[str, Any]]
+    status: WebResultStatus
+    succeeded_count: int
+    failed_count: int
+
+
+def _is_error_row(row: Mapping[str, Any]) -> bool:
+    title = row.get("title")
+    return row.get("type") == "error" or (
+        isinstance(title, str) and title in {"Internal Error", "Error"}
+    )
+
+
+def _normalize_url_for_match(url: str) -> str:
+    cleaned = url.strip().split("#", 1)[0]
+    return cleaned.rstrip("/")
+
+
+def extract_ref_url_map(
+    text: str,
+    results: Sequence[Mapping[str, Any]],
+) -> dict[str, str]:
+    """Extract non-error ``ref_id -> url`` mappings from output headers and results."""
+    mapping: dict[str, str] = {}
+    for match in _VALID_SECTION_HEADER_RE.finditer(text):
+        url = match.group(1).strip()
+        ref = match.group(2).strip()
+        if ref and url:
+            mapping[ref] = url
+    for row in results:
+        if not isinstance(row, Mapping) or _is_error_row(row):
+            continue
+        ref = row.get("ref_id")
+        url = row.get("url")
+        if isinstance(ref, str) and ref.strip() and isinstance(url, str) and url.strip():
+            mapping[ref.strip()] = url.strip()
+    return mapping
 
 
 def command_schema() -> dict[str, Any]:
@@ -83,29 +139,70 @@ def bound_output(text: str, max_bytes: int = MAX_RESULT_BYTES) -> str:
     return raw[: max(0, max_bytes - len(suffix.encode()))].decode("utf-8", errors="ignore") + suffix
 
 
-def read_result(body: Any) -> tuple[str, list[dict[str, Any]], bool]:
+def assess_result(body: Any) -> WebResultAssessment:
+    """Classify endpoint output into ``completed``, ``partial``, or ``failed``.
+
+    Conservative rule: ``partial`` requires zero hard/parser errors AND concrete
+    evidence of succeeded items (non-error ``results`` rows or valid URL section
+    headers in ``output``). Unstructured plaintext containing ``Internal Error ()``
+    without structured succeeded evidence remains ``failed``.
+    """
     if not isinstance(body, dict) or not isinstance(body.get("output"), str):
         raise ValueError("搜索端点缺少明文 output")
     text = body["output"]
     rows = body.get("results") or []
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise ValueError("搜索端点 results 结构无效")
-    failed = (
+
+    hard_error = (
         bool(body.get("error"))
         or not text.strip()
-        or bool(
-            re.search(
-                r"(?:^|\n)(?:(?:Internal Error|Error) \(\)|Error parsing function call:)",
-                text,
-            )
+        or bool(_PARSE_ERROR_RE.search(text))
+    )
+    err_rows = [row for row in rows if _is_error_row(row)]
+    ok_rows = [row for row in rows if not _is_error_row(row)]
+    text_item_errors = len(_ITEM_ERROR_RE.findall(text))
+    valid_sections = list(_VALID_SECTION_HEADER_RE.finditer(text))
+
+    failed_count = max(len(err_rows), text_item_errors)
+    succeeded_count = len(ok_rows) if ok_rows else len(valid_sections)
+
+    if hard_error:
+        return WebResultAssessment(
+            text=text,
+            results=rows,
+            status="failed",
+            succeeded_count=0,
+            failed_count=max(1, failed_count),
         )
+    if failed_count == 0:
+        return WebResultAssessment(
+            text=text,
+            results=rows,
+            status="completed",
+            succeeded_count=succeeded_count,
+            failed_count=0,
+        )
+    if succeeded_count > 0:
+        return WebResultAssessment(
+            text=text,
+            results=rows,
+            status="partial",
+            succeeded_count=succeeded_count,
+            failed_count=failed_count,
+        )
+    return WebResultAssessment(
+        text=text,
+        results=rows,
+        status="failed",
+        succeeded_count=0,
+        failed_count=failed_count,
     )
-    failed = failed or any(
-        isinstance(row.get("title"), str) and row["title"] in {"Internal Error", "Error"}
-        for row in rows
-    )
-    failed = failed or any(row.get("type") == "error" for row in rows)
-    return text, rows, failed
+
+
+def read_result(body: Any) -> tuple[str, list[dict[str, Any]], bool]:
+    assessment = assess_result(body)
+    return assessment.text, assessment.results, assessment.status != "completed"
 
 
 def validate_commands(commands: Any) -> None:
@@ -262,6 +359,7 @@ def select_directed_output(
     *,
     token_budget: int,
     estimate_tokens_fn: Callable[[str], int],
+    known_ref_to_url: Mapping[str, str] | None = None,
 ) -> DirectedReadingResult:
     """Select per-source directed excerpts prioritizing find and open(lineno).
 
@@ -276,7 +374,7 @@ def select_directed_output(
     open_cmds = [c for c in commands.get("open", []) if isinstance(c, dict)]
     open_line_cmds = [c for c in open_cmds if c.get("lineno") is not None]
 
-    starts = list(_SECTION_HEADER_RE.finditer(text))
+    starts = list(_ANY_SECTION_HEADER_RE.finditer(text))
     untrusted_boundaries = not starts or starts[0].start() > 100 or len(starts) > 64
 
     if untrusted_boundaries:
@@ -291,22 +389,25 @@ def select_directed_output(
             unmet.append({"op": "read", "reason": "local_omission"})
         return DirectedReadingResult(clipped, was_clipped, {}, unmet)
 
-    # Map structured results ref_id <-> url for accurate per-source command matching.
+    # Map structured results & prior-turn ref_id <-> url for cross-turn matching.
     ref_to_url: dict[str, str] = {}
-    for row in results:
-        if isinstance(row, dict):
-            ref = row.get("ref_id")
-            url = row.get("url")
-            if isinstance(ref, str) and ref and isinstance(url, str) and url:
-                ref_to_url[ref] = url
+    if known_ref_to_url:
+        for ref, url in known_ref_to_url.items():
+            if isinstance(ref, str) and ref.strip() and isinstance(url, str) and url.strip():
+                ref_to_url[ref.strip()] = url.strip()
+    ref_to_url.update(extract_ref_url_map(text, results))
 
     sections: list[dict[str, Any]] = []
     for idx, match in enumerate(starts):
         end = starts[idx + 1].start() if idx + 1 < len(starts) else len(text)
+        is_error = match.group("err") is not None
+        url = match.group("url") or ""
         sections.append({
             "header": match.group(0),
-            "url": match.group(1),
-            "cite_ref": match.group(2),
+            "url": url,
+            "norm_url": _normalize_url_for_match(url) if url else "",
+            "cite_ref": match.group("ref"),
+            "is_error": is_error,
             "body": text[match.end():end],
             "find_patterns": [],
             "open_linenos": set(),
@@ -319,11 +420,25 @@ def select_directed_output(
         mapped_url = ref_to_url.get(key)
         matched = [
             sec for sec in sections
-            if sec["cite_ref"] == key
-            or sec["url"] == key
-            or (mapped_url is not None and sec["url"] == mapped_url)
+            if not sec["is_error"]
+            and (
+                sec["cite_ref"] == key
+                or sec["url"] == key
+                or (mapped_url is not None and sec["url"] == mapped_url)
+            )
         ]
-        return matched
+        if matched:
+            return matched
+        candidate_url = mapped_url or (key if key.startswith(("http://", "https://")) else "")
+        if not candidate_url:
+            return []
+        norm_target = _normalize_url_for_match(candidate_url)
+        if not norm_target:
+            return []
+        return [
+            sec for sec in sections
+            if not sec["is_error"] and sec["norm_url"] == norm_target
+        ]
 
     unmet_ops: list[dict[str, str]] = []
     for cmd in find_cmds:
@@ -342,10 +457,12 @@ def select_directed_output(
         for sec in matched_secs:
             sec["open_linenos"].add(int(cmd["lineno"]))
 
-    # Fast path: entire output fits within budget and no unmet endpoint_missing ops.
+    # Fast path: entire output fits within budget.
     if estimate_tokens_fn(text) <= token_budget:
         retained: dict[str, list[tuple[int, int]]] = {}
         for sec in sections:
+            if sec["is_error"]:
+                continue
             nums = [
                 int(m.group(1))
                 for line in sec["body"].splitlines()
@@ -359,10 +476,62 @@ def select_directed_output(
     retained_ranges: dict[str, list[tuple[int, int]]] = {}
     any_truncated = False
 
-    for idx, sec in enumerate(sections):
+    total_error_secs = sum(1 for sec in sections if sec["is_error"])
+    total_valid_secs = len(sections) - total_error_secs
+    error_budget_pool = (
+        token_budget
+        if total_valid_secs == 0
+        else token_budget // _ERROR_SECTIONS_BUDGET_RATIO
+    )
+    per_error_cap = (
+        min(_ERROR_SECTION_MAX_TOKENS, max(16, error_budget_pool // total_error_secs))
+        if total_error_secs
+        else 0
+    )
+
+    remaining_valid = total_valid_secs
+    remaining_error = total_error_secs
+    error_used = 0
+    omitted_error_secs = 0
+
+    for sec in sections:
         used_tokens = estimate_tokens_fn("\n".join(rendered_sections)) if rendered_sections else 0
-        remaining_sections = len(sections) - idx
-        sec_budget = max(32, (token_budget - used_tokens - 16) // remaining_sections)
+        if sec["is_error"]:
+            remaining_error -= 1
+            if total_valid_secs == 0:
+                sec_budget = max(
+                    16, (token_budget - used_tokens - 16) // max(1, remaining_error + 1)
+                )
+            else:
+                error_remaining = error_budget_pool - error_used
+                if error_remaining < 16:
+                    omitted_error_secs += 1
+                    any_truncated = True
+                    continue
+                sec_budget = min(per_error_cap, error_remaining, max(0, token_budget - used_tokens))
+                if sec_budget < 16:
+                    omitted_error_secs += 1
+                    any_truncated = True
+                    continue
+            clipped_err, was_clipped = _clip_tokens(
+                (sec["header"] + sec["body"]).rstrip("\n"),
+                sec_budget,
+                estimate_tokens_fn,
+                suffix=" …[省略]",
+            )
+            any_truncated = any_truncated or was_clipped
+            error_used += estimate_tokens_fn(clipped_err)
+            rendered_sections.append(clipped_err)
+            continue
+
+        reserved_for_errors = (
+            max(0, error_budget_pool - error_used) if remaining_error > 0 else 0
+        )
+        sec_budget = max(
+            32,
+            (token_budget - used_tokens - reserved_for_errors - 16) // max(1, remaining_valid),
+        )
+        remaining_valid -= 1
         header = sec["header"]
         body = sec["body"]
         patterns: list[str] = sec["find_patterns"]
@@ -484,6 +653,8 @@ def select_directed_output(
             unmet_ops.append({"op": "read", "reason": "local_omission"})
             rendered_sections.append(f"{header}\n[匹配行超出当前预算，请扩大阅读窗口]")
 
+    if omitted_error_secs:
+        rendered_sections.append(f"[另有 {omitted_error_secs} 条上游错误节已按预算省略]")
     joined = "\n".join(rendered_sections)
     final_text, final_clipped = _clip_tokens(
         joined,
@@ -493,8 +664,10 @@ def select_directed_output(
     )
     if final_clipped:
         reconciled: dict[str, list[tuple[int, int]]] = {}
-        final_starts = list(_SECTION_HEADER_RE.finditer(final_text))
+        final_starts = list(_ANY_SECTION_HEADER_RE.finditer(final_text))
         for s_idx, s_match in enumerate(final_starts):
+            if s_match.group("err") is not None:
+                continue
             s_end = (
                 final_starts[s_idx + 1].start()
                 if s_idx + 1 < len(final_starts)
@@ -507,7 +680,7 @@ def select_directed_output(
                 if (lm := _NUMBERED_LINE_RE.match(ln))
             ]
             if s_nums:
-                reconciled[s_match.group(2)] = _merge_line_ranges(s_nums)
+                reconciled[s_match.group("ref")] = _merge_line_ranges(s_nums)
         retained_ranges = reconciled
     return DirectedReadingResult(
         text=final_text,

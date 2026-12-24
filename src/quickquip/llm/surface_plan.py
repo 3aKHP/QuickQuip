@@ -552,14 +552,13 @@ def validate_surface_budget(
         registry.register(mcp_tool_spec(binding), None)
     catalog = {}
     if config.skills.enabled:
-        from pathlib import Path
-
-        configured = Path(config.skills.catalog_dir or "skills")
-        root = (
-            config_dir.parent / configured
-            if config_dir is not None
-            else resolve_catalog_dir(config.skills.catalog_dir)
-        )
+        try:
+            root = resolve_catalog_dir(
+                config.skills.catalog_dir,
+                skills_root=config_dir.parent / "skills" if config_dir is not None else None,
+            )
+        except ValueError as exc:
+            raise ConfigError("invalid_field", str(exc), "settings.skills.catalog_dir") from None
         catalog = build_catalog(
             scan_skills(root) if skill_names is None else [],
             budget_bytes=config.skills.catalog_max_bytes,

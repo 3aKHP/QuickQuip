@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from dataclasses import MISSING, asdict, fields
 import math
+from pathlib import Path
 from types import UnionType
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from quickquip.llm import config as c
 from quickquip.llm.config_errors import ConfigError
-from quickquip.llm.skills import MAX_SCRIPT_TIMEOUT_MS
+from quickquip.llm.skills import MAX_SCRIPT_TIMEOUT_MS, validate_catalog_dir
 
 SETTINGS = {
     "runtime": c.RuntimeConfig,
@@ -186,7 +187,15 @@ def check_value(value: Any, annotation: Any, path: str, rule: str, *, inherit=Fa
         reject(path, "字段枚举无效", details={"enum": choices})
 
 
-def check_fields(raw: Any, cls: type, path: str, *, exclude=()) -> dict:
+def check_fields(
+    raw: Any,
+    cls: type,
+    path: str,
+    *,
+    exclude=(),
+    skills_root: Path | None = None,
+    check_skills_filesystem: bool = True,
+) -> dict:
     if not isinstance(raw, dict):
         reject(path, "需要对象")
     annotations = get_type_hints(cls)
@@ -195,6 +204,15 @@ def check_fields(raw: Any, cls: type, path: str, *, exclude=()) -> dict:
             reject(f"{path}.{key}", "未知字段")
         rule = f"{path.rsplit('.', 1)[-1]}.{key}"
         check_value(value, annotations[key], f"{path}.{key}", rule)
+        if cls is c.SkillsConfig and key == "catalog_dir":
+            try:
+                validate_catalog_dir(
+                    value,
+                    skills_root=skills_root,
+                    check_filesystem=check_skills_filesystem,
+                )
+            except ValueError as exc:
+                reject(f"{path}.{key}", str(exc))
         if cls is c.SkillsConfig and key not in ("enabled", "catalog_dir") and value <= 0:
             reject(f"{path}.{key}", "资源上限须为正整数")
         if key in (

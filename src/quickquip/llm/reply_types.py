@@ -21,6 +21,8 @@ class ReplyFence:
     generation: int
     config_revision: int
     binding: tuple[str, str, str]
+    message_id: str | None = None
+    loop_id: str | None = None
 
 
 class ReplyResult(TypedDict, total=False):

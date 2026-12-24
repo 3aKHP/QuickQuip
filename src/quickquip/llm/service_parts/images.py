@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from quickquip.common.sanitize import sanitize_url
 from quickquip.llm.config import ProviderConfig
 from quickquip.llm.image_preprocessor import ImageDescription
 from quickquip.llm.image_routing import (
@@ -132,7 +133,7 @@ class ImagesMixin:
                     chat_id,
                     ok_count,
                     len(description_match.failed_urls),
-                    ", ".join(description_match.failed_urls),
+                    ", ".join(sanitize_url(url) for url in description_match.failed_urls),
                 )
                 return reply_result(
                     IMAGE_PREPROCESSING_FAILED_REPLY,

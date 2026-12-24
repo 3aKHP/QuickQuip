@@ -103,26 +103,93 @@ class SkillCatalog:
         return [entry.name for entry in self.entries]
 
 
-def resolve_catalog_dir(configured: str = "") -> Path:
-    """``[skills] catalog_dir`` 的生效目录：空 = 默认 ``SKILLS_DIR``；
-    相对路径按项目根解析。"""
+def validate_catalog_dir(
+    configured: str,
+    *,
+    skills_root: Path | None = None,
+    check_filesystem: bool = True,
+) -> Path:
+    """Validate and resolve ``[skills] catalog_dir`` inside the controlled skills root.
+
+    Empty/whitespace returns ``SKILLS_DIR.resolve()`` (or the provided
+    ``skills_root``). Non-empty values must be relative POSIX paths under the
+    skills directory (``"skills"`` or ``"skills/<subpath>"``) without traversal,
+    escaping or cyclic symlinks, backslashes, drive prefixes, NUL bytes, or home
+    expansion.
+    """
+    if not isinstance(configured, str):
+        raise ValueError("Skill catalog_dir 必须是字符串。")
+    if "\0" in configured:
+        raise ValueError("Skill catalog_dir 不能包含 NUL 字符。")
+    root = SKILLS_DIR if skills_root is None else skills_root
+    if check_filesystem:
+        try:
+            resolved_root = root.resolve()
+        except (OSError, RuntimeError):
+            raise ValueError("Skill catalog_dir 受控根目录无法校验真实路径。") from None
+    else:
+        resolved_root = root
     text = configured.strip()
     if not text:
-        return SKILLS_DIR
-    path = Path(text).expanduser()
-    if not path.is_absolute():
-        path = SKILLS_DIR.parent / path
-    return path
+        return resolved_root
+    if "\\" in text:
+        raise ValueError(f"Skill catalog_dir 必须使用正斜杠：{text}")
+    if text.startswith("~"):
+        raise ValueError(f"Skill catalog_dir 不允许使用 ~ 展开：{text}")
+    if text.startswith("/") or re.match(r"^[A-Za-z]:", text):
+        raise ValueError(f"Skill catalog_dir 必须是受控目录内的相对路径：{text}")
+    parts = [part for part in text.split("/") if part != ""]
+    if not parts:
+        raise ValueError(f"无效的 Skill catalog_dir：{text}")
+    if any(part in (".", "..") for part in parts):
+        raise ValueError(f"Skill catalog_dir 不允许包含 . 或 .. 路径段：{text}")
+    if parts[0] != root.name:
+        raise ValueError(f"Skill catalog_dir 必须位于受控 {root.name} 目录内：{text}")
+
+    candidate = root.joinpath(*parts[1:])
+    if not check_filesystem:
+        return candidate
+
+    base_parent = root.parent
+    current = candidate
+    while current != base_parent and current != current.parent:
+        if os.path.lexists(current):
+            try:
+                real_current = current.resolve(strict=True)
+            except (OSError, RuntimeError):
+                raise ValueError(f"Skill catalog_dir 无法校验真实路径：{text}") from None
+            if real_current != resolved_root and resolved_root not in real_current.parents:
+                raise ValueError(f"Skill catalog_dir 必须位于受控 skills 目录内：{text}")
+        current = current.parent
+
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        raise ValueError(f"Skill catalog_dir 无法校验真实路径：{text}") from None
+    if resolved != resolved_root and resolved_root not in resolved.parents:
+        raise ValueError(f"Skill catalog_dir 必须位于受控 skills 目录内：{text}")
+    return resolved
+
+
+def resolve_catalog_dir(configured: str = "", *, skills_root: Path | None = None) -> Path:
+    """``[skills] catalog_dir`` 的生效目录：空 = 默认 ``SKILLS_DIR``；
+    相对路径经 ``validate_catalog_dir`` 约束在受控 ``skills/`` 目录内。"""
+    return validate_catalog_dir(configured, skills_root=skills_root, check_filesystem=True)
 
 
 def read_configured_catalog_dir(config_path: Path) -> str:
     """Read the published Skill directory from the configuration database."""
     from quickquip.llm.config_service import ConfigService
-    from quickquip.llm.config_document import compile_document
+    from quickquip.llm.config_document import compile_published_document
     if not Path(config_path).exists():
         return ""
-    snapshot = ConfigService(config_path).read("published")
-    config = compile_document(snapshot["document"], revision=snapshot["revision"])
+    service = ConfigService(config_path)
+    snapshot = service.read("published")
+    config = compile_published_document(
+        snapshot["document"],
+        config_dir=service.config_dir,
+        revision=snapshot["revision"],
+    )
     return config.skills.catalog_dir
 
 

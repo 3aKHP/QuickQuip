@@ -36,7 +36,7 @@ from quickquip.llm.provider.scheduler import (
     _ProviderSlotPool,
     provider_slot_pool,
 )
-from quickquip.llm.sanitize import MAX_SAFE_ERROR_LENGTH, sanitize_error_message
+from quickquip.llm.sanitize import MAX_SAFE_ERROR_LENGTH, sanitize_error_message, sanitize_url
 from quickquip.llm.tools import (
     LLMConversationMessage,
     LLMInlineImage,
@@ -483,7 +483,7 @@ class BaseProviderClient:
         )
         self._proxy: str | None = config.proxy or None
         if self._proxy:
-            logger.info("provider %s 启用代理：%s", config.id, self._proxy)
+            logger.info("provider %s 启用代理：%s", config.id, sanitize_url(self._proxy))
         self._image_cache: OrderedDict[str, tuple[float, LLMImageInput]] = OrderedDict()
 
     def _client_kwargs(self, *, stream_read: bool = False) -> dict[str, Any]:
@@ -583,7 +583,10 @@ class BaseProviderClient:
                     raise LoopBudgetExceeded("retry_backoff_deadline") from exc
                 logger.warning(
                     "LLM call failed (attempt %d/%d), retrying in %.1fs: %s",
-                    attempt, policy.max_attempts, delay, exc,
+                    attempt,
+                    policy.max_attempts,
+                    delay,
+                    sanitize_error_message(str(exc)),
                 )
                 async with limit_loop_time(budget):
                     await asyncio.sleep(delay)
@@ -676,22 +679,29 @@ class BaseProviderClient:
                     response.headers.get("content-type", "image/jpeg").split(";")[0].strip()
                 )
                 if not media_type.startswith("image/"):
-                    raise LLMProviderError(f"图片 URL 不是受支持的图片类型：{image_url}")
+                    raise LLMProviderError(
+                        f"图片 URL 不是受支持的图片类型：{sanitize_url(image_url)}"
+                    )
                 raw = response.content
         except httpx.HTTPStatusError as exc:
             detail = exc.response.text
             raise LLMProviderError(
-                f"图片下载失败：HTTP {exc.response.status_code} {detail[:160]}",
+                f"图片下载失败：HTTP {exc.response.status_code} "
+                f"{sanitize_error_message(detail, limit=160)}",
                 status_code=exc.response.status_code,
             ) from exc
         except (httpx.RequestError, httpx.TimeoutException) as exc:
-            raise LLMProviderError(f"图片下载网络错误：{exc}", transport=True) from exc
+            raise LLMProviderError(
+                f"图片下载网络错误：{sanitize_error_message(str(exc))}",
+                transport=True,
+            ) from exc
 
         if not raw:
-            raise LLMProviderError(f"图片内容为空：{image_url}")
+            raise LLMProviderError(f"图片内容为空：{sanitize_url(image_url)}")
         if len(raw) > MAX_IMAGE_BYTES:
             raise LLMProviderError(
-                f"图片过大，当前限制为 {MAX_IMAGE_BYTES // (1024 * 1024)}MB：{image_url}"
+                f"图片过大，当前限制为 {MAX_IMAGE_BYTES // (1024 * 1024)}MB："
+                f"{sanitize_url(image_url)}"
             )
 
         return LLMImageInput(
@@ -721,7 +731,7 @@ class BaseProviderClient:
                 # A single stale/forbidden URL (common for QQ CDN links pulled
                 # from the recent buffer) must not sink the whole request;
                 # skip it so the remaining images and text still go through.
-                logger.warning("provider: 跳过无法下载的图片 %s", image_url)
+                logger.warning("provider: 跳过无法下载的图片 %s", sanitize_url(image_url))
                 continue
             candidates.append(
                 (
@@ -783,7 +793,11 @@ class BaseProviderClient:
         prefix = self.config.base_url.rstrip("/")
         if url.startswith(prefix):
             return new_base.rstrip("/") + url[len(prefix):]
-        logger.warning("LLM fallback: URL %s does not start with base_url %s", url, prefix)
+        logger.warning(
+            "LLM fallback: URL %s does not start with base_url %s",
+            sanitize_url(url),
+            sanitize_url(prefix),
+        )
         return url
 
     def _candidate_urls(self, url: str):
@@ -939,7 +953,9 @@ class BaseProviderClient:
                     error_type=type(exc).__name__,
                     error_message=f"响应非 JSON：{raw[:120]}",
                 )
-                raise LLMProviderError(f"响应非 JSON：{raw[:120]}") from exc
+                raise LLMProviderError(
+                    f"响应非 JSON：{sanitize_error_message(raw, limit=120)}"
+                ) from exc
         except asyncio.CancelledError:
             if trace_task is not None and call_id is None:
                 call_id = await asyncio.shield(trace_task)
@@ -971,7 +987,7 @@ class BaseProviderClient:
                 error_message=f"HTTP {exc.response.status_code} {detail[:240]}",
             )
             raise LLMProviderError(
-                f"HTTP {exc.response.status_code} {detail[:240]}",
+                f"HTTP {exc.response.status_code} {sanitize_error_message(detail, limit=240)}",
                 status_code=exc.response.status_code,
                 http_reject=True,
             ) from exc
@@ -987,7 +1003,10 @@ class BaseProviderClient:
                 error_type=type(exc).__name__,
                 error_message=str(exc),
             )
-            raise LLMProviderError(f"网络错误：{exc}", transport=True) from exc
+            raise LLMProviderError(
+                f"网络错误：{sanitize_error_message(str(exc))}",
+                transport=True,
+            ) from exc
         except LLMProviderError:
             raise
         except Exception as exc:
@@ -1104,7 +1123,7 @@ class BaseProviderClient:
                 error_message=f"HTTP {exc.response.status_code} {detail[:240]}",
             )
             raise LLMProviderError(
-                f"HTTP {exc.response.status_code} {detail[:240]}",
+                f"HTTP {exc.response.status_code} {sanitize_error_message(detail, limit=240)}",
                 status_code=exc.response.status_code,
                 http_reject=True,
             ) from exc
@@ -1120,7 +1139,10 @@ class BaseProviderClient:
                 error_type=type(exc).__name__,
                 error_message=str(exc),
             )
-            raise LLMProviderError(f"网络错误：{exc}", transport=True) from exc
+            raise LLMProviderError(
+                f"网络错误：{sanitize_error_message(str(exc))}",
+                transport=True,
+            ) from exc
         except Exception as exc:
             await finish_http_trace(
                 call_id,

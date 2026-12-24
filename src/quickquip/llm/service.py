@@ -17,6 +17,7 @@ import json
 from datetime import datetime
 import logging
 from pathlib import Path
+import threading
 from time import monotonic
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -32,7 +33,10 @@ from quickquip.common.sensitive_filter import (
 )
 from quickquip.llm.provider.metrics import provider_request_metrics
 from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
-from quickquip.llm.capability_pack import CapabilityPackConcurrencyPool
+from quickquip.llm.capability_pack import (
+    USE_CAPABILITY_TOOL_NAME,
+    CapabilityPackConcurrencyPool,
+)
 
 from quickquip.llm.config import (
     DISABLED_PROVIDER_REPLY,
@@ -110,6 +114,7 @@ from quickquip.llm.provider.moderation import (
     provider_error_log_detail,
 )
 from quickquip.llm.provider.owner import build_response_owner, primary_endpoint_url
+from quickquip.llm.sanitize import sanitize_error_message
 from quickquip.llm.quick_judge import (
     QuickJudgeResult as QuickJudgeResult,  # noqa: F401 — re-exported for callers/tests
     run_quick_judge,
@@ -260,6 +265,8 @@ class LLMService(
         self._scope_gate = ScopeGate()
         self._capability_pack_pool = CapabilityPackConcurrencyPool()
         self._chat_config_revisions: dict[str, int] = {}
+        self._recall_tombstones_lock = threading.Lock()
+        self._recall_tombstones: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._init_error: str | None = None
 
         self._register_builtin_tools()
@@ -274,10 +281,11 @@ class LLMService(
                     self.config_service,
                     CONFIG_LLM_TOML if self.config_path == CONFIG_PATH else None
                 )
-            from quickquip.llm.config_document import compile_document
+            from quickquip.llm.config_document import compile_published_document
             published = self.config_service.read("published")
-            config = compile_document(
-                published["document"], config_dir=self.config_dir,
+            config = compile_published_document(
+                published["document"],
+                config_dir=self.config_dir,
                 revision=published["revision"],
             )
         if self.config_service is not None:
@@ -366,10 +374,11 @@ class LLMService(
     def reload_config(self) -> LLMConfig:
         if self.config_service is None:
             return self.config
-        from quickquip.llm.config_document import compile_document
+        from quickquip.llm.config_document import compile_published_document
         published = self.config_service.read("published")
-        config = compile_document(
-            published["document"], config_dir=self.config_dir,
+        config = compile_published_document(
+            published["document"],
+            config_dir=self.config_dir,
             revision=published["revision"],
         )
         if config.mcp != self.config.mcp:
@@ -477,6 +486,7 @@ class LLMService(
         participants: list[dict[str, str]] | None = None,
         mention_profiles: list[dict[str, str]] | None = None,
         persona_lore: list[object] | tuple[object, ...] | None = None,
+        passive_capability_forbidden: bool = False,
     ) -> dict[str, str]:
         # 时钟唯一注入点：信封以外的 prompt 组装全链路无时钟。返回分段分解，
         # join 由 TurnRequestAssembler 统一执行（字节口径单点）。
@@ -489,7 +499,7 @@ class LLMService(
             participants=participants,
             mention_profiles=mention_profiles,
             persona_lore=persona_lore,
-
+            passive_capability_forbidden=passive_capability_forbidden,
         )
 
     def _collect_mention_profiles(
@@ -698,6 +708,24 @@ class LLMService(
             quoted_sender_name=quoted_sender_name,
             quoted_user_id=quoted_user_id,
         )
+
+    def _loop_missing_or_superseded(self, recorder: TurnRecorder | None) -> bool:
+        if recorder is None or self.store is None:
+            return False
+        handle = recorder.handle
+        try:
+            current_gen, _ = self.store.agent_scope_state(handle.scope_key)
+        except Exception:
+            return False
+        if current_gen != handle.scope_generation:
+            return True
+        loop_exists = getattr(self.store, "loop_exists", None)
+        if callable(loop_exists):
+            try:
+                return not loop_exists(handle.loop_id)
+            except Exception:
+                return False
+        return False
 
     def _begin_agent_recorder(
         self,
@@ -1101,6 +1129,12 @@ class LLMService(
                         metrics.scope_wait_ms = hold.waited_s * 1000
                         if budget is not None:
                             budget.check_deadline()
+                        if request.message_id and self._is_message_recalled(
+                            scope_key, str(request.message_id),
+                        ):
+                            return reply_result(
+                                "", llm_used=False, cancelled_reason="session_invalidated",
+                            )
                         if not self.config.load_error and not self.storage_available:
                             raise SessionStoreError("LLM 会话存储不可用")
                         with ExitStack() as history_reader:
@@ -1190,6 +1224,7 @@ class LLMService(
         fence = ReplyFence(
             scope_key, session, session_generation, self.chat_config_revision(scope_key),
             (settings.provider_id, settings.model, settings.persona_id),
+            message_id=str(request.message_id) if request.message_id else None,
         )
 
         def check_session() -> None:
@@ -1389,6 +1424,15 @@ class LLMService(
             )
             else ()
         )
+        passive_capability_forbidden = (
+            request.trigger_kind in PASSIVE_TRIGGER_KINDS
+            and not self.config.capability_packs.allow_passive
+            and surface_plan.allow_tool_calls
+            and any(
+                spec.name == USE_CAPABILITY_TOOL_NAME
+                for spec in surface_plan.tool_specs
+            )
+        )
         # 装配对象持有当轮上下文；账本 meter 消费 assemble() 后的最终值。
         assembler = TurnRequestAssembler(
             load_history=self._load_scrubbed_history_and_participants,
@@ -1436,6 +1480,7 @@ class LLMService(
             persona=persona,
             compiled_persona=compiled_persona,
             dialogue_examples=compiled_examples,
+            passive_capability_forbidden=passive_capability_forbidden,
         )
 
         # §8.3 先降级再拒绝：超限时锚点强制缩到热水位（付费 miss 一次），
@@ -1560,9 +1605,27 @@ class LLMService(
                     recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
                 raise
 
+        def handle_unexpected_error(exc: Exception) -> ReplyResult:
+            logger.exception(
+                "LLM call raised unexpectedly scope=%s provider=%s model=%s",
+                scope_key, provider.id, llm_request.model,
+            )
+            check_error_session()
+            if recorder is not None:
+                recorder.close(LoopStatus.FAILED, "exception")
+            return reply_result(
+                f"LLM 调用异常：{sanitize_error_message(str(exc))}",
+                llm_used=True,
+                provider_id=provider.id,
+                model=llm_request.model,
+                delivery_fence=fence,
+                images=outbound_images_payload(tool_context),
+            )
+
         if budget is not None:
             budget.check_model_available()
         try:
+            check_session()
             # 拿到群级 persona 后把聊天主链路升级为带人格归因的 scope；
             # scope 生命周期与 provider 调用同处一个函数，退出即复位。
             # group_id 用 scope_key（群聊 = str(chat_id)，私聊 = private:{id}），
@@ -1594,6 +1657,8 @@ class LLMService(
                 expected_generation=session_generation,
                 check_current=check_session,
             )
+            if recorder is not None:
+                fence = replace(fence, loop_id=recorder.handle.loop_id)
             while True:
                 try:
                     # 信封构成缓存：装配最终态已知（预算降级重建后的 assembler），
@@ -1703,6 +1768,28 @@ class LLMService(
             if recorder is not None:
                 recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
             raise
+        except ScopeGenerationMismatch as exc:
+            logger.info(
+                "LLM turn cancelled due to scope generation mismatch scope=%s loop=%s",
+                scope_key,
+                recorder.handle.loop_id if recorder is not None else "-",
+            )
+            if recorder is not None:
+                recorder.close(LoopStatus.INTERRUPTED, "scope_generation_mismatch")
+            raise SessionInvalidated("当前会话已撤回、清空或切换") from exc
+        except LoopNotWritable as exc:
+            if self._loop_missing_or_superseded(recorder):
+                logger.info(
+                    "LLM turn cancelled because loop is gone or superseded "
+                    "scope=%s loop=%s: %s",
+                    scope_key,
+                    recorder.handle.loop_id if recorder is not None else "-",
+                    exc,
+                )
+                if recorder is not None:
+                    recorder.close(LoopStatus.INTERRUPTED, "loop_recalled")
+                raise SessionInvalidated("当前会话已撤回、清空或切换") from exc
+            return handle_unexpected_error(exc)
         except (LoopBudgetExceeded, asyncio.CancelledError) as exc:
             if recorder is not None:
                 if isinstance(exc, LoopBudgetExceeded) or (
@@ -1752,21 +1839,7 @@ class LLMService(
                 images=outbound_images_payload(tool_context),
             )
         except Exception as exc:
-            logger.exception(
-                "LLM call raised unexpectedly scope=%s provider=%s model=%s",
-                scope_key, provider.id, llm_request.model,
-            )
-            check_error_session()
-            if recorder is not None:
-                recorder.close(LoopStatus.FAILED, "exception")
-            return reply_result(
-                f"LLM 调用异常：{exc}",
-                llm_used=True,
-                provider_id=provider.id,
-                model=llm_request.model,
-                delivery_fence=fence,
-                images=outbound_images_payload(tool_context),
-            )
+            return handle_unexpected_error(exc)
 
         final_prepared = recorder.prepared_for(response) if recorder is not None else None
         prepared_reply = finalize_reply(
@@ -1992,6 +2065,8 @@ def _degraded_llm_service(error: Exception) -> LLMService:
     service._scope_gate = ScopeGate()
     service._capability_pack_pool = CapabilityPackConcurrencyPool()
     service._chat_config_revisions = {}
+    service._recall_tombstones_lock = threading.Lock()
+    service._recall_tombstones = OrderedDict()
     return service
 
 

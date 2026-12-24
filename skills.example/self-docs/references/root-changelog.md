@@ -8,6 +8,36 @@
 
 （暂无）
 
+## [1.17.2] - 2026-12-24
+
+本版为 **v1.17「分层工坊／能力编排更新」** 第二个累积维护版本，聚焦 **Web Admin 贴吧图片代理／Markdown／CSP 与技能目录边界加固、凭据与 MCP 运行环境隔离、私聊全局管理命令权限收口、在途撤回取消循环修复，以及 `web.run` 与被动触发能力包调用修复**。
+
+> [!NOTE]
+> **从 `1.17.1` 升级至 `1.17.2` 无数据库 Schema 迁移、无 Docker Compose / 卷契约变更**，支持原地升级与无损回退。升级后请关注以下两项安全行为约束：
+>
+> 1. `settings.skills.catalog_dir` 仅接受空串、`"skills"` 或 `"skills/<子目录>"`（受控 `skills/` 根目录内相对子路径）；若存量已发布配置含非法路径，加载已发布配置时会自动禁用 Skill 并将 `catalog_dir` 重置为空串；若含悬空符号链接，配置加载跳过文件系统校验并由技能扫描降级为空技能清单，以保障服务与后台应用入口可用。
+> 2. 私聊执行 `/llm reload`、`/llm probe`、`/llm mcp reload`、`/llm health verbose`（含 `detail`／`full`）、`/reload_rules` 与 `/reload_personas` 须在 `config/admins.toml` 登记全局管理员身份；人格配置与 `config/generation.toml`（除 `provider.headers` 字符串值外）不展开环境变量插值，MCP `stdio`／`docker` 子进程仅继承最小运行环境变量白名单及显式配置项。
+
+### 变更
+
+- **前端依赖常规更新**：升级 Web Admin 生产依赖（`vue`、`vue-router`、`marked`、`@lucide/vue`、`@vuepic/vue-datepicker` 与本地字体包）及开发工具链（`vite`、`vitest`、`vue-tsc`、`@vitejs/plugin-vue`、`@vue/test-utils`、`happy-dom`）至最新兼容版本。
+
+### 修复
+
+- **修复在途撤回触发 `loop 不存在` 崩溃**：撤回仍在排队、预处理或生成中的触发消息时，通过单轮撤回围栏与 `loop_id` 校验立即静默取消该轮对话并跳过发送工具生成图片，消除群内 `LLM 调用异常：loop=loop_xxxx 不存在` 报错，且不影响同群其他并发成员的正常回复；为并发撤回与后台删行补齐 `StaleRevision` 有界重试。
+- **修复 `web.run` 跨轮定向阅读与部分失败判定**：修复独立搜索在跨轮 `find`／定点 `open` 时因服务端重编引用号导致定向选段与重复阅读提示失配的问题；上游批量检索出现单条错误并仍包含有效结果时，独立保留错误节并附带部分失败计数提示以保留可用结果，同时对瞬态 `HTTP 429` 增加单次有界重试。
+- **修复被动触发轮次反复误调能力包导致预算中断**：在被动唤醒与无聊唤醒的动态轮次上下文中明确禁止调用 `use_capability`（保持静态系统提示词前缀不变），避免被动轮首轮碰壁后额外重试耗尽预算。
+
+### 安全
+
+- **贴吧图片代理、后台 Markdown／CSP 与技能目录边界加固**：`/ops/api/tieba/imgproxy` 收紧为严格域名白名单、公网 IP 校验与连接钉选、禁用重定向、5 MiB 流式上限、位图 MIME 与魔数校验及沙箱 CSP 响应头；Web Admin 全站 CSP 增加 `form-action 'none'`，Markdown 渲染器转义原始 HTML、禁止表单与站内敏感路径（含同源、双重斜杠及百分号编码绕过）并收紧外链属性；`settings.skills.catalog_dir` 约束为受控 `skills/` 根目录内相对子路径，杜绝越界文件读写与删除，并保证失效配置下启动与扫描安全降级。
+- **凭据、诊断与 MCP 运行环境脱敏加固**：移除人格配置与多模态生成配置（除 `provider.headers` 字符串值外）的无限制环境变量插值展开，并同步收敛环境变量消费目录；诊断样本探测结果写入运行状态库（`config_runtime.db`）前统一脱敏认证头与查询凭据并启用历史探测清理，同时为 `llm_trace.db` 及 WAL 伴生文件收紧 `0o600` 权限；将纯标准库脱敏工具收敛至 `quickquip.common.sanitize` 并统一覆盖 LLM 渠道、代理日志、多模态生成、摘要报告、图片预处理、后台动作与 MCP 异常出口；MCP `stdio`／`docker` 子进程与镜像拉取仅继承最小运行环境变量白名单及显式配置项，并脱敏子进程 stderr 日志。
+- **私聊全局管理命令权限收口与探活冷却**：私聊执行 `/llm reload`、`/llm probe`、`/llm mcp reload`、`/llm health verbose`（含 `detail`／`full`）、`/reload_rules` 与 `/reload_personas` 须具备 `config/admins.toml` 登记的全局管理员身份并记录 `ADMIN_TRACE` 审计事件（会话级管理命令权限保持不变）；`/llm probe` 与 `/llm health verbose` 共享 30 秒全局冷却，聊天健康详情输出脱敏宿主机文件路径与环境变量名。
+
+### 预置 Skill 变动
+
+`self-docs` 同步 `docs/admin/skills.md`、`docs/admin/configuration.md`、`docs/admin/global-admins.md`、`docs/user/private-commands.md`、`docs/user/group-commands.md`、`docs/dev/llm-module.md`、`docs/dev/mcp-tutorial.md` 与 `CHANGELOG.md` 等公开文档快照及索引。已安装副本可通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py` 检查，再加 `--apply` 更新；操作见 [Skill 管理](docs/admin/skills.md)。
+
 ## [1.17.1] - 2026-12-22
 
 本版为 **v1.17「分层工坊／能力编排更新」** 首个累积维护版本，聚焦 **宿主联网搜索与能力包协同裁决、托管搜索显式裸链接分享、复读敏感词与语录回执安全加固，以及生产容器独立虚拟环境与哈希生产依赖锁**。
@@ -1316,7 +1346,8 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
 - 初始化项目骨架：NoneBot2 + OneBot V11，规则驱动回复
 - 时区猜测、复读检测、好姐姐接龙、文字 meme 回复
 
-[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.1...HEAD
+[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.2...HEAD
+[1.17.2]: https://github.com/3aKHP/QuickQuip/compare/v1.17.1...v1.17.2
 [1.17.1]: https://github.com/3aKHP/QuickQuip/compare/v1.17.0...v1.17.1
 [1.17.0]: https://github.com/3aKHP/QuickQuip/compare/v1.16.5...v1.17.0
 [1.16.5]: https://github.com/3aKHP/QuickQuip/compare/v1.16.4...v1.16.5

@@ -114,13 +114,22 @@ class SkillsToolMixin:
 
     # ── catalog 扫描与系统提示块 ────────────────────────────────
 
+    def _skills_root(self) -> Path:
+        return self.config_dir.parent / "skills"
+
     def _scan_skill_catalog(self, *, context_window_tokens: int | None):
         config = self.config.skills
-        catalog_dir = resolve_catalog_dir(config.catalog_dir)
+        budget = derive_catalog_budget_bytes(context_window_tokens, config.catalog_max_bytes)
+        try:
+            catalog_dir = resolve_catalog_dir(
+                config.catalog_dir, skills_root=self._skills_root()
+            )
+        except ValueError as exc:
+            logger.warning("skill catalog_dir 无效（%s），按空目录 fail-closed 处理", exc)
+            return build_catalog([], budget_bytes=budget), frozenset(), frozenset()
         installed = scan_skills(catalog_dir)
         self._refresh_preset_drift(catalog_dir)
         skills = self._drop_blocked_skill_descriptions(installed)
-        budget = derive_catalog_budget_bytes(context_window_tokens, config.catalog_max_bytes)
         installed_names = frozenset(skill.name for skill in installed)
         blocked_names = installed_names - {skill.name for skill in skills}
         return build_catalog(skills, budget_bytes=budget), installed_names, blocked_names
@@ -207,7 +216,13 @@ class SkillsToolMixin:
         """
         if not self.config.skills.enabled:
             return "Skill 功能当前未启用，请在 LLM 配置管理中启用。"
-        catalog_dir = resolve_catalog_dir(self.config.skills.catalog_dir)
+        try:
+            catalog_dir = resolve_catalog_dir(
+                self.config.skills.catalog_dir, skills_root=self._skills_root()
+            )
+        except ValueError as exc:
+            logger.warning("skill catalog_dir 无效（%s），按空目录 fail-closed 处理", exc)
+            return render_skill_list([], frozenset(), diverged_names=frozenset())
         skills = self._drop_blocked_skill_descriptions(scan_skills(catalog_dir))
         scope = self.build_chat_scope_key(chat_id, chat_type)
         return render_skill_list(

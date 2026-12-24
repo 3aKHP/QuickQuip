@@ -36,6 +36,7 @@ from quickquip.llm.provider.gemini_recovery import (
     merge_recovery_response,
     sum_recovery_usage,
 )
+from quickquip.llm.sanitize import sanitize_error_message
 from quickquip.llm.usage import _schedule_usage_record
 from quickquip.llm.client_fingerprints.assembly import selected_profile
 from quickquip.llm.client_fingerprints.gemini_policy import (
@@ -541,7 +542,7 @@ class GeminiProviderClient(BaseProviderClient):
             retry_payload = self._project_body(request, downgraded)
             logger.warning(
                 "Gemini rejected thought signature (%s); downgraded %d part(s) and retrying once",
-                exc,
+                sanitize_error_message(str(exc)),
                 changed,
             )
             result, final_url = await post(url, headers, retry_payload)

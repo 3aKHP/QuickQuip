@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -421,3 +422,242 @@ responses_web_run_token_budget = 2400
     assert load_llm_config(source).providers["p1"].responses_web_run_token_budget == 2400
     migrated, _ = migrate_legacy(source)
     assert migrated["providers"][0]["responses_web_run_token_budget"] == 2400
+
+
+def test_web_run_cross_turn_ref_id_matching_and_repeat_guard():
+    """Turn 0 search_query yields turn0search0; Turn 1 find/open uses turn0search0 while
+    upstream returns a freshly numbered turn1view0 section for the same URL."""
+    search_page = (
+        "Doc A (https://example.org/article/)\n\ue200cite\ue202turn0search0\ue201\n"
+        "summary snippet"
+    )
+    page_lines = [
+        f"L{k}: " + ("deep_evidence_hit" if k == 55 else "pad " * 25)
+        for k in range(90)
+    ]
+    turn1_page = (
+        "Doc A (https://example.org/article#section)\n\ue200cite\ue202turn1view0\ue201\n"
+        + "\n".join(page_lines)
+    )
+    turn2_page = (
+        "Doc A (https://example.org/article)\n\ue200cite\ue202turn2view0\ue201\n"
+        + "\n".join(page_lines)
+    )
+    responses = iter([
+        {
+            "output": search_page,
+            "results": [
+                {
+                    "type": "text_result",
+                    "ref_id": "turn0search0",
+                    "title": "Doc A",
+                    "url": "https://example.org/article/",
+                }
+            ],
+        },
+        {
+            "output": turn1_page,
+            "results": [
+                {
+                    "type": "text_result",
+                    "ref_id": "turn1view0",
+                    "title": "Doc A",
+                    "url": "https://example.org/article#section",
+                }
+            ],
+        },
+        {
+            "output": turn2_page,
+            "results": [
+                {
+                    "type": "text_result",
+                    "ref_id": "turn2view0",
+                    "title": "Doc A",
+                    "url": "https://example.org/article",
+                }
+            ],
+        },
+    ])
+
+    async def fake_post(payload):
+        return next(responses)
+
+    run = WebRun(
+        fake_post,
+        "session",
+        "cpa/gpt-6.3-astra",
+        [],
+        directed_reading=True,
+        soft_token_budget=500,
+    )
+    res0 = asyncio.run(run.execute({"search_query": [{"q": "article"}]}))
+    assert not res0.is_error
+
+    # Turn 1 references turn0search0; upstream responds with turn1view0 + #section anchor.
+    res1 = asyncio.run(
+        run.execute({"find": [{"ref_id": "turn0search0", "pattern": "deep_evidence_hit"}]})
+    )
+    assert not res1.is_error
+    assert "deep_evidence_hit" in res1.content
+    assert "endpoint_missing" not in res1.search_metadata["telemetry"].get("unmet_reasons", [])
+    assert "连续重复" not in res1.content
+
+    # Turn 2 repeats the same target via the newly returned ref_id turn1view0.
+    res2 = asyncio.run(
+        run.execute({"find": [{"ref_id": "turn1view0", "pattern": "deep_evidence_hit"}]})
+    )
+    assert "deep_evidence_hit" in res2.content
+    assert "连续重复" in res2.content
+
+
+def test_directed_reading_handles_leading_and_middle_error_sections():
+    """Leading Internal Error () must not trip untrusted_boundaries or starve valid pages."""
+    valid_lines = [
+        f"L{k}: " + ("valid_page_target" if k == 48 else "filler " * 20)
+        for k in range(80)
+    ]
+    leading_error_output = (
+        "Internal Error ()\n\ue200cite\ue202turn8view0\ue201\n"
+        "Upstream fetch failed for first link\n"
+        "Valid Doc (https://example.org/good)\n\ue200cite\ue202turn8view1\ue201\n"
+        + "\n".join(valid_lines)
+    )
+    res = select_directed_output(
+        leading_error_output,
+        {"find": [{"ref_id": "turn0search1", "pattern": "valid_page_target"}]},
+        [
+            {"type": "text_result", "ref_id": "turn8view0", "title": "Internal Error", "url": ""},
+            {
+                "type": "text_result",
+                "ref_id": "turn8view1",
+                "title": "Valid Doc",
+                "url": "https://example.org/good",
+            },
+        ],
+        token_budget=500,
+        estimate_tokens_fn=estimate_tokens,
+        known_ref_to_url={"turn0search1": "https://example.org/good"},
+    )
+    assert "边界未识别" not in res.text
+    assert "Internal Error ()" in res.text
+    assert "valid_page_target" in res.text
+    assert "turn8view1" in res.retained_ranges
+    assert "turn8view0" not in res.retained_ranges
+    assert not any(u["reason"] == "endpoint_missing" for u in res.unmet_operations)
+
+    # Middle error section must stay separate and not swallow or starve neighboring pages.
+    middle_error_output = (
+        "Doc 0 (https://example.org/p0)\n\ue200cite\ue202turn9view0\ue201\n"
+        + "\n".join(f"L{k}: " + ("hit_zero" if k == 50 else "pad " * 16) for k in range(70))
+        + "\nInternal Error ()\n\ue200cite\ue202turn9view1\ue201\n"
+        "Transient error on middle item\n"
+        "Doc 2 (https://example.org/p2)\n\ue200cite\ue202turn9view2\ue201\n"
+        + "\n".join(f"L{k}: " + ("hit_two" if k == 50 else "pad " * 16) for k in range(70))
+    )
+    res_mid = select_directed_output(
+        middle_error_output,
+        {
+            "find": [
+                {"ref_id": "turn9view0", "pattern": "hit_zero"},
+                {"ref_id": "turn9view2", "pattern": "hit_two"},
+            ]
+        },
+        [],
+        token_budget=600,
+        estimate_tokens_fn=estimate_tokens,
+    )
+    assert "hit_zero" in res_mid.text
+    assert "hit_two" in res_mid.text
+    assert "Internal Error ()" in res_mid.text
+    assert "turn9view1" not in res_mid.retained_ranges
+
+
+def test_web_run_ref_cache_eviction_is_bounded():
+    run = WebRun(AsyncMock(), "session", "model", [])
+    run._remember_refs({f"turn0view{i}": f"https://example.org/{i}" for i in range(600)})
+    assert len(run._ref_to_url) == 512
+    assert "turn0view0" not in run._ref_to_url
+    assert "turn0view599" in run._ref_to_url
+
+
+def test_section_header_regex_is_linear_on_malicious_digits():
+    import time
+    from quickquip.search.responses_web import assess_result, extract_ref_url_map
+
+    # Unclosed cite marker with 20,000 digits must not trigger quadratic backtracking.
+    malicious = "Title (https://example.org/x)\n\ue200cite\ue202turn" + ("0" * 20_000)
+    started = time.monotonic()
+    assess_result({"output": malicious, "results": []})
+    extract_ref_url_map(malicious, [])
+    select_directed_output(
+        malicious, {}, [], token_budget=500, estimate_tokens_fn=estimate_tokens,
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+
+
+def test_many_leading_error_sections_do_not_starve_valid_section():
+    error_blocks = [
+        f"Internal Error ()\n\ue200cite\ue202turn1view{i}\ue201\nerr detail {i}"
+        for i in range(24)
+    ]
+    valid_lines = [
+        f"L{k}: " + ("critical_answer_line" if k == 30 else "noise " * 12)
+        for k in range(60)
+    ]
+    text = (
+        "\n".join(error_blocks)
+        + "\nGood Doc (https://example.org/final)\n\ue200cite\ue202turn1view24\ue201\n"
+        + "\n".join(valid_lines)
+    )
+    res = select_directed_output(
+        text,
+        {"find": [{"ref_id": "turn1view24", "pattern": "critical_answer_line"}]},
+        [],
+        token_budget=300,
+        estimate_tokens_fn=estimate_tokens,
+    )
+    assert "critical_answer_line" in res.text
+    assert "turn1view24" in res.retained_ranges
+    assert "上游错误节已按预算省略" in res.text
+    assert estimate_tokens(res.text) <= 300
+
+
+def test_repeat_notice_clipping_sets_truncated_and_subrange_counts_as_repeat():
+    # Craft a doc that fits inside reading_budget on Turn 1 (unclipped), then gets clipped
+    # only when repeat_notice is appended on Turn 2.
+    lines = [f"L{k}: " + ("hit_here " if k == 5 else "word " * 10) for k in range(20)]
+    doc = "Doc (https://example.org/r)\n\ue200cite\ue202turn0view0\ue201\n" + "\n".join(lines)
+    doc_tokens = estimate_tokens(doc)
+
+    async def fake_post(payload):
+        return {
+            "output": doc,
+            "results": [
+                {"type": "text_result", "ref_id": "turn0view0", "url": "https://example.org/r"}
+            ],
+        }
+
+    # Budget leaves room for doc + sources + 16 reserve, but NOT doc + repeat_notice.
+    run = WebRun(
+        fake_post,
+        "session",
+        "cpa/gpt-6.3-astra",
+        [],
+        directed_reading=True,
+        soft_token_budget=doc_tokens + 65,
+    )
+    cmd = {"find": [{"ref_id": "turn0view0", "pattern": "hit_here"}]}
+    out1 = asyncio.run(run.execute(cmd))
+    assert not out1.search_metadata["truncated"]
+
+    # Turn 2: repeat_notice forces clipping -> truncated flags must flip to True.
+    out2 = asyncio.run(run.execute(cmd))
+    assert "连续重复" in out2.content
+    assert out2.search_metadata["truncated"] is True
+    assert out2.search_metadata["telemetry"]["filtered_budgeted"]["truncated"] is True
+
+    # Turn 3 with tighter budget yielding a strict sub-range must still trigger repeat_notice.
+    run.soft_token_budget = max(120, doc_tokens - 40)
+    out3 = asyncio.run(run.execute(cmd))
+    assert "连续重复" in out3.content
