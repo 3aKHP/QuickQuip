@@ -27,6 +27,7 @@ from quickquip.llm.skills.catalog import (
     resolve_skill_file,
     scan_skills,
     utf8_safe_boundary,
+    validate_catalog_dir,
 )
 from quickquip.llm.skills.context import (
     ACTIVATION_STATUS_ACTIVATED,
@@ -138,4 +139,5 @@ __all__ = [
     "search_skill_resources",
     "skill_dir_fingerprint",
     "utf8_safe_boundary",
+    "validate_catalog_dir",
 ]

@@ -116,7 +116,10 @@ def _effective_catalog_dir() -> Path:
     from quickquip.llm.config_service import get_config_service
 
     settings = get_config_service().read("published")["document"]["settings"]["skills"]
-    return resolve_catalog_dir(settings["catalog_dir"])
+    try:
+        return resolve_catalog_dir(settings["catalog_dir"])
+    except ValueError:
+        raise HTTPException(status_code=422, detail="invalid skills catalog_dir") from None
 
 
 def _validate_name(name: str) -> None:
@@ -129,9 +132,17 @@ def _validate_name(name: str) -> None:
 
 def _require_skill_dir(name: str) -> Path:
     _validate_name(name)
-    skill_dir = _effective_catalog_dir() / name
+    catalog_dir = _effective_catalog_dir()
+    real_catalog = catalog_dir.resolve()
+    skill_dir = catalog_dir / name
     if skill_dir.is_symlink() or not skill_dir.is_dir():
         raise HTTPException(status_code=404, detail="skill not found")
+    try:
+        real_skill_dir = skill_dir.resolve(strict=True)
+    except OSError:
+        raise HTTPException(status_code=404, detail="skill not found") from None
+    if real_skill_dir.parent != real_catalog:
+        raise HTTPException(status_code=422, detail="skill directory escapes catalog root")
     return skill_dir
 
 
@@ -477,6 +488,12 @@ def delete_skill(name: str, request: Request):
     catalog_dir = skill_dir.parent
     with _skill_lock(catalog_dir, name):
         skill_dir = _require_skill_dir(name)
+        real_catalog = skill_dir.parent.resolve()
+        if skill_dir.is_symlink() or not skill_dir.is_dir():
+            raise HTTPException(status_code=404, detail="skill not found")
+        real_skill_dir = skill_dir.resolve(strict=True)
+        if real_skill_dir.parent != real_catalog or real_catalog not in real_skill_dir.parents:
+            raise HTTPException(status_code=422, detail="skill directory escapes catalog root")
         shutil.rmtree(skill_dir)
     # 保留锁文件，确保已等待与后续写入者锁定同一个 inode。
     logger.warning("skill deleted via web admin: %s", name)

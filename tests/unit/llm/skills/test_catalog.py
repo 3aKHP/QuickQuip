@@ -431,14 +431,110 @@ def test_read_configured_catalog_dir_uses_published_configuration(tmp_path):
     service = ConfigService(config)
     service.initialize()
     document = service.read()["document"]
-    document["settings"]["skills"]["catalog_dir"] = "/tmp/custom-skills"
+    document["settings"]["skills"]["catalog_dir"] = "skills/custom-skills"
     saved = service.replace(document, service.read()["revision"])
     assert read_configured_catalog_dir(config) == ""
     service.apply(saved["revision"], "test-publication")
     claimed = service.tasks.claim("bot")
     service.publish(claimed["id"], claimed["claim_token"])
-    assert read_configured_catalog_dir(config) == "/tmp/custom-skills"
+    assert read_configured_catalog_dir(config) == "skills/custom-skills"
 
 
 def test_read_configured_catalog_dir_missing_database_uses_default(tmp_path):
     assert read_configured_catalog_dir(tmp_path / "missing.db") == ""
+
+
+# ── validate_catalog_dir / resolve_catalog_dir ───────────────────────
+
+
+@pytest.mark.parametrize(
+    "configured, expected_rel",
+    [
+        ("", ()),
+        ("   ", ()),
+        ("skills", ()),
+        ("skills/", ()),
+        ("skills/custom", ("custom",)),
+        ("skills//nested/sub", ("nested", "sub")),
+    ],
+)
+def test_validate_catalog_dir_accepts_controlled_paths(
+    monkeypatch, tmp_path, configured, expected_rel
+):
+    from quickquip.llm.skills import catalog as skill_catalog
+
+    skills_root = tmp_path / "skills"
+    monkeypatch.setattr(skill_catalog, "SKILLS_DIR", skills_root)
+    expected = skills_root.joinpath(*expected_rel).resolve()
+    assert skill_catalog.validate_catalog_dir(configured) == expected
+    assert skill_catalog.resolve_catalog_dir(configured) == expected
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        "/srv/skills",
+        "/tmp/custom-skills",
+        "~/skills",
+        "~root/skills",
+        "skills/../data",
+        "../skills",
+        "skills/./custom",
+        "skills\\custom",
+        "C:skills",
+        "C:/skills",
+        "skills\x00evil",
+        "other",
+        "data/skills",
+    ],
+)
+def test_validate_catalog_dir_rejects_unsafe_paths(monkeypatch, tmp_path, configured):
+    from quickquip.llm.skills import catalog as skill_catalog
+
+    skills_root = tmp_path / "skills"
+    monkeypatch.setattr(skill_catalog, "SKILLS_DIR", skills_root)
+    with pytest.raises(ValueError):
+        skill_catalog.validate_catalog_dir(configured)
+    with pytest.raises(ValueError):
+        skill_catalog.resolve_catalog_dir(configured)
+
+
+def test_validate_catalog_dir_rejects_escaping_and_broken_symlinks(monkeypatch, tmp_path):
+    from quickquip.llm.skills import catalog as skill_catalog
+
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (skills_root / "escape").symlink_to(outside, target_is_directory=True)
+    (skills_root / "dangling").symlink_to(tmp_path / "does-not-exist", target_is_directory=True)
+    monkeypatch.setattr(skill_catalog, "SKILLS_DIR", skills_root)
+
+    with pytest.raises(ValueError):
+        skill_catalog.validate_catalog_dir("skills/escape")
+    with pytest.raises(ValueError):
+        skill_catalog.validate_catalog_dir("skills/escape/nested")
+    with pytest.raises(ValueError):
+        skill_catalog.validate_catalog_dir("skills/dangling")
+
+
+def test_validate_catalog_dir_rejects_symlink_via_config_service(monkeypatch, tmp_path):
+    from quickquip.llm.config_errors import ConfigError
+    from quickquip.llm.config_service import ConfigService
+    from quickquip.llm.skills import catalog as skill_catalog
+
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (skills_root / "escape").symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr(skill_catalog, "SKILLS_DIR", skills_root)
+
+    service = ConfigService(tmp_path / "llm_config.db")
+    service.initialize()
+    for bad in ("/etc", "~/skills", "skills/../outside", "skills/escape"):
+        document = service.read()["document"]
+        document["settings"]["skills"]["catalog_dir"] = bad
+        with pytest.raises(ConfigError) as exc:
+            service.replace(document, service.read()["revision"])
+        assert exc.value.field_path == "settings.skills.catalog_dir"

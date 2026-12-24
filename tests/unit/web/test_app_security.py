@@ -30,7 +30,7 @@ class TestSecurityHeaders:
     EXPECTED = {
         "content-security-policy": "default-src 'self'; img-src 'self' data: https:; "
         "style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
-        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'none'",
         "x-content-type-options": "nosniff",
         "referrer-policy": "no-referrer",
         "x-frame-options": "DENY",

@@ -20,12 +20,15 @@ import re
 import shutil
 from pathlib import Path
 
+import pytest
+
 from plugins.llm_runtime import LLMService
 from plugins.web_search import SearchResponse, SearchResult
 
 import quickquip.llm.service_parts.tools as llm_tools_module
 from quickquip.common.sensitive_filter import SCRUB_PLACEHOLDER
 from quickquip.llm.provider import LLMRequest, LLMResponse
+from quickquip.llm.skills import catalog as skill_catalog
 from quickquip.llm.tools import LLMConversationMessage, LLMToolCall
 from tests.fixtures.configs import MIN_LLM_CONFIG_TOML, write_llm_config_bundle
 from tests.fixtures.sensitive_filter import make_sensitive_filter
@@ -84,8 +87,15 @@ def _service(base_dir: Path, *, tool_max_rounds: int = 2, skills_toml: str = "")
     return LLMService(**bundle)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_skills_dir(monkeypatch, tmp_path):
+    monkeypatch.setattr(skill_catalog, "SKILLS_DIR", tmp_path / "skills")
+
+
 def _catalog_toml(catalog_dir: Path) -> str:
-    return f'[skills]\ncatalog_dir = "{catalog_dir}"\n'
+    if catalog_dir.name == "skills":
+        return '[skills]\ncatalog_dir = "skills"\n'
+    return f'[skills]\ncatalog_dir = "skills/{catalog_dir.name}"\n'
 
 
 def _copy_bundled_skills(catalog_dir: Path) -> None:
@@ -283,8 +293,8 @@ async def test_skill_full_chain_append_only(tmp_path, patch_provider_builder):
 async def test_empty_catalog_byte_identical_to_disabled_baseline(
     tmp_path, patch_provider_builder
 ):
-    empty_catalog = tmp_path / "empty-skills"
-    empty_catalog.mkdir()
+    empty_catalog = tmp_path / "skills" / "empty-skills"
+    empty_catalog.mkdir(parents=True)
     service_disabled = _service(tmp_path / "a", skills_toml="[skills]\nenabled = false\n")
     service_empty = _service(tmp_path / "b", skills_toml=_catalog_toml(empty_catalog))
 
@@ -401,8 +411,8 @@ async def test_search_web_blocked_result_scrubbed_baseline(
     tmp_path, monkeypatch, patch_provider_builder
 ):
     """参照系：search_web 结果含敏感词 → 长文 scrub 标记（既有接缝行为）。"""
-    empty_catalog = tmp_path / "empty-skills"
-    empty_catalog.mkdir()
+    empty_catalog = tmp_path / "skills" / "empty-skills"
+    empty_catalog.mkdir(parents=True)
     service = _service(tmp_path / "svc", skills_toml=_catalog_toml(empty_catalog))
     _patch_pipeline_filter(monkeypatch, tmp_path)
     monkeypatch.setattr(

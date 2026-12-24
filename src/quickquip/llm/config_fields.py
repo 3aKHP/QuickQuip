@@ -9,7 +9,7 @@ from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from quickquip.llm import config as c
 from quickquip.llm.config_errors import ConfigError
-from quickquip.llm.skills import MAX_SCRIPT_TIMEOUT_MS
+from quickquip.llm.skills import MAX_SCRIPT_TIMEOUT_MS, validate_catalog_dir
 
 SETTINGS = {
     "runtime": c.RuntimeConfig,
@@ -195,6 +195,11 @@ def check_fields(raw: Any, cls: type, path: str, *, exclude=()) -> dict:
             reject(f"{path}.{key}", "未知字段")
         rule = f"{path.rsplit('.', 1)[-1]}.{key}"
         check_value(value, annotations[key], f"{path}.{key}", rule)
+        if cls is c.SkillsConfig and key == "catalog_dir":
+            try:
+                validate_catalog_dir(value)
+            except ValueError as exc:
+                reject(f"{path}.{key}", str(exc))
         if cls is c.SkillsConfig and key not in ("enabled", "catalog_dir") and value <= 0:
             reject(f"{path}.{key}", "资源上限须为正整数")
         if key in (
