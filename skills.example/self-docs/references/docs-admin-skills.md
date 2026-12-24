@@ -25,7 +25,7 @@ Skill 是受信任的部署侧扩展资产：部署者将技能包放进 `skills
 在开始前，请先确认 Bot 正在运行、已有正常的 AI 对话能力，并能登录 Web 管理后台：
 1. 进入后台 **“LLM 工坊 → LLM 配置 → 工具与技能 → Skill 运行时”**，查看 **“Skill 目录”**（`settings.skills.catalog_dir`）设置：
    - **留空（默认）**：使用 Bot 项目根目录下的 `skills/`（该目录已被 Git 忽略）。
-   - **填写非空路径**：使用你指定的自定义目录（若填写相对路径，则相对于 Bot 项目根目录解析）。
+   - **填写非空路径**：仅支持受控 `skills/` 根目录及其子目录的相对 POSIX 路径（如 `"skills"` 或 `"skills/custom"`）；绝对路径、`~` 展开、反斜杠、盘符前缀、`.`/`..` 路径段以及逃逸或失效符号链接会被拒绝。
    - **注意**：Skill 文件必须存放在**实际运行 Bot 的那台机器（或对应挂载卷）**上。
 
 ### 2. 复制预置技能包（首次安装）
@@ -45,7 +45,7 @@ Docker 镜像与 Windows 懒人包均随附了 `skills.example/` 示例目录（
   cp -r current/skills.example/self-docs skills/
   ```
 - **Windows 手动操作**：
-  直接在文件资源管理器中创建目标 `skills` 文件夹（或自定义目录），将 `skills.example\self-docs` 整个文件夹复制进去，确认存在 `skills\self-docs\SKILL.md` 即可。
+  直接在文件资源管理器中创建目标 `skills` 文件夹（或其受控子目录），将 `skills.example\self-docs` 整个文件夹复制进去，确认存在 `skills\self-docs\SKILL.md` 即可。
 
 ### 3. 容器化与生产部署的目录挂载规则
 

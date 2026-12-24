@@ -4,8 +4,11 @@ from __future__ import annotations
 import logging
 from types import SimpleNamespace
 
+import pytest
+
 from quickquip.common.sensitive_filter import SensitiveFilter
 from quickquip.llm.epoch import EpochKey
+from quickquip.llm.skills import catalog as skill_catalog
 from quickquip.llm.tools import ToolExecutionContext
 
 from tests.fixtures.configs import MIN_LLM_CONFIG_TOML, write_llm_config_bundle
@@ -28,6 +31,11 @@ def _service(tmp_path, skills_toml: str) -> LLMService:
     return LLMService(**bundle)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_skills_dir(monkeypatch, tmp_path):
+    monkeypatch.setattr(skill_catalog, "SKILLS_DIR", tmp_path / "skills")
+
+
 def _context() -> ToolExecutionContext:
     return ToolExecutionContext(
         group_id=1001,
@@ -42,7 +50,7 @@ def _context() -> ToolExecutionContext:
 def test_empty_catalog_dir_registers_nothing(tmp_path):
     catalog = tmp_path / "skills"
     catalog.mkdir()
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     for name in _TOOL_NAMES:
         assert not svc.tool_registry.has_tool(name)
     assert svc._skills_catalog_block(provider=None, model="gpt-test") == ""
@@ -51,7 +59,7 @@ def test_empty_catalog_dir_registers_nothing(tmp_path):
 def test_nonempty_catalog_registers_at_startup(tmp_path):
     catalog = tmp_path / "skills"
     write_skill(catalog, "demo", "演示。", body="正文\n")
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     for name in _TOOL_NAMES:
         assert svc.tool_registry.has_tool(name)
     block = svc._skills_catalog_block(provider=None, model="gpt-test")
@@ -65,7 +73,7 @@ def test_nonempty_catalog_registers_at_startup(tmp_path):
 def test_hot_deploy_registers_lazily(tmp_path):
     catalog = tmp_path / "skills"
     catalog.mkdir()
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     assert not svc.tool_registry.has_tool("activate_skill")
     write_skill(catalog, "late", "热部署。")
     block = svc._skills_catalog_block(provider=None, model="gpt-test")
@@ -82,7 +90,7 @@ def test_prepare_for_turn_registers_before_specs(tmp_path):
     """
     catalog = tmp_path / "skills"
     catalog.mkdir()
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     assert svc.prepare_surface_skills(provider=None, model="gpt-test")[0] == ""
     write_skill(catalog, "late", "热部署。")
     block, _, _ = svc.prepare_surface_skills(provider=None, model="gpt-test")
@@ -96,7 +104,7 @@ def test_prepare_for_turn_registers_before_specs(tmp_path):
 def test_enum_refreshes_when_catalog_changes(tmp_path):
     catalog = tmp_path / "skills"
     write_skill(catalog, "aaa", "一。")
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     assert svc._skill_registered_names == ["aaa"]
     write_skill(catalog, "bbb", "二。")
     svc._skills_catalog_block(provider=None, model="gpt-test")
@@ -108,7 +116,7 @@ def test_enum_refreshes_when_catalog_changes(tmp_path):
 def test_disabled_skills_everything_off(tmp_path):
     catalog = tmp_path / "skills"
     write_skill(catalog, "demo", "演示。")
-    svc = _service(tmp_path, f'[skills]\nenabled = false\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\nenabled = false\ncatalog_dir = "skills"\n')
     for name in _TOOL_NAMES:
         assert not svc.tool_registry.has_tool(name)
     assert svc._skills_catalog_block(provider=None, model="gpt-test") == ""
@@ -122,7 +130,7 @@ def test_catalog_block_budget_uses_context_window(tmp_path):
     catalog = tmp_path / "skills"
     write_skill(catalog, "aaa", "a" * 200)
     write_skill(catalog, "bbb", "b" * 200)
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     provider = SimpleNamespace(model_context_windows={"gpt-test": 1_000_000})
     large = svc._skills_catalog_block(provider=provider, model="gpt-test")
     assert "- aaa:" in large and "- bbb:" in large
@@ -134,7 +142,7 @@ def test_catalog_block_budget_uses_context_window(tmp_path):
 def test_emptied_catalog_block_disappears_and_handler_fails_closed(tmp_path):
     catalog = tmp_path / "skills"
     root = write_skill(catalog, "demo", "演示。", body="正文\n")
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     assert svc._skills_catalog_block(provider=None, model="gpt-test") != ""
     # 目录清空：块消失；handler 对不存在的名字 fail-closed（不抛异常）
     for child in root.iterdir():
@@ -149,7 +157,7 @@ def test_emptied_catalog_block_disappears_and_handler_fails_closed(tmp_path):
 def test_activate_handler_records_activation(tmp_path):
     catalog = tmp_path / "skills"
     write_skill(catalog, "demo", "演示。", body="正文内容\n")
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     result = svc._tool_activate_skill({"name": "demo"}, _context())
     assert isinstance(result, str)
     assert 'status="activated"' in result
@@ -160,7 +168,7 @@ def test_activate_handler_records_activation(tmp_path):
 def test_format_skill_list(tmp_path):
     catalog = tmp_path / "skills"
     write_skill(catalog, "demo", "演示。")
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     text = svc.format_skill_list(1001, chat_type="group")
     assert "已安装 Skill（1）：" in text
     assert "- demo：演示。" in text
@@ -180,7 +188,7 @@ def test_clear_context_clears_activations(tmp_path):
     """清空会话上下文后激活登记同步作废：重新激活重新注入正文。"""
     catalog = tmp_path / "skills"
     write_skill(catalog, "demo", "演示。", body="正文内容\n")
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     ctx = _context()
     first = svc._tool_activate_skill({"name": "demo"}, ctx)
     assert 'status="activated"' in first
@@ -199,7 +207,7 @@ def test_epoch_advance_clears_activations(tmp_path, monkeypatch):
     """锚点推进（冷场/触顶/行数兜底）时激活注入可能出窗，登记同步清。"""
     catalog = tmp_path / "skills"
     write_skill(catalog, "demo", "演示。", body="正文内容\n")
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     scope = svc.build_chat_scope_key(1001, "group")
     svc._skill_activations.record(scope, "demo", "h")
 
@@ -243,7 +251,7 @@ def test_catalog_drops_blocked_descriptions(tmp_path, monkeypatch):
     catalog = tmp_path / "skills"
     write_skill(catalog, "clean", "正常描述。")
     write_skill(catalog, "dirty", "含 blocked 词。")
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     sensitive = make_sensitive_filter(tmp_path, "block")
     monkeypatch.setattr(
         "quickquip.llm.service_parts.skills._get_sensitive_filter", lambda: sensitive
@@ -262,7 +270,7 @@ def test_catalog_drops_blocked_descriptions(tmp_path, monkeypatch):
 def test_catalog_descriptions_kept_when_filter_not_loaded(tmp_path, monkeypatch):
     catalog = tmp_path / "skills"
     write_skill(catalog, "dirty", "含 blocked 词。")
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     monkeypatch.setattr(
         "quickquip.llm.service_parts.skills._get_sensitive_filter",
         lambda: SensitiveFilter.empty(),
@@ -280,7 +288,7 @@ def test_catalog_block_silent_when_tool_calling_disabled(tmp_path):
         "tool_calling_enabled = true", "tool_calling_enabled = false"
     )
     bundle = write_llm_config_bundle(
-        tmp_path, config_toml=f'{disabled}\n[skills]\ncatalog_dir = "{catalog}"\n'
+        tmp_path, config_toml=f'{disabled}\n[skills]\ncatalog_dir = "skills"\n'
     )
     svc = LLMService(**bundle)
     assert svc._skills_catalog_block(provider=None, model="gpt-test") == ""
@@ -292,7 +300,7 @@ def test_skill_list_drops_blocked_descriptions(tmp_path, monkeypatch):
     catalog = tmp_path / "skills"
     write_skill(catalog, "clean", "正常描述。")
     write_skill(catalog, "dirty", "含 blocked 词。")
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     sensitive = make_sensitive_filter(tmp_path, "block")
     monkeypatch.setattr(
         "quickquip.llm.service_parts.skills._get_sensitive_filter", lambda: sensitive
@@ -313,7 +321,7 @@ def test_reactivate_after_window_shrink_reinjects_body(tmp_path):
 
     catalog = tmp_path / "skills"
     write_skill(catalog, "demo", "演示。", body="独特正文标记 XYZ\n")
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     ctx = _context()  # group_id=1001, chat_type="group"
     scope = svc.build_chat_scope_key(ctx.group_id, ctx.chat_type)
 
@@ -381,7 +389,7 @@ def test_preset_drift_warns_on_transition_and_dedupes(
     write_skill(example, "self-docs", "一致。")
     write_skill(catalog, "self-docs", "一致。")
     monkeypatch.setattr("quickquip.llm.service_parts.skills.SKILLS_EXAMPLE_DIR", example)
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
 
     write_skill(example, "self-docs", "预置 v2。")
     with caplog.at_level(logging.WARNING):
@@ -418,7 +426,7 @@ def test_preset_drift_fail_open_without_example_dir(tmp_path, monkeypatch, caplo
     monkeypatch.setattr(
         "quickquip.llm.service_parts.skills.SKILLS_EXAMPLE_DIR", tmp_path / "no-example"
     )
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     with caplog.at_level(logging.WARNING):
         block = svc._skills_catalog_block(provider=None, model="gpt-test")
     assert "- self-docs: 本地副本。" in block
@@ -430,9 +438,57 @@ def test_format_skill_list_marks_preset_drift(tmp_path, monkeypatch, preset_pair
     write_skill(example, "self-docs", "预置 v2。")
     write_skill(catalog, "self-docs", "预置 v1。")
     monkeypatch.setattr("quickquip.llm.service_parts.skills.SKILLS_EXAMPLE_DIR", example)
-    svc = _service(tmp_path, f'[skills]\ncatalog_dir = "{catalog}"\n')
+    svc = _service(tmp_path, '[skills]\ncatalog_dir = "skills"\n')
     text = svc.format_skill_list(1001, chat_type="group")
     assert (
         "- self-docs：预置 v1。"
         "（与当前版本预置不同，可运行 scripts/maintenance/sync_preset_skills.py 更新）" in text
     )
+
+
+def test_post_publish_dangling_symlink_fails_closed_at_boot_and_scan(tmp_path, caplog):
+    skills_root = tmp_path / "skills"
+    custom = skills_root / "custom"
+    write_skill(custom, "demo", "演示。")
+    bundle = write_llm_config_bundle(
+        tmp_path, config_toml=f'{MIN_LLM_CONFIG_TOML}\n[skills]\ncatalog_dir = "skills/custom"\n'
+    )
+    # Replace published subdirectory with a dangling symlink after publish.
+    import shutil
+    shutil.rmtree(custom)
+    custom.symlink_to(tmp_path / "missing-target", target_is_directory=True)
+
+    with caplog.at_level(logging.WARNING):
+        svc = LLMService(**bundle)
+        block, installed, blocked = svc.prepare_surface_skills(provider=None, model="gpt-test")
+        skill_list = svc.format_skill_list(1001, chat_type="group")
+
+    assert block == ""
+    assert installed == frozenset()
+    assert blocked == frozenset()
+    assert "demo" not in skill_list
+    assert any("fail-closed" in rec.getMessage() for rec in caplog.records)
+
+
+def test_historical_invalid_catalog_dir_degrades_cleanly_at_boot(tmp_path, monkeypatch, caplog):
+    from copy import deepcopy
+    from quickquip.llm.config_service import ConfigService
+
+    bundle = write_llm_config_bundle(tmp_path, config_toml=MIN_LLM_CONFIG_TOML)
+    real_read = ConfigService.read
+
+    def _legacy_read(self, revision="draft"):
+        snapshot = real_read(self, revision)
+        if revision == "published":
+            snapshot = deepcopy(snapshot)
+            snapshot["document"]["settings"]["skills"]["catalog_dir"] = "/srv/skills"
+        return snapshot
+
+    monkeypatch.setattr(ConfigService, "read", _legacy_read)
+    with caplog.at_level(logging.WARNING):
+        svc = LLMService(**bundle)
+
+    assert svc.config.skills.enabled is False
+    assert svc.config.skills.catalog_dir == ""
+    assert not svc.tool_registry.has_tool("activate_skill")
+    assert any("降级启动" in rec.getMessage() for rec in caplog.records)

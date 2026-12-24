@@ -137,11 +137,13 @@ async def archive_service(tmp_path, monkeypatch):
         settings["runtime"].update(
             enabled=True, tool_calling_enabled=True, default_provider="main",
         )
+        from quickquip.llm.skills import catalog as skill_catalog
         from tests.unit.llm.skills.conftest import write_skill
 
         skills_dir = tmp_path / "skills"
+        monkeypatch.setattr(skill_catalog, "SKILLS_DIR", skills_dir)
         write_skill(skills_dir, "archive-guide", body="引用馆藏指南正文。")
-        settings["skills"]["catalog_dir"] = str(skills_dir)
+        settings["skills"]["catalog_dir"] = "skills"
         settings["mcp"] = {"enabled": True, "servers": [{"id": "archive"}]}
         settings["capability_packs"] = {
             "enabled": True,

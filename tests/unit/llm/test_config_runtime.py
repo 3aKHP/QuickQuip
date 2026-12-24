@@ -319,16 +319,19 @@ async def test_model_override_is_used_in_actual_quick_judge_request(llm_service,
 
 
 async def test_skill_directory_change_keeps_old_task_bindings(llm_service, tmp_path, monkeypatch):
+    from quickquip.llm.skills import catalog as skill_catalog
     from quickquip.llm.tools import ToolExecutionContext
     from tests.unit.llm.skills.conftest import write_skill
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
-    old_dir, new_dir = tmp_path / "old-skills", tmp_path / "new-skills"
+    skills_root = tmp_path / "skills"
+    monkeypatch.setattr(skill_catalog, "SKILLS_DIR", skills_root)
+    old_dir, new_dir = skills_root / "old-skills", skills_root / "new-skills"
     write_skill(old_dir, "demo", body="old instructions", files={"references/a.md": "OLD-ASSET"})
     write_skill(new_dir, "demo", body="new instructions", files={"references/a.md": "NEW-ASSET"})
     write_skill(new_dir, "new-only", body="new extra skill")
     runtime = llm_service
     runtime.config = replace(runtime.config, skills=replace(
-        runtime.config.skills, catalog_dir=str(old_dir)
+        runtime.config.skills, catalog_dir="skills/old-skills"
     ))
     context = ToolExecutionContext(
         group_id=101, user_id=202, sender_name="test", provider_id="openai-main",
@@ -350,7 +353,7 @@ async def test_skill_directory_change_keeps_old_task_bindings(llm_service, tmp_p
     task = asyncio.create_task(old_task())
     await entered.wait()
     manager = runtime.mcp_manager
-    enqueue(runtime, lambda doc: doc["settings"]["skills"].update(catalog_dir=str(new_dir)))
+    enqueue(runtime, lambda doc: doc["settings"]["skills"].update(catalog_dir="skills/new-skills"))
     await ConfigRuntimeWorker(runtime.config_service, runtime).tick()
     async with runtime.configuration_lease():
         runtime.prepare_surface_skills(provider=None, model="gpt-test")

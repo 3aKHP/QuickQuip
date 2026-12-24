@@ -634,10 +634,13 @@ async def test_moderation_retry_preserves_committed_watermark_after_sibling_clos
 
 
 async def test_skill_activation_checks_each_loops_visible_tool_output(chat, tmp_path, monkeypatch):
+    from quickquip.llm.skills import catalog as skill_catalog
+
     service = chat.service
     catalog = tmp_path / "skills"
     write_skill(catalog, "demo", "Example skill", body="The complete skill body.\n")
-    monkeypatch.setattr(service.config.skills, "catalog_dir", str(catalog))
+    monkeypatch.setattr(skill_catalog, "SKILLS_DIR", catalog)
+    monkeypatch.setattr(service.config.skills, "catalog_dir", "skills")
 
     async def activate(turn, call_id):
         turn.respond("", call=LLMToolCall(call_id, "activate_skill", '{"name":"demo"}'))

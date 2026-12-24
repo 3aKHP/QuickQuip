@@ -279,11 +279,32 @@ class LLMService(
                     CONFIG_LLM_TOML if self.config_path == CONFIG_PATH else None
                 )
             from quickquip.llm.config_document import compile_document
+            from quickquip.llm.config_errors import ConfigError
             published = self.config_service.read("published")
-            config = compile_document(
-                published["document"], config_dir=self.config_dir,
-                revision=published["revision"],
-            )
+            try:
+                config = compile_document(
+                    published["document"],
+                    config_dir=self.config_dir,
+                    revision=published["revision"],
+                    check_skills_filesystem=False,
+                )
+            except ConfigError as exc:
+                if exc.field_path != "settings.skills.catalog_dir":
+                    raise
+                logger.warning(
+                    "已发布配置中的 skills.catalog_dir 无效（%s），将以禁用 Skill 降级启动",
+                    exc.message,
+                )
+                fallback_doc = deepcopy(published["document"])
+                skills_section = fallback_doc.setdefault("settings", {}).setdefault("skills", {})
+                skills_section["enabled"] = False
+                skills_section["catalog_dir"] = ""
+                config = compile_document(
+                    fallback_doc,
+                    config_dir=self.config_dir,
+                    revision=published["revision"],
+                    check_skills_filesystem=False,
+                )
         if self.config_service is not None:
             self.scope_settings = self.config_service.scope_settings
         else:
