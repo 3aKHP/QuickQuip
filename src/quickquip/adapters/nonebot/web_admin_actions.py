@@ -13,6 +13,7 @@ from quickquip.app.web.action_queue import WebAdminAction, action_queue
 from quickquip.chat.daily_briefing import normalize_period
 from quickquip.common.sanitize import sanitize_error_message
 from quickquip.llm.epoch_snapshot import build_epoch_snapshot
+from quickquip.llm.store_parts.agent_records import HistoryMutation, StaleRevision
 
 _SCOPE_KEY_RE = re.compile(r"^(?:\d{5,12}|private:\d{5,15})$")
 _WEB_ADMIN_HEALTH_SCOPE = "__web_admin__"
@@ -124,8 +125,18 @@ async def _execute_runtime_action(action: WebAdminAction) -> dict[str, Any]:
         else:
             deleted = svc.store.delete_turn_by_message_row(scope_key, row_id)
         if deleted:
-            _, revision = svc.store.agent_scope_state(scope_key)
-            svc.store.mutate_history(scope_key, revision, "delete")
+            bump = getattr(svc, "_bump_scope_generation", None)
+            if callable(bump):
+                bump(scope_key, HistoryMutation.DELETE)
+            else:
+                for attempt in range(5):
+                    _, revision = svc.store.agent_scope_state(scope_key)
+                    try:
+                        svc.store.mutate_history(scope_key, revision, HistoryMutation.DELETE)
+                        break
+                    except StaleRevision:
+                        if attempt + 1 >= 5:
+                            raise
         return {"deleted": bool(deleted)}
 
     raise ValueError(f"unknown runtime action: {action.action_type}")

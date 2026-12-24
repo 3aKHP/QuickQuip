@@ -150,11 +150,21 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
             await llm_cmd.finish(svc.format_current(chat_id, chat_type=chat_type))
 
         if tokens[:1] == ["health"]:
+            verbose = len(tokens) > 1 and tokens[1].lower() in {"verbose", "detail", "full"}
+            if verbose:
+                if not _allow_global_management(event, command="/llm health verbose"):
+                    await llm_cmd.finish(_global_management_denied_message(event))
+                remaining = _probe_cooldown_remaining()
+                if remaining > 0:
+                    await llm_cmd.finish(
+                        f"探活冷却中，请 {math.ceil(remaining)} 秒后再试"
+                    )
+                _mark_probe_started()
             await llm_cmd.finish(
                 await svc.format_health(
                     chat_id,
                     chat_type=chat_type,
-                    verbose=len(tokens) > 1 and tokens[1] in {"verbose", "detail", "full"},
+                    verbose=verbose,
                 )
             )
 

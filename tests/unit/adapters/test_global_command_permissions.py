@@ -267,6 +267,93 @@ async def test_llm_probe_cooldown_throttling(monkeypatch):
     assert fake_svc.format_provider_probe.await_count == 2
 
 
+async def test_llm_health_verbose_guard_and_shared_cooldown(monkeypatch, admin_trace):
+    format_health_mock = AsyncMock(return_value="health-ok")
+    fake_svc = _fake_llm_service()
+    fake_svc.format_health = format_health_mock
+    monkeypatch.setattr(llm_cmd_mod, "_ensure_llm_bindings", lambda: None)
+    monkeypatch.setattr(llm_cmd_mod, "get_llm_service", lambda: fake_svc)
+    now = [200.0]
+    monkeypatch.setattr(llm_cmd_mod.time, "monotonic", lambda: now[0])
+
+    matchers = _register_matchers()
+    matcher = matchers["llm"]
+
+    # Plain /llm health stays open to ordinary DM user and does not consume probe cooldown.
+    plain = await _invoke(matcher, _private_event(_ORDINARY_USER, "/llm health"))
+    assert plain == "health-ok"
+    assert format_health_mock.await_args.kwargs["verbose"] is False
+
+    # Verbose aliases are blocked for ordinary DM user.
+    for sub in ("verbose", "detail", "full"):
+        reply = await _invoke(matcher, _private_event(_ORDINARY_USER, f"/llm health {sub}"))
+        assert reply == "仅全局管理员可在私聊执行此操作"
+
+    # Global admin is allowed in DM and emits ADMIN_TRACE; triggers shared 30s probe cooldown.
+    admin_trace.clear()
+    ok = await _invoke(matcher, _private_event(_GLOBAL_ADMIN, "/llm health verbose"))
+    assert ok == "health-ok"
+    assert format_health_mock.await_args.kwargs["verbose"] is True
+    cmd_traces = [p for p in _trace_payloads(admin_trace) if p["kind"] == "global_admin_command"]
+    assert len(cmd_traces) == 1
+    assert cmd_traces[0]["command"] == "/llm health verbose"
+    assert cmd_traces[0]["chat_type"] == "private"
+
+    # Shared cooldown blocks /llm probe immediately afterwards.
+    now[0] = 210.0
+    cooled = await _invoke(matcher, _private_event(_GLOBAL_ADMIN, "/llm probe"))
+    assert "冷却" in cooled
+    assert fake_svc.format_provider_probe.await_count == 0
+
+
+def test_format_health_report_redacts_host_paths_and_api_key_env():
+    from quickquip.llm.health import HealthCheckItem, HealthReport, format_health_report
+
+    report = HealthReport(
+        status="ok",
+        scope_key="1001",
+        chat_type="group",
+        duration_ms=2.0,
+        items=[
+            HealthCheckItem(
+                name="provider",
+                status="ok",
+                summary="ok",
+                details={
+                    "provider_id": "openai-main",
+                    "api_key_env": "SECRET_OPENAI_KEY",
+                    "api_key_status": "set",
+                },
+            ),
+            HealthCheckItem(
+                name="database",
+                status="ok",
+                summary="ok",
+                details={"path": "/opt/secret/llm.db", "exists": True},
+            ),
+            HealthCheckItem(
+                name="knowledge_files",
+                status="ok",
+                summary="ok",
+                details={
+                    "vocab_path": "/opt/secret/vocab.yaml",
+                    "identity_path": "/opt/secret/identities.yaml",
+                    "vocab_exists": True,
+                },
+            ),
+        ],
+    )
+    rendered = format_health_report(report, verbose=True)
+    assert "provider_id: openai-main" in rendered
+    assert "api_key_status: set" in rendered
+    assert "vocab_exists: True" in rendered
+    assert "SECRET_OPENAI_KEY" not in rendered
+    assert "api_key_env" not in rendered
+    assert "/opt/secret/" not in rendered
+    assert "vocab_path" not in rendered
+    assert "identity_path" not in rendered
+
+
 def test_global_command_permissions_uses_no_unexpected_log_errors(caplog):
     with caplog.at_level(logging.ERROR):
         assert admins.is_global_admin(_private_event(_ORDINARY_USER, "/llm probe")) is False

@@ -50,7 +50,7 @@ provider 指 AI 的服务来源（如 Gemini、OpenAI），一个 provider 下�
 |------|------|
 | `/llm status` | 会话是否开启、当前模型等基本信息（`/llm` 不带参数同此） |
 | `/llm current` | 详细配置：当前 provider / 模型 / 人格、记忆与上下文条数 |
-| `/llm health [verbose]` | 各 provider 健康概况；加 `verbose`（或 `detail`、`full`）看逐项细节 |
+| `/llm health [verbose]` | 各 provider 健康概况；加 `verbose`（或 `detail`、`full`）输出详细诊断并触发真实探活（私聊须具备[全局管理员](../admin/global-admins.md)身份，共享 `/llm probe` 30 秒全局冷却） |
 | `/llm providers`、`/llm models [provider]` | 列出可用的模型来源与其下模型 |
 | `/llm personas` | 列出可用人格 |
 | `/llm memory status` | 记忆注入与长期记忆概况 |
@@ -58,7 +58,7 @@ provider 指 AI 的服务来源（如 Gemini、OpenAI），一个 provider 下�
 | `/llm mcp` | 外部工具（MCP）连接状态（`mcp status` 同此） |
 | `/skill list` | 查看已安装的 Skill 与当前会话已激活的项（Skill 是部署者安装的 AI 扩展能力包，见 [Skill 说明](llm-skills.md)） |
 
-改动类子命令私聊中任何人可用；群聊中需要群管理、群主或已登记的[全局管理员](../admin/global-admins.md)身份：
+会话级改动类子命令私聊中任何人可用；群聊中需要群管理、群主或已登记的[全局管理员](../admin/global-admins.md)身份：
 
 | 子命令 | 说明 |
 |------|------|
@@ -77,7 +77,7 @@ provider 指 AI 的服务来源（如 Gemini、OpenAI），一个 provider 下�
 
 | 子命令 | 说明 |
 |------|------|
-| `/llm reload` | 重载已发布 LLM 配置（草稿通过管理后台单独应用），并重置当前会话的上下文条数覆盖 |
+| `/llm reload` | 重载已发布 LLM 配置（草稿通过管理后台单独应用），并重置当前会话的上下文条数覆盖；重载后的探活会发送一条真实模型请求，可能产生费用 |
 | `/llm probe` | 并发探活所有 provider（发送真实模型请求，可能产生费用；全局冷却 30 秒） |
 | `/llm mcp reload` | 拉取 MCP 镜像并重连 |
 
@@ -122,7 +122,7 @@ provider 指 AI 的服务来源（如 Gemini、OpenAI），一个 provider 下�
 |------|------|------|
 | 触发 AI | `/ai` 前缀或 @机器人（需规则开启） | 开启会话后自动响应 |
 | 会话与上下文 | 群内共享上下文，用 `/llm on / off` 开关 AI | 独立会话，支持存档与恢复 |
-| AI 配置修改 | 仅管理员 | 会话级任何人可用；全局管理类（`/llm reload`、`/llm probe`、`/llm mcp reload`、`/reload_rules`、`/reload_personas`）仅全局管理员 |
+| AI 配置修改 | 仅管理员 | 会话级任何人可用；全局管理类（`/llm reload`、`/llm probe`、`/llm mcp reload`、`/llm health verbose`、`/reload_rules`、`/reload_personas`）仅全局管理员 |
 | 记忆管理 | 仅管理员（全群共享） | 任何人（个人独立） |
 | 群语录（`/quote`）与离线留言（`/tell`） | 可用 | 不可用 |
 | 群历史查询（`/llm history`） | 可用（按群开启） | 不可用 |

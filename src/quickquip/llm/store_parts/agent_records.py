@@ -2056,7 +2056,7 @@ class AgentRecordsStoreMixin:
             conn.close()
 
     def delete_loop_by_anchor(self, scope_key: str, anchor_row_id: int) -> bool:
-        """按 user 触发行删除整个 Loop，并同事务推进 generation/history_revision（§9.3）。"""
+        """按 user 触发行删除整个 Loop（§9.3）。"""
         if self._unavailable:
             raise RuntimeError("LLM存储 数据库不可用")
         conn = self._connect()
@@ -2070,15 +2070,6 @@ class AgentRecordsStoreMixin:
                 conn.commit()
                 return False
             self._delete_whole_loop(conn, row["loop_id"])
-            conn.execute(
-                "INSERT OR IGNORE INTO agent_scopes (scope_key) VALUES (?)", (scope_key,)
-            )
-            conn.execute(
-                "UPDATE agent_scopes "
-                "SET generation = generation + 1, history_revision = history_revision + 1 "
-                "WHERE scope_key = ?",
-                (scope_key,),
-            )
             conn.commit()
             return True
         except BaseException:

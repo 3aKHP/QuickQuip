@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 
 from quickquip.llm.config import REASONING_EFFORT_CHOICES, ProviderConfig
 from quickquip.llm.epoch import EpochKey
@@ -8,8 +9,52 @@ from quickquip.llm.session import SessionInvalidated
 from quickquip.llm.settings import DeliveryDomain, resolve_group_settings
 from quickquip.llm.store_parts.agent_records import HistoryMutation, StaleRevision
 
+_RECALL_TOMBSTONE_MAX = 2048
+_RECALL_TOMBSTONE_TTL_S = 1800.0
+
 
 class StateMixin:
+    def _prune_recall_tombstones_locked(self, now: float) -> None:
+        cutoff = now - _RECALL_TOMBSTONE_TTL_S
+        while self._recall_tombstones:
+            oldest_key, oldest_ts = next(iter(self._recall_tombstones.items()))
+            if oldest_ts <= cutoff or len(self._recall_tombstones) > _RECALL_TOMBSTONE_MAX:
+                self._recall_tombstones.pop(oldest_key, None)
+            else:
+                break
+
+    def _mark_message_recalled(self, scope_key: str, message_id: str) -> None:
+        msg_id = str(message_id or "").strip()
+        if not msg_id:
+            return
+        now = time.monotonic()
+        key = (str(scope_key), msg_id)
+        with self._recall_tombstones_lock:
+            self._recall_tombstones[key] = now
+            self._recall_tombstones.move_to_end(key)
+            self._prune_recall_tombstones_locked(now)
+
+    def _is_message_recalled(self, scope_key: str, message_id: str) -> bool:
+        msg_id = str(message_id or "").strip()
+        if not msg_id:
+            return False
+        now = time.monotonic()
+        key = (str(scope_key), msg_id)
+        with self._recall_tombstones_lock:
+            ts = self._recall_tombstones.get(key)
+            if ts is None:
+                return False
+            if now - ts > _RECALL_TOMBSTONE_TTL_S:
+                self._recall_tombstones.pop(key, None)
+                return False
+            return True
+
+    def _clear_recall_tombstones_for_scope(self, scope_key: str) -> None:
+        target = str(scope_key)
+        with self._recall_tombstones_lock:
+            for key in [k for k in self._recall_tombstones if k[0] == target]:
+                self._recall_tombstones.pop(key, None)
+
     def assert_reply_current(self, fence: ReplyFence) -> None:
         self.store.assert_chat_session(fence.scope_key, fence.session, fence.generation)
         if fence.config_revision != self.chat_config_revision(fence.scope_key):
@@ -17,6 +62,10 @@ class StateMixin:
         settings = resolve_group_settings(self.scope_settings, self._config, fence.scope_key)
         if (settings.provider_id, settings.model, settings.persona_id) != fence.binding:
             raise SessionInvalidated("当前会话的模型或人格已切换")
+        if fence.message_id and self._is_message_recalled(fence.scope_key, fence.message_id):
+            raise SessionInvalidated("当前消息已撤回")
+        if fence.loop_id and self.store is not None and not self.store.loop_exists(fence.loop_id):
+            raise SessionInvalidated("当前会话轮次已撤回或删除")
 
     def chat_config_revision(self, scope_key: str) -> int:
         return self._chat_config_revisions.get(scope_key, 0)
@@ -428,6 +477,7 @@ class StateMixin:
         evictions = self._epochs.capture_scope_evictions(scope_key, self.store)
         deleted = self.store.clear_chat_session(scope_key)
         self._clear_session_caches(scope_key, evictions)
+        self._clear_recall_tombstones_for_scope(scope_key)
         return deleted
 
     def _bump_scope_generation(self, scope_key: str, mutation: str) -> None:
@@ -447,6 +497,8 @@ class StateMixin:
 
     def delete_message_from_context(self, scope_key: str, message_id: str) -> bool:
         """撤回/删除入口（§9.2/§9.3）：先按 QQ receipt 定位确切 delivery。"""
+        if message_id:
+            self._mark_message_recalled(scope_key, message_id)
         if self.store is None:
             return False
         delivery = self.store.lookup_delivery(scope_key, message_id)
@@ -456,24 +508,26 @@ class StateMixin:
                 self._bump_scope_generation(scope_key, HistoryMutation.RECALL)
                 return True
         # 兼容回退：按平台 message_id 匹配主表行（legacy 行/兼容列）。
+        # 单消息删除走 per-turn tombstone / loop_id 围栏与 revision-only 屏障，
+        # 不推进 scope 级 generation，避免误伤同群并发的无关回复。
         rows = self.store.conversation_rows_by_message_id(scope_key, message_id)
         deleted_any = False
-        needs_generation_bump = False
         for row in rows:
             if row["agent_loop_id"] is None:
-                if self.store.delete_unrecorded_conversation_row(scope_key, int(row["id"])):
-                    deleted_any = True
-                    needs_generation_bump = True
+                deleted_any = self.store.delete_unrecorded_conversation_row(
+                    scope_key, int(row["id"]),
+                ) or deleted_any
             elif row["role"] == "user":
-                # 群友撤回触发消息：整 Loop 删除已在同一事务内递增 generation（§9.3）。
-                if self.store.delete_loop_by_anchor(scope_key, int(row["id"])):
-                    deleted_any = True
+                deleted_any = (
+                    self.store.delete_loop_by_anchor(scope_key, int(row["id"])) or deleted_any
+                )
             else:
-                if self.store.delete_turn_by_message_row(scope_key, int(row["id"])):
-                    deleted_any = True
-                    needs_generation_bump = True
-        if needs_generation_bump:
-            self._bump_scope_generation(scope_key, HistoryMutation.RECALL)
+                deleted_any = (
+                    self.store.delete_turn_by_message_row(scope_key, int(row["id"]))
+                    or deleted_any
+                )
+        if deleted_any:
+            self._bump_scope_generation(scope_key, HistoryMutation.DELETE)
         buf_deleted = (
             self.recent_message_buffer.remove_by_message_id(scope_key, message_id)
             if self.recent_message_buffer and not delivery

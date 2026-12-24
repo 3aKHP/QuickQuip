@@ -41,7 +41,7 @@ def _seed_running_loop(store, scope_key: str, message_id: str, text: str = "hell
     return handle, int(anchor)
 
 
-def test_delete_loop_by_anchor_atomically_bumps_generation_and_revision(llm_service):
+def test_delete_loop_by_anchor_preserves_scope_generation(llm_service):
     store = llm_service.store
     scope = "1001"
     handle, anchor = _seed_running_loop(store, scope, "msg-anchor-1")
@@ -49,29 +49,29 @@ def test_delete_loop_by_anchor_atomically_bumps_generation_and_revision(llm_serv
 
     assert store.delete_loop_by_anchor(scope, anchor) is True
     assert store.loop_exists(handle.loop_id) is False
-    assert store.agent_scope_state(scope) == (1, 1)
+    # Single-loop deletion does not bump scope-wide generation or revision.
+    assert store.agent_scope_state(scope) == (0, 0)
 
-    # Deleting a non-existent anchor does not bump generation or revision.
     assert store.delete_loop_by_anchor(scope, anchor) is False
-    assert store.agent_scope_state(scope) == (1, 1)
+    assert store.agent_scope_state(scope) == (0, 0)
 
 
-def test_delete_message_from_context_uses_recall_without_double_bump(llm_service):
+def test_delete_message_from_context_marks_tombstone_and_bumps_revision_only(llm_service):
     store = llm_service.store
     scope = "1001"
 
-    # Anchor deletion bumps generation exactly once.
     _seed_running_loop(store, scope, "msg-anchor-2")
     assert store.agent_scope_state(scope) == (0, 0)
     assert llm_service.delete_message_from_context(scope, "msg-anchor-2") is True
-    assert store.agent_scope_state(scope) == (1, 1)
+    assert store.agent_scope_state(scope) == (0, 1)
+    assert llm_service._is_message_recalled(scope, "msg-anchor-2") is True
 
-    # Unrecorded row deletion still bumps generation via HistoryMutation.RECALL.
     store.append_conversation_message(
         scope, "2002", "user", "unrecorded", message_id="msg-unrec-1",
     )
     assert llm_service.delete_message_from_context(scope, "msg-unrec-1") is True
-    assert store.agent_scope_state(scope) == (2, 2)
+    assert store.agent_scope_state(scope) == (0, 2)
+    assert llm_service._is_message_recalled(scope, "msg-unrec-1") is True
 
 
 def test_bump_scope_generation_retries_on_stale_revision(llm_service, monkeypatch):
@@ -175,7 +175,8 @@ async def test_recall_inflight_anchor_cancels_cleanly_without_images(
     assert result["reply"] == ""
     assert result.get("images", []) == []
     assert result["cancelled_reason"] == "session_invalidated"
-    assert llm_service.store.agent_scope_state(scope)[0] == 1
+    # Per-turn fence cancels without bumping scope-wide generation.
+    assert llm_service.store.agent_scope_state(scope) == (0, 1)
 
 
 async def test_commit_turn_loop_not_writable_after_recall_degrades_to_cancellation(
@@ -326,3 +327,134 @@ async def test_concurrent_recall_during_tool_wait_is_safe(
     assert result["reply"] == ""
     assert result.get("images", []) == []
     assert result["cancelled_reason"] == "session_invalidated"
+
+
+async def test_concurrent_group_recall_cancels_only_target_turn(
+    llm_service, patch_provider_builder,
+):
+    scope = "1001"
+    llm_service.config = replace(
+        llm_service.config,
+        runtime=replace(llm_service.config.runtime, group_max_concurrency=3),
+    )
+    both_entered = asyncio.Event()
+    release = asyncio.Event()
+    entered_count = 0
+
+    class Client:
+        async def complete(self, request):
+            nonlocal entered_count
+            entered_count += 1
+            if entered_count >= 2:
+                both_entered.set()
+            await release.wait()
+            return LLMResponse(
+                text=f"reply-for-{request.messages[-1].content}", model=request.model,
+            )
+
+    patch_provider_builder(lambda _provider: Client())
+    task_a = asyncio.create_task(
+        llm_service.generate_reply(
+            group_id=1001,
+            user_id="2001",
+            sender_name="alice",
+            prompt="msg-a",
+            message_id="mid-a",
+            recent_messages=[],
+        )
+    )
+    task_b = asyncio.create_task(
+        llm_service.generate_reply(
+            group_id=1001,
+            user_id="2002",
+            sender_name="bob",
+            prompt="msg-b",
+            message_id="mid-b",
+            recent_messages=[],
+        )
+    )
+    await asyncio.wait_for(both_entered.wait(), timeout=3)
+    assert llm_service.delete_message_from_context(scope, "mid-a") is True
+    release.set()
+    result_a, result_b = await asyncio.wait_for(asyncio.gather(task_a, task_b), timeout=3)
+
+    assert result_a["reply"] == ""
+    assert result_a.get("images", []) == []
+    assert result_a["cancelled_reason"] == "session_invalidated"
+
+    assert "reply-for-" in result_b["reply"]
+    assert "cancelled_reason" not in result_b
+    # Member B's post-commit delivery fence must remain valid for send_final_reply.
+    llm_service.assert_reply_current(result_b["delivery_fence"])
+    assert llm_service.store.agent_scope_state(scope)[0] == 0
+
+
+async def test_pre_begin_loop_recall_cancels_without_persisting_or_calling_llm(
+    llm_service, patch_provider_builder,
+):
+    scope = "1001"
+    provider_calls = 0
+
+    class Client:
+        async def complete(self, request):
+            nonlocal provider_calls
+            provider_calls += 1
+            return LLMResponse(text="should not run", model=request.model)
+
+    patch_provider_builder(lambda _provider: Client())
+    # Recall happens before generate_reply enters _scope_gate / _begin_agent_recorder.
+    assert llm_service.delete_message_from_context(scope, "pre-mid-1") is False
+    result = await llm_service.generate_reply(
+        group_id=1001,
+        user_id="2002",
+        sender_name="alice",
+        prompt="early recalled",
+        message_id="pre-mid-1",
+        recent_messages=[],
+    )
+
+    assert result["reply"] == ""
+    assert result.get("images", []) == []
+    assert result["cancelled_reason"] == "session_invalidated"
+    assert provider_calls == 0
+    assert llm_service.store.conversation_rows_by_message_id(scope, "pre-mid-1") == []
+
+
+async def test_web_admin_delete_conversation_row_single_revision_and_retry(
+    llm_service, monkeypatch,
+):
+    from quickquip.adapters.nonebot import web_admin_actions
+    from quickquip.app.web.action_queue import WebAdminAction
+
+    scope = "10001"
+    handle, anchor = _seed_running_loop(llm_service.store, scope, "web-msg-1")
+    assert llm_service.store.agent_scope_state(scope) == (0, 0)
+
+    attempts = 0
+    real_mutate = llm_service.store.mutate_history
+
+    def flaky_mutate(scope_key: str, expected_revision: int, mutation: str):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise StaleRevision("transient concurrent edit")
+        return real_mutate(scope_key, expected_revision, mutation)
+
+    monkeypatch.setattr(web_admin_actions, "_ensure_llm_bindings", lambda: None)
+    monkeypatch.setattr(web_admin_actions, "get_llm_service", lambda: llm_service)
+    monkeypatch.setattr(llm_service.store, "mutate_history", flaky_mutate)
+
+    action = WebAdminAction(
+        id="act-1",
+        action_type="delete_conversation_row",
+        payload={"scope_key": scope, "row_id": anchor},
+        status="pending",
+        created_at="2026-12-24T00:00:00+00:00",
+        updated_at="2026-12-24T00:00:00+00:00",
+    )
+    resp = await web_admin_actions._execute_runtime_action(action)
+    assert resp == {"deleted": True}
+    assert attempts == 2
+    assert llm_service.store.loop_exists(handle.loop_id) is False
+    # Revision increments by exactly +1 and scope-wide generation stays unchanged.
+    assert llm_service.store.agent_scope_state(scope) == (0, 1)

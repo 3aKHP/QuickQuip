@@ -394,10 +394,10 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 
 - `/llm status`：查看当前会话的 LLM 开关、触发方式与基本状态。
 - `/llm current`：查看当前会话实际生效的渠道、模型、人格、记忆开关、历史查询开关、短期会话条数与长期记忆条数。
-- `/llm health [verbose|detail|full]`：执行涵盖 `llm_config`、`provider`、`database`、`knowledge_files`、`persona`、`tools`、`mcp`、`search`、`sensitive_filter`、`generation`、`image_preprocessing`、`runtime_bindings` 的 12 项内部健康检查。
-- `/llm reload`（管理员）：重新加载已发布的 LLM 配置快照并重置当前会话手动行数上限，随后向当前生效的渠道／模型发送一条 `max_tokens=16` 的真实探活请求（可能产生微量模型费用；密钥未配置时自动跳过）。
-- `/llm probe`（管理员）：向所有已启用渠道并发发送 `max_tokens=16` 的真实探活请求，汇总可达性与响应耗时（密钥未配置的渠道自动跳过）。
-- `/llm mcp status` / `/llm mcp reload`：查看 MCP 服务装载状态，或由管理员强制拉取最新镜像并重连全部 MCP 服务。
+- `/llm health [verbose|detail|full]`：执行涵盖 `llm_config`、`provider`、`database`、`knowledge_files`、`persona`、`tools`、`mcp`、`search`、`sensitive_filter`、`generation`、`image_preprocessing`、`runtime_bindings` 的 12 项内部健康检查；`verbose`（含 `detail`/`full`）在私聊须经全局管理员门禁（记 `ADMIN_TRACE` 的 `global_admin_command`）并共享 30 秒探活冷却，聊天侧渲染屏蔽宿主路径与 `api_key_env`。
+- `/llm reload`（管理员；私聊仅全局管理员）：重新加载已发布的 LLM 配置快照并重置当前会话手动行数上限，随后向当前生效的渠道／模型发送一条 `max_tokens=16` 的真实探活请求（可能产生微量模型费用；密钥未配置时自动跳过）。
+- `/llm probe`（管理员；私聊仅全局管理员）：向所有已启用渠道并发发送 `max_tokens=16` 的真实探活请求，汇总可达性与响应耗时（密钥未配置的渠道自动跳过；全局冷却 30 秒，放行时私聊记 `global_admin_command` 审计）。
+- `/llm mcp status` / `/llm mcp reload`：查看 MCP 服务装载状态，或由管理员（私聊仅全局管理员）强制拉取最新镜像并重连全部 MCP 服务。
 
 ### 7.2 渠道、模型、人格与输出控制
 

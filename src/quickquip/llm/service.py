@@ -17,6 +17,7 @@ import json
 from datetime import datetime
 import logging
 from pathlib import Path
+import threading
 from time import monotonic
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -264,6 +265,8 @@ class LLMService(
         self._scope_gate = ScopeGate()
         self._capability_pack_pool = CapabilityPackConcurrencyPool()
         self._chat_config_revisions: dict[str, int] = {}
+        self._recall_tombstones_lock = threading.Lock()
+        self._recall_tombstones: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._init_error: str | None = None
 
         self._register_builtin_tools()
@@ -1124,6 +1127,12 @@ class LLMService(
                         metrics.scope_wait_ms = hold.waited_s * 1000
                         if budget is not None:
                             budget.check_deadline()
+                        if request.message_id and self._is_message_recalled(
+                            scope_key, str(request.message_id),
+                        ):
+                            return reply_result(
+                                "", llm_used=False, cancelled_reason="session_invalidated",
+                            )
                         if not self.config.load_error and not self.storage_available:
                             raise SessionStoreError("LLM 会话存储不可用")
                         with ExitStack() as history_reader:
@@ -1213,6 +1222,7 @@ class LLMService(
         fence = ReplyFence(
             scope_key, session, session_generation, self.chat_config_revision(scope_key),
             (settings.provider_id, settings.model, settings.persona_id),
+            message_id=str(request.message_id) if request.message_id else None,
         )
 
         def check_session() -> None:
@@ -1593,9 +1603,27 @@ class LLMService(
                     recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
                 raise
 
+        def handle_unexpected_error(exc: Exception) -> ReplyResult:
+            logger.exception(
+                "LLM call raised unexpectedly scope=%s provider=%s model=%s",
+                scope_key, provider.id, llm_request.model,
+            )
+            check_error_session()
+            if recorder is not None:
+                recorder.close(LoopStatus.FAILED, "exception")
+            return reply_result(
+                f"LLM 调用异常：{sanitize_error_message(str(exc))}",
+                llm_used=True,
+                provider_id=provider.id,
+                model=llm_request.model,
+                delivery_fence=fence,
+                images=outbound_images_payload(tool_context),
+            )
+
         if budget is not None:
             budget.check_model_available()
         try:
+            check_session()
             # 拿到群级 persona 后把聊天主链路升级为带人格归因的 scope；
             # scope 生命周期与 provider 调用同处一个函数，退出即复位。
             # group_id 用 scope_key（群聊 = str(chat_id)，私聊 = private:{id}），
@@ -1627,6 +1655,8 @@ class LLMService(
                 expected_generation=session_generation,
                 check_current=check_session,
             )
+            if recorder is not None:
+                fence = replace(fence, loop_id=recorder.handle.loop_id)
             while True:
                 try:
                     # 信封构成缓存：装配最终态已知（预算降级重建后的 assembler），
@@ -1757,21 +1787,7 @@ class LLMService(
                 if recorder is not None:
                     recorder.close(LoopStatus.INTERRUPTED, "loop_recalled")
                 raise SessionInvalidated("当前会话已撤回、清空或切换") from exc
-            logger.exception(
-                "LLM call raised unexpectedly scope=%s provider=%s model=%s",
-                scope_key, provider.id, llm_request.model,
-            )
-            check_error_session()
-            if recorder is not None:
-                recorder.close(LoopStatus.FAILED, "exception")
-            return reply_result(
-                f"LLM 调用异常：{sanitize_error_message(str(exc))}",
-                llm_used=True,
-                provider_id=provider.id,
-                model=llm_request.model,
-                delivery_fence=fence,
-                images=outbound_images_payload(tool_context),
-            )
+            return handle_unexpected_error(exc)
         except (LoopBudgetExceeded, asyncio.CancelledError) as exc:
             if recorder is not None:
                 if isinstance(exc, LoopBudgetExceeded) or (
@@ -1821,21 +1837,7 @@ class LLMService(
                 images=outbound_images_payload(tool_context),
             )
         except Exception as exc:
-            logger.exception(
-                "LLM call raised unexpectedly scope=%s provider=%s model=%s",
-                scope_key, provider.id, llm_request.model,
-            )
-            check_error_session()
-            if recorder is not None:
-                recorder.close(LoopStatus.FAILED, "exception")
-            return reply_result(
-                f"LLM 调用异常：{sanitize_error_message(str(exc))}",
-                llm_used=True,
-                provider_id=provider.id,
-                model=llm_request.model,
-                delivery_fence=fence,
-                images=outbound_images_payload(tool_context),
-            )
+            return handle_unexpected_error(exc)
 
         final_prepared = recorder.prepared_for(response) if recorder is not None else None
         prepared_reply = finalize_reply(
@@ -2061,6 +2063,8 @@ def _degraded_llm_service(error: Exception) -> LLMService:
     service._scope_gate = ScopeGate()
     service._capability_pack_pool = CapabilityPackConcurrencyPool()
     service._chat_config_revisions = {}
+    service._recall_tombstones_lock = threading.Lock()
+    service._recall_tombstones = OrderedDict()
     return service
 
 
