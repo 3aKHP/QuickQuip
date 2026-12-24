@@ -432,6 +432,12 @@ async def build_health_report(
 # reads these items' details directly from `HealthReport.as_dict()` and
 # bypasses the formatter, so it's unaffected.
 _CHAT_DETAIL_REDACTED_ITEMS = frozenset({"sensitive_filter"})
+_CHAT_DETAIL_REDACTED_KEYS = frozenset({
+    "path",
+    "vocab_path",
+    "identity_path",
+    "api_key_env",
+})
 
 
 def format_health_report(report: HealthReport, *, verbose: bool = False) -> str:
@@ -442,5 +448,7 @@ def format_health_report(report: HealthReport, *, verbose: bool = False) -> str:
         lines.append(f"{item_icon} {item.name}：{item.summary}")
         if verbose and item.details and item.name not in _CHAT_DETAIL_REDACTED_ITEMS:
             for key, value in item.details.items():
+                if key in _CHAT_DETAIL_REDACTED_KEYS:
+                    continue
                 lines.append(f"  - {key}: {value}")
     return "\n".join(lines)

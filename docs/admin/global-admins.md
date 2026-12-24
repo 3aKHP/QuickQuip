@@ -1,6 +1,6 @@
 # 全局管理员
 
-全局管理员按 QQ 号识别，可在机器人所在的任何群使用要求管理员权限的命令。部署者在 `config/admins.toml` 维护名单；群主与群管理继续使用 QQ 群角色授权。
+全局管理员按 QQ 号识别，可在机器人所在的任何群使用要求管理员权限的命令，并在私聊中获准执行全局管理命令（`/llm reload`、`/llm probe`、`/llm mcp reload`、`/llm health verbose`、`/reload_rules`、`/reload_personas`）。部署者在 `config/admins.toml` 维护名单；群主与群管理继续使用 QQ 群角色授权。
 
 ## 权限关系
 
@@ -25,10 +25,11 @@ global_admins = [
 
 ## 审计
 
-应用日志中的 `ADMIN_TRACE` 行记录两类事件，便于回溯：
+应用日志中的 `ADMIN_TRACE` 行记录三类事件，便于回溯：
 
 - `registry_loaded`：注册表加载或热重载生效，含当前名单。
-- `global_admin_unlock`：管理员门禁检查中，全局管理员身份提供授权时（群角色本就足够时不会记录）。
+- `global_admin_unlock`：群聊管理员门禁检查中，全局管理员身份提供授权时（群角色本就足够时不会记录）。
+- `global_admin_command`：全局管理员通过严格门禁执行全局管理命令时，记录 `user_id`、`chat_type`、`group_id`、`command` 与 `ts`。
 
 ## 与 NoneBot 超用户的关系
 

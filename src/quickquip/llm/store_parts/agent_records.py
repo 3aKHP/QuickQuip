@@ -884,6 +884,7 @@ class AgentRecordsStoreMixin:
     def _validate_loop_writable(
         self, conn: sqlite3.Connection, handle: LoopHandle
     ) -> None:
+        self._validate_loop_generation(conn, handle)
         row = conn.execute(
             "SELECT status, closed_at, scope_generation FROM agent_loops WHERE loop_id = ?",
             (handle.loop_id,),
@@ -892,7 +893,16 @@ class AgentRecordsStoreMixin:
             raise LoopNotWritable(f"loop={handle.loop_id} 不存在")
         if row["closed_at"] is not None or row["status"] != LoopStatus.RUNNING:
             raise LoopNotWritable(f"loop={handle.loop_id} 已关闭（{row['status']}）")
-        self._validate_loop_generation(conn, handle)
+
+    def loop_exists(self, loop_id: str) -> bool:
+        """查询 Loop 记录是否仍存在（用于区分撤回删除与其他写异常）。"""
+        if self._unavailable:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM agent_loops WHERE loop_id = ?", (loop_id,)
+            ).fetchone()
+        return row is not None
 
     @staticmethod
     def _validate_loop_generation(conn: sqlite3.Connection, handle: LoopHandle) -> None:

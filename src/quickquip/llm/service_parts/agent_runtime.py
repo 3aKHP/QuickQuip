@@ -45,6 +45,7 @@ from quickquip.llm.search_summary import build_search_summary
 from quickquip.common.sensitive_filter import ScanResult
 from quickquip.llm.store_parts.agent_records import (
     LoopHandle,
+    LoopNotWritable,
     LoopRecordBudgetExceeded,
     ScopeGenerationMismatch,
     TurnRecord,
@@ -402,7 +403,7 @@ class TurnRecorder:
     def on_tool_started(self, execution_id: str) -> None:
         try:
             self._store.mark_tool_started(self._handle, execution_id)
-        except (ScopeGenerationMismatch, LoopRecordBudgetExceeded) as exc:
+        except LoopRecordBudgetExceeded as exc:
             raise DeliveryAborted(str(exc)) from exc
 
     def on_tool_finished(
@@ -444,6 +445,11 @@ class TurnRecorder:
     def close(self, status: LoopStatus, reason: str | None) -> None:
         try:
             self._store.close_loop(self._handle, status, reason or self._terminal_reason)
+        except (LoopNotWritable, ScopeGenerationMismatch):
+            logger.info(
+                "close_loop skipped for deleted or superseded loop=%s",
+                self._handle.loop_id,
+            )
         except Exception:
             logger.exception("close_loop 失败 loop=%s", self._handle.loop_id)
 

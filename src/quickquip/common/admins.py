@@ -3,11 +3,13 @@
 跨群只认 QQ 号，数据源 ``config/admins.toml``（TTL 节流 + mtime/size 戳
 热重载）；群内角色照旧由 OneBot 事件的 ``sender.role`` 提供；私聊事件
 （无 ``group_id``）恒 MEMBER。``has_admin_authority`` 为纯查询谓词；
-``check_admin_authority`` 是唯一的门禁入口，全局身份越界时记审计。
+``check_admin_authority`` 是群管理档门禁入口，全局身份越界时记审计；
+``is_global_admin`` / ``check_global_admin_authority`` 严格判定全局管理员。
 
 审计（v1 轻量口径）：注册表加载/重载生效记 ``registry_loaded``（含名单，
 服务器私有日志留痕授权面变更）；门禁经全局身份越过群角色边界放行时记
-``global_admin_unlock``。群角色正常通过不记，避免噪音。
+``global_admin_unlock``；全局管理员执行高危管理命令时记
+``global_admin_command``。群角色正常通过不记，避免噪音。
 """
 from __future__ import annotations
 
@@ -200,6 +202,31 @@ def message_actor_role(event) -> ActorRole:
     if uid and uid in _registry().snapshot():
         return ActorRole.GLOBAL_ADMIN
     return actor_role(event)
+
+
+def is_global_admin(event) -> bool:
+    """纯查询谓词：发起者是否在全局管理员注册表中（群聊与私聊均生效）。"""
+    uid = str(getattr(event, "user_id", "") or "")
+    return bool(uid and uid in _registry().snapshot())
+
+
+def check_global_admin_authority(event, *, command: str = "") -> bool:
+    """全局管理员门禁入口：群聊与私聊均严格要求命中注册表，放行时记审计。"""
+    if not is_global_admin(event):
+        return False
+    group_id = getattr(event, "group_id", None)
+    is_private = group_id is None
+    _emit_admin_trace(
+        {
+            "kind": "global_admin_command",
+            "user_id": str(getattr(event, "user_id", "") or ""),
+            "chat_type": "private" if is_private else "group",
+            "group_id": None if is_private else str(group_id),
+            "command": command,
+            "ts": time.time(),
+        }
+    )
+    return True
 
 
 def has_admin_authority(event) -> bool:
