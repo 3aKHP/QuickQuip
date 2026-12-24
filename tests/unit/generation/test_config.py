@@ -18,7 +18,7 @@ def test_load_generation_config_from_dedicated_file(tmp_path: Path, monkeypatch)
         textwrap.dedent(
             """
             [image]
-            enabled = "${QQ_IMAGE_ENABLED:-true}"
+            enabled = true
             default_model = "seedream4"
             prompt_blocklist = ["Naked", " gore "]
 
@@ -206,7 +206,7 @@ def test_generation_environment_sections_preserves_raw_references(monkeypatch):
     }
 
 
-def test_generation_section_expansion_result_is_unchanged(monkeypatch):
+def test_generation_section_does_not_expand_arbitrary_fields(monkeypatch):
     monkeypatch.setenv("QQ_OUTER_VALUE", "${QQ_INNER_VALUE}")
     monkeypatch.setenv("QQ_INNER_VALUE", "expanded")
     monkeypatch.delenv("QQ_MISSING_VALUE", raising=False)
@@ -221,13 +221,16 @@ def test_generation_section_expansion_result_is_unchanged(monkeypatch):
 
     section = _read_generation_section(data, "image", "image_generation", lambda raw: raw)
 
-    assert section == {"value": "expanded", "with_default": "fallback"}
+    assert section == {
+        "value": "${QQ_OUTER_VALUE}",
+        "with_default": "${QQ_MISSING_VALUE:-fallback}",
+    }
 
 
-def test_generation_section_legacy_fallback(monkeypatch):
+def test_generation_section_legacy_fallback_preserves_env_tokens(monkeypatch):
     monkeypatch.setenv("QQ_LEGACY_VALUE", "expanded")
     data = {"image_generation": {"value": "${QQ_LEGACY_VALUE:-fallback}"}}
 
     section = _read_generation_section(data, "image", "image_generation", lambda raw: raw)
 
-    assert section == {"value": "expanded"}
+    assert section == {"value": "${QQ_LEGACY_VALUE:-fallback}"}

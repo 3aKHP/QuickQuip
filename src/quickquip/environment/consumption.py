@@ -56,12 +56,12 @@ def _enabled(*values):
 
 
 def _declared_enabled(raw):
-    """Interpret a declared switch with runtime as_bool semantics, or None."""
+    """Interpret a declared literal switch with runtime as_bool semantics."""
     if type(raw) is bool:
         return raw
-    if isinstance(raw, str) and '${' not in raw:
-        return as_bool(raw, default=None)
-    return None
+    if isinstance(raw, str):
+        return as_bool(raw, default=False)
+    return False
 
 
 def _action(scope, enabled, active):
@@ -282,30 +282,27 @@ def _generation_usages(root):
                         action=action, resolution='process',
                         target_kind='environment_name', target_name=declared['name'],
                         delivery='provider_credential', source_kind='generation_file'))
-                for occurrence in environment_occurrences(provider, path=provider_path):
-                    api_key = occurrence['path'].endswith('.api_key_env')
-                    usages.append(_relation(
-                        f'generation.{modality}', 'services.native.generation',
-                        occurrence, 'file', object_id=_literal_id(provider.get('id')),
-                        enabled=enabled,
-                        required=(generation_api_key_required(
-                            modality, provider.get('protocol', '')) if api_key else None),
-                        action=action,
-                        resolution='process' if api_key else 'generation_config',
-                        target_kind='environment_name' if api_key else 'config_field',
-                        target_name=(occurrence['name'] if api_key
-                                     else occurrence['path'].split('.')[-1]),
-                        delivery=('provider_credential' if api_key else 'config_value'),
-                        source_kind='generation_file'))
-            remainder = {key: value for key, value in section.items() if key != 'providers'}
-            for occurrence in environment_occurrences(remainder, path=base):
-                usages.append(_relation(
-                    f'generation.{modality}', 'services.native.generation',
-                    occurrence, 'file', object_id=None, enabled=enabled, required=None,
-                    action=action,
-                    resolution='generation_config', target_kind='config_field',
-                    target_name=occurrence['path'].split('.')[-1],
-                    source_kind='generation_file'))
+                headers = provider.get('headers')
+                if isinstance(headers, dict):
+                    header_values = {
+                        str(key): value
+                        for key, value in headers.items()
+                        if isinstance(value, str)
+                    }
+                    for occurrence in environment_occurrences(
+                        header_values, path=f'{provider_path}.headers'
+                    ):
+                        usages.append(_relation(
+                            f'generation.{modality}', 'services.native.generation',
+                            occurrence, 'file', object_id=_literal_id(provider.get('id')),
+                            enabled=enabled,
+                            required=None,
+                            action=action,
+                            resolution='generation_config',
+                            target_kind='http_header',
+                            target_name=occurrence['path'].split('.')[-1],
+                            delivery='http_header',
+                            source_kind='generation_file'))
         return usages, []
     except (OSError, ValueError, TypeError, RecursionError, tomllib.TOMLDecodeError):
         return [], [{'component': 'generation', 'code': 'directory_source_unavailable'}]

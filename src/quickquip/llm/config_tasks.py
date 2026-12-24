@@ -8,6 +8,9 @@ import uuid
 
 from quickquip.llm.config_store import dumps
 
+MAX_RETAINED_PROBE_OPERATIONS = 100
+PROBE_RESULT_RETENTION_SECONDS = 14 * 24 * 3600
+
 
 def operation(row):
     if row is None:
@@ -117,6 +120,7 @@ class ConfigTaskQueue:
     def finish(self, operation_id, token, status="succeeded", result=None, error=None):
         if status not in ("succeeded", "failed"):
             raise ValueError("finish status must be succeeded or failed")
+        now = time.time()
         with self.store.connect(write=True) as conn:
             self.assert_claim(conn, operation_id, token)
             conn.execute(
@@ -126,11 +130,31 @@ class ConfigTaskQueue:
                     status,
                     dumps(result or {}),
                     dumps(error) if error else None,
-                    time.time(),
+                    now,
                     operation_id,
                 ),
             )
+            self._prune_completed_probes(conn, now=now, keep_id=operation_id)
         return self.get(operation_id)
+
+    @staticmethod
+    def _prune_completed_probes(conn, *, now, keep_id):
+        cutoff = now - PROBE_RESULT_RETENTION_SECONDS
+        conn.execute(
+            """DELETE FROM config_operations
+            WHERE kind='probe' AND status IN ('succeeded','failed','cancelled')
+              AND id != ?
+              AND (
+                updated_at < ?
+                OR id NOT IN (
+                  SELECT id FROM config_operations
+                  WHERE kind='probe' AND status IN ('succeeded','failed','cancelled')
+                  ORDER BY updated_at DESC, created_at DESC, id DESC
+                  LIMIT ?
+                )
+              )""",
+            (keep_id, cutoff, MAX_RETAINED_PROBE_OPERATIONS),
+        )
 
     def cancel(self, operation_id):
         from quickquip.llm.config_document import ConfigError

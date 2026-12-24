@@ -39,6 +39,7 @@ from quickquip.llm.provider import (
     strip_leading_reasoning_content,
 )
 from quickquip.llm.provider.moderation import format_provider_error_reply, provider_error_log_detail
+from quickquip.llm.sanitize import sanitize_error_message
 from quickquip.llm.settings import ResolvedGroupSettings
 from quickquip.llm.tools import LLMConversationMessage
 from quickquip.llm.usage import usage_scope
@@ -241,7 +242,10 @@ async def run_command_single_shot(
         if spec.log_label is not None:
             logger.exception("%s LLM call raised unexpectedly", spec.log_label)
         return _llm_result(
-            spec, f"LLM 调用异常：{exc}", provider_id=provider.id, model=request.model
+            spec,
+            f"LLM 调用异常：{sanitize_error_message(str(exc))}",
+            provider_id=provider.id,
+            model=request.model,
         )
 
     raw_text = strip_leading_reasoning_content(response.text).strip()

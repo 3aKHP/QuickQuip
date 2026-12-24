@@ -13,6 +13,7 @@ from quickquip.chat.period_serializer import (
     build_monthly_chat_input,
     serialize_period_chat,
 )
+from quickquip.common.sanitize import sanitize_error_message
 from quickquip.common.sensitive_filter import (
     DEFAULT_OUTPUT_FALLBACK,
     SensitiveFilter,
@@ -289,7 +290,11 @@ async def _run_summary_cascade(
                     response = await client.complete(req)
             except Exception as exc:
                 hops.append(f"{label}:error={type(exc).__name__}")
-                logger.warning("%s provider error: %s, trying next", prefix, exc)
+                logger.warning(
+                    "%s provider error: %s, trying next",
+                    prefix,
+                    sanitize_error_message(str(exc)),
+                )
                 last_error = exc
                 break
 
@@ -317,11 +322,12 @@ async def _run_summary_cascade(
 
     if remaining < _SENSITIVE_REROLLS:
         raise ReportBlocked()
+    safe_last_error = sanitize_error_message(str(last_error))
     logger.error(
         "%s: group %s 级联全败（%d 跳）：%s；最后错误：%s",
-        feature_label, group_id, len(resolved), "; ".join(hops), last_error,
+        feature_label, group_id, len(resolved), "; ".join(hops), safe_last_error,
     )
-    raise RuntimeError(f"所有模型均调用失败，最后错误：{last_error}")
+    raise RuntimeError(f"所有模型均调用失败，最后错误：{safe_last_error}")
 
 
 @configuration_pricing_entry

@@ -151,7 +151,7 @@ MCP 状态
 }
 ```
 
-机制：QuickQuip 派生子进程，stdin/stdout 上交换 JSON-RPC（按行分隔，自动兼容 `Content-Length` 帧格式），stderr 逐行写入日志；`env` 在当前进程环境之上合并注入。
+机制：QuickQuip 派生子进程，stdin/stdout 上交换 JSON-RPC（按行分隔，自动兼容 `Content-Length` 帧格式），stderr 逐行脱敏后写入日志；子进程仅继承宿主机运行所需的最小环境变量白名单（不含根 `.env` 中的业务凭据），显式配置的 `env` 在该白名单之上合并注入。
 
 验证：`/llm mcp status` 出现 `fetch [stdio] ON tools=N`；子进程的诊断输出可在日志里按 `MCP stderr [fetch]` 检索。
 
@@ -287,7 +287,7 @@ curl -i -sS --max-time 10 -X POST "https://mcp.example.com/mcp" \
 | `command` | `""` | 可执行文件（必填） |
 | `args` | `[]` | 命令参数 |
 | `cwd` | 空 | 子进程工作目录 |
-| `env` | `{}` | 注入子进程的环境变量（在进程环境之上合并） |
+| `env` | `{}` | 注入子进程的环境变量（在最小运行白名单之上合并，不透传根 `.env` 凭据） |
 
 **docker 专属**
 

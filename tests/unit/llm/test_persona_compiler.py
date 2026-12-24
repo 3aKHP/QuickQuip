@@ -359,9 +359,11 @@ models = ["gpt-test"]
     assert only_personas["v3"] == canonical["v3"]
     assert full_legacy.personas["v3"] == canonical["v3"]
     assert full_legacy.personas["v3"].system_prompt == ""
-    assert full_legacy.personas["v3"].shared_host_rules == "群聊规则 live_rule"
+    assert full_legacy.personas["v3"].shared_host_rules == (
+        "群聊规则 ${QQ_SHARED_RULE:-fallback_rule}"
+    )
     assert full_legacy.personas["v3"].shared_style_rules == "群聊风格锚点"
-    assert full_legacy.personas["v3"].extras["identity"]["name"] == "角色 expanded_tag"
+    assert full_legacy.personas["v3"].extras["identity"]["name"] == "角色 ${QQ_CHAR_TAG:-raw_tag}"
 
     preserved = config_legacy.load_llm_config(llm_toml, preserve_env=True)
     assert preserved.personas["v3"].extras["identity"]["name"] == "角色 ${QQ_CHAR_TAG:-raw_tag}"

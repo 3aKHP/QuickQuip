@@ -113,6 +113,7 @@ from quickquip.llm.provider.moderation import (
     provider_error_log_detail,
 )
 from quickquip.llm.provider.owner import build_response_owner, primary_endpoint_url
+from quickquip.llm.sanitize import sanitize_error_message
 from quickquip.llm.quick_judge import (
     QuickJudgeResult as QuickJudgeResult,  # noqa: F401 — re-exported for callers/tests
     run_quick_judge,
@@ -1774,7 +1775,7 @@ class LLMService(
             if recorder is not None:
                 recorder.close(LoopStatus.FAILED, "exception")
             return reply_result(
-                f"LLM 调用异常：{exc}",
+                f"LLM 调用异常：{sanitize_error_message(str(exc))}",
                 llm_used=True,
                 provider_id=provider.id,
                 model=llm_request.model,

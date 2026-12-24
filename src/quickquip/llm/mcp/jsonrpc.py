@@ -11,7 +11,7 @@ import logging
 from typing import Any
 
 from quickquip.llm.mcp.transport import Transport
-from quickquip.llm.mcp.types import MCPError
+from quickquip.llm.mcp.types import MCPError, _sanitize_error_message
 
 logger = logging.getLogger(__name__)
 
@@ -75,8 +75,9 @@ class JsonRpcSession:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("MCP session %s reader stopped: %s", self._server_id, exc)
-            disconnect_reason = f"连接中断：{exc}"
+            safe_error = _sanitize_error_message(exc)
+            logger.warning("MCP session %s reader stopped: %s", self._server_id, safe_error)
+            disconnect_reason = f"连接中断：{safe_error}"
         finally:
             # Single cleanup point: fail all pending futures on any exit.
             # Includes the specific exception cause when available (previously

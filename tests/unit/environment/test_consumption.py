@@ -151,9 +151,7 @@ def test_lifecycle_targets_and_computed_names_are_explicit(tmp_path):
     assert ('environment_name', 'GITHUB_PERSONAL_ACCESS_TOKEN', 'child_env') in targets
     assert ('http_header', 'Authorization', 'http_header') in targets
     assert ('process_argument', 'args', 'process_argument') in targets
-    computed = entry(result, 'KEY_SELECTOR')
-    assert computed['evidence_flags'] == {'computed_name': True}
-    assert computed['relations'][0]['name_kind'] == 'computed_name'
+    assert all(row['name'] != 'KEY_SELECTOR' for row in result['directory'])
     assert entry(result, 'LOCAL_TTS_KEY')['relations'][0]['required'] is False
     assert entry(result, 'ROOT_ONLY')['groups'] == ['unknown.unidentified']
 
@@ -189,16 +187,32 @@ def test_directory_never_returns_source_values_or_defaults(tmp_path):
     assert parameter['default_present'] is True
     assert entry(result, 'MODEL_KEY')['relations'][0]['target_kind'] == 'model_parameters'
     generation_header = entry(result, 'GENERATION_HEADER_KEY')['relations'][0]
-    assert generation_header['target_kind'] == 'config_field'
+    assert generation_header['target_kind'] == 'http_header'
+    assert generation_header['delivery'] == 'http_header'
     assert generation_header['target_name'] == 'X-Key'
 
 
-def test_svg_section_interpolation_is_projected(tmp_path):
-    result = build(tmp_path)
-    svg = entry(result, 'SVG_SWITCH')
-    assert svg['groups'] == ['services.native.generation']
-    assert svg['relations'][0]['component'] == 'generation.svg'
-    assert svg['relations'][0]['enabled'] is None
+def test_non_header_generation_env_references_are_not_projected(tmp_path):
+    write_generation(tmp_path, GENERATION + '''
+[[generation.image.providers]]
+id = "literal-only"
+protocol = "minimax_images"
+base_url = "https://example.test/${NON_HEADER_URL_REF}"
+api_key_env = "LITERAL_ONLY_KEY"
+extra_body = { note = "${NON_HEADER_BODY_REF}" }
+headers = { Authorization = "Bearer ${ALLOWED_HEADER_REF}" }
+''')
+    result = build_directory(tmp_path, [], [])
+    names = {row['name'] for row in result['directory']}
+    assert 'SVG_SWITCH' not in names
+    assert 'NON_HEADER_URL_REF' not in names
+    assert 'NON_HEADER_BODY_REF' not in names
+    assert 'KEY_SELECTOR' not in names
+    assert 'LITERAL_ONLY_KEY' in names
+    allowed = entry(result, 'ALLOWED_HEADER_REF')['relations'][0]
+    assert allowed['target_kind'] == 'http_header'
+    assert allowed['delivery'] == 'http_header'
+    assert allowed['target_name'] == 'Authorization'
 
 
 def test_generation_declared_enabled_follows_runtime_bool_semantics(tmp_path):

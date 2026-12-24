@@ -7,6 +7,7 @@ import asyncio
 from dataclasses import dataclass
 import logging
 
+from quickquip.common.sanitize import sanitize_error_message, sanitize_url
 from quickquip.llm.loop_budget import LoopBudgetExceeded, current_loop_budget
 from quickquip.llm.tools import LLMConversationMessage, LLMInlineImage
 from quickquip.llm.provider import LLMRequest, LLMProviderError
@@ -148,7 +149,7 @@ class VisionImagePreprocessor(ImagePreprocessor):
                         source_url=bounded_urls[i],
                         text_description="",
                         success=False,
-                        error=str(result),
+                        error=sanitize_error_message(str(result)),
                     ))
                 else:
                     descriptions.append(result)
@@ -182,7 +183,7 @@ class VisionImagePreprocessor(ImagePreprocessor):
                         source_url=image.source_label,
                         text_description="",
                         success=False,
-                        error=str(result),
+                        error=sanitize_error_message(str(result)),
                     ))
                 else:
                     descriptions.append(result)
@@ -231,15 +232,15 @@ class VisionImagePreprocessor(ImagePreprocessor):
                 source_url=image_url,
                 text_description="",
                 success=False,
-                error=str(exc),
+                error=sanitize_error_message(str(exc)),
             )
         except Exception as exc:
-            logger.exception("Unexpected error describing image %s", image_url)
+            logger.exception("Unexpected error describing image %s", sanitize_url(image_url))
             return ImageDescription(
                 source_url=image_url,
                 text_description="",
                 success=False,
-                error=str(exc),
+                error=sanitize_error_message(str(exc)),
             )
 
     async def _describe_inline_single(
@@ -285,13 +286,16 @@ class VisionImagePreprocessor(ImagePreprocessor):
                 source_url=image.source_label,
                 text_description="",
                 success=False,
-                error=str(exc),
+                error=sanitize_error_message(str(exc)),
             )
         except Exception as exc:
-            logger.exception("Unexpected error describing inline image %s", image.source_label)
+            logger.exception(
+                "Unexpected error describing inline image %s",
+                sanitize_url(image.source_label),
+            )
             return ImageDescription(
                 source_url=image.source_label,
                 text_description="",
                 success=False,
-                error=str(exc),
+                error=sanitize_error_message(str(exc)),
             )
