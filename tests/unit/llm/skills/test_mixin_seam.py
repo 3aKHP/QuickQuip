@@ -444,3 +444,51 @@ def test_format_skill_list_marks_preset_drift(tmp_path, monkeypatch, preset_pair
         "- self-docs：预置 v1。"
         "（与当前版本预置不同，可运行 scripts/maintenance/sync_preset_skills.py 更新）" in text
     )
+
+
+def test_post_publish_dangling_symlink_fails_closed_at_boot_and_scan(tmp_path, caplog):
+    skills_root = tmp_path / "skills"
+    custom = skills_root / "custom"
+    write_skill(custom, "demo", "演示。")
+    bundle = write_llm_config_bundle(
+        tmp_path, config_toml=f'{MIN_LLM_CONFIG_TOML}\n[skills]\ncatalog_dir = "skills/custom"\n'
+    )
+    # Replace published subdirectory with a dangling symlink after publish.
+    import shutil
+    shutil.rmtree(custom)
+    custom.symlink_to(tmp_path / "missing-target", target_is_directory=True)
+
+    with caplog.at_level(logging.WARNING):
+        svc = LLMService(**bundle)
+        block, installed, blocked = svc.prepare_surface_skills(provider=None, model="gpt-test")
+        skill_list = svc.format_skill_list(1001, chat_type="group")
+
+    assert block == ""
+    assert installed == frozenset()
+    assert blocked == frozenset()
+    assert "demo" not in skill_list
+    assert any("fail-closed" in rec.getMessage() for rec in caplog.records)
+
+
+def test_historical_invalid_catalog_dir_degrades_cleanly_at_boot(tmp_path, monkeypatch, caplog):
+    from copy import deepcopy
+    from quickquip.llm.config_service import ConfigService
+
+    bundle = write_llm_config_bundle(tmp_path, config_toml=MIN_LLM_CONFIG_TOML)
+    real_read = ConfigService.read
+
+    def _legacy_read(self, revision="draft"):
+        snapshot = real_read(self, revision)
+        if revision == "published":
+            snapshot = deepcopy(snapshot)
+            snapshot["document"]["settings"]["skills"]["catalog_dir"] = "/srv/skills"
+        return snapshot
+
+    monkeypatch.setattr(ConfigService, "read", _legacy_read)
+    with caplog.at_level(logging.WARNING):
+        svc = LLMService(**bundle)
+
+    assert svc.config.skills.enabled is False
+    assert svc.config.skills.catalog_dir == ""
+    assert not svc.tool_registry.has_tool("activate_skill")
+    assert any("降级启动" in rec.getMessage() for rec in caplog.records)

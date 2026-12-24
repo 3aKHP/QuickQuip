@@ -113,11 +113,19 @@ class ImportConfirmBody(BaseModel):
 
 def _effective_catalog_dir() -> Path:
     """Resolve the catalog directory from the published database snapshot."""
+    from quickquip.common.paths import CONFIG_DIR
     from quickquip.llm.config_service import get_config_service
 
-    settings = get_config_service().read("published")["document"]["settings"]["skills"]
+    service = get_config_service()
+    settings = service.read("published")["document"]["settings"]["skills"]
+    service_config_dir = getattr(service, "config_dir", None)
+    skills_root = (
+        Path(service_config_dir).parent / "skills"
+        if service_config_dir is not None and Path(service_config_dir) != CONFIG_DIR
+        else None
+    )
     try:
-        return resolve_catalog_dir(settings["catalog_dir"])
+        return resolve_catalog_dir(settings["catalog_dir"], skills_root=skills_root)
     except ValueError:
         raise HTTPException(status_code=422, detail="invalid skills catalog_dir") from None
 

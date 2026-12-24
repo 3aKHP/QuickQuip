@@ -485,6 +485,7 @@ def test_validate_catalog_dir_accepts_controlled_paths(
         "C:/skills",
         "skills\x00evil",
         "other",
+        "skills-sibling",
         "data/skills",
     ],
 )
@@ -499,7 +500,7 @@ def test_validate_catalog_dir_rejects_unsafe_paths(monkeypatch, tmp_path, config
         skill_catalog.resolve_catalog_dir(configured)
 
 
-def test_validate_catalog_dir_rejects_escaping_and_broken_symlinks(monkeypatch, tmp_path):
+def test_validate_catalog_dir_rejects_escaping_broken_and_cyclic_symlinks(monkeypatch, tmp_path):
     from quickquip.llm.skills import catalog as skill_catalog
 
     skills_root = tmp_path / "skills"
@@ -508,6 +509,8 @@ def test_validate_catalog_dir_rejects_escaping_and_broken_symlinks(monkeypatch, 
     outside.mkdir()
     (skills_root / "escape").symlink_to(outside, target_is_directory=True)
     (skills_root / "dangling").symlink_to(tmp_path / "does-not-exist", target_is_directory=True)
+    (skills_root / "loop-a").symlink_to(skills_root / "loop-b", target_is_directory=True)
+    (skills_root / "loop-b").symlink_to(skills_root / "loop-a", target_is_directory=True)
     monkeypatch.setattr(skill_catalog, "SKILLS_DIR", skills_root)
 
     with pytest.raises(ValueError):
@@ -516,6 +519,17 @@ def test_validate_catalog_dir_rejects_escaping_and_broken_symlinks(monkeypatch, 
         skill_catalog.validate_catalog_dir("skills/escape/nested")
     with pytest.raises(ValueError):
         skill_catalog.validate_catalog_dir("skills/dangling")
+    with pytest.raises(ValueError):
+        skill_catalog.validate_catalog_dir("skills/loop-a")
+
+    # check_filesystem=False keeps lexical checks while deferring symlink resolution
+    assert skill_catalog.validate_catalog_dir("skills/escape", check_filesystem=False) == (
+        skills_root / "escape"
+    )
+    with pytest.raises(ValueError):
+        skill_catalog.validate_catalog_dir("skills/../outside", check_filesystem=False)
+    with pytest.raises(ValueError):
+        skill_catalog.validate_catalog_dir("skills-sibling", check_filesystem=False)
 
 
 def test_validate_catalog_dir_rejects_symlink_via_config_service(monkeypatch, tmp_path):
@@ -530,9 +544,9 @@ def test_validate_catalog_dir_rejects_symlink_via_config_service(monkeypatch, tm
     (skills_root / "escape").symlink_to(outside, target_is_directory=True)
     monkeypatch.setattr(skill_catalog, "SKILLS_DIR", skills_root)
 
-    service = ConfigService(tmp_path / "llm_config.db")
+    service = ConfigService(tmp_path / "llm_config.db", config_dir=tmp_path / "config")
     service.initialize()
-    for bad in ("/etc", "~/skills", "skills/../outside", "skills/escape"):
+    for bad in ("/etc", "~/skills", "skills/../outside", "skills/escape", "skills-sibling"):
         document = service.read()["document"]
         document["settings"]["skills"]["catalog_dir"] = bad
         with pytest.raises(ConfigError) as exc:

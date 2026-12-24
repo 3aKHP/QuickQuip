@@ -257,7 +257,10 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
   },
   skills: {
     enabled: { label: '启用 Skill' },
-    catalog_dir: { label: 'Skill 目录', hint: '留空使用项目根目录 skills/。' },
+    catalog_dir: {
+      label: 'Skill 目录',
+      hint: '留空使用项目根目录 skills/；非空仅限受控 skills/ 及其子目录相对路径。',
+    },
     catalog_max_bytes: { label: '目录清单字节上限', unit: '字节' },
     resource_max_bytes: { label: '单资源字节上限', unit: '字节' },
     search_max_results: { label: '检索结果上限' },

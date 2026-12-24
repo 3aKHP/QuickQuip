@@ -81,10 +81,21 @@ describe('renderMarkdown security hardening', () => {
     expect(html).toContain('&lt;iframe')
   })
 
-  it('strips relative, /ops/, protocol-relative, and non-http(s) URLs from links and images', () => {
+  it('strips relative, /ops/ (including encoded/dot/case variants), same-origin, protocol-relative, and non-http(s) URLs', () => {
+    const sameOrigin = `${window.location.origin}/anything`
     const samples = [
       '/ops/api/tieba/imgproxy?url=https%3A%2F%2Fimgsrc.baidu.com%2Fa.png',
       'https://example.com/ops/api/tieba/imgproxy?url=https%3A%2F%2Fimgsrc.baidu.com%2Fa.png',
+      'https://example.com/%6fps/api/tieba/imgproxy?url=https%3A%2F%2Fimgsrc.baidu.com%2Fa.png',
+      'https://example.com/o%70s/api/tieba/imgproxy?url=https%3A%2F%2Fimgsrc.baidu.com%2Fa.png',
+      'https://example.com/ops%2fapi/tieba/imgproxy?url=https%3A%2F%2Fimgsrc.baidu.com%2Fa.png',
+      'https://example.com//ops/api/tieba/imgproxy?url=https%3A%2F%2Fimgsrc.baidu.com%2Fa.png',
+      'https://example.com/OPS/api/tieba/imgproxy?url=https%3A%2F%2Fimgsrc.baidu.com%2Fa.png',
+      'https://example.com/ops',
+      'https://example.com/a/../ops/api/tieba/imgproxy',
+      'https://example.com/%256fps/api/tieba/imgproxy',
+      'https://example.com/%2525256fps/api/tieba/imgproxy',
+      sameOrigin,
       '/relative/path',
       '//evil.example/payload.png',
       'javascript:alert(1)',

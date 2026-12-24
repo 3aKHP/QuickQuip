@@ -163,7 +163,7 @@ async def test_skill_full_chain_append_only(tmp_path, patch_provider_builder):
     catalog_dir = tmp_path / "skills"
     _copy_bundled_skills(catalog_dir)
     service = _service(
-        tmp_path / "svc", tool_max_rounds=8, skills_toml=_catalog_toml(catalog_dir)
+        tmp_path, tool_max_rounds=8, skills_toml=_catalog_toml(catalog_dir)
     )
     client = ScriptedSkillClient(
         script=[
@@ -340,7 +340,7 @@ async def test_catalog_block_static_tail_and_rescan_byte_stable(
 ):
     catalog_dir = tmp_path / "skills"
     _copy_bundled_skills(catalog_dir)
-    service = _service(tmp_path / "svc", skills_toml=_catalog_toml(catalog_dir))
+    service = _service(tmp_path, skills_toml=_catalog_toml(catalog_dir))
     client = ScriptedSkillClient(script=[], final_text="好的。")
     patch_provider_builder(lambda provider: client)
 
@@ -413,7 +413,7 @@ async def test_search_web_blocked_result_scrubbed_baseline(
     """参照系：search_web 结果含敏感词 → 长文 scrub 标记（既有接缝行为）。"""
     empty_catalog = tmp_path / "skills" / "empty-skills"
     empty_catalog.mkdir(parents=True)
-    service = _service(tmp_path / "svc", skills_toml=_catalog_toml(empty_catalog))
+    service = _service(tmp_path, skills_toml=_catalog_toml(empty_catalog))
     _patch_pipeline_filter(monkeypatch, tmp_path)
     monkeypatch.setattr(
         llm_tools_module, "SearXNGSearchClient", lambda *args, **kwargs: _BlockedSearchClient()
@@ -454,7 +454,7 @@ async def test_skill_resource_blocked_content_scrubbed_same_gate(
             )
         },
     )
-    service = _service(tmp_path / "svc", skills_toml=_catalog_toml(catalog_dir))
+    service = _service(tmp_path, skills_toml=_catalog_toml(catalog_dir))
     _patch_pipeline_filter(monkeypatch, tmp_path)
     client = ScriptedSkillClient(
         script=[
@@ -508,7 +508,7 @@ async def test_skill_script_blocked_stdout_replaced_wholesale(
         body="脚本合规测试正文。\n",
         files={"scripts/emit.py": "print('blocked')\n"},
     )
-    service = _service(tmp_path / "svc", skills_toml=_catalog_toml(catalog_dir))
+    service = _service(tmp_path, skills_toml=_catalog_toml(catalog_dir))
     _patch_pipeline_filter(monkeypatch, tmp_path)
     client = ScriptedSkillClient(
         script=[
@@ -561,7 +561,7 @@ async def test_activation_blocked_body_not_recorded_retry_reinjects(
     """
     catalog_dir = tmp_path / "skills"
     write_skill(catalog_dir, "dirty", "拦截测试 skill。", body="正文含 blocked 一词。\n")
-    service = _service(tmp_path / "svc", skills_toml=_catalog_toml(catalog_dir))
+    service = _service(tmp_path, skills_toml=_catalog_toml(catalog_dir))
     sensitive = make_sensitive_filter(tmp_path, "block")
     monkeypatch.setattr(
         "quickquip.llm.tool_result_pipeline._get_sensitive_filter", lambda: sensitive
@@ -609,7 +609,7 @@ async def test_activation_blocked_body_not_recorded_retry_reinjects(
 async def test_hot_deploy_lazy_registration(tmp_path, patch_provider_builder):
     catalog_dir = tmp_path / "skills"
     catalog_dir.mkdir()
-    service = _service(tmp_path / "svc", skills_toml=_catalog_toml(catalog_dir))
+    service = _service(tmp_path, skills_toml=_catalog_toml(catalog_dir))
 
     # 首轮空目录：无 skill 工具、无 catalog 块。
     first = ScriptedSkillClient(script=[], final_text="首轮回答。")

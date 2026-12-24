@@ -456,7 +456,12 @@ def _validate_prompt_placement(provider: dict, path: str) -> None:
             )
 
 
-def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
+def validate_document(
+    document: Any,
+    *,
+    config_dir: Path | None = None,
+    check_skills_filesystem: bool = True,
+) -> dict:
     """Normalize a complete replacement; no secret expansion or silent clamping."""
     allowed = {"format_version", "providers", "style_profiles", "pricing", "routes", "settings"}
     _object(document, "", allowed)
@@ -657,7 +662,19 @@ def validate_document(document: Any, *, config_dir: Path | None = None) -> dict:
         elif name == "capability_packs":
             output["settings"][name] = asdict(parse_capability_packs(raw))
         else:
-            check_fields(raw, cls, "settings." + name, exclude=("model_cascade",))
+            skills_root = (
+                (Path(config_dir).parent / "skills")
+                if name == "skills" and config_dir is not None
+                else None
+            )
+            check_fields(
+                raw,
+                cls,
+                "settings." + name,
+                exclude=("model_cascade",),
+                skills_root=skills_root,
+                check_skills_filesystem=check_skills_filesystem,
+            )
             output["settings"][name].update(raw)
     rt = output["settings"]["runtime"]
     header_value(rt["client_cluster"], "settings.runtime.client_cluster")
@@ -841,9 +858,17 @@ def dependencies(document: dict) -> list[dict]:
 
 
 def compile_document(
-    document: dict, config_dir: Path | str | None = None, revision=0
+    document: dict,
+    config_dir: Path | str | None = None,
+    revision=0,
+    *,
+    check_skills_filesystem: bool = True,
 ) -> c.LLMConfig:
-    doc = validate_document(document, config_dir=config_dir)
+    doc = validate_document(
+        document,
+        config_dir=config_dir,
+        check_skills_filesystem=check_skills_filesystem,
+    )
     directory = Path(config_dir) if config_dir is not None else CONFIG_DIR
     get_catalog(directory)
     config = c.LLMConfig(revision=revision, source_path=directory / "managed/config.db")

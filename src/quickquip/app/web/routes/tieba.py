@@ -7,6 +7,7 @@ import socket
 import urllib.parse
 
 import httpx
+import httpcore
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -263,15 +264,15 @@ def _is_allowed_image_host(hostname: str) -> bool:
     )
 
 
-def _is_public_ip(raw_ip: str) -> bool:
+def _parse_public_ip(raw_ip: str) -> str | None:
     try:
         ip = ipaddress.ip_address(raw_ip)
     except ValueError:
-        return False
+        return None
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     if not ip.is_global:
-        return False
+        return None
     if (
         ip.is_private
         or ip.is_loopback
@@ -280,13 +281,43 @@ def _is_public_ip(raw_ip: str) -> bool:
         or ip.is_reserved
         or ip.is_unspecified
     ):
-        return False
+        return None
     if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
-        return False
-    return True
+        return None
+    return str(ip)
 
 
-def _validate_image_proxy_url(url: str) -> None:
+class _PinnedDNSBackend(httpcore.SyncBackend):
+    def __init__(self, expected_host: str, pinned_ips: tuple[str, ...]) -> None:
+        self._expected_host = expected_host
+        self._pinned_ips = pinned_ips
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options=None,
+    ) -> httpcore.NetworkStream:
+        if host.rstrip(".").lower() != self._expected_host:
+            raise httpcore.ConnectError("unexpected host")
+        last_error: Exception | None = None
+        for ip in self._pinned_ips:
+            try:
+                return super().connect_tcp(
+                    ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except httpcore.ConnectError as exc:
+                last_error = exc
+        raise last_error or httpcore.ConnectError("connection failed")
+
+
+def _validate_image_proxy_url(url: str) -> tuple[str, str, tuple[str, ...]]:
     if not url or _CONTROL_RE.search(url) or any(ch.isspace() for ch in url) or "\\" in url:
         raise HTTPException(status_code=422, detail="url not allowed")
     parsed = urllib.parse.urlsplit(url)
@@ -314,10 +345,20 @@ def _validate_image_proxy_url(url: str) -> None:
         raise HTTPException(status_code=422, detail="url host resolution failed") from None
     if not addrinfo:
         raise HTTPException(status_code=422, detail="url host resolution failed")
+    pinned_ips: list[str] = []
     for entry in addrinfo:
         sockaddr = entry[4]
-        if not sockaddr or not _is_public_ip(str(sockaddr[0])):
+        public_ip = _parse_public_ip(str(sockaddr[0])) if sockaddr else None
+        if public_ip is None:
             raise HTTPException(status_code=422, detail="url host not allowed")
+        if public_ip not in pinned_ips:
+            pinned_ips.append(public_ip)
+
+    netloc = f"{hostname}:{port}" if port is not None else hostname
+    normalized_url = urllib.parse.urlunsplit(
+        (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+    )
+    return normalized_url, hostname, tuple(pinned_ips)
 
 
 def _normalize_image_content_type(header_value: str) -> str | None:
@@ -325,6 +366,19 @@ def _normalize_image_content_type(header_value: str) -> str | None:
     if media_type in _ALLOWED_IMAGE_CONTENT_TYPES:
         return media_type
     return None
+
+
+def _is_valid_avif_ftyp(data: bytes) -> bool:
+    if len(data) < 16 or data[4:8] != b"ftyp":
+        return False
+    box_size = int.from_bytes(data[:4], "big")
+    if box_size < 16 or box_size > min(len(data), 512):
+        return False
+    if data[8:12] in {b"avif", b"avis"}:
+        return True
+    compatible = data[16:box_size]
+    brands = {compatible[i:i + 4] for i in range(0, len(compatible) - 3, 4)}
+    return bool(brands & {b"avif", b"avis"})
 
 
 def _is_valid_image_payload(data: bytes, media_type: str) -> bool:
@@ -342,24 +396,23 @@ def _is_valid_image_payload(data: bytes, media_type: str) -> bool:
     if media_type == "image/bmp":
         return data.startswith(b"BM")
     if media_type == "image/avif":
-        return (
-            len(data) >= 12
-            and data[4:8] == b"ftyp"
-            and data[8:12] in {b"avif", b"avis", b"mif1", b"msf1"}
-        )
+        return _is_valid_avif_ftyp(data)
     return False
 
 
 @router.get("/tieba/imgproxy")
 def proxy_image(url: str = Query(..., max_length=512)):
-    _validate_image_proxy_url(url)
+    normalized_url, hostname, pinned_ips = _validate_image_proxy_url(url)
+    transport = httpx.HTTPTransport(trust_env=False)
+    transport._pool._network_backend = _PinnedDNSBackend(hostname, pinned_ips)
     try:
         with httpx.Client(
             follow_redirects=False,
             timeout=_IMAGE_PROXY_TIMEOUT_SECONDS,
             trust_env=False,
+            transport=transport,
         ) as client:
-            with client.stream("GET", url, headers=_IMAGE_PROXY_HEADERS) as resp:
+            with client.stream("GET", normalized_url, headers=_IMAGE_PROXY_HEADERS) as resp:
                 if 300 <= resp.status_code < 400:
                     raise HTTPException(status_code=422, detail="redirects are not allowed")
                 if resp.status_code != 200:

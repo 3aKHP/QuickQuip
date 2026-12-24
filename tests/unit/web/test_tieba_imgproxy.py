@@ -99,6 +99,11 @@ def test_proxy_image_allows_listed_domains_and_sets_sandbox_headers(
     assert captured["client_kwargs"]["follow_redirects"] is False
     assert captured["client_kwargs"]["trust_env"] is False
     assert captured["client_kwargs"]["timeout"] == 10.0
+    if "imgsrc.baidu.com." in url:
+        assert captured["url"] == "https://imgsrc.baidu.com/forum/pic/item/a.png"
+    backend = captured["client_kwargs"]["transport"]._pool._network_backend
+    assert isinstance(backend, tieba._PinnedDNSBackend)
+    assert backend._pinned_ips == ("110.242.68.66",)
 
 
 @pytest.mark.parametrize(
@@ -322,3 +327,60 @@ def test_proxy_image_handles_empty_status_and_network_errors(monkeypatch, public
     with pytest.raises(HTTPException) as exc:
         tieba.proxy_image(url="https://imgsrc.baidu.com/err.png")
     assert exc.value.status_code == 502
+
+
+def test_pinned_dns_backend_connects_to_pinned_ip_and_checks_host(monkeypatch):
+    import httpcore
+
+    calls: list[tuple[str, int]] = []
+
+    def _fake_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+        calls.append((host, port))
+        return object()
+
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", _fake_connect)
+    backend = tieba._PinnedDNSBackend("imgsrc.baidu.com", ("110.242.68.66",))
+    backend.connect_tcp("imgsrc.baidu.com.", 443)
+    assert calls == [("110.242.68.66", 443)]
+
+    with pytest.raises(httpcore.ConnectError):
+        backend.connect_tcp("evil.example", 443)
+
+
+def test_proxy_image_accepts_avif_compatible_brands_and_rejects_mp4(monkeypatch, public_dns):
+    captured: dict = {}
+    miaf_avif = b"\x00\x00\x00\x18ftypmiaf\x00\x00\x00\x00mif1avif"
+    _install_fake_client(
+        monkeypatch,
+        _FakeResponse(headers={"Content-Type": "image/avif"}, chunks=[miaf_avif]),
+        captured,
+    )
+    resp = tieba.proxy_image(url="https://imgsrc.baidu.com/a.avif")
+    assert resp.status_code == 200
+    assert resp.media_type == "image/avif"
+
+    mp4_only = b"\x00\x00\x00\x18ftypmp41\x00\x00\x00\x00isommp41"
+    _install_fake_client(
+        monkeypatch,
+        _FakeResponse(headers={"Content-Type": "image/avif"}, chunks=[mp4_only]),
+        captured,
+    )
+    with pytest.raises(HTTPException) as exc:
+        tieba.proxy_image(url="https://imgsrc.baidu.com/fake.avif")
+    assert exc.value.status_code == 415
+
+
+def test_proxy_image_unwraps_public_ipv4_mapped_ipv6_for_pinning(monkeypatch):
+    monkeypatch.setattr(
+        tieba.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:110.242.68.66", 443, 0, 0))
+        ],
+    )
+    normalized_url, hostname, pinned_ips = tieba._validate_image_proxy_url(
+        "https://imgsrc.baidu.com./pic.png"
+    )
+    assert normalized_url == "https://imgsrc.baidu.com/pic.png"
+    assert hostname == "imgsrc.baidu.com"
+    assert pinned_ips == ("110.242.68.66",)

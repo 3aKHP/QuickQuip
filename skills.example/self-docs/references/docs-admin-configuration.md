@@ -567,7 +567,7 @@ QuickQuip 内部统一的 6 个思考档位（`low` → `ultra`）在发送给�
 | 键名 | 说明 | 默认值 |
 |----|------|--------|
 | `enabled` | Skill 系统全局总开关 | `true` |
-| `catalog_dir` | Skill 存放目录；留空 `""` 表示使用项目根目录下的 `skills/`（若填相对路径则按项目根解析） | `""` |
+| `catalog_dir` | Skill 存放目录；留空 `""` 使用项目根目录下的 `skills/`；非空值须为受控 `skills/` 根目录及其子目录的相对 POSIX 路径（如 `"skills"` 或 `"skills/custom"`），拒绝绝对路径、`~`、反斜杠、盘符前缀、`.`/`..` 及逃逸或失效符号链接 | `""` |
 | `catalog_max_bytes` | 系统提示词中注入 Skill 名称与描述清单的最大字节预算（实际生效预算取 `min(模型上下文窗口的 2%, 此值)`） | `8192` |
 | `resource_max_bytes` | `read_skill_resource` 工具单次读取文件的最大字节上限 | `65536` |
 | `search_max_results` | `search_skill_resources` 工具单次检索返回的最大命中条数 | `50` |

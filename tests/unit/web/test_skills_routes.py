@@ -22,7 +22,6 @@ from pydantic import ValidationError  # noqa: E402
 from quickquip.app.web import skill_import  # noqa: E402
 from quickquip.app.web.routes import skills  # noqa: E402
 from quickquip.app.web.routes.skills import _effective_catalog_dir  # noqa: E402
-from quickquip.common.paths import SKILLS_DIR  # noqa: E402
 from quickquip.llm.skills import preset_sync  # noqa: E402
 
 
@@ -985,4 +984,4 @@ def test_delete_skill_allows_broken_skill_dir(catalog_dir, audit_trail):
 
 
 def test_effective_catalog_dir_defaults(config_service):
-    assert _effective_catalog_dir() == SKILLS_DIR.resolve()
+    assert _effective_catalog_dir() == (config_service.config_dir.parent / "skills").resolve()

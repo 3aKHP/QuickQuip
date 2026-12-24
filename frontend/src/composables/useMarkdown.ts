@@ -36,18 +36,42 @@ function isSafeExternalUrl(raw: string): boolean {
   if (!/^https?:\/\//i.test(value)) {
     return false
   }
+  let parsed: URL
   try {
-    const parsed = new URL(value)
-    if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
-      return false
-    }
-    if (parsed.pathname.startsWith('/ops/')) {
-      return false
-    }
-    return true
+    parsed = new URL(value)
   } catch {
     return false
   }
+  if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
+    return false
+  }
+  if (
+    typeof window !== 'undefined'
+    && window.location?.origin
+    && parsed.origin === window.location.origin
+  ) {
+    return false
+  }
+  let path = parsed.pathname
+  for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(path); i += 1) {
+    try {
+      path = decodeURIComponent(path)
+    } catch {
+      return false
+    }
+  }
+  if (/%/.test(path)) {
+    return false
+  }
+  if (path.includes('\\') || /[\u0000-\u001f\u007f-\u009f]/.test(path)) {
+    return false
+  }
+  const collapsed = path.replace(/\/+/g, '/')
+  const normalized = new URL(collapsed, 'https://example.invalid').pathname.toLowerCase()
+  if (normalized === '/ops' || normalized.startsWith('/ops/')) {
+    return false
+  }
+  return true
 }
 
 function enforceSafeAttributes(node: Element): void {
