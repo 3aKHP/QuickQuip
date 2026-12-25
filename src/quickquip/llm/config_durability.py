@@ -2,20 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
-import tempfile
 
+from quickquip.common import fs_durability as _fs
 
-def sync_directory(path: Path) -> None:
-    # Windows does not expose directory handles to fsync through Python's os API.
-    if os.name == "nt":
-        return
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+sync_directory = _fs.sync_directory
+durable_write = _fs.durable_write
 
 
 def ensure_directory(path: Path) -> None:
@@ -29,16 +21,8 @@ def ensure_directory(path: Path) -> None:
         sync_directory(directory.parent)
 
 
-def durable_write(path: Path, content: bytes) -> None:
-    ensure_directory(path.parent)
-    descriptor, name = tempfile.mkstemp(prefix=".llm-config-write-", dir=path.parent)
-    temporary = Path(name)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        sync_directory(path.parent)
-    finally:
-        temporary.unlink(missing_ok=True)
+__all__ = [
+    "durable_write",
+    "ensure_directory",
+    "sync_directory",
+]

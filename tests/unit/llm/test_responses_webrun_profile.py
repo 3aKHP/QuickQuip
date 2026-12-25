@@ -661,3 +661,100 @@ def test_repeat_notice_clipping_sets_truncated_and_subrange_counts_as_repeat():
     run.soft_token_budget = max(120, doc_tokens - 40)
     out3 = asyncio.run(run.execute(cmd))
     assert "连续重复" in out3.content
+
+
+def test_directed_reading_linear_cost_and_deduplicated_omissions():
+    lines = [f"L{k}: hit_token item {k} " + ("padding " * 8) for k in range(250)]
+    doc = "Doc (https://example.org/big)\n\ue200cite\ue202turn0view0\ue201\n" + "\n".join(lines)
+    calls = 0
+
+    def counting_estimate(s: str) -> int:
+        nonlocal calls
+        calls += 1
+        return estimate_tokens(s)
+
+    res = select_directed_output(
+        doc,
+        {"find": [{"ref_id": "turn0view0", "pattern": "HIT_TOKEN"}]},
+        [],
+        token_budget=220,
+        estimate_tokens_fn=counting_estimate,
+    )
+    assert estimate_tokens(res.text) <= 220
+    # Must not invoke quadratic full-document re-estimates per match/neighbor.
+    assert calls < 400
+    omissions = [u for u in res.unmet_operations if u["reason"] == "local_omission"]
+    find_omissions = [u for u in omissions if u["op"] == "find"]
+    assert len(find_omissions) == 1
+
+
+def test_directed_reading_open_past_local_line_cap_reports_local_omission():
+    from quickquip.search.responses_web import _MAX_DIRECTED_LINES_PER_SECTION
+
+    lines = [f"L{k}: body" for k in range(_MAX_DIRECTED_LINES_PER_SECTION + 50)]
+    doc = "Doc (https://example.org/cap)\n\ue200cite\ue202turn0view0\ue201\n" + "\n".join(lines)
+    res = select_directed_output(
+        doc,
+        {
+            "find": [{"ref_id": "turn0view0", "pattern": "body"}],
+            "open": [{"ref_id": "turn0view0", "lineno": _MAX_DIRECTED_LINES_PER_SECTION + 25}],
+        },
+        [],
+        token_budget=200,
+        estimate_tokens_fn=estimate_tokens,
+    )
+    pairs = {(u["op"], u["reason"]) for u in res.unmet_operations}
+    assert ("open", "local_omission") in pairs
+    assert ("open", "endpoint_missing") not in pairs
+
+
+def test_directed_reading_pass1_break_records_remaining_kinds():
+    lines = [
+        f"L{k}: " + ("alpha " if k == 1 else "pad" if k == 2 else "noise")
+        for k in range(5)
+    ]
+    doc = "Doc (https://example.org/k)\n\ue200cite\ue202turn0view0\ue201\n" + "\n".join(lines)
+
+    # Exact char estimator: header consumes almost all of sec_budget (32), so L1 (find)
+    # fills/exhausts remaining budget and Pass 1 breaks before L2 (open).
+    res = select_directed_output(
+        doc,
+        {
+            "find": [{"ref_id": "turn0view0", "pattern": "alpha"}],
+            "open": [{"ref_id": "turn0view0", "lineno": 2}],
+        },
+        [],
+        token_budget=80,
+        estimate_tokens_fn=lambda s: len(s),
+    )
+    pairs = {(u["op"], u["reason"]) for u in res.unmet_operations}
+    assert ("find", "local_omission") in pairs
+    assert ("open", "local_omission") in pairs
+
+
+def test_web_run_offloads_select_directed_output_to_thread(monkeypatch):
+    import threading
+
+    main_thread = threading.get_ident()
+    seen_threads: list[int] = []
+    real_select = select_directed_output
+
+    def spy_select(*args, **kwargs):
+        seen_threads.append(threading.get_ident())
+        return real_select(*args, **kwargs)
+
+    monkeypatch.setattr("quickquip.llm.standalone_search.select_directed_output", spy_select)
+    doc = "Doc (https://example.org/t)\n\ue200cite\ue202turn0view0\ue201\nL1: needle\n"
+
+    async def fake_post(payload):
+        return {
+            "output": doc,
+            "results": [
+                {"type": "text_result", "ref_id": "turn0view0", "url": "https://example.org/t"}
+            ],
+        }
+
+    run = WebRun(fake_post, "session", "cpa/gpt-6.3-astra", [], directed_reading=True)
+    asyncio.run(run.execute({"find": [{"ref_id": "turn0view0", "pattern": "needle"}]}))
+    assert len(seen_threads) == 1
+    assert seen_threads[0] != main_thread

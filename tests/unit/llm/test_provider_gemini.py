@@ -1091,3 +1091,25 @@ async def test_gemini_unsigned_server_tool_plus_client_call_roundtrips_via_think
         "functionCall": {"id": "fc_1", "name": "get_identity", "args": {"query": "镜子"}},
         "thoughtSignature": SKIP_THOUGHT_SIGNATURE,
     }
+
+
+def test_gemini_fallback_tool_id_skips_explicit_collision():
+    data = {
+        "candidates": [
+            {
+                "finishReason": "STOP",
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"name": "a", "args": {}}},
+                        {"functionCall": {"id": "gemini_tool_1", "name": "b", "args": {}}},
+                        {"functionCall": {"name": "c", "args": {}}},
+                    ],
+                },
+            }
+        ]
+    }
+    response = GeminiProviderClient._parse_response(data, "gemini-2.5-flash")
+    ids = [call.id for call in response.tool_calls]
+    assert ids == ["gemini_tool_2", "gemini_tool_1", "gemini_tool_3"]
+    assert len(set(ids)) == len(ids)

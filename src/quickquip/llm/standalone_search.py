@@ -239,13 +239,14 @@ class WebRun:
                 byte_cost = math.ceil(len(excerpt.encode()) * reading_budget / MAX_RESULT_BYTES)
                 return max(estimate_tokens(excerpt), byte_cost)
 
-            reading = select_directed_output(
+            reading = await asyncio.to_thread(
+                select_directed_output,
                 text,
                 commands,
                 sources,
                 token_budget=reading_budget,
                 estimate_tokens_fn=reading_cost,
-                known_ref_to_url=self._ref_to_url,
+                known_ref_to_url=dict(self._ref_to_url),
             )
             self._remember_refs(current_refs)
             bounded_text = reading.text

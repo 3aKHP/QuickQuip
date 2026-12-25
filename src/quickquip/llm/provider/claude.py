@@ -345,6 +345,22 @@ class ClaudeProviderClient(BaseProviderClient):
         seen_server_result_ids: set[str] = set()
         client_tool_use_ids: set[str] = set()
 
+        used_tool_ids: set[str] = set()
+        if isinstance(content, list):
+            for raw_item in content:
+                if not isinstance(raw_item, dict):
+                    continue
+                raw_type = raw_item.get("type")
+                if raw_type in ("tool_use", "server_tool_use"):
+                    cand = raw_item.get("id")
+                    text_id = cand if _is_exact_id(cand) else str(cand or "").strip()
+                    if text_id:
+                        used_tool_ids.add(text_id)
+                elif raw_type == "web_search_tool_result":
+                    cand = raw_item.get("tool_use_id")
+                    if _is_exact_id(cand):
+                        used_tool_ids.add(cand)
+
         for index, item in enumerate(content if isinstance(content, list) else [], 1):
             if not isinstance(item, dict):
                 continuation_valid = False
@@ -378,11 +394,17 @@ class ClaudeProviderClient(BaseProviderClient):
                 continuation_candidates.append(cont_text)
             elif t == "tool_use":
                 raw_id = item.get("id")
-                call_id = (
-                    raw_id
-                    if _is_exact_id(raw_id)
-                    else str(raw_id or "").strip() or f"tool_{index}"
-                )
+                if _is_exact_id(raw_id):
+                    call_id = raw_id
+                else:
+                    call_id = str(raw_id or "").strip()
+                    if not call_id:
+                        counter = index
+                        call_id = f"tool_{counter}"
+                        while call_id in used_tool_ids:
+                            counter += 1
+                            call_id = f"tool_{counter}"
+                        used_tool_ids.add(call_id)
                 call_name = str(item.get("name") or "").strip()
                 raw_input = item.get("input", {})
                 raw_args = raw_tool_inputs.get(index - 1) if raw_tool_inputs else None

@@ -15,7 +15,7 @@ from quickquip.adapters.nonebot._llm_reply import (
 )
 from quickquip.llm.inputs import extract_private_llm_input
 from quickquip.llm.rendering import render_message_for_llm
-from quickquip.adapters.nonebot._forward import extract_forward_content
+from quickquip.adapters.nonebot._forward import extract_forward_content, has_forward_payload
 from quickquip.adapters.nonebot.voice import append_voice_transcripts, transcribe_message_records
 from quickquip.common.bot_action_trace import bot_action_trace
 from quickquip.chat.reply_probability import roll_reply
@@ -95,27 +95,21 @@ def register_private_message_matcher(on_message):
         voice_text = append_voice_transcripts("", voice_transcripts)
         rendered_text = append_voice_transcripts(rendered_message.text, voice_transcripts)
 
-        forward_text, forward_image_urls = await extract_forward_content(
-            bot=bot,
-            message=message,
-            bot_self_id=event.self_id,
-            bot_self_ids={event.self_id},
-            identity_index=svc.identities,
-            reply=getattr(event, "reply", None),
-        )
+        reply = getattr(event, "reply", None)
         llm_input = extract_private_llm_input(
             message,
             event.self_id,
             llm_settings,
             identity_index=svc.identities,
             bot_self_ids={event.self_id},
-            reply=getattr(event, "reply", None),
-            forward_text=forward_text,
-            forward_image_urls=forward_image_urls,
+            reply=reply,
+            forward_text="",
+            forward_image_urls=[],
             voice_text=voice_text,
         )
+        has_forward = has_forward_payload(message, reply=reply)
 
-        if llm_input is None:
+        if llm_input is None and not has_forward:
             return
         _remember_recent_message(
             scope_key, user_id, sender_name, canonical_name, rendered_text, message_id,
@@ -140,7 +134,9 @@ def register_private_message_matcher(on_message):
                 user_id=user_id,
                 incoming_message_id=message_id,
                 incoming_preview=rendered_text,
-                trigger_source=llm_input.trigger_source or "private_message",
+                trigger_source=(
+                    llm_input.trigger_source if llm_input is not None else "private_message"
+                ) or "private_message",
                 source="private_message.llm",
                 send=matcher.send,
                 Message=Message,
@@ -148,6 +144,36 @@ def register_private_message_matcher(on_message):
                 interval_ms=reply_interval_ms(svc),
             )
             return
+
+        if has_forward:
+            forward_text, forward_image_urls = await extract_forward_content(
+                bot=bot,
+                message=message,
+                bot_self_id=event.self_id,
+                bot_self_ids={event.self_id},
+                identity_index=svc.identities,
+                reply=reply,
+            )
+        else:
+            forward_text, forward_image_urls = "", []
+
+        if llm_input is None:
+            llm_input = extract_private_llm_input(
+                message,
+                event.self_id,
+                llm_settings,
+                identity_index=svc.identities,
+                bot_self_ids={event.self_id},
+                reply=reply,
+                forward_text=forward_text,
+                forward_image_urls=forward_image_urls,
+                voice_text=voice_text,
+            )
+            if llm_input is None:
+                return
+        else:
+            llm_input.forward_text = forward_text
+            llm_input.forward_image_urls = list(forward_image_urls)
 
         from quickquip.llm.agent_records import TriggerKind
 

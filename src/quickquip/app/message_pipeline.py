@@ -94,20 +94,27 @@ class _LazyStoreProxy:
     """Delay SQLite-backed store creation until the first real use."""
 
     def __init__(self, factory):
+        import threading
+
         self._factory = factory
         self._store = None
+        self._lock = threading.Lock()
 
     def _get_store(self):
         if self._store is None:
-            self._store = self._factory()
+            with self._lock:
+                if self._store is None:
+                    self._store = self._factory()
         return self._store
 
     def __getattr__(self, name):
         return getattr(self._get_store(), name)
 
     def close(self) -> None:
-        if self._store is not None:
-            self._store.close()
+        with self._lock:
+            store = self._store
+        if store is not None:
+            store.close()
 
 
 STATS_PATH = STATS_JSON_PATH
@@ -231,12 +238,11 @@ def record_group_recall(group_id: int | str, message_id: int | str) -> None:
 
 def save_all() -> None:
     stats_tracker.save(STATS_PATH)
-    rule_switch.save(RULE_SWITCH_PATH)
 
 
-async def close_persistent_stores() -> None:
-    """关停收尾：先排空在途 fire-and-forget 计量任务，再关闭各持久化 store。"""
-    await drain_usage_tasks()
+async def close_persistent_stores(*, drain_timeout: float = 2.0) -> None:
+    """关停收尾：先有界排空在途 fire-and-forget 计量任务，再关闭各持久化 store。"""
+    await drain_usage_tasks(timeout=drain_timeout)
     offline_message_store.close()
     group_quote_store.close()
     usage_store.close()

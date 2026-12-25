@@ -333,30 +333,61 @@ def proxy_image(url: str = Query(..., max_length=512)):
     return Response(content=data, media_type=media_type, headers=_IMAGE_PROXY_RESPONSE_HEADERS)
 
 
+_SYNC_QUEUE_MAXSIZE = 256
+_active_sync_task: asyncio.Task[None] | None = None
+
+
 # 同步有真实副作用（对外抓取、改写帖子池状态），必须是 POST；
 # 同源校验对 GET/HEAD/OPTIONS 豁免的前提正是 GET 无副作用。
 @router.post("/tieba/sync")
 async def sync_tieba(request: Request, forum: str | None = Query(default=None, max_length=32)):
+    global _active_sync_task
     if forum is not None:
         _validate_forum(forum)
+    if _active_sync_task is not None and not _active_sync_task.done():
+        raise HTTPException(status_code=409, detail="贴吧同步正在进行中，请稍后再试")
 
     from quickquip.app.message_pipeline import tieba_service
 
     session_id = str(getattr(request.state, "admin_session_id", "") or "")
-    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=_SYNC_QUEUE_MAXSIZE)
 
     def push(msg: str) -> None:
-        queue.put_nowait(msg)
+        try:
+            queue.put_nowait(msg)
+        except asyncio.QueueFull:
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                queue.put_nowait(msg)
+            except asyncio.QueueFull:
+                pass
+
+    def push_sentinel() -> None:
+        while True:
+            try:
+                queue.put_nowait(None)
+                return
+            except asyncio.QueueFull:
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    continue
 
     async def run() -> None:
+        global _active_sync_task
         try:
             await tieba_service.sync_now(force=True, forum_keyword=forum, on_progress=push)
         except Exception as exc:
             push(f"✗ 同步失败：{exc}")
         finally:
-            queue.put_nowait(None)
+            if _active_sync_task is asyncio.current_task():
+                _active_sync_task = None
+            push_sentinel()
 
-    asyncio.create_task(run())
+    _active_sync_task = asyncio.create_task(run())
 
     async def event_stream():
         while True:
@@ -376,7 +407,7 @@ async def sync_tieba(request: Request, forum: str | None = Query(default=None, m
     )
 
 
-@router.get("/tieba/peek")
+@router.post("/tieba/peek")
 async def peek_tieba(forum: str = Query(..., max_length=32)):
     from quickquip.tieba.errors import TiebaLoginRequiredError, TiebaServiceError
     from quickquip.app.message_pipeline import tieba_service

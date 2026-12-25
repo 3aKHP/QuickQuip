@@ -150,3 +150,62 @@ def test_format_sources_filter(tieba_config: TiebaConfig, seeded_store: TiebaSto
     )
     assert "已配置来源：2 个" in sources
     assert "- 第二吧 | 缓存 1 条 | 状态 login_required | 登录态 需要续签" in sources
+
+
+async def test_sync_now_resets_status_on_cancelled_error(
+    tieba_config: TiebaConfig, seeded_store: TiebaStore, monkeypatch: pytest.MonkeyPatch
+):
+    import asyncio
+
+    service = TiebaService(config=tieba_config)
+    service.load()
+
+    async def cancelled_collect(forum: str, on_progress=None):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(service.crawler, "collect_threads", cancelled_collect)
+    with pytest.raises(asyncio.CancelledError):
+        await service.sync_now(force=True, forum_keyword="测试")
+
+    state = seeded_store.get_forum_state("测试")
+    assert state is not None
+    assert state.last_sync_status == "error"
+    assert "取消" in state.last_error
+
+
+async def test_peek_random_thread_validates_locks_and_wraps_playwright_error(
+    tieba_config: TiebaConfig, monkeypatch: pytest.MonkeyPatch
+):
+    from quickquip.tieba.crawler import PLAYWRIGHT_ERROR_TYPES
+    from quickquip.tieba.errors import TiebaServiceError
+
+    service = TiebaService(config=tieba_config)
+    service.load()
+    monkeypatch.setattr(service, "reload_config", lambda config_path=None: service.config)
+
+    # Rejects unconfigured forum.
+    with pytest.raises(TiebaServiceError, match="未配置贴吧来源"):
+        await service.peek_random_thread("不存在")
+
+    # Fails fast when sync lock is held.
+    async with service._sync_lock:
+        with pytest.raises(TiebaServiceError, match="采集进行中"):
+            await service.peek_random_thread("测试")
+
+    # Wraps PLAYWRIGHT_ERROR_TYPES into TiebaServiceError.
+    pw_err = PLAYWRIGHT_ERROR_TYPES[0]("browser crashed")
+    monkeypatch.setattr(service.crawler, "collect_threads", AsyncMock(side_effect=pw_err))
+    with pytest.raises(TiebaServiceError, match="Playwright 访问失败"):
+        await service.peek_random_thread("测试")
+
+    # Does NOT wrap TiebaLoginRequiredError even when PLAYWRIGHT_ERROR_TYPES is RuntimeError.
+    from quickquip.tieba.errors import TiebaLoginRequiredError
+
+    monkeypatch.setattr("quickquip.tieba.service.PLAYWRIGHT_ERROR_TYPES", (RuntimeError,))
+    monkeypatch.setattr(
+        service.crawler,
+        "collect_threads",
+        AsyncMock(side_effect=TiebaLoginRequiredError("需要重新登录")),
+    )
+    with pytest.raises(TiebaLoginRequiredError, match="需要重新登录"):
+        await service.peek_random_thread("测试")

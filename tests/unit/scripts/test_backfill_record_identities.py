@@ -59,11 +59,11 @@ def test_backfill_repairs_only_missing_index_and_failure_exit(tmp_path):
     ident = store.add(
         "10001", "23456", "名字", "", "99999", content_parts=legacy("[CQ:at,qq=12345]")
     )
-    with store._db:
-        encoded = store._db.execute(
+    with sqlite3.connect(path) as conn:
+        encoded = conn.execute(
             "SELECT content_parts_json FROM quotes WHERE id=?", (ident,)
         ).fetchone()[0]
-        store._db.execute("DELETE FROM quotes_member_refs")
+        conn.execute("DELETE FROM quotes_member_refs")
     store.close()
     result = script["backfill"](path, "quotes", apply=True)
     assert result["index_repaired"] == 1

@@ -535,3 +535,42 @@ async def test_unused_provider_credentials_do_not_block_application(llm_service,
     await ConfigRuntimeWorker(llm_service.config_service, llm_service).tick()
     assert llm_service.config_service.tasks.get(operation["id"])["status"] == "succeeded"
     await llm_service.shutdown()
+
+
+async def test_components_survives_malformed_draft_and_claims_tasks(
+    llm_service, monkeypatch, caplog,
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
+    worker = ConfigRuntimeWorker(llm_service.config_service, llm_service)
+    real_read = llm_service.config_service.read
+
+    def broken_draft_read(kind="draft"):
+        if kind == "draft":
+            return {
+                "revision": 999,
+                "document": {
+                    "providers": [{"api_key_env": ["SECRET_LIKE_SENTINEL"]}],
+                },
+            }
+        return real_read(kind)
+
+    monkeypatch.setattr(llm_service.config_service, "read", broken_draft_read)
+    components = worker.components()
+    assert components["core"]["state"] == "ready"
+    assert any(item["name"] == "OPENAI_API_KEY" for item in components["environment"])
+
+    def exploding_draft_read(kind="draft"):
+        if kind == "draft":
+            raise ValueError("SECRET_LIKE_SENTINEL_BOOM")
+        return real_read(kind)
+
+    monkeypatch.setattr(llm_service.config_service, "read", exploding_draft_read)
+    with caplog.at_level("WARNING"):
+        components = worker.components()
+    assert components["core"]["state"] == "ready"
+    assert "SECRET_LIKE_SENTINEL_BOOM" not in caplog.text
+    assert "ValueError" in caplog.text
+
+    # Heartbeat + tick continue cleanly without starving tasks.claim().
+    await worker.tick()
+    await llm_service.shutdown()

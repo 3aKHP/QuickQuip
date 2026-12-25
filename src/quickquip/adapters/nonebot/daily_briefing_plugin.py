@@ -31,6 +31,7 @@ from quickquip.adapters.nonebot._scheduling import (
 )
 from quickquip.chat.config import BEIJING_TIMEZONE
 from quickquip.common.bot_action_trace import bot_action_trace
+from quickquip.common.config_writes import ConfigurationBusy
 from quickquip.chat.daily_briefing import (
     BriefingPeriod,
     NullBriefingNewsProvider,
@@ -163,6 +164,10 @@ async def send_daily_briefing_now(
         if normalized_period is None:
             raise ValueError("period must be morning, noon, or evening")
         period = normalized_period
+    if hasattr(daily_briefing_enabled_groups, "reload_if_changed"):
+        daily_briefing_enabled_groups.reload_if_changed()
+    if hasattr(rule_switch, "reload_if_changed"):
+        rule_switch.reload_if_changed(RULE_SWITCH_PATH)
     if not _is_group_enabled(group_key):
         raise RuntimeError("daily briefing is not enabled for this group")
     if _on_cooldown(group_key):
@@ -286,9 +291,11 @@ def register_daily_briefing_commands(on_command) -> None:
                     "每日播报全局未开启，"
                     "请先在 LLM 配置管理中启用每日播报并应用配置。"
                 )
-            daily_briefing_enabled_groups.add(group_id)
-            rule_switch.enable(group_id, _RULE_NAME)
-            rule_switch.save(RULE_SWITCH_PATH)
+            try:
+                daily_briefing_enabled_groups.add(group_id)
+                rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, _RULE_NAME, True)
+            except ConfigurationBusy:
+                await briefing_cmd.finish("配置维护中，暂时无法修改每日播报开关，请稍后再试")
             await briefing_cmd.finish(
                 "本群每日播报已开启。"
                 f" 早报 { cron_to_hhmm(cfg.morning_cron) }，"
@@ -299,9 +306,11 @@ def register_daily_briefing_commands(on_command) -> None:
         if action in {"off", "关闭", "禁用"}:
             if not _is_admin(event):
                 await briefing_cmd.finish("仅管理员可执行此操作")
-            daily_briefing_enabled_groups.remove(group_id)
-            rule_switch.disable(group_id, _RULE_NAME)
-            rule_switch.save(RULE_SWITCH_PATH)
+            try:
+                daily_briefing_enabled_groups.remove(group_id)
+                rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, _RULE_NAME, False)
+            except ConfigurationBusy:
+                await briefing_cmd.finish("配置维护中，暂时无法修改每日播报开关，请稍后再试")
             await briefing_cmd.finish("本群每日播报已关闭。")
 
         if action in {"status", "状态", ""}:

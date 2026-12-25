@@ -238,6 +238,14 @@ def _decide_loop_path(
     因此只有当每个带工具的 Turn 都能"证明无 thinking"（原生块在场且
     不含 thinking 块）时才允许 structured，否则降级档案。
     """
+    has_recall_cleanup = any(
+        turn.native_omission_reason == "recall_cleanup" or turn.text_policy == "redacted"
+        for turn in loop.turns
+    )
+    if has_recall_cleanup:
+        if protocol == "claude" and any(turn.tools for turn in loop.turns):
+            return PATH_ARCHIVE, "recall_cleanup"
+        return PATH_STRUCTURED, "recall_cleanup"
     native_turn_blocks = {
         turn.turn_id: _turn_native_blocks(turn) for turn in loop.turns
     }
@@ -529,10 +537,14 @@ def project_loops(
             loop_messages = [_user_trigger_message(loop)]
             # 与 _decide_loop_path 同谓词：只对"有原生块"的 Turn 要求 owner
             # 匹配（owner 缺失视为不匹配），杜绝未验证目标的签名块回放。
-            owner_match = target is not None and all(
-                owner_matches(turn.owner, target)
-                for turn in loop.turns
-                if _turn_native_blocks(turn) is not None
+            owner_match = (
+                reason != "recall_cleanup"
+                and target is not None
+                and all(
+                    owner_matches(turn.owner, target)
+                    for turn in loop.turns
+                    if _turn_native_blocks(turn) is not None
+                )
             )
             for turn in loop.turns:
                 loop_messages.extend(

@@ -8,6 +8,32 @@
 
 （暂无）
 
+## [1.17.4] - 2026-12-26
+
+本版为 **v1.17「分层工坊／能力编排更新」** 第四个累积维护版本，聚焦 **多进程 SQLite 与受管 JSON 并发一致性、配置热更新与优雅停机稳定性、`qqsync`／`env-agent`／Bot 三进程死锁根治、MCP／合并转发／定向搜索／贴吧 Playwright 运行态抗阻塞加固，以及 LLM 撤回清理、21 点边界、前端计费配置与 `/pin` 外观修饰符修复**。
+
+> [!NOTE]
+> **从 `1.17.3` 升级至 `1.17.4` 无 Docker Compose／卷契约变更**，支持原地升级与无损回退（`data/web_admin_actions.db` 增量列带默认值且与 `1.17.3` 显式列读写兼容，SQLite WAL 模式双向兼容）。升级前后请关注以下两项行为变更：
+>
+> 1. **Web Admin 贴吧随机预览接口改为 `POST`**：`/ops/api/tieba/peek` 由 `GET` 调整为 `POST`（内置前端已同步更新），若外部自动化脚本直接调用该接口需同步调整请求方法。
+> 2. **配置同步涉密文件权限校验**：`qqsync` 与配置快照校验拒绝任意文件的其他用户写权限（`mode & 0o002`）以及 `.env`／`prod/sendkey.env` 的组写、他写与执行位（`mode & 0o133`，继续兼容存量 `0o600`／`0o640`／`0o644` 读权限）；部署暂存阶段的 `.env` 统一以 `0o600` 原子落盘。
+
+### 变更
+
+- **`/pin` 与 `/unpin` 自动剥离 Emoji 纯外观修饰符**：群消息贴表情命令 `/pin` 与 `/unpin` 自动剥离单个 Emoji 的肤色、性别、向右朝向、变体选择符及首尾零宽空白，将其归一为默认基础 Emoji 码点；语义合成类组合表情（如 `😮‍💨`、`❤️‍🔥`、`👨‍👩‍👧`）、国旗与键帽序列继续保持拒绝。
+
+### 修复
+
+- **多进程 SQLite、受管 JSON 与跨进程状态同步加固**：提取共享原子持久化（`quickquip.common.fs_durability`，唯一临时文件、`fsync` 与替换前 POSIX `fchmod`）及 SQLite WAL／扩展忙码重试／冷却恢复工具（`quickquip.common.sqlite_utils`）；将 `GroupRuleSwitch`、`OptInGroupSet` 与 `ScheduledMessageStore` 写路径统一纳入 `configuration_write()` 与域级 `FileLock` 锁序并补齐 `ConfigurationBusy`（HTTP `409` 与群聊提示）处理；将生命周期自动保存、状态同步与定时任务状态同步迁移为异步事件循环任务并按文件元数据变更跨进程重载；Web Admin 复用进程级 `LLMStore` 单例并按 `PRAGMA schema_version` 按需建表，统一 `WebAdminSessionStore`（含 60 秒活跃写节流与定期清理）、`GroupQuoteStore`（移除跨线程共享连接）、`GameEconomyStore`／`NiuNiuStore`（新增单事务原子调整）及摘要／周月报／离线消息存储的 WAL、写事务与可恢复退避。
+- **Web Admin 动作队列围栏、配置工作协程隔离与有界停机排空**：`WebAdminActionQueue` 补齐 `claim_token`、`expires_at` 与 `boot_id` 围栏、队列上限（HTTP `429`，内部重载信号合并放行）、损坏载荷单行隔离与启动期旧实例残留回收；Bot 停机先执行状态持久化再分阶段执行有界租约排空与无条件有界 MCP／连接关闭（收紧 `StdioTransport` `SIGTERM`/`SIGKILL` 窗口并修正 `JsonRpcSession`/`SseTransport`/`MCPClientManager` 取消传播）；`ConfigRuntimeWorker` 将阻塞锁与数据库操作移出事件循环并采用事件循环只读快照与发布后取消围栏，消除发布后回滚脑裂；`ConfigTaskQueue` 优先调度 `apply`、限制待执行 `probe` 上限与内联 Trace 体积、裁剪过期任务与无引用快照，`ConfigExecutionStore` 补齐 WAL、`fsync` 与错误映射。
+- **打破三进程启动死锁并加固 `env-agent`、`config_sync` 与部署回滚**：`Installation.verify()` 与 `recovered()` 在等待 `wait_loaded()` 前释放 `write.lock` 并在重入时复核阶段与修订连续性，`env-agent` 将只读握手与心跳从全局 `write.lock` 解耦（仅在需写入 `.env` 且非维护态时严格升级锁序），`Compose.restore()` 先拉起并等待 `env-agent` 就绪；修复 `env-agent` SQLite 连接泄漏、空响应 EOF／畸形 JSON 处理、Unix 套接字绑定 `umask` 竞态与并发连接上限，容忍存量畸形或冲突 `.env` 启动绑定，并在客户端对 `ack` 环境变量按 `HOT`/`STARTUP` 优先级清洗截断以兼容 Windows 与大环境宿主；修复 `render_yaml()` 块映射／块标量／空标量偏移与序列首键删除、补齐 `config_sync` 远端命令失败恢复、`verify()` 规范化文档比对、部署恢复锁与原子文件权限落盘，并修复 `remote-deploy-v4.sh` 回滚停服标志及版本清理 NUL 安全边界。
+- **MCP、合并转发、定向搜索与贴吧 Playwright 抗阻塞加固**：将 MCP `docker pull` 移出 `_mcp_lock` 并增加 120 秒超时、64 KiB 有界流读取与子进程清理；修复 MCP `tools/list` 遇到 `nextCursor: null` 或循环游标的死循环与空工具名问题；修复 Docker MCP `--env-file` 启动期过早删除竞态、参数定位与换行校验，并补齐标准输出缓冲上限与分块 `stderr` 读取；将合并转发展开后置到触发、规则开关、概率与限流通过之后（保留私聊纯转发本地触发检测）并对 `get_forward_msg` 施加深度／节点／调用次数／图片上限与缓存去重；重构 `select_directed_output()` 消除二次方 CPU 阻塞并卸载至工作线程执行；为贴吧 Playwright 启用 `--disable-dev-shm-usage`、全局爬取超时、嵌套有界浏览器关闭与 `FileLock` 释放、分页轮换与非百度资源拦截，修复挑战页识别、空字段转 `"None"`、取消任务状态重置及随机预览校验与并发锁。
+- **LLM 撤回清理、工具调用 ID、21 点与前端计费面板修复**：收紧 `environment_references()` 仅采集供应商顶层字符串 `api_key_env` 并在配置工作协程隔离异常草稿；`delete_turn_by_message_row()` 按整条 Loop 清理非公开工具与思考证据，阻断已关闭或已撤回 Loop 的延迟工具与后续轮次写回并在加载与投影层兜底保护存量库与 Claude 回放；按位置与对象标识追踪多工具 `provider_call_id` 并避开同批次合成 ID 碰撞；修复 21 点单副牌耗尽重洗、等待期超时退还赌注、派奖前异常退还、扣款返回值校验、庄家爆牌时 Natural 21 3:2 赔付及人数上限校验；修复前端 `ProvidersPanel` 在未保存供应商 ID 前缀冲突或重名删除时误改其他供应商计费行的问题。
+
+### 预置 Skill 变动
+
+`self-docs` 同步 `docs/user/group-commands.md` 与 `CHANGELOG.md` 快照及索引。已安装副本可通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py` 检查，再加 `--apply` 更新；操作见 [Skill 管理](docs/admin/skills.md)。
+
 ## [1.17.3] - 2026-12-25
 
 本版为 **v1.17「分层工坊／能力编排更新」** 第三个累积维护版本，聚焦 **应用层统一安全出站客户端与线程安全图像防线、定时任务与群记忆粘滞位权限模型、基于真 XML 解析器的 SVG 清洗器、已撤回消息群级可见性开关、Web Admin Skill 导入与会话／请求体安全加固，以及群消息贴表情命令**。
@@ -1381,7 +1407,8 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
 - 初始化项目骨架：NoneBot2 + OneBot V11，规则驱动回复
 - 时区猜测、复读检测、好姐姐接龙、文字 meme 回复
 
-[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.3...HEAD
+[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.4...HEAD
+[1.17.4]: https://github.com/3aKHP/QuickQuip/compare/v1.17.3...v1.17.4
 [1.17.3]: https://github.com/3aKHP/QuickQuip/compare/v1.17.2...v1.17.3
 [1.17.2]: https://github.com/3aKHP/QuickQuip/compare/v1.17.1...v1.17.2
 [1.17.1]: https://github.com/3aKHP/QuickQuip/compare/v1.17.0...v1.17.1

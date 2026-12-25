@@ -863,3 +863,136 @@ async def test_rate_limit_notice_serializes_with_scope_send_lock(monkeypatch):
     finally:
         llm_reply_module.reset_rate_limit_notice_cooldowns()
         llm_reply_module.reset_delivery_throttle()
+
+
+@pytest.mark.asyncio
+async def test_group_message_lazy_forward_expansion(harness_factory, monkeypatch):
+    from tests.fixtures.onebot import forward_seg
+
+    calls = []
+
+    async def fake_extract(**kwargs):
+        calls.append(kwargs)
+        return "转发内容", ["https://example.test/f.png"]
+
+    monkeypatch.setattr(gm, "extract_forward_content", fake_extract)
+
+    # 1. Non-triggered group message -> never expands forward.
+    h = harness_factory(_llm_settings(allow_prefix=True, trigger_prefix="/ai", allow_at=False))
+    await h.handle(DummyGroupEvent(DummyMessage([forward_seg("fid1"), text_seg("普通群聊")])))
+    assert calls == []
+
+    # 2. Triggered but llm_chat rule disabled -> never expands forward.
+    monkeypatch.setattr(gm, "rule_switch", FakeRuleSwitch(disabled={"llm_chat"}))
+    await h.handle(DummyGroupEvent(DummyMessage([text_seg("/ai 看下"), forward_seg("fid2")])))
+    assert calls == []
+
+    # 3. Triggered and enabled, but roll_reply returns False -> never expands forward.
+    monkeypatch.setattr(gm, "rule_switch", FakeRuleSwitch())
+    monkeypatch.setattr(gm, "roll_reply", lambda *a, **k: False)
+    await h.handle(DummyGroupEvent(DummyMessage([text_seg("/ai 看下"), forward_seg("fid3")])))
+    assert calls == []
+
+    # 4. Triggered, enabled, roll passes, rate limited -> never expands forward.
+    monkeypatch.setattr(gm, "roll_reply", lambda *a, **k: True)
+    monkeypatch.setattr(
+        gm,
+        "check_llm_chat_rate_limit",
+        lambda *a, **k: SimpleNamespace(allowed=False, retry_after=5.0, rule_name="llm_chat"),
+    )
+    monkeypatch.setattr(gm, "notify_llm_chat_rate_limited", AsyncMock())
+    await h.handle(DummyGroupEvent(DummyMessage([text_seg("/ai 看下"), forward_seg("fid4")])))
+    assert calls == []
+
+    # 5. All gates pass -> expands forward once and passes it to generate_reply.
+    monkeypatch.setattr(
+        gm,
+        "check_llm_chat_rate_limit",
+        lambda *a, **k: SimpleNamespace(allowed=True),
+    )
+    await h.handle(DummyGroupEvent(DummyMessage([text_seg("/ai 看下"), forward_seg("fid5")])))
+    assert len(calls) == 1
+    assert h.svc.generate_reply.await_args.kwargs["forward_text"] == "转发内容"
+    assert h.svc.generate_reply.await_args.kwargs["forward_image_urls"] == [
+        "https://example.test/f.png"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_private_message_lazy_forward_and_empty_bare_forward(monkeypatch):
+    import quickquip.adapters.nonebot.private_messages as pm
+    from tests.fixtures.onebot import forward_seg
+
+    settings = _llm_settings(enabled=True, allow_prefix=False, allow_at=False)
+    identities = IdentityIndex()
+    svc = SimpleNamespace(
+        identities=identities,
+        config=SimpleNamespace(load_error=None, personas={}),
+        build_chat_scope_key=lambda uid, chat_type="private": f"private:{uid}",
+        get_chat_settings=lambda uid, chat_type="private": settings,
+        generate_private_reply=AsyncMock(
+            return_value={"reply": "收到", "llm_used": True, "provider_id": "p", "model": "m"}
+        ),
+        store=SimpleNamespace(update_last_assistant_message_id=lambda *a, **k: None),
+    )
+    recorder = RecordingMatcher()
+    forward_calls = []
+
+    async def fake_extract(**kwargs):
+        forward_calls.append(kwargs)
+        msg = kwargs.get("message")
+        fid = getattr(msg[0], "data", {}).get("id") if msg else None
+        return ("", []) if fid == "empty" else ("展开了", [])
+
+    monkeypatch.setattr(pm, "_ensure_llm_bindings", lambda: None)
+    monkeypatch.setattr(pm, "get_llm_service", lambda: svc)
+    monkeypatch.setattr(pm, "message_deduper", FakeDedup())
+    monkeypatch.setattr(pm, "rate_limiter", FakeRateLimiter())
+    monkeypatch.setattr(pm, "recent_messages", RecentMessageBuffer())
+    monkeypatch.setattr(pm, "get_sender_name", lambda event: "Alice")
+    monkeypatch.setattr(pm, "transcribe_message_records", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pm, "extract_forward_content", fake_extract)
+    monkeypatch.setattr(pm, "notify_llm_chat_rate_limited", AsyncMock())
+    monkeypatch.setattr(pm, "send_final_reply", AsyncMock(return_value={"message_id": "1"}))
+    monkeypatch.setattr(pm, "record_final_receipt", lambda *a, **k: None)
+
+    pm.register_private_message_matcher(lambda **kw: recorder)
+    handler = recorder.handlers[0]
+
+    def _dm_event(msg):
+        return SimpleNamespace(
+            group_id=None,
+            message_type="private",
+            user_id=7,
+            self_id=999,
+            message_id="dm1",
+            reply=None,
+            get_message=lambda: msg,
+        )
+
+    # 1. Rate-limited bare forward -> never expands forward.
+    monkeypatch.setattr(pm, "roll_reply", lambda *a, **k: True)
+    monkeypatch.setattr(
+        pm,
+        "check_llm_chat_rate_limit",
+        lambda *a, **k: SimpleNamespace(allowed=False, retry_after=5.0, rule_name="llm_chat"),
+    )
+    await handler(None, _dm_event(DummyMessage([forward_seg("blocked")])))
+    assert forward_calls == []
+    svc.generate_private_reply.assert_not_awaited()
+
+    # 2. Bare forward that expands to empty -> does not invoke LLM.
+    monkeypatch.setattr(
+        pm,
+        "check_llm_chat_rate_limit",
+        lambda *a, **k: SimpleNamespace(allowed=True),
+    )
+    await handler(None, _dm_event(DummyMessage([forward_seg("empty")])))
+    assert len(forward_calls) == 1
+    svc.generate_private_reply.assert_not_awaited()
+
+    # 3. Bare forward that expands non-empty -> invokes LLM with expanded content.
+    await handler(None, _dm_event(DummyMessage([forward_seg("ok")])))
+    assert len(forward_calls) == 2
+    svc.generate_private_reply.assert_awaited_once()
+    assert svc.generate_private_reply.await_args.kwargs["forward_text"] == "展开了"

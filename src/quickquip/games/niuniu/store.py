@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import logging
 import random
 import sqlite3
@@ -9,10 +10,16 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from quickquip.common.sqlite_utils import (
+    SqliteInitRetry,
+    configure_connection,
+    enable_wal,
+)
 from quickquip.games.config import NiuNiuConfig
 from quickquip.games.niuniu.text import NiuNiuText, default_text, load_niuniu_text
 
 logger = logging.getLogger(__name__)
+_BUSY_TIMEOUT_MS = 10_000
 
 
 class FencingConflictError(RuntimeError):
@@ -89,13 +96,12 @@ def _merge_text(base: NiuNiuText, override: NiuNiuText) -> NiuNiuText:
 
 def _random_initial_length(store: NiuNiuStore) -> float:
     """30th-percentile initial length × 0.9, or 10.0 for the first user."""
-    with store._connect() as conn:
+    with closing(store._connect()) as conn:
         row = conn.execute("SELECT COUNT(*) AS c FROM niuniu_users").fetchone()
         total = row["c"] if row else 0
-    if total == 0:
-        return 10.0
-    idx = min(int(total * 0.3), total - 1)
-    with store._connect() as conn:
+        if total == 0:
+            return 10.0
+        idx = min(int(total * 0.3), total - 1)
         row = conn.execute(
             "SELECT length FROM niuniu_users ORDER BY length ASC LIMIT 1 OFFSET ?",
             (idx,),
@@ -115,57 +121,86 @@ class NiuNiuStore:
         from quickquip.configuration.text_modes import TextModeRepository
         self.text_modes = text_modes or TextModeRepository()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._unavailable = False
+        self._init_retry = SqliteInitRetry(cooldown_seconds=60.0)
         try:
             self._ensure_schema()
         except sqlite3.Error as exc:
             logger.error("NiuNiuStore 数据库初始化失败 (%s)：%s", self.path, exc)
-            self._unavailable = True
+            self._init_retry.mark_unavailable()
         self.texts: dict[str, NiuNiuText] = self._load_texts()
 
-    def connect(self) -> sqlite3.Connection:
-        """Return a new SQLite connection with row_factory set."""
-        conn = sqlite3.connect(self.path)
+    @property
+    def _unavailable(self) -> bool:
+        return self._init_retry.unavailable
+
+    @_unavailable.setter
+    def _unavailable(self, value: bool) -> None:
+        if value:
+            self._init_retry.mark_unavailable()
+        else:
+            self._init_retry.mark_available()
+
+    def _require_available(self) -> None:
+        if not self._init_retry.maybe_retry(self._ensure_schema, label="NiuNiuStore"):
+            raise RuntimeError("牛牛大作战 数据库不可用")
+
+    def _raw_connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_MS / 1000)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         return conn
 
-    _connect = connect
+    def _connect(self) -> sqlite3.Connection:
+        conn = self._raw_connect()
+        try:
+            configure_connection(conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+    def connect(self) -> sqlite3.Connection:
+        """Return a new SQLite connection with row_factory and per-connection PRAGMAs set."""
+        self._require_available()
+        return self._connect()
 
     def _ensure_schema(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS niuniu_users (
-                    uid        TEXT PRIMARY KEY,
-                    length     REAL NOT NULL DEFAULT 0,
-                    luck       REAL NOT NULL DEFAULT 1.0,
-                    luck_date  TEXT NOT NULL DEFAULT '',
-                    fence_luck REAL NOT NULL DEFAULT 1.0,
-                    fence_luck_date TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
+        with closing(self._raw_connect()) as conn:
+            enable_wal(conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
+            with conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS niuniu_users (
+                        uid        TEXT PRIMARY KEY,
+                        length     REAL NOT NULL DEFAULT 0,
+                        luck       REAL NOT NULL DEFAULT 1.0,
+                        luck_date  TEXT NOT NULL DEFAULT '',
+                        fence_luck REAL NOT NULL DEFAULT 1.0,
+                        fence_luck_date TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
 
-                CREATE TABLE IF NOT EXISTS niuniu_records (
-                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                    uid           TEXT NOT NULL,
-                    action        TEXT NOT NULL,
-                    origin_length REAL NOT NULL,
-                    new_length    REAL NOT NULL,
-                    created_at    TEXT NOT NULL
-                );
+                    CREATE TABLE IF NOT EXISTS niuniu_records (
+                        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                        uid           TEXT NOT NULL,
+                        action        TEXT NOT NULL,
+                        origin_length REAL NOT NULL,
+                        new_length    REAL NOT NULL,
+                        created_at    TEXT NOT NULL
+                    );
 
-                CREATE INDEX IF NOT EXISTS idx_records_uid
-                ON niuniu_records(uid, id DESC);
+                    CREATE INDEX IF NOT EXISTS idx_records_uid
+                    ON niuniu_records(uid, id DESC);
 
-                """
-            )
+                    """
+                )
         self._migrate()
 
     def _migrate(self) -> None:
         """Add columns added after the initial schema release."""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute("PRAGMA table_info('niuniu_users')")
             cols = {r["name"] for r in cur.fetchall()}
             if "luck" not in cols:
@@ -184,6 +219,7 @@ class NiuNiuStore:
                 conn.execute(
                     "ALTER TABLE niuniu_users ADD COLUMN fence_luck_date TEXT NOT NULL DEFAULT ''"
                 )
+            conn.commit()
 
     # ── text sets ─────────────────────────────────────────────────────
 
@@ -212,8 +248,7 @@ class NiuNiuStore:
 
     def get_text(self, group_id: str) -> NiuNiuText:
         """Return the NiuNiuText for *group_id*, respecting its mode setting."""
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
+        self._require_available()
         mode = self.get_group_text_mode(group_id)
         return self.texts.get(mode, self.texts["default"])
 
@@ -235,17 +270,18 @@ class NiuNiuStore:
     def _roll_daily_glue_luck(self, uid: str) -> float:
         luck = _roll_lognormal(self.config.luck_sigma)
         today = self._today_str()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "UPDATE niuniu_users SET luck = ?, luck_date = ? WHERE uid = ?",
                 (luck, today, uid),
             )
+            conn.commit()
         return luck
 
     def get_glue_luck(self, uid: str) -> float:
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT luck, luck_date FROM niuniu_users WHERE uid = ?", (uid,)
             ).fetchone()
@@ -256,30 +292,32 @@ class NiuNiuStore:
         return row["luck"]
 
     def set_glue_luck(self, uid: str, value: float) -> None:
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "UPDATE niuniu_users SET luck = ?, luck_date = ? WHERE uid = ?",
                 (round(value, 2), self._today_str(), uid),
             )
+            conn.commit()
 
     # ── daily fence luck (击剑运势) ────────────────────────────────────
 
     def _roll_daily_fence_luck(self, uid: str) -> float:
         luck = _roll_lognormal(self.config.fence_luck_sigma)
         today = self._today_str()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "UPDATE niuniu_users SET fence_luck = ?, fence_luck_date = ? WHERE uid = ?",
                 (luck, today, uid),
             )
+            conn.commit()
         return luck
 
     def get_fence_luck(self, uid: str) -> float:
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT fence_luck, fence_luck_date FROM niuniu_users WHERE uid = ?",
                 (uid,),
@@ -291,29 +329,28 @@ class NiuNiuStore:
         return row["fence_luck"]
 
     def set_fence_luck(self, uid: str, value: float) -> None:
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "UPDATE niuniu_users SET fence_luck = ?, fence_luck_date = ? WHERE uid = ?",
                 (round(value, 2), self._today_str(), uid),
             )
+            conn.commit()
 
     # ── user CRUD ───────────────────────────────────────────────────────
 
     def exists(self, uid: str) -> bool:
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT 1 FROM niuniu_users WHERE uid = ?", (uid,)
             ).fetchone()
             return row is not None
 
     def get_length(self, uid: str) -> Optional[float]:
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT length FROM niuniu_users WHERE uid = ?", (uid,)
             ).fetchone()
@@ -321,15 +358,15 @@ class NiuNiuStore:
 
     def register(self, uid: str) -> float:
         """Create a new niuniu with random initial length. Returns the length."""
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
+        self._require_available()
         length = _random_initial_length(self)
         now = _utc_now()
         cfg = self.config
         glue_luck = _roll_lognormal(cfg.luck_sigma)
         fence_luck = _roll_lognormal(cfg.fence_luck_sigma)
         today = self._today_str()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "INSERT INTO niuniu_users "
                 "(uid, length, luck, luck_date, fence_luck, "
@@ -337,71 +374,123 @@ class NiuNiuStore:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (uid, length, glue_luck, today, fence_luck, today, now, now),
             )
-        self._add_record(uid, "register", 0, length)
+            conn.execute(
+                "INSERT INTO niuniu_records "
+                "(uid, action, origin_length, new_length, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (uid, "register", 0, round(length, 2), now),
+            )
+            conn.commit()
         return length
 
     def unsubscribe(self, uid: str) -> Optional[float]:
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        old = self.get_length(uid)
-        if old is None:
-            return None
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT length FROM niuniu_users WHERE uid = ?", (uid,)
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            old = row["length"]
             conn.execute("DELETE FROM niuniu_users WHERE uid = ?", (uid,))
-        self._add_record(uid, "unsubscribe", old, 0)
+            conn.execute(
+                "INSERT INTO niuniu_records "
+                "(uid, action, origin_length, new_length, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (uid, "unsubscribe", round(old, 2), 0, _utc_now()),
+            )
+            conn.commit()
         return old
 
     def update_length(self, uid: str, new_length: float) -> None:
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
+        self._require_available()
         now = _utc_now()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "UPDATE niuniu_users SET length = ?, updated_at = ? WHERE uid = ?",
                 (round(new_length, 2), now, uid),
             )
+            conn.commit()
+
+    def adjust_length(
+        self, uid: str, new_length: float, *, action: str = "admin_adjust"
+    ) -> Optional[float]:
+        """Atomically update length and append a history record. Returns old length or None."""
+        self._require_available()
+        now = _utc_now()
+        rounded_new = round(new_length, 2)
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT length FROM niuniu_users WHERE uid = ?", (uid,)
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            old_length = float(row["length"])
+            conn.execute(
+                "UPDATE niuniu_users SET length = ?, updated_at = ? WHERE uid = ?",
+                (rounded_new, now, uid),
+            )
+            conn.execute(
+                "INSERT INTO niuniu_records "
+                "(uid, action, origin_length, new_length, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (uid, action, round(old_length, 2), rounded_new, now),
+            )
+            conn.commit()
+        return old_length
 
     def commit_fencing(self, updates: list[tuple[str, float, float, str]]) -> None:
         """Commit player lengths and corresponding duel records in one transaction."""
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
+        self._require_available()
         now = _utc_now()
-        with self._connect() as conn:
-            for uid, origin, new, action in updates:
-                cursor = conn.execute(
-                    "UPDATE niuniu_users SET length=?, updated_at=? WHERE uid=? AND length=?",
-                    (round(new, 2), now, uid, origin),
-                )
-                if cursor.rowcount != 1:
-                    raise FencingConflictError("牛牛数值已变化，请重试")
-                conn.execute(
-                    "INSERT INTO niuniu_records "
-                    "(uid, action, origin_length, new_length, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (uid, action, round(origin, 2), round(new, 2), now),
-                )
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for uid, origin, new, action in updates:
+                    cursor = conn.execute(
+                        "UPDATE niuniu_users SET length=?, updated_at=? WHERE uid=? AND length=?",
+                        (round(new, 2), now, uid, origin),
+                    )
+                    if cursor.rowcount != 1:
+                        raise FencingConflictError("牛牛数值已变化，请重试")
+                    conn.execute(
+                        "INSERT INTO niuniu_records "
+                        "(uid, action, origin_length, new_length, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (uid, action, round(origin, 2), round(new, 2), now),
+                    )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
 
     def count(self) -> int:
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
             row = conn.execute("SELECT COUNT(*) AS c FROM niuniu_users").fetchone()
             return row["c"] if row else 0
 
     # ── records ─────────────────────────────────────────────────────────
 
     def _add_record(self, uid: str, action: str, origin: float, new: float) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "INSERT INTO niuniu_records "
                 "(uid, action, origin_length, new_length, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (uid, action, round(origin, 2), round(new, 2), _utc_now()),
             )
+            conn.commit()
 
     def get_records(self, uid: str, limit: int = 10) -> list[dict]:
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT action, origin_length, new_length, created_at "
                 "FROM niuniu_records WHERE uid = ? ORDER BY id DESC LIMIT ?",
@@ -419,9 +508,8 @@ class NiuNiuStore:
         ]
 
     def latest_record_time(self, uid: str, action: str) -> str:
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT created_at FROM niuniu_records "
                 "WHERE uid = ? AND action = ? ORDER BY id DESC LIMIT 1",
@@ -433,9 +521,8 @@ class NiuNiuStore:
 
     def rank_by_length(self, limit: int = 10, user_ids: list[str] | None = None) -> list[dict]:
         """Rank by descending length (positive only)."""
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
             if user_ids:
                 placeholders = ",".join("?" for _ in user_ids)
                 rows = conn.execute(
@@ -454,9 +541,8 @@ class NiuNiuStore:
 
     def rank_by_depth(self, limit: int = 10, user_ids: list[str] | None = None) -> list[dict]:
         """Rank by ascending length (most negative = deepest)."""
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
             if user_ids:
                 placeholders = ",".join("?" for _ in user_ids)
                 rows = conn.execute(
@@ -475,9 +561,8 @@ class NiuNiuStore:
 
     def rank_by_natural(self, limit: int = 10, user_ids: list[str] | None = None) -> list[dict]:
         """Rank all users by signed length descending."""
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
             if user_ids:
                 placeholders = ",".join("?" for _ in user_ids)
                 rows = conn.execute(
@@ -495,9 +580,8 @@ class NiuNiuStore:
 
     def rank_by_absolute(self, limit: int = 10, user_ids: list[str] | None = None) -> list[dict]:
         """Rank all users by ABS(length) descending."""
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
-        with self._connect() as conn:
+        self._require_available()
+        with closing(self._connect()) as conn:
             if user_ids:
                 placeholders = ",".join("?" for _ in user_ids)
                 rows = conn.execute(
@@ -522,13 +606,12 @@ class NiuNiuStore:
         - "length":   among positive-length users only (-1 if length <= 0)
         - "depth":    among negative-length users only (-1 if length >= 0)
         """
-        if self._unavailable:
-            raise RuntimeError("牛牛大作战 数据库不可用")
+        self._require_available()
         length = self.get_length(uid)
         if length is None:
             return -1
 
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             if type == "natural":
                 row = conn.execute(
                     "SELECT COUNT(*) AS c FROM niuniu_users WHERE length > ?",

@@ -184,7 +184,7 @@ async def iter_boredom_send_plans(
     st.prune_stale()
     generate = generate or svc.generate_reply
 
-    for gid in boredom_enabled_groups.all_groups():
+    for gid in boredom_enabled_groups.all_groups(reload=False):
         if not rule_switch.is_enabled(gid, RULE_BOREDOM):
             continue
         if not is_group_llm_enabled(svc, gid):

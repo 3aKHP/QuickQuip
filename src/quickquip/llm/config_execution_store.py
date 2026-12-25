@@ -4,8 +4,10 @@ from contextlib import contextmanager, closing
 import os
 from pathlib import Path
 import sqlite3
+import uuid
 from functools import lru_cache
 
+from quickquip.common.sqlite_utils import enable_wal
 from quickquip.llm.config_errors import ConfigError
 
 RUNTIME_SCHEMA = """
@@ -60,6 +62,7 @@ class ConfigExecutionStore:
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA busy_timeout=10000")
             connection.execute("PRAGMA synchronous=FULL")
             version = connection.execute("SELECT schema_version FROM runtime_meta").fetchone()
             if version is None or version[0] != 1:
@@ -70,6 +73,26 @@ class ConfigExecutionStore:
             yield connection
             if write:
                 connection.commit()
+        except sqlite3.OperationalError as exc:
+            if connection.in_transaction:
+                connection.rollback()
+            error_code = getattr(exc, "sqlite_errorcode", None)
+            if (
+                "locked" in str(exc).lower()
+                or "busy" in str(exc).lower()
+                or (
+                    error_code is not None
+                    and (error_code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                )
+            ):
+                raise ConfigError("database_busy", "Execution database is busy") from None
+            raise ConfigError(
+                "unsupported_schema", "Execution database schema is invalid"
+            ) from None
+        except sqlite3.DatabaseError:
+            if connection.in_transaction:
+                connection.rollback()
+            raise ConfigError("database_corrupt", "Execution database is unreadable") from None
         except BaseException:
             if connection.in_transaction:
                 connection.rollback()
@@ -81,20 +104,30 @@ class ConfigExecutionStore:
         from quickquip.llm.config_durability import ensure_directory, sync_directory
 
         ensure_directory(self.path.parent)
-        temporary = self.path.with_suffix(".initializing")
+        temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.initializing")
         try:
-            with closing(sqlite3.connect(temporary)) as connection, connection:
-                connection.execute("PRAGMA synchronous=FULL")
+            with closing(sqlite3.connect(temporary, timeout=10)) as connection:
+                enable_wal(connection, synchronous="FULL")
+                connection.execute("PRAGMA foreign_keys=ON")
                 connection.executescript(RUNTIME_SCHEMA)
-                connection.execute(
-                    "INSERT INTO execution_snapshots VALUES(?,?,?)",
-                    (revision, document, created_at),
-                )
-                connection.execute("INSERT INTO publication VALUES(1,?)", (revision,))
+                with connection:
+                    connection.execute(
+                        "INSERT INTO execution_snapshots VALUES(?,?,?)",
+                        (revision, document, created_at),
+                    )
+                    connection.execute("INSERT INTO publication VALUES(1,?)", (revision,))
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            with temporary.open("r+b") as stream:
+                os.fsync(stream.fileno())
             os.replace(temporary, self.path)
             sync_directory(self.path.parent)
         finally:
-            temporary.unlink(missing_ok=True)
+            for path in (
+                temporary,
+                Path(str(temporary) + "-wal"),
+                Path(str(temporary) + "-shm"),
+            ):
+                path.unlink(missing_ok=True)
 
     def read_published(self):
         with self.connect() as connection:

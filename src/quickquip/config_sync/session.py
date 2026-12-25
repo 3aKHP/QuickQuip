@@ -17,6 +17,14 @@ from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.files import read_json
 from quickquip.configuration.merge import same
 
+INDETERMINATE_ERRORS = (
+    "transport_error",
+    "protocol_error",
+    "configuration_failed",
+    "remote_command_failed",
+    "compose_failed",
+)
+
 
 class Session:
     def __init__(self, root, *, remote_factory=Remote, host=None, remote_dir=None):
@@ -269,8 +277,9 @@ class Session:
                 self._consume(record)
                 self._save(record, "confirmed")
         except ConfigError as error:
-            # Transport and persistence failures may follow a durable write; retain its receipt.
-            if error.code in ("transport_error", "protocol_error", "configuration_failed"):
+            # Transport, remote, and persistence failures may follow a durable write;
+            # retain the receipt so retrying inspects receiver state instead of rolling back.
+            if error.code in INDETERMINATE_ERRORS:
                 raise
             if record["phase"] == "preparing":
                 self._save(record, "recovered")
@@ -282,7 +291,19 @@ class Session:
 
     def _recover(self, record, receiver):
         operation = {"operation": record["id"]}
-        if receiver.call("inspect", operation)["phase"] != "prepared":
+        status = receiver.call("inspect", operation)
+        if status["phase"] == "confirmed":
+            self._acknowledge(record)
+            self._consume(record)
+            self._save(record, "confirmed")
+            return {"phase": "confirmed", "direction": record["direction"]}
+        if status["phase"] == "recovered":
+            self._save(record, "recovered")
+            return {
+                "phase": "recovered",
+                "message": "Previous configuration and service states restored",
+            }
+        if status["phase"] != "prepared":
             receiver.controller.pause(record["original"])
         environment = (
             receiver.controller.environment(record["before"]["snapshot"])

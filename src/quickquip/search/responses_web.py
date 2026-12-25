@@ -46,6 +46,10 @@ _ITEM_ERROR_RE = re.compile(r"(?:^|\n)(?:Internal Error|Error) \(\)")
 _NUMBERED_LINE_RE = re.compile(r"^L(\d+):(.*)$")
 _ERROR_SECTION_MAX_TOKENS = 80
 _ERROR_SECTIONS_BUDGET_RATIO = 5  # At most 1/5 of total budget reserved for error sections.
+_MAX_DIRECTED_INPUT_CHARS = 256 * 1024
+_MAX_DIRECTED_LINES_PER_SECTION = 4000
+_MAX_DIRECTED_MATCHED_POSITIONS = 256
+_OMITTED_LINES_MARKER = "…[省略未展示行]"
 
 WebResultStatus = Literal["completed", "partial", "failed"]
 
@@ -352,6 +356,101 @@ def _slice_long_open_line(
     return prefix_tag + body[:lo] + marker + body[-lo:] if lo else None
 
 
+class _PickedLedger:
+    """O(1) incremental token-cost ledger for selected directed-reading lines."""
+
+    __slots__ = (
+        "picked_map",
+        "lnum_counts",
+        "min_lnum",
+        "max_lnum",
+        "gap_count",
+        "line_tokens_sum",
+        "sep_cost",
+        "nl_cost",
+        "neighbor_indices",
+    )
+
+    def __init__(self, *, sep_cost: int, nl_cost: int) -> None:
+        self.picked_map: dict[int, tuple[int, str]] = {}
+        self.lnum_counts: dict[int, int] = {}
+        self.min_lnum: int | None = None
+        self.max_lnum: int | None = None
+        self.gap_count = 0
+        self.line_tokens_sum = 0
+        self.sep_cost = sep_cost
+        self.nl_cost = nl_cost
+        self.neighbor_indices: list[int] = []
+
+    def _gap_delta(self, lnum: int) -> int:
+        if not self.lnum_counts or lnum in self.lnum_counts:
+            return 0
+        assert self.min_lnum is not None and self.max_lnum is not None
+        if lnum < self.min_lnum:
+            return 1 if self.min_lnum > lnum + 1 else 0
+        if lnum > self.max_lnum:
+            return 1 if lnum > self.max_lnum + 1 else 0
+        has_prev = (lnum - 1) in self.lnum_counts
+        has_next = (lnum + 1) in self.lnum_counts
+        if has_prev and has_next:
+            return -1
+        if not has_prev and not has_next:
+            return 1
+        return 0
+
+    def current_cost(self) -> int:
+        if not self.picked_map:
+            return 0
+        parts_count = len(self.picked_map) + self.gap_count
+        return (
+            self.line_tokens_sum
+            + self.gap_count * self.sep_cost
+            + max(0, parts_count - 1) * self.nl_cost
+        )
+
+    def projected_cost(self, line_tokens: int, lnum: int) -> int:
+        new_gap = self.gap_count + self._gap_delta(lnum)
+        new_parts = len(self.picked_map) + 1 + new_gap
+        return (
+            self.line_tokens_sum
+            + line_tokens
+            + new_gap * self.sep_cost
+            + max(0, new_parts - 1) * self.nl_cost
+        )
+
+    def add(
+        self,
+        line_idx: int,
+        lnum: int,
+        text_line: str,
+        line_tokens: int,
+        *,
+        is_neighbor: bool = False,
+    ) -> None:
+        self.gap_count += self._gap_delta(lnum)
+        if self.min_lnum is None or lnum < self.min_lnum:
+            self.min_lnum = lnum
+        if self.max_lnum is None or lnum > self.max_lnum:
+            self.max_lnum = lnum
+        self.lnum_counts[lnum] = self.lnum_counts.get(lnum, 0) + 1
+        self.picked_map[line_idx] = (lnum, text_line)
+        self.line_tokens_sum += line_tokens
+        if is_neighbor:
+            self.neighbor_indices.append(line_idx)
+
+
+def _render_picked(candidate_map: dict[int, tuple[int, str]]) -> str:
+    ordered = sorted(candidate_map.items())
+    parts: list[str] = []
+    prev_lnum: int | None = None
+    for _, (lnum, text_line) in ordered:
+        if prev_lnum is not None and lnum > prev_lnum + 1:
+            parts.append(_OMITTED_LINES_MARKER)
+        parts.append(text_line)
+        prev_lnum = lnum
+    return "\n".join(parts)
+
+
 def select_directed_output(
     text: str,
     commands: dict[str, Any],
@@ -370,6 +469,11 @@ def select_directed_output(
     if token_budget <= 0:
         return DirectedReadingResult("", bool(text), {}, [])
 
+    input_capped = False
+    if len(text) > _MAX_DIRECTED_INPUT_CHARS:
+        text = text[:_MAX_DIRECTED_INPUT_CHARS]
+        input_capped = True
+
     find_cmds = [c for c in commands.get("find", []) if isinstance(c, dict) and c.get("pattern")]
     open_cmds = [c for c in commands.get("open", []) if isinstance(c, dict)]
     open_line_cmds = [c for c in open_cmds if c.get("lineno") is not None]
@@ -384,10 +488,11 @@ def select_directed_output(
             estimate_tokens_fn,
             suffix="\n[边界未识别，已按预算截断正文]",
         )
+        truncated = was_clipped or input_capped
         unmet: list[dict[str, str]] = []
-        if was_clipped and (find_cmds or open_line_cmds):
+        if truncated and (find_cmds or open_line_cmds):
             unmet.append({"op": "read", "reason": "local_omission"})
-        return DirectedReadingResult(clipped, was_clipped, {}, unmet)
+        return DirectedReadingResult(clipped, truncated, {}, unmet)
 
     # Map structured results & prior-turn ref_id <-> url for cross-turn matching.
     ref_to_url: dict[str, str] = {}
@@ -441,6 +546,13 @@ def select_directed_output(
         ]
 
     unmet_ops: list[dict[str, str]] = []
+    seen_local_omissions: set[str] = set()
+
+    def _record_local_omission(op: str) -> None:
+        if op not in seen_local_omissions:
+            seen_local_omissions.add(op)
+            unmet_ops.append({"op": op, "reason": "local_omission"})
+
     for cmd in find_cmds:
         matched_secs = _match_sections(cmd.get("ref_id"))
         if not matched_secs:
@@ -458,7 +570,7 @@ def select_directed_output(
             sec["open_linenos"].add(int(cmd["lineno"]))
 
     # Fast path: entire output fits within budget.
-    if estimate_tokens_fn(text) <= token_budget:
+    if not input_capped and estimate_tokens_fn(text) <= token_budget:
         retained: dict[str, list[tuple[int, int]]] = {}
         for sec in sections:
             if sec["is_error"]:
@@ -474,7 +586,7 @@ def select_directed_output(
 
     rendered_sections: list[str] = []
     retained_ranges: dict[str, list[tuple[int, int]]] = {}
-    any_truncated = False
+    any_truncated = input_capped
 
     total_error_secs = sum(1 for sec in sections if sec["is_error"])
     total_valid_secs = len(sections) - total_error_secs
@@ -489,13 +601,22 @@ def select_directed_output(
         else 0
     )
 
+    nl_cost = estimate_tokens_fn("\n")
+    sep_cost = estimate_tokens_fn(_OMITTED_LINES_MARKER)
+    used_tokens = 0
     remaining_valid = total_valid_secs
     remaining_error = total_error_secs
     error_used = 0
     omitted_error_secs = 0
 
+    def _append_section(rendered_sec: str) -> None:
+        nonlocal used_tokens
+        if rendered_sections:
+            used_tokens += nl_cost
+        used_tokens += estimate_tokens_fn(rendered_sec)
+        rendered_sections.append(rendered_sec)
+
     for sec in sections:
-        used_tokens = estimate_tokens_fn("\n".join(rendered_sections)) if rendered_sections else 0
         if sec["is_error"]:
             remaining_error -= 1
             if total_valid_secs == 0:
@@ -521,7 +642,7 @@ def select_directed_output(
             )
             any_truncated = any_truncated or was_clipped
             error_used += estimate_tokens_fn(clipped_err)
-            rendered_sections.append(clipped_err)
+            _append_section(clipped_err)
             continue
 
         reserved_for_errors = (
@@ -535,6 +656,7 @@ def select_directed_output(
         header = sec["header"]
         body = sec["body"]
         patterns: list[str] = sec["find_patterns"]
+        folded_patterns = [p.casefold() for p in patterns]
         target_linenos: set[int] = sec["open_linenos"]
 
         if not patterns and not target_linenos:
@@ -545,10 +667,17 @@ def select_directed_output(
                 suffix="\n[节选，可按引用继续阅读]",
             )
             any_truncated = any_truncated or was_clipped
-            rendered_sections.append(clipped_sec)
+            _append_section(clipped_sec)
             continue
 
-        lines = body.splitlines()
+        all_lines = body.splitlines()
+        section_lines_capped = len(all_lines) > _MAX_DIRECTED_LINES_PER_SECTION
+        if section_lines_capped:
+            lines = all_lines[:_MAX_DIRECTED_LINES_PER_SECTION]
+            any_truncated = True
+        else:
+            lines = all_lines
+
         parsed_lines: list[tuple[int, int, str]] = []  # (idx_in_lines, line_num, line_body)
         present_linenos: set[int] = set()
         for line_idx, raw_line in enumerate(lines):
@@ -558,7 +687,13 @@ def select_directed_output(
                 present_linenos.add(lnum)
                 parsed_lines.append((line_idx, lnum, m.group(2)))
 
+        max_present_lineno = max(present_linenos) if present_linenos else None
         for missing_lineno in sorted(target_linenos - present_linenos):
+            if (section_lines_capped or input_capped) and (
+                max_present_lineno is None or missing_lineno > max_present_lineno
+            ):
+                _record_local_omission("open")
+                continue
             unmet_ops.append({
                 "op": "open",
                 "reason": "endpoint_missing",
@@ -567,12 +702,19 @@ def select_directed_output(
 
         matched_positions: list[tuple[int, int, str, str]] = []  # (idx, lnum, lbody, kind)
         for line_idx, lnum, lbody in parsed_lines:
-            is_find = any(p.casefold() in lbody.casefold() for p in patterns)
+            if folded_patterns:
+                folded_body = lbody.casefold()
+                is_find = any(pat in folded_body for pat in folded_patterns)
+            else:
+                is_find = False
             is_open = lnum in target_linenos
             if is_find:
                 matched_positions.append((line_idx, lnum, lbody, "find"))
             elif is_open:
                 matched_positions.append((line_idx, lnum, lbody, "open"))
+            if len(matched_positions) >= _MAX_DIRECTED_MATCHED_POSITIONS:
+                any_truncated = True
+                break
 
         if not matched_positions:
             if patterns:
@@ -585,73 +727,99 @@ def select_directed_output(
                 suffix="\n[节选，可按引用继续阅读]",
             )
             any_truncated = any_truncated or was_clipped
-            rendered_sections.append(clipped_sec)
+            _append_section(clipped_sec)
             continue
 
         any_truncated = True
         banner = "[命中节选，未展示全文]"
         header_tokens = estimate_tokens_fn(header + "\n" + banner + "\n")
-        content_budget = max(16, sec_budget - header_tokens)
+        content_budget = max(0, sec_budget - header_tokens)
 
-        picked_map: dict[int, tuple[int, str]] = {}  # line_idx -> (line_num, rendered_line)
-
-        def _render_picked(candidate_map: dict[int, tuple[int, str]]) -> str:
-            ordered = sorted(candidate_map.items())
-            parts: list[str] = []
-            prev_lnum: int | None = None
-            for _, (lnum, text_line) in ordered:
-                if prev_lnum is not None and lnum > prev_lnum + 1:
-                    parts.append("…[省略未展示行]")
-                parts.append(text_line)
-                prev_lnum = lnum
-            return "\n".join(parts)
+        ledger = _PickedLedger(sep_cost=sep_cost, nl_cost=nl_cost)
 
         # Pass 1: Guarantee matched target lines (slicing ultra-long lines around hit).
         per_match_budget = max(24, content_budget // max(1, len(matched_positions)))
-        for line_idx, lnum, lbody, kind in matched_positions:
+        for pos_idx, (line_idx, lnum, lbody, kind) in enumerate(matched_positions):
+            remaining = content_budget - ledger.current_cost()
+            if remaining <= 0:
+                for _, _, _, rem_kind in matched_positions[pos_idx:]:
+                    _record_local_omission(rem_kind)
+                break
             full_line = lines[line_idx]
-            trial = {**picked_map, line_idx: (lnum, full_line)}
-            if estimate_tokens_fn(_render_picked(trial)) <= content_budget:
-                picked_map = trial
+            full_cost = estimate_tokens_fn(full_line)
+            if ledger.projected_cost(full_cost, lnum) <= content_budget:
+                ledger.add(line_idx, lnum, full_line, full_cost)
                 continue
             # Line too long: slice around find match or prefix for open(lineno).
-            already = estimate_tokens_fn(_render_picked(picked_map)) if picked_map else 0
-            avail = max(16, min(per_match_budget, content_budget - already - 4))
+            avail = min(per_match_budget, remaining - nl_cost - 4)
+            if avail <= 0:
+                for _, _, _, rem_kind in matched_positions[pos_idx:]:
+                    _record_local_omission(rem_kind)
+                break
             sliced: str | None
             if kind == "find":
                 sliced = _slice_long_find_line(lnum, lbody, patterns, avail, estimate_tokens_fn)
             else:
                 sliced = _slice_long_open_line(lnum, lbody, avail, estimate_tokens_fn)
             if sliced is not None:
-                trial_sliced = {**picked_map, line_idx: (lnum, sliced)}
-                if estimate_tokens_fn(_render_picked(trial_sliced)) <= content_budget:
-                    picked_map = trial_sliced
+                sliced_cost = estimate_tokens_fn(sliced)
+                if ledger.projected_cost(sliced_cost, lnum) <= content_budget:
+                    ledger.add(line_idx, lnum, sliced, sliced_cost)
                     if kind == "open":
-                        unmet_ops.append({"op": "open", "reason": "local_omission"})
+                        _record_local_omission("open")
                 else:
-                    unmet_ops.append({"op": kind, "reason": "local_omission"})
+                    _record_local_omission(kind)
             else:
-                unmet_ops.append({"op": kind, "reason": "local_omission"})
+                _record_local_omission(kind)
 
         # Pass 2: Expand symmetrically to neighboring numbered lines within remaining budget.
-        by_idx = {line_idx: (lnum, lines[line_idx]) for line_idx, lnum, _ in parsed_lines}
-        for delta in (-1, 1, -2, 2, -3, 3):
-            for line_idx, _, _, _ in matched_positions:
-                neighbor = line_idx + delta
-                if neighbor in by_idx and neighbor not in picked_map:
-                    trial = {**picked_map, neighbor: by_idx[neighbor]}
-                    if estimate_tokens_fn(_render_picked(trial)) <= content_budget:
-                        picked_map = trial
+        if content_budget - ledger.current_cost() > nl_cost:
+            by_idx = {line_idx: (lnum, lines[line_idx]) for line_idx, lnum, _ in parsed_lines}
+            neighbor_cost_cache: dict[int, int] = {}
+            out_of_budget = False
+            for delta in (-1, 1, -2, 2, -3, 3):
+                if out_of_budget:
+                    break
+                for line_idx, _, _, _ in matched_positions:
+                    remaining = content_budget - ledger.current_cost()
+                    if remaining <= nl_cost:
+                        out_of_budget = True
+                        break
+                    neighbor = line_idx + delta
+                    if neighbor in by_idx and neighbor not in ledger.picked_map:
+                        n_lnum, n_line = by_idx[neighbor]
+                        n_cost = neighbor_cost_cache.get(neighbor)
+                        if n_cost is None:
+                            n_cost = estimate_tokens_fn(n_line)
+                            neighbor_cost_cache[neighbor] = n_cost
+                        if ledger.projected_cost(n_cost, n_lnum) <= content_budget:
+                            ledger.add(neighbor, n_lnum, n_line, n_cost, is_neighbor=True)
 
-        if picked_map:
-            body_out = _render_picked(picked_map)
-            retained_ranges[sec["cite_ref"]] = _merge_line_ranges(
-                [lnum for lnum, _ in picked_map.values()]
-            )
-            rendered_sections.append(f"{header}\n{banner}\n{body_out}")
+        if ledger.picked_map:
+            body_out = _render_picked(ledger.picked_map)
+            # Single final verification against real estimate_tokens_fn.
+            if estimate_tokens_fn(body_out) > content_budget:
+                while ledger.neighbor_indices and estimate_tokens_fn(body_out) > content_budget:
+                    drop_idx = ledger.neighbor_indices.pop()
+                    ledger.picked_map.pop(drop_idx, None)
+                    body_out = _render_picked(ledger.picked_map) if ledger.picked_map else ""
+                if body_out and estimate_tokens_fn(body_out) > content_budget:
+                    body_out, _ = _clip_tokens(body_out, content_budget, estimate_tokens_fn)
+            if body_out:
+                surviving_nums = [
+                    int(lm.group(1))
+                    for ln in body_out.splitlines()
+                    if (lm := _NUMBERED_LINE_RE.match(ln))
+                ]
+                if surviving_nums:
+                    retained_ranges[sec["cite_ref"]] = _merge_line_ranges(surviving_nums)
+                _append_section(f"{header}\n{banner}\n{body_out}")
+            else:
+                _record_local_omission("read")
+                _append_section(f"{header}\n[匹配行超出当前预算，请扩大阅读窗口]")
         else:
-            unmet_ops.append({"op": "read", "reason": "local_omission"})
-            rendered_sections.append(f"{header}\n[匹配行超出当前预算，请扩大阅读窗口]")
+            _record_local_omission("read")
+            _append_section(f"{header}\n[匹配行超出当前预算，请扩大阅读窗口]")
 
     if omitted_error_secs:
         rendered_sections.append(f"[另有 {omitted_error_secs} 条上游错误节已按预算省略]")

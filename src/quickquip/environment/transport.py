@@ -1,14 +1,45 @@
 """Private local transport; Docker consumers never mount the project environment file."""
 import json
+import logging
 import os
 from pathlib import Path
 import socket
 import socketserver
+import threading
 
 from quickquip.common.env import PROJECT_ROOT, environment_management_enabled
 from quickquip.environment.store import Store, EnvironmentError
 
 LIMIT = 2 * 1024 * 1024
+MAX_CONNECTIONS = 16
+logger = logging.getLogger(__name__)
+
+
+if hasattr(socketserver, 'ThreadingUnixStreamServer'):
+    class BoundedThreadingUnixStreamServer(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+
+        def __init__(self, *args, max_connections=MAX_CONNECTIONS, **kwargs):
+            self._slots = threading.BoundedSemaphore(max_connections)
+            super().__init__(*args, **kwargs)
+
+        def process_request(self, request, client_address):
+            if not self._slots.acquire(blocking=False):
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self._slots.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self._slots.release()
+else:
+    BoundedThreadingUnixStreamServer = None
 
 
 def call(action, body=None):
@@ -30,24 +61,36 @@ def call(action, body=None):
         client.sendall(json.dumps({'action': action, 'body': body or {}}).encode() + b'\n')
         with client.makefile('rb') as stream:
             raw = stream.readline(LIMIT + 1)
-        if len(raw) > LIMIT:
-            raise EnvironmentError('Environment response too large')
-    result = json.loads(raw)
+        if not raw or not raw.endswith(b'\n') or len(raw) > LIMIT:
+            raise OSError('Incomplete or oversized environment response')
+    try:
+        result = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise OSError('Invalid environment response') from exc
+    if not isinstance(result, dict):
+        raise OSError('Invalid environment response')
     if 'error' in result:
-        raise EnvironmentError(result['error'])
+        error = result['error']
+        raise EnvironmentError(
+            error if isinstance(error, str) else 'Environment operation failed; refresh or retry'
+        )
     return result
 
 
 def main():
+    if BoundedThreadingUnixStreamServer is None:
+        raise OSError('Unix domain sockets are not supported on this platform')
     enabled = environment_management_enabled()
     address = Path(os.environ['QUICKQUIP_ENV_SOCKET'])
     store = Store(Path(os.environ['QUICKQUIP_ENV_ROOT'])) if enabled else None
     if store is not None:
         store.execute('initialize')
     address.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(address.parent, 0o700)
 
     class Handler(socketserver.StreamRequestHandler):
         writable = False
+
         def handle(self):
             try:
                 self.request.settimeout(15)
@@ -57,38 +100,58 @@ def main():
                 if not raw:
                     return
                 if store is None:
-                    self.wfile.write(b'{"error":"environment_management_disabled"}\n')
+                    self._send({'error': 'environment_management_disabled'})
                     return
                 request = json.loads(raw)
-                if request['action'] == 'initialize':
+                if not isinstance(request, dict):
+                    raise EnvironmentError('Invalid request envelope')
+                action = request.get('action')
+                body = request.get('body')
+                if not isinstance(action, str):
+                    raise EnvironmentError('Invalid request action')
+                if body is not None and not isinstance(body, dict):
+                    raise EnvironmentError('Invalid request body')
+                if action == 'initialize':
                     raise EnvironmentError('Initialization belongs to agent startup')
-                if request['action'] in ('preview', 'changes') and not self.writable:
+                if action in ('preview', 'changes') and not self.writable:
                     raise EnvironmentError('Read-only environment endpoint')
-                result = store.execute(request['action'], request.get('body'))
-            except (ValueError, OSError, KeyError, TypeError):
+                result = store.execute(action, body)
+            except Exception as exc:
+                logger.warning('Environment agent request failed (%s)', type(exc).__name__)
                 result = {'error': 'Environment operation failed; refresh or retry'}
-            self.wfile.write(json.dumps(result).encode() + b'\n')
+            self._send(result)
+
+        def _send(self, result):
+            try:
+                self.wfile.write(json.dumps(result).encode() + b'\n')
+            except OSError:
+                pass
 
     class Writer(Handler):
         writable = True
 
     writer = Path(os.environ['QUICKQUIP_ENV_WRITE_SOCKET'])
     writer.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(writer.parent, 0o700)
     # A process lease prevents unlinking another live agent's listening socket.
     from filelock import FileLock
     with FileLock(str(address) + '.lock', timeout=0):
         address.unlink(missing_ok=True)
         writer.unlink(missing_ok=True)
-        with (
-            socketserver.ThreadingUnixStreamServer(str(address), Handler) as server,
-            socketserver.ThreadingUnixStreamServer(str(writer), Writer) as write_server,
-        ):
+        old_umask = os.umask(0o177)
+        try:
+            server = BoundedThreadingUnixStreamServer(str(address), Handler)
+            try:
+                write_server = BoundedThreadingUnixStreamServer(str(writer), Writer)
+            except BaseException:
+                server.server_close()
+                raise
+        finally:
+            os.umask(old_umask)
+        with server, write_server:
             os.chmod(address, 0o600)
             os.chmod(writer, 0o600)
-            import threading
-            write_server.daemon_threads = True
             threading.Thread(target=write_server.serve_forever, daemon=True).start()
-            server.daemon_threads = True
             server.serve_forever()
 
 

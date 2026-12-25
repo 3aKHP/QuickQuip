@@ -105,15 +105,26 @@ class McpLifecycleMixin:
         manager.write_status_file()
 
     async def ensure_mcp_ready(self, force: bool = False, force_pull: bool = False) -> None:
+        pulled_config = None
+        pull_errors = None
+        if force_pull and (force or self.is_mcp_dirty()) and self.config.mcp.enabled:
+            pulled_config = self.config.mcp
+            pull_errors = await self.mcp_manager.pull_docker_images(pulled_config)
         async with self._mcp_lock:
             if not force and not self.is_mcp_dirty():
                 self._register_mcp_tools()
                 return
             manager = self.mcp_manager
+            same_config = pulled_config is not None and self.config.mcp == pulled_config
+            sync_kwargs: dict[str, object] = {"force_pull": force_pull}
+            if same_config:
+                sync_kwargs["pre_pulled"] = True
+                if pull_errors:
+                    sync_kwargs["pull_errors"] = pull_errors
             if force and manager.needs_refresh:
-                await manager.sync(self.config.mcp, force_pull=force_pull, force=True)
+                await manager.sync(self.config.mcp, force=True, **sync_kwargs)
             else:
-                await manager.sync(self.config.mcp, force_pull=force_pull)
+                await manager.sync(self.config.mcp, **sync_kwargs)
             self._register_mcp_tools()
             self._mcp_dirty = False
 
@@ -146,15 +157,37 @@ class McpLifecycleMixin:
             return
         await self.ensure_mcp_ready(force=True)
 
-    async def shutdown(self) -> None:
+    async def shutdown(self, *, timeout: float | None = None) -> None:
         if hasattr(self, "_runtime_snapshot"):
-            await self.drain_configuration_resources()
+            await self.drain_configuration_resources(timeout=timeout)
             return
-        if self._mcp_startup_task is not None:
-            self._mcp_startup_task.cancel()
-            await asyncio.gather(self._mcp_startup_task, return_exceptions=True)
-            self._mcp_startup_task = None
-        await self.mcp_manager.aclose()
+
+        # Phase 1: cancel and await any background startup task.
+        startup_task = self._mcp_startup_task
+        if startup_task is not None:
+            startup_task.cancel()
+            try:
+                if timeout is None:
+                    await asyncio.gather(startup_task, return_exceptions=True)
+                else:
+                    await asyncio.wait_for(
+                        asyncio.gather(startup_task, return_exceptions=True),
+                        timeout=timeout,
+                    )
+            except asyncio.TimeoutError:
+                logger.warning("MCP startup task cancellation timed out during shutdown")
+            finally:
+                self._mcp_startup_task = None
+
+        # Phase 2: unconditionally close the MCP manager under its own bounded budget.
+        if timeout is None:
+            await self.mcp_manager.aclose()
+            return
+        teardown_budget = max(2.0, min(timeout, 3.0))
+        try:
+            await asyncio.wait_for(self.mcp_manager.aclose(), timeout=teardown_budget)
+        except asyncio.TimeoutError:
+            logger.warning("MCP manager aclose timed out during shutdown")
 
     async def reload_mcp(self, *, background: bool = False) -> None:
         """重连所有 MCP 服务器，对 docker transport 强制 pull 最新镜像。"""

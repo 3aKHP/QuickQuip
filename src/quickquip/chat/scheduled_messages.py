@@ -20,7 +20,9 @@ from typing import Any
 
 from filelock import FileLock
 
+from quickquip.common.config_writes import configuration_write
 from quickquip.common.constants import BEIJING_TIMEZONE
+from quickquip.common.fs_durability import durable_write, sync_directory
 from quickquip.common.opt_in_groups import normalize_digit_group_id
 from quickquip.common.paths import SCHEDULED_MESSAGES_JSON_PATH
 
@@ -247,11 +249,15 @@ class ScheduledMessageStore:
     """
 
     def __init__(self, path: str | Path = SCHEDULED_MESSAGES_JSON_PATH,
-                 *, pending_path: str | Path | None = None) -> None:
-        from quickquip.configuration.paths import StoragePaths
+                 *, pending_path: str | Path | None = None,
+                 data_dir: str | Path | None = None) -> None:
+        from quickquip.configuration.paths import StoragePaths, data_directory
         self.path = Path(path)
         managed = self.path.parent.name == "managed" and self.path.name == "scheduled_messages.json"
         paths = StoragePaths(self.path.resolve().parents[2]) if managed else None
+        self.data_dir = Path(data_dir) if data_dir is not None else data_directory(
+            self.path.resolve()
+        )
         self.pending_path = Path(pending_path) if pending_path else (
             paths.pending if paths else self.path.with_suffix(".pending.json")
         )
@@ -272,8 +278,15 @@ class ScheduledMessageStore:
         except (OSError, json.JSONDecodeError):
             logger.warning("scheduled_messages: invalid JSON in %s", path)
             return []
+        if not isinstance(data, dict):
+            logger.warning("scheduled_messages: expected JSON object in %s", path)
+            return []
+        raw_jobs = data.get("jobs", [])
+        if not isinstance(raw_jobs, list):
+            logger.warning("scheduled_messages: expected 'jobs' list in %s", path)
+            return []
         jobs = []
-        for item in data.get("jobs", []):
+        for item in raw_jobs:
             try:
                 jobs.append(ScheduledMessage.from_dict(item))
             except ValueError:
@@ -282,23 +295,41 @@ class ScheduledMessageStore:
 
     @staticmethod
     def _write_file(path, jobs):
-        from quickquip.llm.config_durability import durable_write
         content = json.dumps({"jobs": jobs}, ensure_ascii=False, indent=2) + "\n"
         path.parent.mkdir(parents=True, exist_ok=True)
         durable_write(path, content.encode("utf-8"))
 
     def _clear_intent(self):
         if self.intent_path.exists():
-            from quickquip.llm.config_durability import sync_directory
             self.intent_path.unlink()
             sync_directory(self.intent_path.parent)
 
     def _recover_transfer(self):
-        if self.intent_path.exists():
+        if not self.intent_path.exists():
+            return
+        try:
             content = json.loads(self.intent_path.read_text(encoding="utf-8"))
-            self._write_file(self.path, content["recurring"])
-            self._write_file(self.pending_path, content["pending"])
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            logger.warning(
+                "scheduled_messages: corrupt transfer intent %s, discarding",
+                self.intent_path,
+            )
             self._clear_intent()
+            return
+        if (
+            not isinstance(content, dict)
+            or not isinstance(content.get("recurring"), list)
+            or not isinstance(content.get("pending"), list)
+        ):
+            logger.warning(
+                "scheduled_messages: malformed transfer intent %s, discarding",
+                self.intent_path,
+            )
+            self._clear_intent()
+            return
+        self._write_file(self.path, content["recurring"])
+        self._write_file(self.pending_path, content["pending"])
+        self._clear_intent()
 
     def _load_unlocked(self) -> list[ScheduledMessage]:
         self._recover_transfer()
@@ -313,7 +344,6 @@ class ScheduledMessageStore:
             if previous != groups[name]:
                 updates.append((path, groups[name]))
         if len(updates) > 1:
-            from quickquip.llm.config_durability import durable_write
             durable_write(self.intent_path, json.dumps(groups, ensure_ascii=False).encode("utf-8"))
         for path, content in updates:
             self._write_file(path, content)
@@ -323,6 +353,9 @@ class ScheduledMessageStore:
 
     def list(self) -> list[ScheduledMessage]:
         with self._lock():
+            if not self.intent_path.exists():
+                return self._read_file(self.path) + self._read_file(self.pending_path)
+        with configuration_write(self.data_dir), self._lock():
             return self._load_unlocked()
 
     def get(self, job_id: str) -> ScheduledMessage | None:
@@ -351,7 +384,7 @@ class ScheduledMessageStore:
             # LLM 工具三条写路径共用；提供 run_at 时支持跨年定点触发。
             validate_one_off_schedule(cron, normalized_run_at)
         now = datetime.now().isoformat(timespec="seconds")
-        with self._lock():
+        with configuration_write(self.data_dir), self._lock():
             jobs = self._load_unlocked()
             existing = {j.id for j in jobs}
             job_id = f"sm_{uuid.uuid4().hex[:8]}"
@@ -412,7 +445,7 @@ class ScheduledMessageStore:
         effective = {
             k: v for k, v in fields.items() if k in self._UPDATE_ALLOWED_FIELDS and v is not None
         }
-        with self._lock():
+        with configuration_write(self.data_dir), self._lock():
             jobs = self._load_unlocked()
             for i, job in enumerate(jobs):
                 if job.id != job_id:
@@ -436,7 +469,7 @@ class ScheduledMessageStore:
         return self.update(job_id, enabled=enabled)
 
     def remove(self, job_id: str) -> ScheduledMessage | None:
-        with self._lock():
+        with configuration_write(self.data_dir), self._lock():
             jobs = self._load_unlocked()
             for i, job in enumerate(jobs):
                 if job.id == job_id:

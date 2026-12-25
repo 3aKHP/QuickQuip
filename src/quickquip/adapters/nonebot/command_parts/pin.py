@@ -21,6 +21,11 @@ INT32_MAX = 2**31 - 1
 _UNSIGNED_INT_RE = re.compile(r"^[0-9]+$")
 _SIGNED_INT_RE = re.compile(r"^-?[0-9]+$")
 _VARIATION_SELECTORS = frozenset({"\ufe0e", "\ufe0f"})
+_GENDER_MODIFIERS = frozenset({"\u2640", "\u2642"})
+_DIRECTION_RIGHT_MODIFIER = "\u27a1"
+_SKIN_TONE_MIN = 0x1F3FB
+_SKIN_TONE_MAX = 0x1F3FF
+_INVISIBLE_PADDING_CHARS = "\u200b\ufeff"
 
 # 单码点基础 Unicode Emoji 区间（>= U+2000，避开 ASCII 与 Latin-1 字符
 # 以防 1-3 位码点与 QQ 系统小黄脸 ID 碰撞）。
@@ -185,45 +190,105 @@ def _parse_face_id(raw_id: Any) -> str | None:
     return None
 
 
+def _is_skin_tone_modifier(ch: str) -> bool:
+    cp = ord(ch)
+    return _SKIN_TONE_MIN <= cp <= _SKIN_TONE_MAX
+
+
+def _strip_emoji_padding(text: str) -> str:
+    """剔除首尾常规空白与复制粘贴常见的零宽空白（U+200B / U+FEFF）。"""
+    prev = None
+    cur = text
+    while cur != prev:
+        prev = cur
+        cur = cur.strip().strip(_INVISIBLE_PADDING_CHARS)
+    return cur
+
+
+def _consume_single_modified_emoji(text: str, start: int) -> int | None:
+    """从 ``start`` 起消费单个合法基础 Emoji 及其纯外观修饰层，返回结束下标。
+
+    按 UTS #51 顺序仅允许剥离不改变核心语义的外观修饰：
+    - 变体选择符（U+FE0E / U+FE0F）
+    - 单次肤色修饰符（U+1F3FB..U+1F3FF）
+    - 性别 ZWJ 修饰（U+200D + U+2640/U+2642 + 可选 VS）
+    - 向右朝向 ZWJ 修饰（U+200D + U+27A1 + 可选 VS）
+    """
+    length = len(text)
+    if start >= length:
+        return None
+    base_cp = ord(text[start])
+    if not is_supported_unicode_emoji(base_cp):
+        return None
+
+    idx = start + 1
+    has_vs_before_skin = False
+    if idx < length and text[idx] in _VARIATION_SELECTORS:
+        has_vs_before_skin = True
+        idx += 1
+
+    if idx < length and _is_skin_tone_modifier(text[idx]):
+        idx += 1
+        if not has_vs_before_skin and idx < length and text[idx] in _VARIATION_SELECTORS:
+            idx += 1
+
+    if (
+        base_cp not in (0x2640, 0x2642)
+        and idx + 1 < length
+        and text[idx] == "\u200d"
+        and text[idx + 1] in _GENDER_MODIFIERS
+    ):
+        idx += 2
+        if idx < length and text[idx] in _VARIATION_SELECTORS:
+            idx += 1
+
+    if (
+        base_cp != 0x27A1
+        and idx + 1 < length
+        and text[idx] == "\u200d"
+        and text[idx + 1] == _DIRECTION_RIGHT_MODIFIER
+    ):
+        idx += 2
+        if idx < length and text[idx] in _VARIATION_SELECTORS:
+            idx += 1
+
+    return idx
+
+
 def _looks_like_multiple_emojis(text: str) -> bool:
-    """判断文本是否由多个合法基础单码点 Emoji 组成（允许空白或单个变体符分隔）。"""
+    """判断文本是否由多个合法单个 Emoji（含纯外观修饰）组成。"""
     count = 0
     idx = 0
     length = len(text)
     while idx < length:
         ch = text[idx]
-        if ch.isspace():
+        if ch.isspace() or ch in _INVISIBLE_PADDING_CHARS:
             idx += 1
             continue
-        if not is_supported_unicode_emoji(ord(ch)):
+        next_idx = _consume_single_modified_emoji(text, idx)
+        if next_idx is None:
             return False
         count += 1
-        idx += 1
-        if idx < length and text[idx] in _VARIATION_SELECTORS:
-            idx += 1
+        idx = next_idx
     return count >= 2
 
 
 def _parse_unicode_emoji_text(text: str, *, set_like: bool) -> PinParseResult:
-    stripped = text
-    if len(stripped) >= 2 and stripped[-1] in _VARIATION_SELECTORS:
-        stripped = stripped[:-1]
-
-    if len(stripped) == 1:
-        cp = ord(stripped[0])
-        if is_supported_unicode_emoji(cp):
-            return PinParseResult(emoji_id=str(cp), set_like=set_like)
-        if _is_composite_emoji_codepoint(cp):
-            return PinParseResult(error="暂不支持组合表情，请输入单个系统表情或基础 Emoji")
-        return PinParseResult(error="暂不支持该字符，请输入 QQ 系统小黄脸或单个 Unicode Emoji")
-
-    if any(_is_composite_emoji_codepoint(ord(ch)) for ch in text):
-        return PinParseResult(error="暂不支持组合表情，请输入单个系统表情或基础 Emoji")
+    if _consume_single_modified_emoji(text, 0) == len(text):
+        return PinParseResult(emoji_id=str(ord(text[0])), set_like=set_like)
 
     if _looks_like_multiple_emojis(text):
         return PinParseResult(error="一次只能指定一个表情")
 
-    if any(ch in _VARIATION_SELECTORS for ch in stripped):
+    stripped = text[:-1] if len(text) >= 2 and text[-1] in _VARIATION_SELECTORS else text
+    if len(stripped) == 1:
+        if _is_composite_emoji_codepoint(ord(stripped[0])):
+            return PinParseResult(error="暂不支持组合表情，请输入单个系统表情或基础 Emoji")
+        return PinParseResult(error="暂不支持该字符，请输入 QQ 系统小黄脸或单个 Unicode Emoji")
+
+    if any(_is_composite_emoji_codepoint(ord(ch)) for ch in text) or any(
+        ch in _VARIATION_SELECTORS for ch in stripped
+    ):
         return PinParseResult(error="暂不支持组合表情，请输入单个系统表情或基础 Emoji")
 
     return PinParseResult(error="暂不支持该字符，请输入 QQ 系统小黄脸或单个 Unicode Emoji")
@@ -251,7 +316,7 @@ def parse_pin_emoji(message: Any, command_name: str = "pin") -> PinParseResult:
                 error="暂不支持该类型的表情，请输入 QQ 系统小黄脸或单个 Unicode Emoji"
             )
 
-    text = "".join(text_parts).strip()
+    text = _strip_emoji_padding("".join(text_parts))
     if len(faces) > 1 or (faces and text):
         return PinParseResult(error="一次只能指定一个表情")
 

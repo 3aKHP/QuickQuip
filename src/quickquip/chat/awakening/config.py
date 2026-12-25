@@ -163,6 +163,11 @@ def reload_config(path: str | Path | None = None) -> None:
     _config = load_awakening_config(path or CONFIG_AWAKENING_TOML)
 
 
+def set_config(config: AwakeningConfig) -> None:
+    global _config
+    _config = config
+
+
 def effective_boredom_scan_interval(config: AwakeningConfig | None = None) -> int:
     """APScheduler 扫描周期：新字段优先；未设置时回退旧配置的
     ``defaults.boredom_check_interval``（兼容尚未写新键的私有部署）。"""

@@ -5,11 +5,17 @@ from quickquip.common.identity import IdentityIndex
 from quickquip.common.record_content import plain, project, render, validate
 from quickquip.common.record_storage import migrate, save_parts
 from quickquip.common.record_search import RecordQuery
+from quickquip.common.sqlite_utils import (
+    SqliteInitRetry,
+    configure_connection,
+    enable_wal,
+)
 
 from contextlib import closing
 
 import logging
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -19,6 +25,7 @@ if TYPE_CHECKING:
     from quickquip.llm.identity import IdentityIndex
 
 logger = logging.getLogger(__name__)
+_BUSY_TIMEOUT_MS = 10_000
 
 _UNKNOWN_SNAPSHOT_NAMES = {"", "未知"}
 
@@ -86,19 +93,54 @@ class GroupQuoteStore:
         identity_repository: IdentityRepository = identities,
     ):
         self.identity_repository = identity_repository
-        self._db: sqlite3.Connection | None = None
         self._closed = False
         self._path = Path(db_path)
         self._recent_random_window_seconds = max(1, int(recent_random_window_seconds))
         self._time = time_func
+        self._recent_lock = threading.Lock()
         self._recent_random_ids: dict[str, list[tuple[int, float]]] = {}
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._unavailable = False
+        self._init_retry = SqliteInitRetry(cooldown_seconds=60.0)
         try:
-            self._db = sqlite3.connect(str(self._path), check_same_thread=False)
-            self._db.row_factory = sqlite3.Row
-            self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.executescript("""
+            self._init_db()
+        except sqlite3.Error as exc:
+            logger.error("GroupQuoteStore 数据库初始化失败 (%s)：%s", self._path, exc)
+            self._init_retry.mark_unavailable()
+
+    @property
+    def _unavailable(self) -> bool:
+        return self._init_retry.unavailable
+
+    @_unavailable.setter
+    def _unavailable(self, value: bool) -> None:
+        if value:
+            self._init_retry.mark_unavailable()
+        else:
+            self._init_retry.mark_available()
+
+    def _require_available(self) -> None:
+        if not self._init_retry.maybe_retry(self._init_db, label="GroupQuoteStore"):
+            raise RuntimeError("群语录 数据库不可用")
+
+    def _raw_connect(self) -> sqlite3.Connection:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._path), timeout=_BUSY_TIMEOUT_MS / 1000)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = self._raw_connect()
+        try:
+            configure_connection(conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+    def _init_db(self) -> None:
+        with closing(self._raw_connect()) as conn:
+            enable_wal(conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
+            conn.executescript("""
                 CREATE TABLE IF NOT EXISTS quotes (
                     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
                     group_id            TEXT NOT NULL,
@@ -112,37 +154,38 @@ class GroupQuoteStore:
                 CREATE INDEX IF NOT EXISTS idx_quotes_group
                     ON quotes(group_id, id);
             """)
-            self._migrate()
-            migrate(self._db, "quotes")
-            self._db.commit()
-        except sqlite3.Error as exc:
-            logger.error("GroupQuoteStore 数据库初始化失败 (%s)：%s", self._path, exc)
-            self._unavailable = True
+            conn.execute("BEGIN IMMEDIATE")
+            self._migrate(conn)
+            migrate(conn, "quotes")
+            conn.commit()
 
     def _snapshot(self, group_id, supplied=None) -> IdentitySnapshot:
         return supplied if supplied is not None else self.identity_repository.snapshot(group_id)
 
-    def _migrate(self) -> None:
-        try:
-            self._db.execute("SELECT group_seq FROM quotes LIMIT 0")
-        except sqlite3.OperationalError:
-            self._db.execute(
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(quotes)").fetchall()}
+        if "group_seq" not in cols:
+            conn.execute(
                 "ALTER TABLE quotes ADD COLUMN group_seq INTEGER NOT NULL DEFAULT 0"
             )
-        self._db.execute(
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_quotes_group_seq ON quotes(group_id, group_seq)"
         )
-        # backfill group_seq for rows that still have 0
-        rows = self._db.execute(
+        # Continue backfill from existing MAX(group_seq) per group so numbering never collides.
+        rows = conn.execute(
             "SELECT id, group_id FROM quotes WHERE group_seq = 0 ORDER BY id"
         ).fetchall()
         if rows:
-            from collections import defaultdict
-            counters: dict[str, int] = defaultdict(int)
+            counters: dict[str, int] = {
+                str(r[0]): int(r[1] or 0)
+                for r in conn.execute(
+                    "SELECT group_id, MAX(group_seq) FROM quotes GROUP BY group_id"
+                ).fetchall()
+            }
             for row in rows:
                 gid = str(row[1])
-                counters[gid] += 1
-                self._db.execute(
+                counters[gid] = counters.get(gid, 0) + 1
+                conn.execute(
                     "UPDATE quotes SET group_seq = ? WHERE id = ?",
                     (counters[gid], row[0]),
                 )
@@ -156,20 +199,19 @@ class GroupQuoteStore:
         saved_by_user_id: str | int,
         *, content_parts: dict | None = None,
     ) -> int:
-        if self._unavailable:
-            raise RuntimeError("群语录 数据库不可用")
+        self._require_available()
         body = validate(content_parts, 500) if content_parts is not None else plain(content)
         if content_parts is not None:
             content = render(body)
         gid = str(group_id)
-        with self._db:
-            self._db.execute("BEGIN IMMEDIATE")
-            row = self._db.execute(
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
                 "SELECT COALESCE(MAX(group_seq), 0) + 1 FROM quotes WHERE group_id = ?",
                 (gid,),
             ).fetchone()
             next_seq = int(row[0]) if row else 1
-            cur = self._db.execute(
+            cur = conn.execute(
                 "INSERT INTO quotes"
                 " (group_id, quoted_user_id, quoted_sender_name, "
                 "content, saved_by_user_id, saved_at, group_seq)"
@@ -177,59 +219,63 @@ class GroupQuoteStore:
                 (gid, str(quoted_user_id), quoted_sender_name, content,
                  str(saved_by_user_id), int(self._time()), next_seq),
             )
-            save_parts(self._db, "quotes", cur.lastrowid, gid, body)
+            save_parts(conn, "quotes", cur.lastrowid, gid, body)
+            conn.commit()
         return cur.lastrowid  # type: ignore[return-value]
 
     def _remember_random(self, group_id: str, quote_id: int) -> None:
         now = self._time()
         cutoff = now - self._recent_random_window_seconds
-        recent = [
-            (item_id, ts)
-            for item_id, ts in self._recent_random_ids.get(group_id, [])
-            if ts >= cutoff
-        ]
-        recent.append((quote_id, now))
-        self._recent_random_ids[group_id] = recent
+        with self._recent_lock:
+            recent = [
+                (item_id, ts)
+                for item_id, ts in self._recent_random_ids.get(group_id, [])
+                if ts >= cutoff
+            ]
+            recent.append((quote_id, now))
+            self._recent_random_ids[group_id] = recent
 
     def _recent_ids(self, group_id: str) -> set[int]:
         now = self._time()
         cutoff = now - self._recent_random_window_seconds
-        recent = [
-            (item_id, ts)
-            for item_id, ts in self._recent_random_ids.get(group_id, [])
-            if ts >= cutoff
-        ]
-        if recent:
-            self._recent_random_ids[group_id] = recent
-        else:
-            self._recent_random_ids.pop(group_id, None)
-        return {item_id for item_id, _ in recent}
+        with self._recent_lock:
+            recent = [
+                (item_id, ts)
+                for item_id, ts in self._recent_random_ids.get(group_id, [])
+                if ts >= cutoff
+            ]
+            if recent:
+                self._recent_random_ids[group_id] = recent
+            else:
+                self._recent_random_ids.pop(group_id, None)
+            return {item_id for item_id, _ in recent}
 
     def random(self, group_id: str | int, *, identity_snapshot=None) -> dict | None:
-        if self._unavailable:
-            raise RuntimeError("群语录 数据库不可用")
+        self._require_available()
         group_key = str(group_id)
         recent_ids = self._recent_ids(group_key)
         row = None
-        if recent_ids:
-            placeholders = ",".join("?" for _ in recent_ids)
-            row = self._db.execute(
-                "SELECT id, group_seq, quoted_user_id, quoted_sender_name, "
-                "content, saved_at, content_parts_json"
-                f" FROM quotes WHERE group_id=? AND id NOT IN ({placeholders})"
-                " ORDER BY RANDOM() LIMIT 1",
-                (group_key, *recent_ids),
-            ).fetchone()
-
-        if row is None:
+        with closing(self._connect()) as conn:
             if recent_ids:
-                self._recent_random_ids.pop(group_key, None)
-            row = self._db.execute(
-                "SELECT id, group_seq, quoted_user_id, quoted_sender_name, "
-                "content, saved_at, content_parts_json"
-                " FROM quotes WHERE group_id=? ORDER BY RANDOM() LIMIT 1",
-                (group_key,),
-            ).fetchone()
+                placeholders = ",".join("?" for _ in recent_ids)
+                row = conn.execute(
+                    "SELECT id, group_seq, quoted_user_id, quoted_sender_name, "
+                    "content, saved_at, content_parts_json"
+                    f" FROM quotes WHERE group_id=? AND id NOT IN ({placeholders})"
+                    " ORDER BY RANDOM() LIMIT 1",
+                    (group_key, *recent_ids),
+                ).fetchone()
+
+            if row is None:
+                if recent_ids:
+                    with self._recent_lock:
+                        self._recent_random_ids.pop(group_key, None)
+                row = conn.execute(
+                    "SELECT id, group_seq, quoted_user_id, quoted_sender_name, "
+                    "content, saved_at, content_parts_json"
+                    " FROM quotes WHERE group_id=? ORDER BY RANDOM() LIMIT 1",
+                    (group_key,),
+                ).fetchone()
 
         if not row:
             return None
@@ -238,41 +284,32 @@ class GroupQuoteStore:
         return project(dict(row), self._snapshot(group_id, identity_snapshot))
 
     def clear_recent_random_history(self, group_id: str | int) -> None:
-        self._recent_random_ids.pop(str(group_id), None)
+        with self._recent_lock:
+            self._recent_random_ids.pop(str(group_id), None)
 
     def recent_random_count(self, group_id: str | int) -> int:
         return len(self._recent_ids(str(group_id)))
 
     def close(self) -> None:
-        if self._closed or self._db is None:
-            return
-        self._db.close()
-        self._db = None
         self._closed = True
 
-    def __del__(self):
-        try:
-            self.close()
-        except Exception:
-            pass
-
     def count(self, group_id: str | int) -> int:
-        if self._unavailable:
-            raise RuntimeError("群语录 数据库不可用")
-        row = self._db.execute(
-            "SELECT COUNT(*) FROM quotes WHERE group_id=?",
-            (str(group_id),),
-        ).fetchone()
+        self._require_available()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM quotes WHERE group_id=?",
+                (str(group_id),),
+            ).fetchone()
         return row[0] if row else 0
 
     def get_by_seq(self, group_id: str | int, seq: int, *, identity_snapshot=None) -> dict | None:
-        if self._unavailable:
-            raise RuntimeError("群语录 数据库不可用")
-        row = self._db.execute(
-            f"SELECT {_QUOTE_ROW_COLUMNS}"
-            " FROM quotes WHERE group_id=? AND group_seq=?",
-            (str(group_id), int(seq)),
-        ).fetchone()
+        self._require_available()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                f"SELECT {_QUOTE_ROW_COLUMNS}"
+                " FROM quotes WHERE group_id=? AND group_seq=?",
+                (str(group_id), int(seq)),
+            ).fetchone()
         if not row:
             return None
         return project(row, self._snapshot(group_id, identity_snapshot))
@@ -284,13 +321,11 @@ class GroupQuoteStore:
         *,
         identity_snapshot: IdentitySnapshot | None = None,
     ) -> tuple[dict | None, int]:
-        """线程安全独立连接读取单条语录与群总数，避免工作线程共享 self._db。"""
-        if self._unavailable:
-            raise RuntimeError("群语录 数据库不可用")
+        """线程安全独立连接读取单条语录与群总数。"""
+        self._require_available()
         gid = str(group_id)
         snapshot = self._snapshot(group_id, identity_snapshot)
-        with closing(sqlite3.connect(self._path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 f"SELECT {_QUOTE_ROW_COLUMNS} FROM quotes WHERE group_id=? AND group_seq=?",
                 (gid, int(seq)),
@@ -307,14 +342,11 @@ class GroupQuoteStore:
         offset: int = 0, limit: int = 50,
         identity_snapshot: IdentitySnapshot | None = None,
     ) -> tuple[list[dict], int]:
-        if self._unavailable:
-            raise RuntimeError("群语录 数据库不可用")
+        self._require_available()
         snapshot = self._snapshot(group_id, identity_snapshot)
         matcher = RecordQuery(keyword, snapshot)
         result, total = [], 0
-        # Isolate a long read from writes on the bot's event-loop connection.
-        with closing(sqlite3.connect(self._path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(self._connect()) as conn:
             rows = conn.execute(
                 f"SELECT {_QUOTE_ROW_COLUMNS} FROM quotes WHERE group_id=? ORDER BY id DESC",
                 (str(group_id),),
@@ -334,8 +366,7 @@ class GroupQuoteStore:
         identity_snapshot: IdentitySnapshot | None = None,
     ) -> tuple[list[dict], int]:
         """按发言人检索：精确 QQ 号匹配与名称模糊匹配可组合，均为空时返回空。"""
-        if self._unavailable:
-            raise RuntimeError("群语录 数据库不可用")
+        self._require_available()
         gid = str(group_id)
         ids = [str(u) for u in user_ids if str(u)]
         pattern = f"%{name_pattern}%" if name_pattern else ""
@@ -353,14 +384,15 @@ class GroupQuoteStore:
             params.append(pattern)
         where = f" WHERE group_id=? AND ({' OR '.join(conditions)})"
 
-        rows = self._db.execute(
-            f"SELECT {_QUOTE_ROW_COLUMNS}"
-            f" FROM quotes{where} ORDER BY id DESC LIMIT ? OFFSET ?",
-            (*params, limit, offset),
-        ).fetchall()
-        total_row = self._db.execute(
-            f"SELECT COUNT(*) AS c FROM quotes{where}", params,
-        ).fetchone()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT {_QUOTE_ROW_COLUMNS}"
+                f" FROM quotes{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()
+            total_row = conn.execute(
+                f"SELECT COUNT(*) AS c FROM quotes{where}", params,
+            ).fetchone()
         snapshot = self._snapshot(group_id, identity_snapshot)
         return [project(r, snapshot) for r in rows], int(total_row["c"]) if total_row else 0
 
@@ -376,8 +408,7 @@ class GroupQuoteStore:
         identity_snapshot: IdentitySnapshot | None = None,
     ) -> tuple[list[dict], int]:
         """组合过滤检索：支持关键词、发言人 QQ/名片及两者联合，线程安全独立连接。"""
-        if self._unavailable:
-            raise RuntimeError("群语录 数据库不可用")
+        self._require_available()
         gid = str(group_id)
         safe_offset = max(0, int(offset))
         safe_limit = max(1, int(limit))
@@ -399,8 +430,7 @@ class GroupQuoteStore:
             where += f" AND ({' OR '.join(sender_conds)})"
 
         snapshot = self._snapshot(group_id, identity_snapshot)
-        with closing(sqlite3.connect(self._path)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(self._connect()) as conn:
             if not kw:
                 rows = conn.execute(
                     f"SELECT {_QUOTE_ROW_COLUMNS} FROM quotes{where} "
@@ -431,43 +461,44 @@ class GroupQuoteStore:
             return result, total
 
     def delete(self, quote_id: int) -> bool:
-        if self._unavailable:
-            raise RuntimeError("群语录 数据库不可用")
-        cur = self._db.execute(
-            "DELETE FROM quotes WHERE id=?",
-            (int(quote_id),),
-        )
-        self._db.commit()
-        return cur.rowcount > 0
+        self._require_available()
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "DELETE FROM quotes WHERE id=?",
+                (int(quote_id),),
+            )
+            conn.commit()
+            return cur.rowcount > 0
 
     def list_quotes(
         self, group_id: str | int,
         offset: int = 0, limit: int = 50, keyword: str = "",
         *, identity_snapshot: IdentitySnapshot | None = None,
     ) -> tuple[list[dict], int]:
-        if self._unavailable:
-            raise RuntimeError("群语录 数据库不可用")
+        self._require_available()
         gid = str(group_id)
         if keyword:
             return self.search(gid, keyword, offset, limit, identity_snapshot)
-        rows = self._db.execute(
-            f"SELECT {_QUOTE_ROW_COLUMNS}"
-            " FROM quotes WHERE group_id=?"
-            " ORDER BY id DESC LIMIT ? OFFSET ?",
-            (gid, limit, offset),
-        ).fetchall()
-        total_row = self._db.execute(
-            "SELECT COUNT(*) AS c FROM quotes WHERE group_id=?",
-            (gid,),
-        ).fetchone()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT {_QUOTE_ROW_COLUMNS}"
+                " FROM quotes WHERE group_id=?"
+                " ORDER BY id DESC LIMIT ? OFFSET ?",
+                (gid, limit, offset),
+            ).fetchall()
+            total_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM quotes WHERE group_id=?",
+                (gid,),
+            ).fetchone()
         snapshot = self._snapshot(group_id, identity_snapshot)
         return [project(r, snapshot) for r in rows], int(total_row["c"]) if total_row else 0
 
     def groups(self) -> list[dict]:
-        if self._unavailable:
-            raise RuntimeError("群语录 数据库不可用")
-        rows = self._db.execute(
-            "SELECT group_id, COUNT(*) AS count, MAX(id) AS latest_id"
-            " FROM quotes GROUP BY group_id ORDER BY latest_id DESC"
-        ).fetchall()
+        self._require_available()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT group_id, COUNT(*) AS count, MAX(id) AS latest_id"
+                " FROM quotes GROUP BY group_id ORDER BY latest_id DESC"
+            ).fetchall()
         return [{"group_id": r[0], "count": int(r[1])} for r in rows]

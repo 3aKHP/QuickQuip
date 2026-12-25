@@ -9,6 +9,8 @@ import uuid
 from quickquip.llm.config_store import dumps
 
 MAX_RETAINED_PROBE_OPERATIONS = 100
+MAX_RETAINED_APPLY_OPERATIONS = 200
+MAX_PENDING_PROBES = 10
 PROBE_RESULT_RETENTION_SECONDS = 14 * 24 * 3600
 
 
@@ -71,7 +73,8 @@ class ConfigTaskQueue:
             row = conn.execute(
                 """SELECT * FROM config_operations
                 WHERE status='queued' OR (status='running' AND lease_until<? AND kind='apply')
-                ORDER BY created_at LIMIT 1""",
+                ORDER BY CASE WHEN kind = 'apply' THEN 0 ELSE 1 END, created_at ASC, id ASC
+                LIMIT 1""",
                 (now,),
             ).fetchone()
             if row is None:
@@ -135,6 +138,8 @@ class ConfigTaskQueue:
                 ),
             )
             self._prune_completed_probes(conn, now=now, keep_id=operation_id)
+            self._prune_completed_applies(conn, keep_id=operation_id)
+            self._prune_unreferenced_snapshots(conn)
         return self.get(operation_id)
 
     @staticmethod
@@ -154,6 +159,30 @@ class ConfigTaskQueue:
                 )
               )""",
             (keep_id, cutoff, MAX_RETAINED_PROBE_OPERATIONS),
+        )
+
+    @staticmethod
+    def _prune_completed_applies(conn, *, keep_id):
+        conn.execute(
+            """DELETE FROM config_operations
+            WHERE kind='apply' AND status IN ('succeeded','failed','cancelled')
+              AND id != ?
+              AND id NOT IN (
+                SELECT id FROM config_operations
+                WHERE kind='apply' AND status IN ('succeeded','failed','cancelled')
+                  AND id != ?
+                ORDER BY updated_at DESC, created_at DESC, id DESC
+                LIMIT ?
+              )""",
+            (keep_id, keep_id, max(0, MAX_RETAINED_APPLY_OPERATIONS - 1)),
+        )
+
+    @staticmethod
+    def _prune_unreferenced_snapshots(conn):
+        conn.execute(
+            """DELETE FROM execution_snapshots
+            WHERE revision NOT IN (SELECT published_revision FROM publication)
+              AND revision NOT IN (SELECT DISTINCT target_revision FROM config_operations)"""
         )
 
     def cancel(self, operation_id):

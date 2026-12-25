@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 from asyncio.subprocess import Process
-from contextlib import contextmanager
 import json
 import logging
 import os
@@ -55,6 +54,8 @@ logger = logging.getLogger(__name__)
 
 _MAX_INBOX_SIZE = 256
 _MAX_STDIO_CONTENT_LENGTH = 10 * 1024 * 1024
+_MAX_STDIO_BUFFER_BYTES = 16 * 1024 * 1024
+_MAX_STDIO_STDERR_LINE_BYTES = 16 * 1024
 _MAX_SSE_EVENT_BYTES = 10 * 1024 * 1024
 _MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
 
@@ -128,26 +129,36 @@ def _require_httpx():
     return httpx
 
 
-@contextmanager
-def _temp_env_file(env: dict[str, str]):
-    """Write env vars to a 600-permission temp file, yield its path, delete on exit.
-    Yields None if env is empty (no file created).
-    """
-    if not env:
-        yield None
-        return
-    fd, path = tempfile.mkstemp(prefix="mcp-env-", suffix=".env")
-    try:
-        with os.fdopen(fd, "w") as f:
-            for key, value in env.items():
-                f.write(f"{key}={value}\n")
-        os.chmod(path, 0o600)
-        yield path
-    finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+def _validate_docker_env(env: dict[str, str], *, server_id: str = "") -> None:
+    """Validate env entries written into a docker ``--env-file``."""
+    prefix = f"MCP server {server_id} " if server_id else "MCP "
+    for key, value in env.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise MCPError(
+                f"{prefix}docker env 键值必须是字符串",
+                failure_kind=MCP_FAILURE_CONFIG,
+            )
+        if not key:
+            raise MCPError(
+                f"{prefix}docker env 存在空键名",
+                failure_kind=MCP_FAILURE_CONFIG,
+            )
+        if (
+            "=" in key
+            or "\r" in key
+            or "\n" in key
+            or "\x00" in key
+            or any(ch.isspace() for ch in key)
+        ):
+            raise MCPError(
+                f"{prefix}docker env 键名包含非法字符",
+                failure_kind=MCP_FAILURE_CONFIG,
+            )
+        if "\r" in value or "\n" in value or "\x00" in value:
+            raise MCPError(
+                f"{prefix}docker env 变量 {key} 的值包含非法控制字符",
+                failure_kind=MCP_FAILURE_CONFIG,
+            )
 
 
 class Transport(ABC):
@@ -275,8 +286,39 @@ class StdioTransport(Transport):
         self._stdout_buffer = bytearray()
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._env_file_path: str | None = None
 
-    def _build_command(self) -> tuple[list[str], dict[str, str], str | None, dict[str, str]]:
+    def _write_docker_env_file(self, env: dict[str, str]) -> str:
+        _validate_docker_env(env, server_id=self.config.id)
+        fd, path = tempfile.mkstemp(prefix="mcp-env-", suffix=".env")
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            else:
+                os.chmod(path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                for key, value in env.items():
+                    f.write(f"{key}={value}\n")
+        except BaseException:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+        return path
+
+    def _cleanup_env_file(self) -> None:
+        path = getattr(self, "_env_file_path", None)
+        self._env_file_path = None
+        if path is not None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def _build_command(
+        self, *, env_file: str | None = None
+    ) -> tuple[list[str], dict[str, str], str | None, dict[str, str]]:
         """Return (command, process_env, cwd, docker_env).
 
         docker_env is non-empty only for docker transport — these vars are
@@ -302,9 +344,11 @@ class StdioTransport(Transport):
                 command.extend(["-w", self.config.container_workdir])
             for mount in self.config.mounts:
                 command.extend(["-v", mount])
-            # env vars are injected via --env-file in start() to avoid leaking
-            # secrets into process arguments (visible in ps/proc/cmdline)
+            # env vars are injected via --env-file to avoid leaking secrets into
+            # process arguments (visible in ps/proc/cmdline)
             command.extend(self.config.docker_args)
+            if env_file is not None:
+                command.extend(["--env-file", env_file])
             command.append(self.config.image)
             command.extend(self.config.args)
             env = build_docker_host_env()
@@ -322,10 +366,12 @@ class StdioTransport(Transport):
             self.config.id,
             self.config.transport,
         )
-        with _temp_env_file(docker_env) as env_file:
-            if env_file is not None:
-                image_idx = command.index(self.config.image)
-                command = command[:image_idx] + ["--env-file", env_file] + command[image_idx:]
+        self._cleanup_env_file()
+        try:
+            if docker_env:
+                env_file = self._write_docker_env_file(docker_env)
+                self._env_file_path = env_file
+                command, env, cwd, _ = self._build_command(env_file=env_file)
             self.process = await asyncio.create_subprocess_exec(
                 *command,
                 stdin=asyncio.subprocess.PIPE,
@@ -334,13 +380,15 @@ class StdioTransport(Transport):
                 cwd=cwd,
                 env=env,
             )
-        # temp file is deleted here; the child process already captured its env
-        self._reader_task = asyncio.create_task(
-            self._reader_loop(), name=f"mcp-reader-{self.config.id}"
-        )
-        self._stderr_task = asyncio.create_task(
-            self._stderr_loop(), name=f"mcp-stderr-{self.config.id}"
-        )
+            self._reader_task = asyncio.create_task(
+                self._reader_loop(), name=f"mcp-reader-{self.config.id}"
+            )
+            self._stderr_task = asyncio.create_task(
+                self._stderr_loop(), name=f"mcp-stderr-{self.config.id}"
+            )
+        except BaseException:
+            self._cleanup_env_file()
+            raise
 
     async def send(self, payload: dict[str, Any]) -> None:
         if self.process is None or self.process.stdin is None:
@@ -435,10 +483,22 @@ class StdioTransport(Transport):
                 data = bytes(self._stdout_buffer)
                 self._stdout_buffer.clear()
                 return data
+            if len(self._stdout_buffer) + len(chunk) > _MAX_STDIO_BUFFER_BYTES:
+                self._stdout_buffer.clear()
+                raise MCPError(
+                    f"MCP stdout 缓冲区超过 {_MAX_STDIO_BUFFER_BYTES} 字节上限",
+                    failure_kind=MCP_FAILURE_TRANSPORT,
+                )
             self._stdout_buffer.extend(chunk)
 
     async def _read_exactly(self, count: int) -> bytes:
         assert self.process is not None and self.process.stdout is not None
+        if count > _MAX_STDIO_BUFFER_BYTES:
+            self._stdout_buffer.clear()
+            raise MCPError(
+                f"MCP stdout 读取长度超过 {_MAX_STDIO_BUFFER_BYTES} 字节上限",
+                failure_kind=MCP_FAILURE_TRANSPORT,
+            )
         while len(self._stdout_buffer) < count:
             chunk = await self.process.stdout.read(count - len(self._stdout_buffer))
             if not chunk:
@@ -451,48 +511,117 @@ class StdioTransport(Transport):
         del self._stdout_buffer[:count]
         return data
 
+    def _emit_stderr_line(self, raw_line: bytes, *, truncated: bool = False) -> None:
+        text = raw_line.decode("utf-8", errors="replace").strip()
+        if not text:
+            return
+        suffix = " [truncated]" if truncated else ""
+        logger.info(
+            "MCP stderr [%s] %s%s",
+            self.config.id,
+            sanitize_error_message(text, limit=500),
+            suffix,
+        )
+
     async def _stderr_loop(self) -> None:
         assert self.process is not None and self.process.stderr is not None
+        pending = bytearray()
+        discarding_long_line = False
         try:
             while True:
-                line = await self.process.stderr.readline()
-                if not line:
+                chunk = await self.process.stderr.read(4096)
+                if not chunk:
+                    if pending:
+                        self._emit_stderr_line(bytes(pending))
+                        pending.clear()
                     break
-                text = line.decode("utf-8", errors="replace").strip()
-                if text:
-                    logger.info(
-                        "MCP stderr [%s] %s",
-                        self.config.id,
-                        sanitize_error_message(text, limit=500),
-                    )
+                start = 0
+                while start < len(chunk):
+                    if discarding_long_line:
+                        nl = chunk.find(b"\n", start)
+                        if nl < 0:
+                            break
+                        discarding_long_line = False
+                        start = nl + 1
+                        continue
+                    nl = chunk.find(b"\n", start)
+                    if nl >= 0:
+                        segment = chunk[start:nl]
+                        if pending:
+                            cap = max(0, _MAX_STDIO_STDERR_LINE_BYTES - len(pending))
+                            pending.extend(segment[:cap])
+                            self._emit_stderr_line(bytes(pending))
+                            pending.clear()
+                        else:
+                            self._emit_stderr_line(segment)
+                        start = nl + 1
+                        continue
+                    tail = chunk[start:]
+                    remaining = _MAX_STDIO_STDERR_LINE_BYTES - len(pending)
+                    if len(tail) > remaining:
+                        if remaining > 0:
+                            pending.extend(tail[:remaining])
+                        self._emit_stderr_line(bytes(pending), truncated=True)
+                        pending.clear()
+                        discarding_long_line = True
+                    else:
+                        pending.extend(tail)
+                    break
         except asyncio.CancelledError:
             raise
 
     async def aclose(self) -> None:
-        tasks = [task for task in (self._reader_task, self._stderr_task) if task is not None]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._close_inbox()
-
-        if self.process is None:
-            self._stdout_buffer.clear()
-            return
-
-        if self.process.stdin is not None:
-            self.process.stdin.close()
-
-        if self.process.returncode is None:
-            self.process.terminate()
+        try:
+            tasks = [task for task in (self._reader_task, self._stderr_task) if task is not None]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self._close_inbox()
+            process = self.process
             try:
-                await asyncio.wait_for(self.process.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                self.process.kill()
-                await self.process.wait()
-
-        self.process = None
-        self._stdout_buffer.clear()
+                if process is not None:
+                    if process.stdin is not None:
+                        process.stdin.close()
+                    if process.returncode is None:
+                        try:
+                            process.terminate()
+                        except (ProcessLookupError, OSError):
+                            pass
+                        else:
+                            try:
+                                await asyncio.wait_for(process.wait(), timeout=1.5)
+                            except asyncio.TimeoutError:
+                                try:
+                                    process.kill()
+                                except (ProcessLookupError, OSError):
+                                    pass
+                                else:
+                                    try:
+                                        await asyncio.wait_for(process.wait(), timeout=1.0)
+                                    except asyncio.TimeoutError:
+                                        pass
+                                    except asyncio.CancelledError:
+                                        if process.returncode is None:
+                                            try:
+                                                process.kill()
+                                            except (ProcessLookupError, OSError):
+                                                pass
+                                        raise
+                            except asyncio.CancelledError:
+                                if process.returncode is None:
+                                    try:
+                                        process.kill()
+                                    except (ProcessLookupError, OSError):
+                                        pass
+                                raise
+            finally:
+                self._cleanup_env_file()
+                self.process = None
+                self._stdout_buffer.clear()
+                self._reader_task = None
+                self._stderr_task = None
 
 
 async def _validate_mcp_http_url(server_id: str, url: str) -> str:
@@ -674,16 +803,12 @@ class SseTransport(Transport):
                 if task is ready_task:
                     task.cancel()
             if not done:
-                await self._cancel_sse_task()
-                await self._close_client()
                 raise MCPError(
                     f"MCP server {self.config.id} 等待 endpoint 事件超时",
                     failure_kind=MCP_FAILURE_TIMEOUT,
                 )
             if self._endpoint_error is not None:
                 err = self._endpoint_error
-                await self._cancel_sse_task()
-                await self._close_client()
                 if isinstance(err, MCPError):
                     raise err
                 raise MCPError(
@@ -692,16 +817,17 @@ class SseTransport(Transport):
                     failure_kind=MCP_FAILURE_TRANSPORT,
                 ) from err
             if not self._endpoint_ready.is_set() or self._post_url is None:
-                await self._cancel_sse_task()
-                await self._close_client()
                 raise MCPError(
                     f"MCP server {self.config.id} SSE 流在返回 endpoint 前已结束",
                     failure_kind=MCP_FAILURE_TRANSPORT,
                 )
         except BaseException:
-            if not ready_task.done():
-                ready_task.cancel()
-            await asyncio.gather(ready_task, return_exceptions=True)
+            try:
+                if not ready_task.done():
+                    ready_task.cancel()
+                await asyncio.gather(ready_task, return_exceptions=True)
+            finally:
+                await self.aclose()
             raise
         else:
             await asyncio.gather(ready_task, return_exceptions=True)
@@ -830,13 +956,19 @@ class SseTransport(Transport):
             self._push(envelope)
 
     async def _cancel_sse_task(self) -> None:
+        current = asyncio.current_task()
+        cancelling_before = current.cancelling() if current is not None else 0
         if self._sse_task is not None:
             self._sse_task.cancel()
             try:
                 await self._sse_task
-            except (asyncio.CancelledError, Exception):
+            except asyncio.CancelledError:
+                if current is not None and current.cancelling() > cancelling_before:
+                    raise
+            except Exception:
                 pass
-            self._sse_task = None
+            finally:
+                self._sse_task = None
 
     async def _close_client(self) -> None:
         if self._client is not None:
@@ -844,9 +976,11 @@ class SseTransport(Transport):
             self._client = None
 
     async def aclose(self) -> None:
-        await self._cancel_sse_task()
-        self._close_inbox()
-        await self._close_client()
+        try:
+            await self._cancel_sse_task()
+        finally:
+            self._close_inbox()
+            await self._close_client()
 
 
 def _parse_sse_block(body: str) -> list[dict[str, Any]]:

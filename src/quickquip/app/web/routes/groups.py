@@ -26,8 +26,9 @@ class BriefingNowBody(BaseModel):
 
 @router.get("/groups/known")
 def get_known_groups():
-    from quickquip.app.message_pipeline import stats_tracker
+    from quickquip.app.message_pipeline import STATS_PATH, stats_tracker
 
+    stats_tracker.reload_if_changed(STATS_PATH)
     return {"groups": sorted(stats_tracker.to_dict().keys())}
 
 
@@ -55,11 +56,9 @@ def set_summary_group(group_id: str, body: GroupToggle, request: Request):
 
     if body.enabled:
         daily_enabled_groups.add(group_id)
-        rule_switch.enable(group_id, "daily_summary")
     else:
         daily_enabled_groups.remove(group_id)
-        rule_switch.disable(group_id, "daily_summary")
-    rule_switch.save(RULE_SWITCH_PATH)
+    rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, "daily_summary", body.enabled)
     audit_logger.log(
         request,
         action="create" if body.enabled else "delete",
@@ -76,11 +75,9 @@ def set_briefing_group(group_id: str, body: GroupToggle, request: Request):
 
     if body.enabled:
         daily_briefing_enabled_groups.add(group_id)
-        rule_switch.enable(group_id, "daily_briefing")
     else:
         daily_briefing_enabled_groups.remove(group_id)
-        rule_switch.disable(group_id, "daily_briefing")
-    rule_switch.save(RULE_SWITCH_PATH)
+    rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, "daily_briefing", body.enabled)
     audit_logger.log(
         request,
         action="create" if body.enabled else "delete",
@@ -113,6 +110,7 @@ def run_briefing_now(group_id: str, body: BriefingNowBody, request: Request):
     _validate_group_id(group_id)
     from quickquip.app.message_pipeline import daily_briefing_enabled_groups, rule_switch
 
+    rule_switch.reload_if_changed(RULE_SWITCH_PATH)
     if (
         not daily_briefing_enabled_groups.contains(group_id)
         or not rule_switch.is_enabled(group_id, "daily_briefing")

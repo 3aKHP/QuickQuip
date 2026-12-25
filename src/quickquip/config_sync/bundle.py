@@ -9,6 +9,8 @@ import tomllib
 
 import yaml
 
+from quickquip.common.fs_durability import durable_write, sync_directory
+from quickquip.configuration.inventory import SECRET_FILES
 from quickquip.llm.config_document import validate_document
 from quickquip.llm.config_errors import ConfigError
 from quickquip.llm.config_store import dumps
@@ -122,12 +124,17 @@ def read_assets(root: Path) -> dict:
     return result
 
 
-def asset_bytes(entry: dict) -> bytes:
+def asset_bytes(entry: dict, *, name: str | None = None) -> bytes:
     try:
         if set(entry) != {"content", "mode"} or type(entry["mode"]) is not int:
             raise ValueError
-        if not 0 <= entry["mode"] <= 0o777:
+        mode = entry["mode"]
+        if not 0 <= mode <= 0o777:
             raise ValueError
+        if mode & 0o002:
+            raise ValueError("world-writable")
+        if name in SECRET_FILES and mode & 0o133:
+            raise ValueError("unsafe secret permissions")
         return base64.b64decode(entry["content"], validate=True)
     except (TypeError, ValueError, KeyError) as exc:
         raise ConfigError("invalid_asset", "Invalid asset encoding or permissions") from exc
@@ -135,9 +142,6 @@ def asset_bytes(entry: dict) -> bytes:
 
 def install_assets(root: Path, target: dict) -> None:
     """Replace managed files using new inodes, retaining unrelated release content."""
-    import os
-    from quickquip.llm.config_durability import durable_write, sync_directory
-
     current = read_assets(root)
     # Delete first: a case-only rename aliases the old path on Windows.
     for name in sorted(current.keys() - target.keys()):
@@ -148,8 +152,7 @@ def install_assets(root: Path, target: dict) -> None:
         if current.get(name) == target[name]:
             continue
         path = safe_path(root, name)
-        durable_write(path, asset_bytes(target[name]))
-        os.chmod(path, target[name]["mode"])
+        durable_write(path, asset_bytes(target[name], name=name), mode=target[name]["mode"])
 
 
 def validate_bundle(bundle: dict, *, environment=False) -> dict:
@@ -172,7 +175,7 @@ def validate_bundle(bundle: dict, *, environment=False) -> dict:
                 raise ConfigError("invalid_asset", "Asset names collide on Windows", name)
             names.add(name.casefold())
             path = safe_path(root, name)
-            content = asset_bytes(entry)
+            content = asset_bytes(entry, name=name)
             total += len(content)
             if total > MAX_BYTES:
                 raise ConfigError("body_too_large", "Configuration assets exceed 32 MiB")

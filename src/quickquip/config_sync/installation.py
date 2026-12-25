@@ -124,7 +124,7 @@ class Installation:
                         "Deployment conflicts with unpublished edits",
                         details={"conflicts": conflicts},
                     )
-                validate({**target, "document": draft})
+                draft = validate({**target, "document": draft})["document"]
             record = {
                 "id": operation,
                 "phase": "prepared",
@@ -201,40 +201,79 @@ class Installation:
                 self._marker(record, allow_start=True)
             return self.summary(record)
 
+    def _assert_verified(self, record):
+        actual = capture.read(self.layout, "published" if record["publish"] else "draft")
+        actual_snap = actual["snapshot"]
+        target_snap = record["target"]
+        document_matches = _same_document(
+            actual_snap["document"],
+            target_snap["document"],
+            config_dir=self.layout.config_dir,
+        )
+        draft_matches = _same_document(
+            actual["draft"],
+            record["draft"],
+            config_dir=self.layout.config_dir,
+        )
+        scopes_match = same(actual_snap["scopes"], target_snap["scopes"])
+        text_modes_match = same(actual_snap["text_modes"], target_snap["text_modes"])
+        files_match = same(actual_snap["files"], target_snap["files"])
+        if not (
+            document_matches
+            and draft_matches
+            and scopes_match
+            and text_modes_match
+            and files_match
+        ):
+            changed = []
+            if not document_matches:
+                changed.append("document")
+            if not scopes_match:
+                changed.append("scopes")
+            if not text_modes_match:
+                changed.append("text_modes")
+            changed += [
+                name
+                for name in actual_snap["files"].keys() | target_snap["files"].keys()
+                if not same(actual_snap["files"].get(name), target_snap["files"].get(name))
+            ]
+            if not draft_matches:
+                changed.append("draft")
+            raise ConfigError(
+                "revision_conflict",
+                "Installed configuration changed",
+                details={"fields": sorted(changed)},
+            )
+
     def verify(self, operation, *, running=False, timeout=150):
         with self.owned(operation) as record:
             if record["phase"] not in ("installed", "confirmed"):
                 raise ConfigError("operation_conflict", "Configuration has not been installed")
-            if record["publish"] and running:
-                from quickquip.llm.config_wait import wait_loaded
+            if not (record["publish"] and running):
+                self._assert_verified(record)
+                return self.summary(record)
+            publish = record["publish"]
+            revision = record.get("revision")
+            task = record.get("task")
+        from quickquip.llm.config_wait import wait_loaded
 
-                wait_loaded(
-                    self.service(),
-                    record["revision"],
-                    operation=record.get("task"),
-                    timeout=timeout,
-                )
-            actual = capture.read(self.layout, "published" if record["publish"] else "draft")
-            if not same(actual["snapshot"], record["target"]) or actual["draft"] != record["draft"]:
-                changed = [
-                    key
-                    for key in ("document", "scopes", "text_modes")
-                    if not same(actual["snapshot"][key], record["target"][key])
-                ]
-                changed += [
-                    name
-                    for name in actual["snapshot"]["files"].keys()
-                    | record["target"]["files"].keys()
-                    if actual["snapshot"]["files"].get(name) != record["target"]["files"].get(name)
-                ]
-                if actual["draft"] != record["draft"]:
-                    changed.append("draft")
-                raise ConfigError(
-                    "revision_conflict",
-                    "Installed configuration changed",
-                    details={"fields": sorted(changed)},
-                )
-            return self.summary(record)
+        wait_loaded(
+            self.service(),
+            revision,
+            operation=task,
+            timeout=timeout,
+        )
+        with self.owned(operation) as latest:
+            if latest["phase"] not in ("installed", "confirmed"):
+                raise ConfigError("operation_conflict", "Configuration has been superseded")
+            if (
+                latest["publish"] != publish
+                or latest.get("revision") != revision
+                or latest.get("task") != task
+            ):
+                raise ConfigError("operation_conflict", "Configuration has been superseded")
+            self._assert_verified(latest)
+            return self.summary(latest)
 
     def confirm(self, operation):
         with self.owned(operation) as record:
@@ -304,29 +343,43 @@ class Installation:
                 self._marker(record, allow_start=True)
             return self.summary(record)
 
+    def _finalize_recovered(self, operation, record):
+        actual = capture.read(self.layout, "published" if record["publish"] else "draft")
+        actual_snap = actual["snapshot"]
+        before_snap = record["before"]["snapshot"]
+        if not _same_document(
+            actual_snap["document"],
+            before_snap["document"],
+            config_dir=self.layout.config_dir,
+        ) or any(
+            not same(actual_snap[key], before_snap[key])
+            for key in ("scopes", "text_modes", "files")
+        ):
+            raise ConfigError(
+                "revision_conflict", "Configuration recovery differs from original"
+            )
+        record["phase"] = "recovered"
+        self.save(record)
+        self.state.clear_maintenance(operation)
+        return self.summary(record)
+
     def recovered(self, operation, *, running=False):
         with self.owned(operation) as record:
             if record["phase"] not in ("restored", "recovered"):
                 raise ConfigError("operation_conflict", "Configuration has not been restored")
-            if running and record["publish"] and "recovery_revision" in record:
-                from quickquip.llm.config_wait import wait_loaded
+            if not (running and record["publish"] and "recovery_revision" in record):
+                return self._finalize_recovered(operation, record)
+            publish = record["publish"]
+            recovery_revision = record["recovery_revision"]
+        from quickquip.llm.config_wait import wait_loaded
 
-                wait_loaded(self.service(), record["recovery_revision"])
-            actual = capture.read(self.layout, "published" if record["publish"] else "draft")
-            actual_snap = actual["snapshot"]
-            before_snap = record["before"]["snapshot"]
-            if not _same_document(
-                actual_snap["document"],
-                before_snap["document"],
-                config_dir=self.layout.config_dir,
-            ) or any(
-                not same(actual_snap[key], before_snap[key])
-                for key in ("scopes", "text_modes", "files")
+        wait_loaded(self.service(), recovery_revision)
+        with self.owned(operation) as latest:
+            if latest["phase"] not in ("restored", "recovered"):
+                raise ConfigError("operation_conflict", "Recovery was superseded")
+            if (
+                latest["publish"] != publish
+                or latest.get("recovery_revision") != recovery_revision
             ):
-                raise ConfigError(
-                    "revision_conflict", "Configuration recovery differs from original"
-                )
-            record["phase"] = "recovered"
-            self.save(record)
-            self.state.clear_maintenance(operation)
-            return self.summary(record)
+                raise ConfigError("operation_conflict", "Recovery was superseded")
+            return self._finalize_recovered(operation, latest)

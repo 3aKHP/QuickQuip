@@ -129,6 +129,7 @@ class TurnRecorder:
         self._pending_text: str = ""
         self._pending_plan: dict[str, DeliveryPlanItem] = {}
         self._pending_suppressed_ids: set[str] = set()
+        self.last_execution_ids: tuple[str, ...] = ()
 
     @property
     def handle(self) -> LoopHandle:
@@ -255,6 +256,7 @@ class TurnRecorder:
         ``native_state_omission`` 由调用方强制省略原生副本（ephemeral
         工具触达后的 Loop：原生块可能携带临时载荷，§8.2）。
         """
+        self.last_execution_ids = ()
         prepared = self._scrubbed_reply(response)
         text = prepared.text
         is_final = not executable_calls or not has_more_rounds
@@ -343,6 +345,7 @@ class TurnRecorder:
         self._pending_text = text
         self._pending_plan = {item.delivery_id: item for item in plan}
         self._pending_suppressed_ids = set(suppressed_ids)
+        self.last_execution_ids = tuple(d.execution_id for d in declarations)
         return execution_ids
 
     async def deliver_turn(self) -> None:

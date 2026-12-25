@@ -962,3 +962,132 @@ async def test_responses_plain_text_incomplete_and_400_downgrade_with_budget_con
         )
     assert len(client2.stream_payloads) == 1
     assert budget2.model_calls == 1
+
+
+class _PositionalFakeRecorder:
+    """Minimal TurnRecorder stand-in exposing last_execution_ids."""
+
+    def __init__(self) -> None:
+        self.handle = MagicMock(loop_id="loop-dup")
+        self.last_execution_ids: tuple[str, ...] = ()
+        self.started: list[str] = []
+        self.finished: list[tuple[str, str]] = []
+        self.skipped: list[tuple[str, str]] = []
+
+    def on_turn(self, _response, *, declared_calls, executable_calls, has_more_rounds,
+                native_state_omission=None):
+        exec_ids = [f"exec-{i}" for i in range(len(declared_calls))]
+        self.last_execution_ids = tuple(exec_ids)
+        return {call.id: eid for call, eid in zip(declared_calls, exec_ids, strict=True)}
+
+    async def deliver_turn(self) -> None:
+        return None
+
+    def mark_interrupted(self, _reason: str) -> None:
+        return None
+
+    def on_tool_started(self, execution_id: str) -> None:
+        self.started.append(execution_id)
+
+    def on_tool_finished(self, execution_id: str, result, *, retention: str = "bounded") -> None:
+        self.finished.append((execution_id, result.content))
+
+    def on_tool_skipped(self, execution_id: str, reason) -> None:
+        self.skipped.append((execution_id, str(reason)))
+
+
+async def test_duplicate_provider_call_ids_execute_and_skip_by_position():
+    registry = ToolRegistry()
+    spec = LLMToolSpec(name="echo", description="Echo", input_schema={"type": "object"})
+    registry.register(spec, AsyncMock(side_effect=["first", "second"]))
+    request = LLMRequest(
+        model="test",
+        system_prompt="",
+        messages=[LLMConversationMessage("user", "hi")],
+        tools=[spec],
+        allow_tool_calls=True,
+        temperature=0.0,
+        max_output_tokens=128,
+    )
+    client = AsyncMock()
+    client.complete.side_effect = [
+        LLMResponse(
+            text="",
+            model="test",
+            tool_calls=[
+                LLMToolCall(id="dup", name="echo", arguments_json="{}"),
+                LLMToolCall(id="dup", name="echo", arguments_json="{}"),
+            ],
+        ),
+        LLMResponse(text="done", model="test"),
+    ]
+    recorder = _PositionalFakeRecorder()
+    result = await run_tool_call_loop(
+        provider=ProviderConfig(
+            id="test", protocol="openai", base_url="https://example.test/v1",
+            api_key_env="K", default_model="test", models=["test"],
+        ),
+        request=request,
+        context=ToolExecutionContext(
+            group_id="1", user_id="2", sender_name="Member", provider_id="test", model="test",
+        ),
+        build_provider_client=lambda _provider: client,
+        tool_registry=registry,
+        runtime_config=RuntimeConfig(tool_max_rounds=2, tool_max_calls_per_round=1),
+        logger=logging.getLogger(__name__),
+        search_tool_name="search_web",
+        search_failsafe_max_rounds=3,
+        search_failsafe_max_calls_per_round=3,
+        turn_recorder=recorder,
+    )
+    assert result.text == "done"
+    assert recorder.started == ["exec-0"]
+    assert recorder.finished == [("exec-0", "first")]
+    assert recorder.skipped == [("exec-1", "limit")]
+
+
+async def test_claude_duplicate_call_ids_mark_all_declared_executions_blocked():
+    registry = ToolRegistry()
+    spec = LLMToolSpec(name="echo", description="Echo", input_schema={"type": "object"})
+    registry.register(spec, AsyncMock(return_value="nope"))
+    request = LLMRequest(
+        model="claude-test",
+        system_prompt="",
+        messages=[LLMConversationMessage("user", "hi")],
+        tools=[spec],
+        allow_tool_calls=True,
+        temperature=0.0,
+        max_output_tokens=128,
+    )
+    client = AsyncMock()
+    client.complete.return_value = LLMResponse(
+        text="",
+        model="claude-test",
+        tool_calls=[
+            LLMToolCall(id="dup", name="echo", arguments_json="{}"),
+            LLMToolCall(id="dup", name="echo", arguments_json="{}"),
+        ],
+    )
+    recorder = _PositionalFakeRecorder()
+    result = await run_tool_call_loop(
+        provider=ProviderConfig(
+            id="claude", protocol="claude", base_url="https://example.test/v1",
+            api_key_env="K", default_model="claude-test", models=["claude-test"],
+        ),
+        request=request,
+        context=ToolExecutionContext(
+            group_id="1", user_id="2", sender_name="Member", provider_id="claude",
+            model="claude-test",
+        ),
+        build_provider_client=lambda _provider: client,
+        tool_registry=registry,
+        runtime_config=RuntimeConfig(tool_max_rounds=2, tool_max_calls_per_round=4),
+        logger=logging.getLogger(__name__),
+        search_tool_name="search_web",
+        search_failsafe_max_rounds=3,
+        search_failsafe_max_calls_per_round=3,
+        turn_recorder=recorder,
+    )
+    assert "重复的工具调用 ID" in result.text
+    assert recorder.started == []
+    assert recorder.skipped == [("exec-0", "blocked"), ("exec-1", "blocked")]

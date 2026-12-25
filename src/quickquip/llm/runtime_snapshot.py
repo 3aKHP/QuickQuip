@@ -96,6 +96,7 @@ class RuntimeResources:
     startup_task: asyncio.Task | None = None
     leases: int = 0
     retired: bool = False
+    closing: bool = False
     closed: bool = False
     drained: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -370,8 +371,13 @@ class RuntimeSnapshotMixin:
             self._release_retired(snapshot.resources)
 
     def _release_retired(self, resources):
-        if resources.retired and resources.leases == 0 and not resources.closed:
-            resources.closed = True
+        if (
+            resources.retired
+            and resources.leases == 0
+            and not resources.closing
+            and not resources.closed
+        ):
+            resources.closing = True
             task = asyncio.create_task(self._close_resources(resources))
             self._resource_cleanup_tasks.add(task)
             task.add_done_callback(self._resource_cleanup_tasks.discard)
@@ -402,11 +408,25 @@ class RuntimeSnapshotMixin:
         return asyncio.create_task(run())
 
     async def _close_resources(self, resources):
-        if resources.startup_task is not None:
-            resources.startup_task.cancel()
-            await asyncio.gather(resources.startup_task, return_exceptions=True)
-        await resources.manager.aclose()
-        self._retired_resources.discard(resources)
+        import logging
+
+        try:
+            startup_task = resources.startup_task
+            if startup_task is not None and not startup_task.done():
+                startup_task.cancel()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(startup_task, return_exceptions=True),
+                        timeout=0.5,
+                    )
+                except asyncio.TimeoutError:
+                    logging.getLogger(__name__).warning(
+                        "startup_task did not finish promptly during resource close; detaching"
+                    )
+            await resources.manager.aclose()
+        finally:
+            resources.closed = True
+            self._retired_resources.discard(resources)
 
     def prepare_configuration(self, config, *, force_mcp=False):
         old = self._runtime_snapshot
@@ -441,16 +461,85 @@ class RuntimeSnapshotMixin:
         self._configuration_fenced = True
         self._configuration_stopping = True
 
-    async def drain_configuration_resources(self):
+    async def drain_configuration_resources(self, *, timeout: float | None = None):
+        import logging
+
+        logger = logging.getLogger(__name__)
         self._configuration_stopping = True
-        generations = {*self._retired_resources, self._runtime_snapshot.resources}
-        await asyncio.gather(*(resources.drained.wait() for resources in generations))
+        generations = {*self._retired_resources}
+        if self._runtime_snapshot is not None:
+            generations.add(self._runtime_snapshot.resources)
+
+        # Phase 1: wait for active leases to drain (bounded when timeout is set).
+        wait_all = asyncio.gather(*(resources.drained.wait() for resources in generations))
+        if timeout is None:
+            await wait_all
+        else:
+            try:
+                await asyncio.wait_for(wait_all, timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "drain_configuration_resources timed out waiting for active leases; "
+                    "proceeding with resource teardown"
+                )
+
+        # Re-snapshot generations in case a retirement happened while draining.
+        generations = {*generations, *self._retired_resources}
+        if self._runtime_snapshot is not None:
+            generations.add(self._runtime_snapshot.resources)
+
+        # Phase 2: cancel ONLY pending startup_tasks (with a short bounded wait) so any
+        # in-flight _resource_cleanup_tasks unblock promptly into manager.aclose()
+        # instead of being cancelled themselves.
+        startup_tasks: list[asyncio.Task] = []
         for resources in generations:
-            if not resources.closed:
+            if resources.startup_task is not None and not resources.startup_task.done():
+                resources.startup_task.cancel()
+                startup_tasks.append(resources.startup_task)
+        if startup_tasks:
+            if timeout is None:
+                await asyncio.gather(*startup_tasks, return_exceptions=True)
+            else:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*startup_tasks, return_exceptions=True),
+                        timeout=0.5,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "drain_configuration_resources detached %d uncooperative startup tasks",
+                        len(startup_tasks),
+                    )
+
+        # Phase 3: await both active cleanup tasks and new closes for every generation
+        # not already closing/closed under a dedicated bounded teardown budget.
+        async def _close_one(resources) -> None:
+            try:
+                await resources.manager.aclose()
+            finally:
                 resources.closed = True
-                await self._close_resources(resources)
-        if self._resource_cleanup_tasks:
-            await asyncio.gather(*self._resource_cleanup_tasks, return_exceptions=True)
+                self._retired_resources.discard(resources)
+
+        tasks_to_await: list = list(self._resource_cleanup_tasks)
+        for resources in generations:
+            if not resources.closing and not resources.closed:
+                resources.closing = True
+                tasks_to_await.append(_close_one(resources))
+        if not tasks_to_await:
+            return
+        if timeout is None:
+            await asyncio.gather(*tasks_to_await, return_exceptions=True)
+            return
+        teardown_budget = max(2.0, min(timeout, 3.0))
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks_to_await, return_exceptions=True),
+                timeout=teardown_budget,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "drain_configuration_resources timed out closing MCP managers"
+            )
 
 
 def _resource_property(name):
