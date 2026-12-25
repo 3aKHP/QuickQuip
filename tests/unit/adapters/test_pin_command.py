@@ -152,6 +152,16 @@ def test_builtin_rule_and_rate_limit_registered():
         ([_FakeSegment.seg_text("/pin 🐷")], "128055"),
         ([_FakeSegment.seg_text("/pin🐷")], "128055"),
         ([_FakeSegment.seg_text("/pin 👍")], "128077"),
+        ([_FakeSegment.seg_text("/pin 👊🏻")], "128074"),
+        ([_FakeSegment.seg_text("/pin 👍🏻")], "128077"),
+        ([_FakeSegment.seg_text("/pin ✌\ufe0f🏻")], "9996"),
+        ([_FakeSegment.seg_text("/pin 👊🏻\ufe0f")], "128074"),
+        ([_FakeSegment.seg_text("/pin 🤷\u200d♀\ufe0f")], "129335"),
+        ([_FakeSegment.seg_text("/pin 🏋\ufe0f\u200d♂\ufe0f")], "127947"),
+        ([_FakeSegment.seg_text("/pin 🤷🏻\u200d♀\ufe0f")], "129335"),
+        ([_FakeSegment.seg_text("/pin 🚶\u200d➡\ufe0f")], "128694"),
+        ([_FakeSegment.seg_text("/pin 🏃🏻\u200d♀\ufe0f\u200d➡\ufe0f")], "127939"),
+        ([_FakeSegment.seg_text("/pin 🐷\u200b")], "128055"),
         ([_FakeSegment.seg_text("/pin ❤\ufe0f")], "10084"),
         ([_FakeSegment.seg_text("/pin ⭐")], "11088"),
         ([_FakeSegment.seg_text("/pin "), _FakeSegment.seg_face("46")], "46"),
@@ -175,12 +185,18 @@ def test_parse_unpin_sets_false():
     assert result.emoji_id == "12951"
     assert result.set_like is False
 
+    r_skin = parse_pin_emoji([_FakeSegment.seg_text("/unpin 👊🏻")], "unpin")
+    assert r_skin.error is None
+    assert r_skin.emoji_id == "128074"
+    assert r_skin.set_like is False
+
 
 @pytest.mark.parametrize(
     ("raw_text", "expected_fragment"),
     [
         ("/pin", "用法"),
         ("/pin   ", "用法"),
+        ("/pin \u200b", "用法"),
         ("/pin a", "暂不支持该字符"),
         ("/pin 12951", "暂不支持该字符"),
         ("/pin 猪", "暂不支持该字符"),
@@ -190,8 +206,16 @@ def test_parse_unpin_sets_false():
         ("/pin \U0001FAFF", "暂不支持该字符"),
         ("/pin \ufe0f", "暂不支持该字符"),
         ("/pin 👨\u200d👩\u200d👧", "暂不支持组合表情"),
-        ("/pin 👍🏻", "暂不支持组合表情"),
+        ("/pin 👩🏻‍💻", "暂不支持组合表情"),
+        ("/pin 😮\u200d💨", "暂不支持组合表情"),
+        ("/pin ❤\ufe0f\u200d🔥", "暂不支持组合表情"),
+        ("/pin 🙂\u200d↔\ufe0f", "暂不支持组合表情"),
+        ("/pin 🙂\u200d↕\ufe0f", "暂不支持组合表情"),
+        ("/pin 🐻\u200d❄\ufe0f", "暂不支持组合表情"),
+        ("/pin 👍🏻🏼", "暂不支持组合表情"),
+        ("/pin a🏻", "暂不支持组合表情"),
         ("/pin 🇨🇳", "暂不支持组合表情"),
+        ("/pin 🏴\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F", "暂不支持组合表情"),
         ("/pin 1\ufe0f\u20e3", "暂不支持组合表情"),
         ("/pin ㊗\ufe0f\ufe0f", "暂不支持组合表情"),
         ("/pin 🏻", "暂不支持组合表情"),
@@ -199,6 +223,8 @@ def test_parse_unpin_sets_false():
         ("/pin 🐷👍", "一次只能指定一个表情"),
         ("/pin 🐷 👍", "一次只能指定一个表情"),
         ("/pin ㊗\ufe0f 🐷", "一次只能指定一个表情"),
+        ("/pin 👊🏻 👍🏻", "一次只能指定一个表情"),
+        ("/pin 🤷\u200d♀\ufe0f 🤦\u200d♂\ufe0f", "一次只能指定一个表情"),
     ],
 )
 def test_parse_pin_emoji_rejects_invalid_text(raw_text, expected_fragment):
