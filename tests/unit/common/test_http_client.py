@@ -629,3 +629,33 @@ def test_trust_env_keeps_pinned_transport_when_no_env_proxy_matches(monkeypatch)
     assert resp.body == b"ok"
     assert captured["trust_env"] is True
     assert isinstance(captured["transport"]._pool._network_backend, PinnedSyncBackend)
+
+
+def test_upstream_error_detail_truncates_large_body_instead_of_discarding(monkeypatch):
+    large_body = b"E" * 10_240
+    monkeypatch.setattr(
+        "quickquip.common.http_client.resolve_non_metadata_ips",
+        lambda host, port: ("127.0.0.1",),
+    )
+
+    class _LargeErrStream(httpx.SyncByteStream):
+        def __iter__(self):
+            for i in range(0, len(large_body), 1024):
+                yield large_body[i:i + 1024]
+
+    original = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: original(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(500, stream=_LargeErrStream())
+            ),
+            **{k: v for k, v in kw.items() if k != "transport"},
+        ),
+    )
+    with pytest.raises(UpstreamStatusError) as exc_info:
+        request_upstream_bytes("GET", "http://127.0.0.1:8080/fail")
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == "E" * 240
+    assert exc_info.value.detail != ""

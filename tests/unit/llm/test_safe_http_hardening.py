@@ -518,3 +518,108 @@ async def test_generation_download_image_offloads_inspect_to_thread(monkeypatch)
     result = await gen_image.download_image("https://cdn.example/a.png")
     assert result.data == raw
     assert gen_image.inspect_image_bytes in called_in_thread
+
+
+async def test_provider_stream_gzip_400_no_double_decompression_or_duplicate_trace(monkeypatch):
+    import gzip
+    from quickquip.llm.provider.openai import OpenAIProviderClient
+    from tests.fixtures.client_fingerprints import protocol_only_config
+
+    err_payload = gzip.compress(b'{"error":{"message":"bad gzipped request"}}')
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            headers={
+                "content-type": "application/json",
+                "content-encoding": "gzip",
+                "content-length": str(len(err_payload)),
+            },
+            stream=httpx.ByteStream(err_payload),
+            request=request,
+        )
+
+    finish_mock = AsyncMock(return_value=None)
+    monkeypatch.setattr("quickquip.llm.provider.base.trace_active", lambda: True)
+    monkeypatch.setattr(
+        "quickquip.llm.provider.base.begin_http_trace",
+        AsyncMock(return_value="call-gz-400"),
+    )
+    monkeypatch.setattr("quickquip.llm.provider.base.finish_http_trace", finish_mock)
+    monkeypatch.setattr(
+        BaseProviderClient,
+        "_client_kwargs",
+        lambda self, **kw: {"transport": httpx.MockTransport(handler)},
+    )
+    client = OpenAIProviderClient(
+        protocol_only_config(
+            ProviderConfig(
+                id="p",
+                protocol="openai",
+                base_url="https://api.example/v1",
+                api_key_env="TEST_KEY",
+                default_model="m",
+                models=["m"],
+            )
+        )
+    )
+    with pytest.raises(LLMProviderError) as exc_info:
+        await client._post_stream_sse(
+            "https://api.example/v1/chat/completions", {}, {"model": "m"}
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.http_reject is True
+    assert "bad gzipped request" in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+    assert exc_info.value.__cause__.response.text == '{"error":{"message":"bad gzipped request"}}'
+    assert finish_mock.await_count == 1
+
+
+async def test_provider_physical_post_preserves_env_proxy_and_blocks_metadata(monkeypatch):
+    from quickquip.llm.provider import base as provider_base
+
+    validate_mock = AsyncMock(return_value=(None, None, True))
+    monkeypatch.setattr(provider_base, "validate_upstream_and_proxy_async", validate_mock)
+    seen_kwargs: dict = {}
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            seen_kwargs.update(kw)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setattr(provider_base.httpx, "AsyncClient", _FakeClient)
+    monkeypatch.setattr(provider_base, "_ORIGINAL_ASYNC_CLIENT", _FakeClient)
+
+    client = BaseProviderClient(
+        ProviderConfig(
+            id="p",
+            protocol="openai",
+            base_url="https://api.example/v1",
+            api_key_env="TEST_KEY",
+            default_model="m",
+            models=["m"],
+        )
+    )
+    async with client._physical_post("https://api.example/v1/chat/completions", 10):
+        pass
+    validate_mock.assert_awaited_once_with(
+        "https://api.example/v1/chat/completions", None, trust_env=True
+    )
+    assert "transport" not in seen_kwargs
+
+    # Metadata env proxy failure surfaces as LLMProviderError.
+    from quickquip.common.http_client import UnsafeUrlError
+
+    monkeypatch.setattr(
+        provider_base,
+        "validate_upstream_and_proxy_async",
+        AsyncMock(side_effect=UnsafeUrlError("proxy host targets cloud metadata IP address")),
+    )
+    with pytest.raises(LLMProviderError, match="metadata"):
+        async with client._physical_post("https://api.example/v1/chat/completions", 10):
+            pass

@@ -32,11 +32,12 @@ from quickquip.common.http_client import (
     UnsupportedContentTypeError,
     UpstreamStatusError,
     afetch_untrusted_bytes,
-    async_resolve_non_metadata_ips,
     is_cloud_metadata_hostname,
     is_cloud_metadata_ip,
+    read_bounded_httpx_response_async,
     validate_http_url,
     validate_proxy_url,
+    validate_upstream_and_proxy_async,
 )
 from quickquip.llm.config import ProviderConfig
 from quickquip.llm.agent_records import ResponseOwner
@@ -925,22 +926,19 @@ class BaseProviderClient:
             ) from exc
 
         client_kwargs = self._client_kwargs(stream_read=stream)
-        if (
-            not self._proxy
-            and "transport" not in client_kwargs
-            and httpx.AsyncClient is _ORIGINAL_ASYNC_CLIENT
-        ):
+        if "transport" not in client_kwargs and httpx.AsyncClient is _ORIGINAL_ASYNC_CLIENT:
             try:
-                pinned_ips = await async_resolve_non_metadata_ips(
-                    normalized.host, normalized.effective_port
+                normalized, pinned_ips, uses_proxy = await validate_upstream_and_proxy_async(
+                    url, self._proxy, trust_env=True
                 )
             except UnsafeUrlError as exc:
                 raise LLMProviderError(
                     f"请求地址不受支持：{sanitize_error_message(str(exc), limit=120)}"
                 ) from exc
-            transport = httpx.AsyncHTTPTransport(trust_env=True)
-            transport._pool._network_backend = PinnedAsyncBackend(normalized.host, pinned_ips)
-            client_kwargs["transport"] = transport
+            if not uses_proxy and pinned_ips is not None:
+                transport = httpx.AsyncHTTPTransport(trust_env=True)
+                transport._pool._network_backend = PinnedAsyncBackend(normalized.host, pinned_ips)
+                client_kwargs["transport"] = transport
 
         pool = provider_slot_pool(self.config.id, self.config.max_concurrency)
         budget = current_loop_budget()
@@ -1181,20 +1179,16 @@ class BaseProviderClient:
                         if response_status >= 400:
                             if getattr(res, "is_stream_consumed", False):
                                 raw = res.text[:_MAX_STREAM_ERROR_BODY_BYTES]
-                            elif hasattr(res, "aiter_bytes"):
-                                err_chunks: list[bytes] = []
-                                err_total = 0
-                                async for chunk in res.aiter_bytes():
-                                    if not chunk:
-                                        continue
-                                    remaining = _MAX_STREAM_ERROR_BODY_BYTES - err_total
-                                    if remaining <= 0:
-                                        break
-                                    err_chunks.append(chunk[:remaining])
-                                    err_total += len(err_chunks[-1])
-                                    if err_total >= _MAX_STREAM_ERROR_BODY_BYTES:
-                                        break
-                                raw = b"".join(err_chunks).decode("utf-8", errors="replace")
+                            elif hasattr(res, "aiter_raw"):
+                                try:
+                                    raw_bytes = await read_bounded_httpx_response_async(
+                                        res,
+                                        max_bytes=_MAX_STREAM_ERROR_BODY_BYTES,
+                                        truncate=True,
+                                    )
+                                    raw = raw_bytes.decode("utf-8", errors="replace")
+                                except SafeHttpError as exc:
+                                    raw = sanitize_error_message(str(exc), limit=240)
                             else:
                                 await res.aread()
                                 raw = res.text[:_MAX_STREAM_ERROR_BODY_BYTES]
@@ -1214,9 +1208,18 @@ class BaseProviderClient:
                             )
                             cause = None
                             if isinstance(res, httpx.Response):
+                                clean_headers = [
+                                    (k, v)
+                                    for k, v in res.headers.multi_items()
+                                    if k.lower() not in {
+                                        "content-encoding",
+                                        "content-length",
+                                        "transfer-encoding",
+                                    }
+                                ]
                                 buffered = httpx.Response(
                                     status_code=response_status,
-                                    headers=res.headers,
+                                    headers=clean_headers,
                                     content=raw.encode("utf-8"),
                                     request=res.request,
                                 )
@@ -1294,6 +1297,8 @@ class BaseProviderClient:
                 f"网络错误：{sanitize_error_message(str(exc))}",
                 transport=True,
             ) from exc
+        except LLMProviderError:
+            raise
         except Exception as exc:
             await finish_http_trace(
                 call_id,

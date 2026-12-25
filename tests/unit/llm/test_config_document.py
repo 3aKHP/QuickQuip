@@ -919,3 +919,31 @@ def test_responses_instructions_placeholder_validation_and_env_literal(tmp_path,
     migrated, report = migrate_legacy(source)
     assert migrated["providers"][0][field] == "Use ${DO_NOT_EXPAND} literally."
     assert not any(w.get("field_path", "").endswith(f".{field}") for w in report["warnings"])
+
+
+def test_configured_url_templates_allow_env_refs_and_reject_unsafe_schemes_or_queries():
+    doc = document()
+    doc["providers"][0]["base_url"] = "${OPENAI_BASE_URL}"
+    assert validate_document(doc)["providers"][0]["base_url"] == "${OPENAI_BASE_URL}"
+
+    doc["providers"][0]["base_url"] = "https://api.example.com:${PORT}/v1"
+    assert (
+        validate_document(doc)["providers"][0]["base_url"]
+        == "https://api.example.com:${PORT}/v1"
+    )
+
+    doc["providers"][0]["base_url"] = "https://api.example.com/v1?${K}"
+    with pytest.raises(ConfigError):
+        validate_document(doc)
+
+    doc["providers"][0]["base_url"] = "file:///etc/passwd?${X}"
+    with pytest.raises(ConfigError):
+        validate_document(doc)
+
+    doc["providers"][0]["base_url"] = "https://api.example.com/v1"
+    doc["settings"]["mcp"] = {
+        "enabled": True,
+        "servers": [{"id": "s1", "transport": "http", "url": "file:///etc/passwd?${X}"}],
+    }
+    with pytest.raises(ConfigError):
+        validate_document(doc)

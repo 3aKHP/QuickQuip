@@ -398,7 +398,14 @@ def _validate_configured_url(
     if any(ch in raw_url for ch in "\r\n\t\x00") or "\\" in raw_url:
         reject(path, "地址包含非法字符")
     candidate = raw_url.strip()
-    if "${" in candidate and not reject_query_fragment:
+    if "${" in candidate:
+        templated = _OCCURRENCE_REFERENCE.sub("envref", candidate)
+        if reject_query_fragment and ("?" in templated or "#" in templated):
+            reject(path, "渠道地址禁止包含查询参数或片段")
+        if "://" in templated:
+            scheme = templated.split("://", 1)[0].lower()
+            if scheme not in {item.lower() for item in allowed_schemes}:
+                reject(path, f"地址无效：URL scheme not allowed: {scheme}")
         return
     try:
         normalized = validate_http_url(

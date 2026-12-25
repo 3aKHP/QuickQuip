@@ -640,9 +640,10 @@ def _parse_content_encoding(response: httpx.Response) -> str:
 class _BoundedDecompressor:
     """Incrementally decompress gzip/deflate streams with strict output byte bounds."""
 
-    def __init__(self, encoding: str, max_bytes: int) -> None:
+    def __init__(self, encoding: str, max_bytes: int, *, truncate: bool = False) -> None:
         self._encoding = encoding
         self._max_bytes = max_bytes
+        self._truncate = truncate
         self._total = 0
         self._chunks: list[bytes] = []
         self._first_chunk = True
@@ -653,24 +654,38 @@ class _BoundedDecompressor:
         else:
             self._decompressor = None
 
-    def feed(self, chunk: bytes) -> None:
+    @property
+    def full(self) -> bool:
+        return self._truncate and self._total >= self._max_bytes
+
+    def feed(self, chunk: bytes) -> bool:
+        """Feed one raw wire chunk; returns True when truncate limit is reached."""
         if not chunk:
-            return
+            return self.full
         remaining = self._max_bytes - self._total
+        if remaining <= 0:
+            if self._truncate:
+                return True
+            raise ResponseTooLargeError(f"response exceeds {self._max_bytes} bytes")
         if self._decompressor is None:
             if len(chunk) > remaining:
+                if self._truncate:
+                    self._chunks.append(chunk[:remaining])
+                    self._total += remaining
+                    return True
                 raise ResponseTooLargeError(f"response exceeds {self._max_bytes} bytes")
             self._chunks.append(chunk)
             self._total += len(chunk)
-            return
+            return self.full
+        max_out = remaining if self._truncate else remaining + 1
         try:
-            out = self._decompressor.decompress(chunk, remaining + 1)
+            out = self._decompressor.decompress(chunk, max_out)
         except zlib.error as exc:
             if self._encoding == "deflate" and self._first_chunk:
                 self._first_chunk = False
                 self._decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
                 try:
-                    out = self._decompressor.decompress(chunk, remaining + 1)
+                    out = self._decompressor.decompress(chunk, max_out)
                 except zlib.error as raw_exc:
                     raise HttpNetworkError(
                         f"failed to decompress deflate stream: {raw_exc}"
@@ -680,28 +695,32 @@ class _BoundedDecompressor:
                     f"failed to decompress {self._encoding} stream: {exc}"
                 ) from exc
         self._first_chunk = False
-        if len(out) > remaining or self._decompressor.unconsumed_tail:
+        if not self._truncate and (len(out) > remaining or self._decompressor.unconsumed_tail):
             raise ResponseTooLargeError(f"decompressed response exceeds {self._max_bytes} bytes")
         if out:
-            self._chunks.append(out)
-            self._total += len(out)
+            piece = out[:remaining] if self._truncate else out
+            self._chunks.append(piece)
+            self._total += len(piece)
+        return self.full
 
     def finish(self) -> bytes:
-        if self._decompressor is not None:
+        if self._decompressor is not None and not self.full:
             remaining = self._max_bytes - self._total
+            max_out = remaining if self._truncate else max(1, remaining + 1)
             try:
-                tail = self._decompressor.flush(max(1, remaining + 1))
+                tail = self._decompressor.flush(max_out)
             except zlib.error as exc:
                 raise HttpNetworkError(
                     f"failed to flush {self._encoding} stream: {exc}"
                 ) from exc
-            if len(tail) > remaining:
+            if not self._truncate and len(tail) > remaining:
                 raise ResponseTooLargeError(
                     f"decompressed response exceeds {self._max_bytes} bytes"
                 )
             if tail:
-                self._chunks.append(tail)
-                self._total += len(tail)
+                piece = tail[:remaining] if self._truncate else tail
+                self._chunks.append(piece)
+                self._total += len(piece)
         return b"".join(self._chunks)
 
 
@@ -711,12 +730,15 @@ def read_bounded_httpx_response_sync(
     max_bytes: int,
     deadline: float | None = None,
     max_raw_bytes: int | None = None,
+    truncate: bool = False,
 ) -> bytes:
     """Read an httpx response synchronously using bounded raw chunks and decompression."""
     if getattr(response, "is_stream_consumed", False):
         _check_deadline(deadline)
         buffered = response.content
         if len(buffered) > max_bytes:
+            if truncate:
+                return buffered[:max_bytes]
             raise ResponseTooLargeError(f"response exceeds {max_bytes} bytes")
         return buffered
     encoding = _parse_content_encoding(response)
@@ -725,8 +747,9 @@ def read_bounded_httpx_response_sync(
         if max_raw_bytes is not None
         else (max_bytes if encoding == "identity" else max(max_bytes * 4, 16 * 1024 * 1024))
     )
-    _check_content_length(response, raw_cap)
-    decoder = _BoundedDecompressor(encoding, max_bytes)
+    if not truncate:
+        _check_content_length(response, raw_cap)
+    decoder = _BoundedDecompressor(encoding, max_bytes, truncate=truncate)
     raw_total = 0
     for chunk in response.iter_raw(chunk_size=_RAW_CHUNK_SIZE):
         _check_deadline(deadline)
@@ -734,8 +757,11 @@ def read_bounded_httpx_response_sync(
             continue
         raw_total += len(chunk)
         if raw_total > raw_cap:
+            if truncate:
+                break
             raise ResponseTooLargeError(f"response wire size exceeds {raw_cap} bytes")
-        decoder.feed(chunk)
+        if decoder.feed(chunk):
+            return decoder.finish()
     return decoder.finish()
 
 
@@ -744,11 +770,14 @@ async def read_bounded_httpx_response_async(
     *,
     max_bytes: int,
     max_raw_bytes: int | None = None,
+    truncate: bool = False,
 ) -> bytes:
     """Read an httpx response asynchronously using bounded raw chunks and decompression."""
     if getattr(response, "is_stream_consumed", False):
         buffered = response.content
         if len(buffered) > max_bytes:
+            if truncate:
+                return buffered[:max_bytes]
             raise ResponseTooLargeError(f"response exceeds {max_bytes} bytes")
         return buffered
     encoding = _parse_content_encoding(response)
@@ -757,16 +786,20 @@ async def read_bounded_httpx_response_async(
         if max_raw_bytes is not None
         else (max_bytes if encoding == "identity" else max(max_bytes * 4, 16 * 1024 * 1024))
     )
-    _check_content_length(response, raw_cap)
-    decoder = _BoundedDecompressor(encoding, max_bytes)
+    if not truncate:
+        _check_content_length(response, raw_cap)
+    decoder = _BoundedDecompressor(encoding, max_bytes, truncate=truncate)
     raw_total = 0
     async for chunk in response.aiter_raw(chunk_size=_RAW_CHUNK_SIZE):
         if not chunk:
             continue
         raw_total += len(chunk)
         if raw_total > raw_cap:
+            if truncate:
+                break
             raise ResponseTooLargeError(f"response wire size exceeds {raw_cap} bytes")
-        decoder.feed(chunk)
+        if decoder.feed(chunk):
+            return decoder.finish()
     return decoder.finish()
 
 
@@ -1108,6 +1141,16 @@ async def _validate_upstream_and_proxy_async(
     return target, pinned_ips, False
 
 
+async def validate_upstream_and_proxy_async(
+    url: str,
+    proxy: str | None = None,
+    *,
+    trust_env: bool = False,
+) -> tuple[NormalizedURL, tuple[str, ...] | None, bool]:
+    """Validate target URL and explicit/environment proxy, returning pinning decision."""
+    return await _validate_upstream_and_proxy_async(url, proxy, trust_env=trust_env)
+
+
 def _build_upstream_error_detail_sync(
     response: httpx.Response,
     limit: int = 2048,
@@ -1116,7 +1159,11 @@ def _build_upstream_error_detail_sync(
 ) -> str:
     try:
         raw = read_bounded_httpx_response_sync(
-            response, max_bytes=limit, deadline=deadline, max_raw_bytes=max(limit * 4, 8192)
+            response,
+            max_bytes=limit,
+            deadline=deadline,
+            max_raw_bytes=max(limit * 4, 8192),
+            truncate=True,
         )
         return raw.decode("utf-8", errors="replace")
     except SafeHttpError:
@@ -1126,7 +1173,10 @@ def _build_upstream_error_detail_sync(
 async def _build_upstream_error_detail_async(response: httpx.Response, limit: int = 2048) -> str:
     try:
         raw = await read_bounded_httpx_response_async(
-            response, max_bytes=limit, max_raw_bytes=max(limit * 4, 8192)
+            response,
+            max_bytes=limit,
+            max_raw_bytes=max(limit * 4, 8192),
+            truncate=True,
         )
         return raw.decode("utf-8", errors="replace")
     except SafeHttpError:
@@ -1396,4 +1446,5 @@ __all__ = [
     "resolve_public_ips",
     "validate_http_url",
     "validate_proxy_url",
+    "validate_upstream_and_proxy_async",
 ]
