@@ -109,10 +109,12 @@ def test_parse_github_url_rejected(url):
 
 
 class _FakeStreamResponse:
-    def __init__(self, *, status_code: int = 200, chunks=(), redirect: bool = False):
+    def __init__(self, *, status_code: int = 200, chunks=(), redirect: bool = False, headers=None):
         self.status_code = status_code
         self._chunks = list(chunks)
         self._redirect = redirect
+        self.headers = dict(headers or {})
+        self.is_stream_consumed = False
 
     def __enter__(self):
         return self
@@ -127,6 +129,9 @@ class _FakeStreamResponse:
     def iter_bytes(self):
         yield from self._chunks
 
+    def iter_raw(self, chunk_size: int = 4096):
+        yield from self._chunks
+
 
 class _FakeClient:
     def __init__(self, *, response=None, error=None):
@@ -139,7 +144,7 @@ class _FakeClient:
     def __exit__(self, *args):
         return False
 
-    def stream(self, method, url):
+    def stream(self, method, url, **kwargs):
         if self._error is not None:
             raise self._error
         return self._response

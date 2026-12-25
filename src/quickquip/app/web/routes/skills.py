@@ -377,9 +377,18 @@ def _inspect_and_stash(
 ) -> dict:
     """候选发现 + stash 落盘的共用收尾；``empty_detail`` 非空时零候选即 422。"""
     candidates = skill_import.discover_candidates(entries, _effective_catalog_dir())
-    if not candidates and empty_detail is not None:
-        raise HTTPException(status_code=422, detail=empty_detail)
-    token = skill_import_stash.stash_payload(_STASH_DIR, entries, kind=kind, source_url=source_url)
+    if not candidates:
+        if empty_detail is not None:
+            raise HTTPException(status_code=422, detail=empty_detail)
+        return {"token": "", "candidates": []}
+    manifest = skill_import.build_candidates_manifest(entries, candidates)
+    token = skill_import_stash.stash_payload(
+        _STASH_DIR,
+        entries,
+        kind=kind,
+        source_url=source_url,
+        candidates_manifest=manifest,
+    )
     return {
         "token": token,
         "candidates": [asdict(candidate) for candidate in candidates],

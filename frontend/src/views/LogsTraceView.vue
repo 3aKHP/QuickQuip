@@ -108,6 +108,7 @@ import UiTag from '../components/ui/UiTag.vue'
 import UiToggle from '../components/ui/UiToggle.vue'
 import UiInfoTip from '../components/ui/UiInfoTip.vue'
 import TraceDetailPanel from '../components/trace/TraceDetailPanel.vue'
+import { notifyUnauthorized } from '../api'
 import { clearTraces, fetchTraceStatus, setTraceStatus } from '../api/diagnostics'
 import {
   buildTraceStreamUrl,
@@ -298,6 +299,12 @@ function connect() {
   source = new EventSource(buildTraceStreamUrl(latestEventId.value))
   source.onopen = () => { connected.value = true }
   source.onerror = () => { connected.value = false }
+  source.addEventListener('session_expired', () => {
+    connected.value = false
+    source?.close()
+    source = null
+    notifyUnauthorized()
+  })
   source.onmessage = event => {
     if (!event.data) return
     try {
