@@ -175,15 +175,31 @@ class OpenAIProviderClient(BaseProviderClient):
     def _parse_response(data: dict[str, Any], fallback_model: str) -> LLMResponse:
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message", {})
-        tool_calls = [
-            LLMToolCall(
-                id=str(item.get("id", "")).strip() or f"tool_{index}",
-                name=str(item.get("function", {}).get("name", "")).strip(),
-                arguments_json=_json_string(item.get("function", {}).get("arguments", "{}")),
+        raw_tool_calls = message.get("tool_calls", []) or []
+        used_ids = {
+            str(item.get("id", "")).strip()
+            for item in raw_tool_calls
+            if isinstance(item, dict) and str(item.get("id", "")).strip()
+        }
+        tool_calls: list[LLMToolCall] = []
+        for index, item in enumerate(raw_tool_calls, 1):
+            if not isinstance(item, dict):
+                continue
+            call_id = str(item.get("id", "")).strip()
+            if not call_id:
+                counter = index
+                call_id = f"tool_{counter}"
+                while call_id in used_ids:
+                    counter += 1
+                    call_id = f"tool_{counter}"
+                used_ids.add(call_id)
+            tool_calls.append(
+                LLMToolCall(
+                    id=call_id,
+                    name=str(item.get("function", {}).get("name", "")).strip(),
+                    arguments_json=_json_string(item.get("function", {}).get("arguments", "{}")),
+                )
             )
-            for index, item in enumerate(message.get("tool_calls", []) or [], 1)
-            if isinstance(item, dict)
-        ]
         thinking_blocks: list[dict[str, Any]] = []
         reasoning_content = message.get("reasoning_content", "")
         if reasoning_content:
@@ -265,14 +281,28 @@ class OpenAIProviderClient(BaseProviderClient):
                 ):
                     thinking_tokens = completion_details["reasoning_tokens"]
 
-        tool_calls = [
-            LLMToolCall(
-                id=acc["id"] or f"tool_{idx + 1}",
-                name=acc["name"],
-                arguments_json=_json_string(acc["arguments"] or "{}"),
+        used_ids = {
+            str(acc["id"]).strip()
+            for acc in tool_calls_acc.values()
+            if str(acc["id"]).strip()
+        }
+        tool_calls: list[LLMToolCall] = []
+        for idx, acc in sorted(tool_calls_acc.items()):
+            call_id = acc["id"] if str(acc["id"]).strip() else ""
+            if not call_id:
+                counter = idx + 1
+                call_id = f"tool_{counter}"
+                while call_id in used_ids:
+                    counter += 1
+                    call_id = f"tool_{counter}"
+                used_ids.add(call_id)
+            tool_calls.append(
+                LLMToolCall(
+                    id=call_id,
+                    name=acc["name"],
+                    arguments_json=_json_string(acc["arguments"] or "{}"),
+                )
             )
-            for idx, acc in sorted(tool_calls_acc.items())
-        ]
         thinking_blocks: list[dict[str, Any]] = []
         if reasoning_parts:
             thinking_blocks.append(
@@ -369,17 +399,32 @@ class OpenAIProviderClient(BaseProviderClient):
             if acc["refusal"]:
                 message["refusal"] = "".join(acc["refusal"])
             if acc["tool_calls"]:
-                message["tool_calls"] = [
-                    {
-                        "id": tool["id"] or f"tool_{tool_index + 1}",
-                        "type": tool["type"],
-                        "function": {
-                            "name": tool["name"],
-                            "arguments": tool["arguments"],
-                        },
-                    }
-                    for tool_index, tool in sorted(acc["tool_calls"].items())
-                ]
+                used_ids = {
+                    str(tool["id"]).strip()
+                    for tool in acc["tool_calls"].values()
+                    if str(tool["id"]).strip()
+                }
+                combined_tools: list[dict[str, Any]] = []
+                for tool_index, tool in sorted(acc["tool_calls"].items()):
+                    call_id = tool["id"] if str(tool["id"]).strip() else ""
+                    if not call_id:
+                        counter = tool_index + 1
+                        call_id = f"tool_{counter}"
+                        while call_id in used_ids:
+                            counter += 1
+                            call_id = f"tool_{counter}"
+                        used_ids.add(call_id)
+                    combined_tools.append(
+                        {
+                            "id": call_id,
+                            "type": tool["type"],
+                            "function": {
+                                "name": tool["name"],
+                                "arguments": tool["arguments"],
+                            },
+                        }
+                    )
+                message["tool_calls"] = combined_tools
             combined_choices.append(
                 {
                     "index": index,
