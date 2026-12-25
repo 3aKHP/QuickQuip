@@ -7,6 +7,7 @@ from typing import Any
 import tomllib
 
 from quickquip.common.config_utils import as_bool, as_dict, expand_env_value
+from quickquip.common.http_client import UnsafeUrlError, validate_http_url
 from quickquip.common.paths import CONFIG_GENERATION_TOML
 
 
@@ -606,6 +607,20 @@ def _read_svg_section(data: dict[str, Any]) -> SvgConfig:
     return _read_generation_section(data, "svg", "svg", _read_svg)
 
 
+def _validate_base_url(label: str, base_url: str) -> str | None:
+    if not base_url:
+        return f"{label} 缺少 base_url"
+    if any(ch in base_url for ch in "\r\n\t\x00") or "\\" in base_url:
+        return f"{label} 的 base_url 包含非法字符"
+    if "${" in base_url:
+        return None
+    try:
+        validate_http_url(base_url)
+    except UnsafeUrlError as exc:
+        return f"{label} 的 base_url 无效：{exc}"
+    return None
+
+
 def _validate_generation_config(config: GenerationConfig) -> GenerationConfig:
     image = config.image
     for provider in image.providers.values():
@@ -614,8 +629,8 @@ def _validate_generation_config(config: GenerationConfig) -> GenerationConfig:
                 f"图片 provider {provider.id} 使用了未知协议：{provider.protocol}"
             )
             return config
-        if not provider.base_url:
-            config.load_error = f"图片 provider {provider.id} 缺少 base_url"
+        if err := _validate_base_url(f"图片 provider {provider.id}", provider.base_url):
+            config.load_error = err
             return config
         if not provider.api_key_env:
             config.load_error = f"图片 provider {provider.id} 缺少 api_key_env"
@@ -631,8 +646,8 @@ def _validate_generation_config(config: GenerationConfig) -> GenerationConfig:
                 f"音频 provider {provider.id} 使用了未知协议：{provider.protocol}"
             )
             return config
-        if not provider.base_url:
-            config.load_error = f"音频 provider {provider.id} 缺少 base_url"
+        if err := _validate_base_url(f"音频 provider {provider.id}", provider.base_url):
+            config.load_error = err
             return config
         if provider.protocol not in _NO_AUTH_AUDIO_PROTOCOLS and not provider.api_key_env:
             config.load_error = f"音频 provider {provider.id} 缺少 api_key_env"
@@ -648,8 +663,8 @@ def _validate_generation_config(config: GenerationConfig) -> GenerationConfig:
                 f"音乐 provider {provider.id} 使用了未知协议：{provider.protocol}"
             )
             return config
-        if not provider.base_url:
-            config.load_error = f"音乐 provider {provider.id} 缺少 base_url"
+        if err := _validate_base_url(f"音乐 provider {provider.id}", provider.base_url):
+            config.load_error = err
             return config
         if not provider.api_key_env:
             config.load_error = f"音乐 provider {provider.id} 缺少 api_key_env"
@@ -663,8 +678,8 @@ def _validate_generation_config(config: GenerationConfig) -> GenerationConfig:
         if provider.protocol not in _SUPPORTED_ASR_PROTOCOLS:
             config.load_error = f"ASR provider {provider.id} 使用了未知协议：{provider.protocol}"
             return config
-        if not provider.base_url:
-            config.load_error = f"ASR provider {provider.id} 缺少 base_url"
+        if err := _validate_base_url(f"ASR provider {provider.id}", provider.base_url):
+            config.load_error = err
             return config
         if not provider.api_key_env:
             config.load_error = f"ASR provider {provider.id} 缺少 api_key_env"

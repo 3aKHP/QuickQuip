@@ -22,6 +22,19 @@ from typing import Any
 
 import httpx
 
+from quickquip.common.http_client import (
+    HttpNetworkError,
+    ResponseTooLargeError,
+    SafeHttpError,
+    UnsafeRedirectError,
+    UnsafeUrlError,
+    UnsupportedContentTypeError,
+    UpstreamStatusError,
+    afetch_untrusted_bytes,
+    is_cloud_metadata_ip,
+    validate_http_url,
+    validate_proxy_url,
+)
 from quickquip.llm.config import ProviderConfig
 from quickquip.llm.agent_records import ResponseOwner
 from quickquip.llm.loop_budget import LoopBudgetExceeded, current_loop_budget, limit_loop_time
@@ -502,7 +515,7 @@ class BaseProviderClient:
             timeout = httpx.Timeout(self.config.timeout_seconds, read=None)
         else:
             timeout = self.config.timeout_seconds
-        kwargs: dict[str, Any] = {"timeout": timeout}
+        kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": False}
         if self._proxy:
             kwargs["proxy"] = self._proxy
         from quickquip.llm.client_fingerprints.assembly import selected_profile
@@ -670,32 +683,45 @@ class BaseProviderClient:
 
     async def _download_image_uncached(self, image_url: str) -> LLMImageInput:
         try:
-            async with httpx.AsyncClient(**self._client_kwargs()) as client:
-                response = await client.get(
-                    image_url, headers={"User-Agent": "QuickQuip/1.0"}
-                )
-                response.raise_for_status()
-                media_type = (
-                    response.headers.get("content-type", "image/jpeg").split(";")[0].strip()
-                )
-                if not media_type.startswith("image/"):
-                    raise LLMProviderError(
-                        f"图片 URL 不是受支持的图片类型：{sanitize_url(image_url)}"
-                    )
-                raw = response.content
-        except httpx.HTTPStatusError as exc:
-            detail = exc.response.text
+            response = await afetch_untrusted_bytes(
+                image_url,
+                headers={"User-Agent": "QuickQuip/1.0"},
+                max_redirects=3,
+                max_bytes=MAX_IMAGE_BYTES,
+                timeout=self.config.timeout_seconds,
+                wall_timeout=max(self.config.timeout_seconds, 15.0),
+            )
+        except UpstreamStatusError as exc:
             raise LLMProviderError(
-                f"图片下载失败：HTTP {exc.response.status_code} "
-                f"{sanitize_error_message(detail, limit=160)}",
-                status_code=exc.response.status_code,
+                f"图片下载失败：HTTP {exc.status_code}",
+                status_code=exc.status_code,
             ) from exc
-        except (httpx.RequestError, httpx.TimeoutException) as exc:
+        except ResponseTooLargeError as exc:
+            raise LLMProviderError(
+                f"图片过大，当前限制为 {MAX_IMAGE_BYTES // (1024 * 1024)}MB："
+                f"{sanitize_url(image_url)}"
+            ) from exc
+        except (UnsafeUrlError, UnsafeRedirectError, UnsupportedContentTypeError) as exc:
+            detail = sanitize_error_message(str(exc), limit=120)
+            raise LLMProviderError(
+                f"图片 URL 不受支持：{sanitize_url(image_url)}（{detail}）"
+            ) from exc
+        except HttpNetworkError as exc:
             raise LLMProviderError(
                 f"图片下载网络错误：{sanitize_error_message(str(exc))}",
                 transport=True,
             ) from exc
+        except SafeHttpError as exc:
+            raise LLMProviderError(
+                f"图片下载失败：{sanitize_error_message(str(exc))}"
+            ) from exc
 
+        media_type = response.media_type or "image/jpeg"
+        if not media_type.startswith("image/"):
+            raise LLMProviderError(
+                f"图片 URL 不是受支持的图片类型：{sanitize_url(image_url)}"
+            )
+        raw = response.body
         if not raw:
             raise LLMProviderError(f"图片内容为空：{sanitize_url(image_url)}")
         if len(raw) > MAX_IMAGE_BYTES:
@@ -880,6 +906,16 @@ class BaseProviderClient:
     async def _physical_post(
         self, url: str, request_bytes: int, *, stream: bool = False,
     ) -> AsyncIterator[tuple[httpx.AsyncClient, _ProviderSlotPool]]:
+        try:
+            normalized = validate_http_url(url)
+            if is_cloud_metadata_ip(normalized.host):
+                raise UnsafeUrlError("target host targets cloud metadata IP address")
+            if self._proxy:
+                validate_proxy_url(self._proxy)
+        except UnsafeUrlError as exc:
+            raise LLMProviderError(
+                f"请求地址不受支持：{sanitize_error_message(str(exc), limit=120)}"
+            ) from exc
         pool = provider_slot_pool(self.config.id, self.config.max_concurrency)
         budget = current_loop_budget()
         async with (

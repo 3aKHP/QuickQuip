@@ -30,19 +30,19 @@ async def test_data_image_is_decoded_and_verified():
 async def test_remote_image_pins_public_ip_and_preserves_tls_hostname(monkeypatch):
     original = httpx.AsyncClient
     seen = []
+    captured_backends = []
 
     def handler(request):
         seen.append(request)
         return httpx.Response(200, headers={"content-type": "image/png"}, content=png())
 
-    monkeypatch.setattr(
-        httpx,
-        "AsyncClient",
-        lambda **kw: original(
-            transport=httpx.MockTransport(handler),
-            **kw,
-        ),
-    )
+    def make_client(**kw):
+        transport = kw.pop("transport", None)
+        if transport is not None and hasattr(transport, "_pool"):
+            captured_backends.append(transport._pool._network_backend)
+        return original(transport=httpx.MockTransport(handler), **kw)
+
+    monkeypatch.setattr(httpx, "AsyncClient", make_client)
     monkeypatch.setattr(
         asyncio.get_running_loop(),
         "getaddrinfo",
@@ -53,10 +53,11 @@ async def test_remote_image_pins_public_ip_and_preserves_tls_hostname(monkeypatc
         ),
     )
     await fetch_image("https://images.example/image.png")
-    assert seen[0].url.host == "93.184.216.34"
+    assert seen[0].url.host == "images.example"
     assert seen[0].headers["host"] == "images.example"
-    assert seen[0].extensions["sni_hostname"] == "images.example"
     assert "authorization" not in seen[0].headers
+    assert len(captured_backends) == 1
+    assert captured_backends[0]._pinned_ips == ("93.184.216.34",)
 
 
 async def test_private_redirect_is_rejected_before_second_http_attempt(monkeypatch):
@@ -72,7 +73,7 @@ async def test_private_redirect_is_rejected_before_second_http_attempt(monkeypat
         "AsyncClient",
         lambda **kw: original(
             transport=httpx.MockTransport(handler),
-            **kw,
+            **{k: v for k, v in kw.items() if k != "transport"},
         ),
     )
     monkeypatch.setattr(
@@ -85,7 +86,7 @@ async def test_private_redirect_is_rejected_before_second_http_attempt(monkeypat
             ]
         ),
     )
-    with pytest.raises(ValueError, match="公网"):
+    with pytest.raises(ValueError, match="non-public"):
         await fetch_image("https://images.example/image.png")
     assert len(seen) == 1
 

@@ -1,14 +1,32 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 from dataclasses import dataclass, replace
 import json
 import os
-from urllib import error, parse, request
+from urllib import parse
 
+from quickquip.common.http_client import (
+    HttpNetworkError,
+    ResponseTooLargeError,
+    SafeHttpError,
+    UnsafeRedirectError,
+    UnsafeUrlError,
+    UnsupportedContentTypeError,
+    UpstreamStatusError,
+    afetch_untrusted_bytes,
+    arequest_upstream_bytes,
+)
+from quickquip.common.image_safety import (
+    DEFAULT_MAX_IMAGE_BYTES,
+    ImageValidationError,
+    inspect_image_bytes,
+)
+from quickquip.common.sanitize import sanitize_error_message
 from quickquip.generation.config import ImageModelConfig, ImageProviderConfig
 from quickquip.generation.errors import GenerationProviderError
+
+_MAX_IMAGE_API_RESPONSE_BYTES = 32 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -27,42 +45,65 @@ def _get_api_key(provider: ImageProviderConfig) -> str:
 
 
 async def download_image(url: str, timeout: float = 20.0) -> ImageInput:
-    def _fetch() -> ImageInput:
-        try:
-            req = request.Request(url, headers={"User-Agent": "QuickQuip/1.0"})
-            with request.urlopen(req, timeout=timeout) as resp:
-                media_type = resp.headers.get_content_type() or "image/jpeg"
-                return ImageInput(data=resp.read(), media_type=media_type)
-        except error.HTTPError as exc:
-            raise GenerationProviderError(f"图片下载失败：HTTP {exc.code}") from exc
-        except error.URLError as exc:
-            raise GenerationProviderError(f"图片下载失败：{exc.reason}") from exc
-        except OSError as exc:
-            raise GenerationProviderError(f"图片下载失败：{exc}") from exc
-
-    return await asyncio.to_thread(_fetch)
+    try:
+        resp = await afetch_untrusted_bytes(
+            url,
+            headers={"User-Agent": "QuickQuip/1.0"},
+            max_redirects=3,
+            max_bytes=DEFAULT_MAX_IMAGE_BYTES,
+            timeout=timeout,
+            wall_timeout=max(timeout, 20.0),
+        )
+        verified = inspect_image_bytes(
+            resp.body,
+            max_bytes=DEFAULT_MAX_IMAGE_BYTES,
+            verify=True,
+        )
+    except UpstreamStatusError as exc:
+        raise GenerationProviderError(f"图片下载失败：HTTP {exc.status_code}") from exc
+    except ResponseTooLargeError as exc:
+        raise GenerationProviderError(f"图片下载失败：{exc}") from exc
+    except ImageValidationError as exc:
+        raise GenerationProviderError(f"图片校验失败：{exc}") from exc
+    except (UnsafeUrlError, UnsafeRedirectError, UnsupportedContentTypeError) as exc:
+        raise GenerationProviderError(f"图片地址不受支持：{exc}") from exc
+    except (HttpNetworkError, SafeHttpError) as exc:
+        raise GenerationProviderError(
+            f"图片下载失败：{sanitize_error_message(str(exc))}"
+        ) from exc
+    return ImageInput(data=resp.body, media_type=verified.mime_type)
 
 
 async def _http_post(url: str, headers: dict, body: bytes, timeout: float) -> dict:
-    http_request = request.Request(url=url, data=body, headers=headers, method="POST")
+    try:
+        response = await arequest_upstream_bytes(
+            "POST",
+            url,
+            headers=headers,
+            content=body,
+            trust_env=True,
+            max_bytes=_MAX_IMAGE_API_RESPONSE_BYTES,
+            timeout=timeout,
+            wall_timeout=max(timeout, 1.0),
+        )
+    except UpstreamStatusError as exc:
+        raise GenerationProviderError(
+            f"HTTP {exc.status_code} {sanitize_error_message(exc.detail, limit=240)}"
+        ) from exc
+    except (UnsafeUrlError, UnsafeRedirectError, ResponseTooLargeError) as exc:
+        raise GenerationProviderError(f"请求被拒绝：{exc}") from exc
+    except (HttpNetworkError, SafeHttpError) as exc:
+        raise GenerationProviderError(
+            f"网络错误：{sanitize_error_message(str(exc))}"
+        ) from exc
 
-    def _send() -> dict:
-        try:
-            with request.urlopen(http_request, timeout=timeout) as response:
-                raw = response.read().decode("utf-8")
-                try:
-                    return json.loads(raw)
-                except json.JSONDecodeError as exc:
-                    raise GenerationProviderError(f"响应非 JSON：{raw[:120]}") from exc
-        except error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise GenerationProviderError(f"HTTP {exc.code} {detail[:240]}") from exc
-        except error.URLError as exc:
-            raise GenerationProviderError(f"网络错误：{exc.reason}") from exc
-        except OSError as exc:
-            raise GenerationProviderError(f"网络错误：{exc}") from exc
-
-    return await asyncio.to_thread(_send)
+    raw = response.body.decode("utf-8", errors="replace")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise GenerationProviderError(
+            f"响应非 JSON：{sanitize_error_message(raw, limit=120)}"
+        ) from exc
 
 
 async def _post_json(url: str, headers: dict, payload: dict, timeout: float) -> dict:

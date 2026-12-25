@@ -12,7 +12,12 @@ import logging
 from typing import Any
 
 from quickquip.llm.config import MCPServerConfig
-from quickquip.llm.mcp.transport import _require_httpx
+from quickquip.llm.mcp.transport import (
+    _MAX_HTTP_RESPONSE_BYTES,
+    _read_bounded_httpx_response,
+    _require_httpx,
+    _validate_mcp_http_url,
+)
 from quickquip.llm.mcp.types import (
     MCPLegacyFallbackSignal,
     MCPError,
@@ -50,9 +55,11 @@ class ModernHttpSession:
         httpx = _require_httpx()
         if not self.config.url:
             raise MCPError(f"MCP server {self.config.id} 缺少 url")
+        await _validate_mcp_http_url(self.config.id, self.config.url)
         self._client = httpx.AsyncClient(
             headers=self.config.headers,
             timeout=self.config.timeout_seconds,
+            follow_redirects=False,
         )
 
     async def discover(
@@ -152,11 +159,28 @@ class ModernHttpSession:
             **routing_headers,
         }
         try:
-            return await self._client.post(
+            async with self._client.stream(
+                "POST",
                 self.config.url,
                 content=json.dumps(body, ensure_ascii=False).encode(),
                 headers=merged,
-            )
+            ) as response:
+                if 300 <= response.status_code < 400:
+                    raise MCPError(
+                        f"MCP server {self.config.id} 不允许 HTTP 重定向（{response.status_code}）",
+                        failure_kind=MCP_FAILURE_TRANSPORT,
+                        http_status=response.status_code,
+                    )
+                raw_body = await _read_bounded_httpx_response(
+                    response,
+                    server_id=self.config.id,
+                    max_bytes=_MAX_HTTP_RESPONSE_BYTES,
+                )
+                return httpx.Response(
+                    status_code=response.status_code,
+                    headers=response.headers,
+                    content=raw_body,
+                )
         except httpx.TimeoutException as exc:
             raise MCPError(
                 f"MCP server {self.config.id} modern 请求超时",

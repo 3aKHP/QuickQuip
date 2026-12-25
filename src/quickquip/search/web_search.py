@@ -1,11 +1,23 @@
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 import json
 import os
-from typing import Any
-from urllib import error, parse, request
+from urllib import parse
+
+from quickquip.common.http_client import (
+    HttpNetworkError,
+    ResponseTooLargeError,
+    SafeHttpError,
+    UnsafeRedirectError,
+    UnsafeUrlError,
+    UpstreamStatusError,
+    arequest_upstream_bytes,
+    validate_http_url,
+)
+from quickquip.common.sanitize import sanitize_error_message
+
+_MAX_SEARXNG_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 class WebSearchError(RuntimeError):
@@ -81,28 +93,42 @@ class SearXNGSearchClient:
             raise SearXNGSearchError("搜索词不能为空")
 
         params = self._build_params(normalized_query, topic, max_results)
-        search_url = f"{self._get_base_url()}/search?{parse.urlencode(params)}"
-        http_request = request.Request(
-            url=search_url,
-            headers={"Accept": "application/json"},
-            method="GET",
-        )
+        try:
+            validated_base = validate_http_url(self._get_base_url())
+        except UnsafeUrlError as exc:
+            raise SearXNGSearchError(f"SearXNG 地址不受支持：{exc}") from exc
+        search_url = f"{validated_base.url.rstrip('/')}/search?{parse.urlencode(params)}"
 
-        def _send() -> dict[str, Any]:
-            try:
-                with request.urlopen(http_request, timeout=self.timeout_seconds) as response:
-                    raw = response.read().decode("utf-8")
-                    return json.loads(raw)
-            except error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", errors="replace")
-                hint = ""
-                if exc.code == 403:
-                    hint = "，请确认 SearXNG 已在 search.formats 中启用 json"
-                raise SearXNGSearchError(f"HTTP {exc.code}{hint} {detail[:240]}") from exc
-            except error.URLError as exc:
-                raise SearXNGSearchError(f"网络错误：{exc.reason}") from exc
+        try:
+            response = await arequest_upstream_bytes(
+                "GET",
+                search_url,
+                headers={"Accept": "application/json"},
+                trust_env=False,
+                max_bytes=_MAX_SEARXNG_RESPONSE_BYTES,
+                timeout=self.timeout_seconds,
+                wall_timeout=max(self.timeout_seconds, 1.0),
+            )
+        except UpstreamStatusError as exc:
+            hint = ""
+            if exc.status_code == 403:
+                hint = "，请确认 SearXNG 已在 search.formats 中启用 json"
+            raise SearXNGSearchError(
+                f"HTTP {exc.status_code}{hint} {sanitize_error_message(exc.detail, limit=240)}"
+            ) from exc
+        except (UnsafeUrlError, UnsafeRedirectError, ResponseTooLargeError) as exc:
+            raise SearXNGSearchError(f"请求被拒绝：{exc}") from exc
+        except (HttpNetworkError, SafeHttpError) as exc:
+            raise SearXNGSearchError(
+                f"网络错误：{sanitize_error_message(str(exc))}"
+            ) from exc
 
-        data = await asyncio.to_thread(_send)
+        try:
+            data = json.loads(response.body.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            raise SearXNGSearchError("SearXNG 响应非 JSON") from exc
+        if not isinstance(data, dict):
+            raise SearXNGSearchError("SearXNG 响应格式异常")
         results = [
             SearchResult(
                 title=str(item.get("title", "")).strip(),

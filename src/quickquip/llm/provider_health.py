@@ -15,6 +15,14 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any
 
+from quickquip.common.http_client import (
+    UnsafeUrlError,
+    async_resolve_non_metadata_ips,
+    is_cloud_metadata_ip,
+    validate_http_url,
+    validate_proxy_url,
+)
+from quickquip.common.sanitize import sanitize_error_message
 from quickquip.llm.config import LLMConfig, ProviderConfig
 from quickquip.llm.config_document import resolve_model_provider
 from quickquip.llm.usage import set_usage_scope
@@ -22,6 +30,18 @@ from quickquip.llm.usage import set_usage_scope
 PROBE_TIMEOUT_SECONDS = 15.0
 _PROBE_MAX_TOKENS = 16
 _PROBE_MODEL_FALLBACK = "gpt-4o-mini"
+
+
+async def validate_probe_target(provider: ProviderConfig) -> None:
+    """Validate provider base_url and proxy against scheme and cloud metadata policies."""
+    target = validate_http_url(provider.base_url)
+    if is_cloud_metadata_ip(target.host):
+        raise UnsafeUrlError("target host targets cloud metadata IP address")
+    if provider.proxy:
+        proxy_norm = validate_proxy_url(provider.proxy)
+        await async_resolve_non_metadata_ips(proxy_norm.host, proxy_norm.effective_port)
+    else:
+        await async_resolve_non_metadata_ips(target.host, target.effective_port)
 
 
 @dataclass(slots=True)
@@ -75,6 +95,17 @@ async def probe_provider(
 
     if not _api_key_set(provider):
         return ProviderHealth(provider.id, probe_model, "skipped", error="api_key_missing")
+
+    try:
+        await validate_probe_target(provider)
+    except UnsafeUrlError as exc:
+        return ProviderHealth(
+            provider.id,
+            probe_model,
+            "error",
+            latency_ms=0.0,
+            error=sanitize_error_message(str(exc), limit=120),
+        )
 
     probe_system_prompt = (
         "Reply briefly."

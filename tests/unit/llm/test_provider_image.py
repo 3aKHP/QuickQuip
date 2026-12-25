@@ -25,7 +25,14 @@ def _make_config(**overrides) -> ProviderConfig:
 
 def _img(url: str) -> LLMImageInput:
     # payload 按 URL 区分：media_guard 按内容哈希去重，相同字节会被折叠。
-    payload = base64.b64encode(f"image-of-{url}".encode()).decode("ascii")
+    import hashlib
+    from io import BytesIO
+    from PIL import Image
+
+    digest = hashlib.sha256(url.encode("utf-8")).digest()
+    buf = BytesIO()
+    Image.new("RGB", (1, 1), (digest[0], digest[1], digest[2])).save(buf, format="PNG")
+    payload = base64.b64encode(buf.getvalue()).decode("ascii")
     return LLMImageInput(source_url=url, media_type="image/png", data_base64=payload)
 
 

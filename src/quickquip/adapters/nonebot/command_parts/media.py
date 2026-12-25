@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from io import BytesIO
+import logging
 
 from quickquip.adapters.nonebot.command_parts._chat_utils import _scope_key
+from quickquip.adapters.nonebot.command_parts._content import MAX_DRAW_REFERENCE_IMAGES
 from quickquip.adapters.nonebot.command_parts.common import (
     _DRAW_QUALITY_RE,
     _DRAW_SIZE_RE,
@@ -18,6 +20,7 @@ from quickquip.adapters.nonebot.command_parts.common import (
     _strip_command_name,
 )
 from quickquip.app.message_pipeline import rate_limiter
+from quickquip.common.sanitize import sanitize_error_message, sanitize_url
 from quickquip.common.sensitive_filter import (
     DEFAULT_OUTPUT_FALLBACK,
     scan_and_log as _scan_sensitive_text,
@@ -27,6 +30,8 @@ from quickquip.generation.errors import GenerationProviderError
 from quickquip.generation.image import ImageInput, download_image, generate_image
 from quickquip.generation.music import generate_lyrics, generate_music
 from quickquip.generation.service import generation_service
+
+logger = logging.getLogger(__name__)
 
 def _sensitive_text_blocked(event, text: str, channel: str) -> bool:
     return _scan_sensitive_text(
@@ -103,11 +108,15 @@ def register_media_commands(on_command, Message, MessageSegment) -> None:
             await draw_cmd.finish("提示词包含不允许的内容，请修改后重试")
         await draw_cmd.send("正在生成图片，请稍候…")
         input_images: list[ImageInput] = []
-        for url in reply_urls + own_urls:
+        for url in (reply_urls + own_urls)[:MAX_DRAW_REFERENCE_IMAGES]:
             try:
                 input_images.append(await download_image(url))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "draw: 跳过无法下载的参考图 %s：%s",
+                    sanitize_url(url),
+                    sanitize_error_message(str(exc)),
+                )
         try:
             image_b64 = await generate_image(
                 model_config, provider, full_prompt,

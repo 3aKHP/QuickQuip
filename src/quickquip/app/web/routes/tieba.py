@@ -1,21 +1,26 @@
 import asyncio
 from dataclasses import replace
-import ipaddress
 import logging
 import re
-import socket
-import urllib.parse
 
-import httpx
-import httpcore
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from quickquip.app.web.audit import audit_logger
 from quickquip.common.config_writes import ConfigurationBusy, configuration_write
+from quickquip.common.http_client import (
+    HttpNetworkError,
+    ResponseTooLargeError,
+    UnsafeRedirectError,
+    UnsafeUrlError,
+    UnsupportedContentTypeError,
+    UpstreamStatusError,
+    fetch_untrusted_bytes,
+)
 from quickquip.common.paths import CONFIG_DIR, CONFIG_TIEBA_TOML
 from quickquip.tieba.config import (
+    TIEBA_ALLOWED_IMAGE_DOMAINS,
     TiebaConfig,
     load_tieba_config,
     normalize_forum_keywords,
@@ -23,7 +28,7 @@ from quickquip.tieba.config import (
     tieba_config_source,
 )
 
-_ALLOWED_IMAGE_DOMAINS = ("baidu.com", "bdimg.com", "bdstatic.com", "bcebos.com")
+_ALLOWED_IMAGE_DOMAINS = TIEBA_ALLOWED_IMAGE_DOMAINS
 _ALLOWED_IMAGE_CONTENT_TYPES = frozenset({
     "image/jpeg",
     "image/jpg",
@@ -35,7 +40,6 @@ _ALLOWED_IMAGE_CONTENT_TYPES = frozenset({
 })
 _MAX_IMAGE_BYTES = 5 * 1024 * 1024
 _IMAGE_PROXY_TIMEOUT_SECONDS = 10.0
-_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _DANGEROUS_PAYLOAD_PREFIXES = (
     b"<html",
     b"<!doctype",
@@ -257,117 +261,6 @@ def get_thread(forum: str, tid: str):
     }
 
 
-def _is_allowed_image_host(hostname: str) -> bool:
-    return any(
-        hostname == domain or hostname.endswith(f".{domain}")
-        for domain in _ALLOWED_IMAGE_DOMAINS
-    )
-
-
-def _parse_public_ip(raw_ip: str) -> str | None:
-    try:
-        ip = ipaddress.ip_address(raw_ip)
-    except ValueError:
-        return None
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if not ip.is_global:
-        return None
-    if (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    ):
-        return None
-    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
-        return None
-    return str(ip)
-
-
-class _PinnedDNSBackend(httpcore.SyncBackend):
-    def __init__(self, expected_host: str, pinned_ips: tuple[str, ...]) -> None:
-        self._expected_host = expected_host
-        self._pinned_ips = pinned_ips
-
-    def connect_tcp(
-        self,
-        host: str,
-        port: int,
-        timeout: float | None = None,
-        local_address: str | None = None,
-        socket_options=None,
-    ) -> httpcore.NetworkStream:
-        if host.rstrip(".").lower() != self._expected_host:
-            raise httpcore.ConnectError("unexpected host")
-        last_error: Exception | None = None
-        for ip in self._pinned_ips:
-            try:
-                return super().connect_tcp(
-                    ip,
-                    port,
-                    timeout=timeout,
-                    local_address=local_address,
-                    socket_options=socket_options,
-                )
-            except httpcore.ConnectError as exc:
-                last_error = exc
-        raise last_error or httpcore.ConnectError("connection failed")
-
-
-def _validate_image_proxy_url(url: str) -> tuple[str, str, tuple[str, ...]]:
-    if not url or _CONTROL_RE.search(url) or any(ch.isspace() for ch in url) or "\\" in url:
-        raise HTTPException(status_code=422, detail="url not allowed")
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in {"http", "https"}:
-        raise HTTPException(status_code=422, detail="url not allowed")
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        raise HTTPException(status_code=422, detail="url not allowed")
-    try:
-        port = parsed.port
-    except ValueError:
-        raise HTTPException(status_code=422, detail="url not allowed") from None
-    if port not in {None, 80, 443}:
-        raise HTTPException(status_code=422, detail="url not allowed")
-    raw_hostname = parsed.hostname
-    if not raw_hostname:
-        raise HTTPException(status_code=422, detail="url not allowed")
-    hostname = raw_hostname.rstrip(".").lower()
-    if not hostname or not _is_allowed_image_host(hostname):
-        raise HTTPException(status_code=422, detail="url not allowed")
-
-    resolve_port = port if port is not None else (443 if parsed.scheme == "https" else 80)
-    try:
-        addrinfo = socket.getaddrinfo(hostname, resolve_port, type=socket.SOCK_STREAM)
-    except OSError:
-        raise HTTPException(status_code=422, detail="url host resolution failed") from None
-    if not addrinfo:
-        raise HTTPException(status_code=422, detail="url host resolution failed")
-    pinned_ips: list[str] = []
-    for entry in addrinfo:
-        sockaddr = entry[4]
-        public_ip = _parse_public_ip(str(sockaddr[0])) if sockaddr else None
-        if public_ip is None:
-            raise HTTPException(status_code=422, detail="url host not allowed")
-        if public_ip not in pinned_ips:
-            pinned_ips.append(public_ip)
-
-    netloc = f"{hostname}:{port}" if port is not None else hostname
-    normalized_url = urllib.parse.urlunsplit(
-        (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
-    )
-    return normalized_url, hostname, tuple(pinned_ips)
-
-
-def _normalize_image_content_type(header_value: str) -> str | None:
-    media_type = header_value.split(";", 1)[0].strip().lower()
-    if media_type in _ALLOWED_IMAGE_CONTENT_TYPES:
-        return media_type
-    return None
-
-
 def _is_valid_avif_ftyp(data: bytes) -> bool:
     if len(data) < 16 or data[4:8] != b"ftyp":
         return False
@@ -402,45 +295,36 @@ def _is_valid_image_payload(data: bytes, media_type: str) -> bool:
 
 @router.get("/tieba/imgproxy")
 def proxy_image(url: str = Query(..., max_length=512)):
-    normalized_url, hostname, pinned_ips = _validate_image_proxy_url(url)
-    transport = httpx.HTTPTransport(trust_env=False)
-    transport._pool._network_backend = _PinnedDNSBackend(hostname, pinned_ips)
     try:
-        with httpx.Client(
-            follow_redirects=False,
+        fetched = fetch_untrusted_bytes(
+            url,
+            headers=_IMAGE_PROXY_HEADERS,
+            allowed_domains=_ALLOWED_IMAGE_DOMAINS,
+            allowed_content_types=_ALLOWED_IMAGE_CONTENT_TYPES,
+            expected_statuses=(200,),
+            max_redirects=0,
+            max_bytes=_MAX_IMAGE_BYTES,
             timeout=_IMAGE_PROXY_TIMEOUT_SECONDS,
-            trust_env=False,
-            transport=transport,
-        ) as client:
-            with client.stream("GET", normalized_url, headers=_IMAGE_PROXY_HEADERS) as resp:
-                if 300 <= resp.status_code < 400:
-                    raise HTTPException(status_code=422, detail="redirects are not allowed")
-                if resp.status_code != 200:
-                    raise HTTPException(status_code=502, detail="image fetch failed")
-                media_type = _normalize_image_content_type(resp.headers.get("Content-Type", ""))
-                if media_type is None:
-                    raise HTTPException(status_code=415, detail="unsupported image content type")
-                content_length = resp.headers.get("Content-Length")
-                if content_length is not None:
-                    try:
-                        if int(content_length) > _MAX_IMAGE_BYTES:
-                            raise HTTPException(status_code=413, detail="image exceeds size limit")
-                    except ValueError:
-                        pass
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in resp.iter_bytes():
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > _MAX_IMAGE_BYTES:
-                        raise HTTPException(status_code=413, detail="image exceeds size limit")
-                    chunks.append(chunk)
-                data = b"".join(chunks)
-    except HTTPException:
-        raise
-    except httpx.HTTPError:
+            wall_timeout=_IMAGE_PROXY_TIMEOUT_SECONDS,
+        )
+    except UnsafeRedirectError:
+        raise HTTPException(status_code=422, detail="redirects are not allowed") from None
+    except UnsafeUrlError as exc:
+        msg = str(exc)
+        if "resolution" in msg:
+            raise HTTPException(status_code=422, detail="url host resolution failed") from None
+        if "non-public" in msg:
+            raise HTTPException(status_code=422, detail="url host not allowed") from None
+        raise HTTPException(status_code=422, detail="url not allowed") from None
+    except UnsupportedContentTypeError:
+        raise HTTPException(status_code=415, detail="unsupported image content type") from None
+    except ResponseTooLargeError:
+        raise HTTPException(status_code=413, detail="image exceeds size limit") from None
+    except (UpstreamStatusError, HttpNetworkError):
         raise HTTPException(status_code=502, detail="image fetch failed") from None
+
+    data = fetched.body
+    media_type = fetched.media_type
     if not data:
         raise HTTPException(status_code=502, detail="empty image response")
     if not _is_valid_image_payload(data, media_type):

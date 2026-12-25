@@ -12,6 +12,12 @@ from typing import Any, Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit, parse_qsl
 
 from quickquip.common.config_utils import expand_env_value
+from quickquip.common.http_client import (
+    DEFAULT_PROXY_SCHEMES,
+    UnsafeUrlError,
+    is_cloud_metadata_ip,
+    validate_http_url,
+)
 from quickquip.common.paths import CONFIG_DIR
 from quickquip.llm import config as c
 from quickquip.llm.config_errors import ConfigError
@@ -378,6 +384,31 @@ def environment_references(doc: dict) -> list[str]:
     return sorted(found)
 
 
+def _validate_configured_url(
+    raw_url: str,
+    path: str,
+    *,
+    allowed_schemes: tuple[str, ...] = ("http", "https"),
+    allow_userinfo: bool = False,
+) -> None:
+    if not raw_url:
+        return
+    if any(ch in raw_url for ch in "\r\n\t\x00") or "\\" in raw_url:
+        reject(path, "地址包含非法字符")
+    if "${" in raw_url:
+        return
+    try:
+        normalized = validate_http_url(
+            raw_url,
+            allowed_schemes=allowed_schemes,
+            allow_userinfo=allow_userinfo,
+        )
+    except UnsafeUrlError as exc:
+        reject(path, f"地址无效：{exc}")
+    if is_cloud_metadata_ip(normalized.host):
+        reject(path, "禁止指向云元数据地址")
+
+
 def _validate_mcp(raw: dict) -> dict:
     _object(raw, "settings.mcp", {"enabled", "servers"})
     check_value(raw.get("enabled", False), bool, "settings.mcp.enabled", "enabled")
@@ -393,6 +424,8 @@ def _validate_mcp(raw: dict) -> dict:
         item = asdict(c.MCPServerConfig(**server))
         for key in ("transport", "negotiation", "pull_policy"):
             check_value(item[key], str, path + "." + key, "mcp." + key)
+        if item["url"]:
+            _validate_configured_url(item["url"], path + ".url")
         if item["negotiation"] != "legacy":
             if item["transport"] != "http" or not item["supported_protocol_versions"]:
                 reject(path, "auto/modern 协商需要 HTTP 与支持的协议版本")
@@ -588,8 +621,18 @@ def validate_document(
         validate_provider_headers(base["headers"], path + ".headers", profile=profile,
                                   protocol=base["protocol"])
         check_value(base["fallback_urls"], list[str], path + ".fallback_urls", "fallback_urls")
+        _validate_configured_url(base["base_url"], path + ".base_url")
+        for fb_idx, fb_url in enumerate(base["fallback_urls"]):
+            _validate_configured_url(fb_url, f"{path}.fallback_urls[{fb_idx}]")
         check_provider_concurrency(base["max_concurrency"], path + ".max_concurrency")
         _text(base["proxy"], path + ".proxy")
+        if base["proxy"]:
+            _validate_configured_url(
+                base["proxy"],
+                path + ".proxy",
+                allowed_schemes=DEFAULT_PROXY_SCHEMES,
+                allow_userinfo=True,
+            )
         parameters(base["parameters"], path + ".parameters")
         validate_body_binding_overrides(
             profile.for_protocol(base["protocol"]).body_bindings,

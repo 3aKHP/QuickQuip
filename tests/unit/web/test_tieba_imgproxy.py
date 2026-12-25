@@ -9,6 +9,7 @@ import pytest
 from fastapi import HTTPException
 
 from quickquip.app.web.routes import tieba
+from quickquip.common import http_client
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 _JPEG_MAGIC = b"\xff\xd8\xff\xe0" + b"\x00" * 16
@@ -34,6 +35,10 @@ class _FakeResponse:
         self.headers = httpx.Headers(headers or {})
         self._chunks = chunks if chunks is not None else [_PNG_MAGIC]
 
+    @property
+    def has_redirect_location(self) -> bool:
+        return "location" in self.headers
+
     def iter_bytes(self):
         yield from self._chunks
 
@@ -58,12 +63,12 @@ def _install_fake_client(monkeypatch, response: _FakeResponse | Exception, captu
                 raise response
             yield response
 
-    monkeypatch.setattr(tieba.httpx, "Client", _FakeClient)
+    monkeypatch.setattr(http_client.httpx, "Client", _FakeClient)
 
 
 @pytest.fixture
 def public_dns(monkeypatch):
-    monkeypatch.setattr(tieba.socket, "getaddrinfo", lambda *args, **kwargs: _PUBLIC_ADDRINFO)
+    monkeypatch.setattr(http_client.socket, "getaddrinfo", lambda *args, **kwargs: _PUBLIC_ADDRINFO)
 
 
 @pytest.mark.parametrize(
@@ -98,11 +103,11 @@ def test_proxy_image_allows_listed_domains_and_sets_sandbox_headers(
     assert resp.headers["content-disposition"] == "inline"
     assert captured["client_kwargs"]["follow_redirects"] is False
     assert captured["client_kwargs"]["trust_env"] is False
-    assert captured["client_kwargs"]["timeout"] == 10.0
+    assert 0 < captured["client_kwargs"]["timeout"] <= 10.0
     if "imgsrc.baidu.com." in url:
         assert captured["url"] == "https://imgsrc.baidu.com/forum/pic/item/a.png"
     backend = captured["client_kwargs"]["transport"]._pool._network_backend
-    assert isinstance(backend, tieba._PinnedDNSBackend)
+    assert isinstance(backend, http_client.PinnedSyncBackend)
     assert backend._pinned_ips == ("110.242.68.66",)
 
 
@@ -134,7 +139,7 @@ def test_proxy_image_rejects_disallowed_urls(monkeypatch, url):
         called = True
         return _PUBLIC_ADDRINFO
 
-    monkeypatch.setattr(tieba.socket, "getaddrinfo", _fail_getaddrinfo)
+    monkeypatch.setattr(http_client.socket, "getaddrinfo", _fail_getaddrinfo)
     with pytest.raises(HTTPException) as exc:
         tieba.proxy_image(url=url)
     assert exc.value.status_code == 422
@@ -166,7 +171,7 @@ def test_proxy_image_rejects_disallowed_urls(monkeypatch, url):
     ],
 )
 def test_proxy_image_rejects_non_public_dns_results(monkeypatch, addrinfo):
-    monkeypatch.setattr(tieba.socket, "getaddrinfo", lambda *args, **kwargs: addrinfo)
+    monkeypatch.setattr(http_client.socket, "getaddrinfo", lambda *args, **kwargs: addrinfo)
     with pytest.raises(HTTPException) as exc:
         tieba.proxy_image(url="https://imgsrc.baidu.com/a.png")
     assert exc.value.status_code == 422
@@ -176,7 +181,7 @@ def test_proxy_image_fails_closed_on_dns_error(monkeypatch):
     def _raise(*args, **kwargs):
         raise socket.gaierror("name not resolved")
 
-    monkeypatch.setattr(tieba.socket, "getaddrinfo", _raise)
+    monkeypatch.setattr(http_client.socket, "getaddrinfo", _raise)
     with pytest.raises(HTTPException) as exc:
         tieba.proxy_image(url="https://imgsrc.baidu.com/a.png")
     assert exc.value.status_code == 422
@@ -339,7 +344,7 @@ def test_pinned_dns_backend_connects_to_pinned_ip_and_checks_host(monkeypatch):
         return object()
 
     monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", _fake_connect)
-    backend = tieba._PinnedDNSBackend("imgsrc.baidu.com", ("110.242.68.66",))
+    backend = http_client.PinnedSyncBackend("imgsrc.baidu.com", ("110.242.68.66",))
     backend.connect_tcp("imgsrc.baidu.com.", 443)
     assert calls == [("110.242.68.66", 443)]
 
@@ -372,15 +377,18 @@ def test_proxy_image_accepts_avif_compatible_brands_and_rejects_mp4(monkeypatch,
 
 def test_proxy_image_unwraps_public_ipv4_mapped_ipv6_for_pinning(monkeypatch):
     monkeypatch.setattr(
-        tieba.socket,
+        http_client.socket,
         "getaddrinfo",
         lambda *args, **kwargs: [
             (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:110.242.68.66", 443, 0, 0))
         ],
     )
-    normalized_url, hostname, pinned_ips = tieba._validate_image_proxy_url(
-        "https://imgsrc.baidu.com./pic.png"
+    normalized = http_client.validate_http_url(
+        "https://imgsrc.baidu.com./pic.png",
+        allowed_ports=(80, 443),
+        allowed_domains=tieba._ALLOWED_IMAGE_DOMAINS,
     )
-    assert normalized_url == "https://imgsrc.baidu.com/pic.png"
-    assert hostname == "imgsrc.baidu.com"
+    pinned_ips = http_client.resolve_public_ips(normalized.host, normalized.effective_port)
+    assert normalized.url == "https://imgsrc.baidu.com/pic.png"
+    assert normalized.host == "imgsrc.baidu.com"
     assert pinned_ips == ("110.242.68.66",)

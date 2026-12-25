@@ -20,17 +20,26 @@ import os
 import tempfile
 from abc import ABC, abstractmethod
 from typing import Any, AsyncIterator
+from urllib.parse import urljoin
 
 try:
     import httpx
 except ModuleNotFoundError:
     httpx = None  # type: ignore[assignment]
 
+from quickquip.common.http_client import (
+    UnsafeUrlError,
+    async_resolve_non_metadata_ips,
+    is_cloud_metadata_ip,
+    is_same_origin,
+    validate_http_url,
+)
 from quickquip.llm.config import MCPServerConfig
 from quickquip.llm.mcp.types import (
     MCPError,
     MCPStaleSessionError,
     MCP_FAILURE_AUTH,
+    MCP_FAILURE_CONFIG,
     MCP_FAILURE_TIMEOUT,
     MCP_FAILURE_TRANSPORT,
     _sanitize_error_message,
@@ -38,6 +47,11 @@ from quickquip.llm.mcp.types import (
 from quickquip.llm.sanitize import sanitize_error_message
 
 logger = logging.getLogger(__name__)
+
+_MAX_INBOX_SIZE = 256
+_MAX_STDIO_CONTENT_LENGTH = 10 * 1024 * 1024
+_MAX_SSE_EVENT_BYTES = 10 * 1024 * 1024
+_MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
 
 _BASE_ENV_ALLOWLIST = frozenset({
     "PATH",
@@ -140,7 +154,9 @@ class Transport(ABC):
     """
 
     def __init__(self) -> None:
-        self._inbox: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._inbox: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(
+            maxsize=_MAX_INBOX_SIZE
+        )
         self._closed = False
 
     @abstractmethod
@@ -160,12 +176,30 @@ class Transport(ABC):
             yield message
 
     def _push(self, message: dict[str, Any]) -> None:
-        self._inbox.put_nowait(message)
+        if self._closed:
+            return
+        try:
+            self._inbox.put_nowait(message)
+        except asyncio.QueueFull:
+            raise MCPError(
+                f"MCP inbox queue exceeded {_MAX_INBOX_SIZE} pending messages",
+                failure_kind=MCP_FAILURE_TRANSPORT,
+            ) from None
 
     def _close_inbox(self) -> None:
         if not self._closed:
             self._closed = True
-            self._inbox.put_nowait(None)
+            try:
+                self._inbox.put_nowait(None)
+            except asyncio.QueueFull:
+                try:
+                    self._inbox.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    self._inbox.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
 
 
 class StdioTransport(Transport):
@@ -308,8 +342,8 @@ class StdioTransport(Transport):
             content_length = int(header.split(":", 1)[1].strip())
         except (IndexError, ValueError) as exc:
             raise MCPError("读取到无效的 Content-Length") from exc
-        if content_length <= 0:
-            raise MCPError("读取到无效的 Content-Length")
+        if content_length <= 0 or content_length > _MAX_STDIO_CONTENT_LENGTH:
+            raise MCPError("读取到无效或超限的 Content-Length")
         return content_length
 
     def _decode_message(self, body: bytes) -> dict[str, Any]:
@@ -395,6 +429,51 @@ class StdioTransport(Transport):
         self._stdout_buffer.clear()
 
 
+async def _validate_mcp_http_url(server_id: str, url: str) -> str:
+    try:
+        normalized = validate_http_url(url)
+        if is_cloud_metadata_ip(normalized.host):
+            raise UnsafeUrlError("target host targets cloud metadata IP address")
+        await async_resolve_non_metadata_ips(normalized.host, normalized.effective_port)
+    except UnsafeUrlError as exc:
+        raise MCPError(
+            f"MCP server {server_id} URL 不受支持：{_sanitize_error_message(exc)}",
+            failure_kind=MCP_FAILURE_CONFIG,
+        ) from exc
+    return normalized.url
+
+
+async def _read_bounded_httpx_response(
+    response: Any,
+    *,
+    server_id: str,
+    max_bytes: int = _MAX_HTTP_RESPONSE_BYTES,
+) -> bytes:
+    content_length = response.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_bytes:
+                raise MCPError(
+                    f"MCP server {server_id} 响应超过 {max_bytes} 字节上限",
+                    failure_kind=MCP_FAILURE_TRANSPORT,
+                )
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise MCPError(
+                f"MCP server {server_id} 响应超过 {max_bytes} 字节上限",
+                failure_kind=MCP_FAILURE_TRANSPORT,
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class StreamableHttpTransport(Transport):
     """MCP Streamable HTTP: single POST endpoint; responses are JSON or inline SSE."""
 
@@ -408,9 +487,11 @@ class StreamableHttpTransport(Transport):
         _require_httpx()
         if not self.config.url:
             raise MCPError(f"MCP server {self.config.id} 缺少 url")
+        await _validate_mcp_http_url(self.config.id, self.config.url)
         self._client = httpx.AsyncClient(
             headers=self.config.headers,
             timeout=self.config.timeout_seconds,
+            follow_redirects=False,
         )
 
     async def send(self, payload: dict[str, Any]) -> None:
@@ -425,24 +506,45 @@ class StreamableHttpTransport(Transport):
             headers["mcp-session-id"] = self._session_id
 
         try:
-            response = await self._client.post(
+            async with self._client.stream(
+                "POST",
                 self.config.url,
                 content=json.dumps(payload, ensure_ascii=False).encode(),
                 headers=headers,
-            )
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            if status == 404 and self._session_id:
-                self._session_id = None
-                raise MCPStaleSessionError(
-                    f"MCP server {self.config.id} session expired"
-                ) from exc
-            raise MCPError(
-                f"MCP server {self.config.id} HTTP {status}",
-                failure_kind=MCP_FAILURE_AUTH if status in (401, 403) else MCP_FAILURE_TRANSPORT,
-                http_status=status,
-            ) from exc
+            ) as response:
+                status = response.status_code
+                if 300 <= status < 400:
+                    raise MCPError(
+                        f"MCP server {self.config.id} 不允许 HTTP 重定向（{status}）",
+                        failure_kind=MCP_FAILURE_TRANSPORT,
+                        http_status=status,
+                    )
+                if status >= 400:
+                    if status == 404 and self._session_id:
+                        self._session_id = None
+                        raise MCPStaleSessionError(
+                            f"MCP server {self.config.id} session expired"
+                        )
+                    raise MCPError(
+                        f"MCP server {self.config.id} HTTP {status}",
+                        failure_kind=(
+                            MCP_FAILURE_AUTH if status in (401, 403) else MCP_FAILURE_TRANSPORT
+                        ),
+                        http_status=status,
+                    )
+
+                returned_session = response.headers.get("mcp-session-id")
+                if returned_session:
+                    self._session_id = returned_session
+
+                is_notification = "id" not in payload
+                if is_notification or status == 204:
+                    return
+
+                content_type = response.headers.get("content-type", "")
+                raw_body = await _read_bounded_httpx_response(
+                    response, server_id=self.config.id
+                )
         except httpx.RequestError as exc:
             kind = (
                 MCP_FAILURE_TIMEOUT
@@ -454,22 +556,15 @@ class StreamableHttpTransport(Transport):
                 failure_kind=kind,
             ) from exc
 
-        returned_session = response.headers.get("mcp-session-id")
-        if returned_session:
-            self._session_id = returned_session
-
-        is_notification = "id" not in payload
-        if is_notification or response.status_code == 204 or not response.content:
+        if not raw_body:
             return
-
-        content_type = response.headers.get("content-type", "")
         if "text/event-stream" in content_type:
-            for envelope in _parse_sse_block(response.text):
+            for envelope in _parse_sse_block(raw_body.decode("utf-8", errors="replace")):
                 self._push(envelope)
         else:
             try:
-                envelope = response.json()
-            except ValueError as exc:
+                envelope = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
                 raise MCPError(f"MCP server {self.config.id} 返回了非 JSON 响应") from exc
             if isinstance(envelope, dict):
                 self._push(envelope)
@@ -493,6 +588,7 @@ class SseTransport(Transport):
         self._client: "httpx.AsyncClient | None" = None
         self._sse_task: asyncio.Task[None] | None = None
         self._post_url: str | None = None
+        self._endpoint_locked = False
         self._endpoint_ready = asyncio.Event()
         self._endpoint_error: Exception | None = None
 
@@ -500,25 +596,57 @@ class SseTransport(Transport):
         _require_httpx()
         if not self.config.url:
             raise MCPError(f"MCP server {self.config.id} 缺少 url")
+        await _validate_mcp_http_url(self.config.id, self.config.url)
 
         self._client = httpx.AsyncClient(
             headers=self.config.headers,
             timeout=httpx.Timeout(self.config.timeout_seconds, read=None),
+            follow_redirects=False,
         )
         self._sse_task = asyncio.create_task(self._sse_loop(), name=f"mcp-sse-{self.config.id}")
+        ready_task = asyncio.create_task(self._endpoint_ready.wait())
 
         try:
-            await asyncio.wait_for(self._endpoint_ready.wait(), timeout=self.config.timeout_seconds)
-        except asyncio.TimeoutError as exc:
-            await self._cancel_sse_task()
-            raise MCPError(f"MCP server {self.config.id} 等待 endpoint 事件超时") from exc
-
-        if self._endpoint_error is not None:
-            await self._cancel_sse_task()
-            raise MCPError(
-                f"MCP server {self.config.id} SSE 连接失败："
-                f"{_sanitize_error_message(self._endpoint_error)}"
-            ) from self._endpoint_error
+            done, pending = await asyncio.wait(
+                {ready_task, self._sse_task},
+                timeout=self.config.timeout_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                if task is ready_task:
+                    task.cancel()
+            if not done:
+                await self._cancel_sse_task()
+                await self._close_client()
+                raise MCPError(
+                    f"MCP server {self.config.id} 等待 endpoint 事件超时",
+                    failure_kind=MCP_FAILURE_TIMEOUT,
+                )
+            if self._endpoint_error is not None:
+                err = self._endpoint_error
+                await self._cancel_sse_task()
+                await self._close_client()
+                if isinstance(err, MCPError):
+                    raise err
+                raise MCPError(
+                    f"MCP server {self.config.id} SSE 连接失败："
+                    f"{_sanitize_error_message(err)}",
+                    failure_kind=MCP_FAILURE_TRANSPORT,
+                ) from err
+            if not self._endpoint_ready.is_set() or self._post_url is None:
+                await self._cancel_sse_task()
+                await self._close_client()
+                raise MCPError(
+                    f"MCP server {self.config.id} SSE 流在返回 endpoint 前已结束",
+                    failure_kind=MCP_FAILURE_TRANSPORT,
+                )
+        except BaseException:
+            if not ready_task.done():
+                ready_task.cancel()
+            await asyncio.gather(ready_task, return_exceptions=True)
+            raise
+        else:
+            await asyncio.gather(ready_task, return_exceptions=True)
 
     async def send(self, payload: dict[str, Any]) -> None:
         if self._client is None or self._post_url is None:
@@ -531,6 +659,12 @@ class SseTransport(Transport):
                 content=json.dumps(payload, ensure_ascii=False).encode(),
                 headers=headers,
             )
+            if 300 <= response.status_code < 400:
+                raise MCPError(
+                    f"MCP server {self.config.id} 不允许 HTTP 重定向（{response.status_code}）",
+                    failure_kind=MCP_FAILURE_TRANSPORT,
+                    http_status=response.status_code,
+                )
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
@@ -557,10 +691,23 @@ class SseTransport(Transport):
         headers = {"Accept": "text/event-stream"}
         try:
             async with self._client.stream("GET", self.config.url, headers=headers) as response:
-                try:
-                    response.raise_for_status()
-                except httpx.HTTPStatusError as exc:
-                    self._endpoint_error = exc
+                status = response.status_code
+                if 300 <= status < 400:
+                    self._endpoint_error = MCPError(
+                        f"MCP server {self.config.id} SSE 不允许 HTTP 重定向（{status}）",
+                        failure_kind=MCP_FAILURE_TRANSPORT,
+                        http_status=status,
+                    )
+                    self._endpoint_ready.set()
+                    return
+                if status >= 400:
+                    self._endpoint_error = MCPError(
+                        f"MCP server {self.config.id} HTTP {status}",
+                        failure_kind=(
+                            MCP_FAILURE_AUTH if status in (401, 403) else MCP_FAILURE_TRANSPORT
+                        ),
+                        http_status=status,
+                    )
                     self._endpoint_ready.set()
                     return
 
@@ -586,15 +733,24 @@ class SseTransport(Transport):
             self._close_inbox()
 
     def _set_endpoint(self, data: str) -> None:
+        if self._endpoint_locked:
+            logger.warning("MCP SSE [%s] 忽略重复的 endpoint 事件", self.config.id)
+            return
         endpoint = data.strip()
         if not endpoint:
             return
-        # Spec allows relative paths; resolve against the SSE URL.
-        if endpoint.startswith(("http://", "https://")):
-            self._post_url = endpoint
-        else:
-            from urllib.parse import urljoin
-            self._post_url = urljoin(self.config.url, endpoint)
+        candidate = endpoint if endpoint.startswith(("http://", "https://")) else urljoin(
+            self.config.url, endpoint
+        )
+        if not is_same_origin(self.config.url, candidate):
+            self._endpoint_error = MCPError(
+                f"MCP server {self.config.id} SSE endpoint 非同源，已拒绝",
+                failure_kind=MCP_FAILURE_TRANSPORT,
+            )
+            self._endpoint_ready.set()
+            return
+        self._post_url = candidate
+        self._endpoint_locked = True
         self._endpoint_ready.set()
 
     def _dispatch_message(self, data: str) -> None:
@@ -618,12 +774,15 @@ class SseTransport(Transport):
                 pass
             self._sse_task = None
 
-    async def aclose(self) -> None:
-        await self._cancel_sse_task()
-        self._close_inbox()
+    async def _close_client(self) -> None:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+
+    async def aclose(self) -> None:
+        await self._cancel_sse_task()
+        self._close_inbox()
+        await self._close_client()
 
 
 def _parse_sse_block(body: str) -> list[dict[str, Any]]:
@@ -648,17 +807,29 @@ def _parse_sse_block(body: str) -> list[dict[str, Any]]:
     return envelopes
 
 
-async def _iter_sse_events(lines: AsyncIterator[str]) -> AsyncIterator[tuple[str, str]]:
+async def _iter_sse_events(
+    lines: AsyncIterator[str],
+    *,
+    max_event_bytes: int = _MAX_SSE_EVENT_BYTES,
+) -> AsyncIterator[tuple[str, str]]:
     """Parse a server-sent events stream into (event_name, data) tuples."""
     event_name = ""
     data_lines: list[str] = []
+    event_bytes = 0
     async for raw in lines:
+        raw_bytes = len(raw.encode("utf-8", errors="replace"))
+        if raw_bytes > max_event_bytes:
+            raise MCPError(
+                f"SSE line exceeded {max_event_bytes} bytes limit",
+                failure_kind=MCP_FAILURE_TRANSPORT,
+            )
         line = raw.rstrip("\r")
         if line == "":
             if data_lines:
                 yield event_name, "\n".join(data_lines)
             event_name = ""
             data_lines = []
+            event_bytes = 0
             continue
         if line.startswith(":"):
             continue  # comment / keepalive
@@ -671,4 +842,10 @@ async def _iter_sse_events(lines: AsyncIterator[str]) -> AsyncIterator[tuple[str
         if field == "event":
             event_name = value
         elif field == "data":
+            event_bytes += len(value.encode("utf-8", errors="replace"))
+            if event_bytes > max_event_bytes:
+                raise MCPError(
+                    f"SSE event exceeded {max_event_bytes} bytes limit",
+                    failure_kind=MCP_FAILURE_TRANSPORT,
+                )
             data_lines.append(value)

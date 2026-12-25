@@ -867,6 +867,8 @@ my_global_rule = { global_limit = 3, user_limit = 1, scope = "global" }
 | `suppress_after_hit` | **防连发压制次数**：同一规则在同一群命中发出后，接下来的 `N` 次命中强制保持沉默（设为 `0` 关闭） | `0` |
 | `pity_step` | **保底概率步进系数**：连续未掷中（连哑）次数越多，下一次实际触发概率越高，计算公式为 `p_eff = p × (1 + 连哑次数 × pity_step)`（设为 `0` 关闭） | `0` |
 
+内置语音转写限流桶 `asr_voice` 的默认配额为 `global_limit = 10`、`user_limit = 3`、`window = 60`（群聊按群分桶，私聊按用户分桶）。群聊关闭 `llm_chat` 规则时跳过被动 ASR 转写；可在 `[rate_limit_rules]` 中显式覆写该桶配额。
+
 ---
 
 ### 2. `[[rules]]` 与 `[[rules.reply_templates]]` — 普通正则回复规则
