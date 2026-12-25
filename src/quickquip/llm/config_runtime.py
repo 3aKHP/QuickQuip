@@ -20,7 +20,7 @@ from quickquip.llm.config_document import (
 )
 from quickquip.llm.config_errors import ConfigError
 from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
-from quickquip.llm.provider_health import probe_provider, validate_probe_target
+from quickquip.llm.provider_health import probe_provider, validate_probe_target_syntax
 from quickquip.llm.sanitize import sanitize_trace_call_for_persistence
 from quickquip.llm.usage import configuration_pricing
 
@@ -183,7 +183,7 @@ class ConfigRuntimeWorker:
         with configuration_pricing(config):
             if "user_prompt" in payload:
                 try:
-                    await validate_probe_target(provider)
+                    validate_probe_target_syntax(provider)
                 except UnsafeUrlError as exc:
                     raise ConfigError(
                         "unsafe_url",

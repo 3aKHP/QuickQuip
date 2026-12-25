@@ -120,10 +120,6 @@ async def test_draft_probe_keeps_trace_in_memory_and_sanitizes_errors(
             **{k: v for k, v in kw.items() if k != "transport"},
         ),
     )
-    monkeypatch.setattr(
-        "quickquip.llm.provider_health.async_resolve_non_metadata_ips",
-        AsyncMock(return_value=("127.0.0.1",)),
-    )
     service = llm_service.config_service
     queued = service.probe(
         "draft", "openai-main", "gpt-test", "draft-fail-once",
@@ -418,10 +414,6 @@ async def test_draft_probe_by_int_revision_and_health_probe_never_persist_trace(
     flag_file.write_text("1", encoding="utf-8")
     monkeypatch.setattr(trace_module, "_TRACE_FLAG_FILE", str(flag_file))
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
-    monkeypatch.setattr(
-        "quickquip.llm.provider_health.async_resolve_non_metadata_ips",
-        AsyncMock(return_value=("127.0.0.1",)),
-    )
     original = httpx.AsyncClient
     monkeypatch.setattr(
         httpx,
@@ -583,6 +575,9 @@ async def test_provider_physical_post_preserves_env_proxy_and_blocks_metadata(mo
     seen_kwargs: dict = {}
 
     class _FakeClient:
+        post = provider_base._ORIGINAL_ASYNC_POST
+        stream = provider_base._ORIGINAL_ASYNC_STREAM
+
         def __init__(self, **kw):
             seen_kwargs.update(kw)
 
@@ -623,3 +618,28 @@ async def test_provider_physical_post_preserves_env_proxy_and_blocks_metadata(mo
     with pytest.raises(LLMProviderError, match="metadata"):
         async with client._physical_post("https://api.example/v1/chat/completions", 10):
             pass
+
+
+async def test_probe_provider_blocks_dns_metadata_via_physical_post(monkeypatch):
+    import asyncio
+    import socket
+
+    monkeypatch.setenv("TEST_KEY", "k")
+    monkeypatch.setattr(
+        asyncio.get_running_loop(),
+        "getaddrinfo",
+        AsyncMock(
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))]
+        ),
+    )
+    provider = ProviderConfig(
+        id="dns-meta",
+        protocol="openai",
+        base_url="https://rebind-meta.invalid/v1",
+        api_key_env="TEST_KEY",
+        default_model="m",
+        models=["m"],
+    )
+    result = await probe_provider(provider)
+    assert result.status == "error"
+    assert result.error == "LLMProviderError"

@@ -71,6 +71,8 @@ from quickquip.llm.session import SessionIdentity
 
 logger = logging.getLogger(__name__)
 _ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
+_ORIGINAL_ASYNC_POST = httpx.AsyncClient.post
+_ORIGINAL_ASYNC_STREAM = httpx.AsyncClient.stream
 _MAX_STREAM_ERROR_BODY_BYTES = 8192
 
 # Max images attached to a single provider request. Caps multimodal token
@@ -926,7 +928,16 @@ class BaseProviderClient:
             ) from exc
 
         client_kwargs = self._client_kwargs(stream_read=stream)
-        if "transport" not in client_kwargs and httpx.AsyncClient is _ORIGINAL_ASYNC_CLIENT:
+        uses_real_http = (
+            "transport" not in client_kwargs
+            and httpx.AsyncClient is _ORIGINAL_ASYNC_CLIENT
+            and (
+                httpx.AsyncClient.stream is _ORIGINAL_ASYNC_STREAM
+                if stream
+                else httpx.AsyncClient.post is _ORIGINAL_ASYNC_POST
+            )
+        )
+        if uses_real_http:
             try:
                 normalized, pinned_ips, uses_proxy = await validate_upstream_and_proxy_async(
                     url, self._proxy, trust_env=True
