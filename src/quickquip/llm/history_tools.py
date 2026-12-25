@@ -844,7 +844,7 @@ def _render_read_outcome(deps: HistoryToolDeps, outcome, state: HistoryToolState
     # 正文字符"计，而不是查询层消息对象的全长（否则跳过被裁掉的正文）
     line_meta: list[tuple[ArchivedMessage, int]] = []
     for message in outcome.messages:
-        text = f"[已撤回] {message.text}" if message.recalled else message.text
+        text = message.text
         if outcome.fragment is not None and message.row_id == outcome.fragment[0]:
             text += "…（长消息片段，续读可得剩余部分）"
         if message.image_count:
@@ -855,6 +855,8 @@ def _render_read_outcome(deps: HistoryToolDeps, outcome, state: HistoryToolState
             f"[{_format_ts(message.ts)}] "
             f"{_speaker_line(message.user_id, message.sender_name)}："
         )
+        if message.recalled:
+            prefix += "[已撤回] "
         lines.append(f"{prefix}{text}（ref {ref}）")
         line_meta.append((message, len(prefix)))
     header = "归档消息（时间升序）："

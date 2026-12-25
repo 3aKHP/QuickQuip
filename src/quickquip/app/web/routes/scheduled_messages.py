@@ -145,6 +145,9 @@ def update_scheduled_message(job_id: str, body: ScheduledMessageUpdate, request:
                 validate_one_off_schedule(effective_cron, effective_run_at or "")
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
+    if any(value is not None for value in fields.values()):
+        fields["origin_role"] = "GLOBAL_ADMIN"
+        fields["origin"] = "web"
     try:
         before, updated = store.update_for_audit(job_id, **fields)
     except ValueError as e:

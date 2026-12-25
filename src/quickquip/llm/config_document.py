@@ -114,6 +114,11 @@ def restore_runtime_defaults(document: dict) -> None:
     runtime = settings.get("runtime")
     if isinstance(runtime, dict):
         runtime.setdefault("group_max_concurrency", c.RuntimeConfig().group_max_concurrency)
+    group_history = settings.get("group_history")
+    if isinstance(group_history, dict):
+        group_history.setdefault(
+            "recalled_visible_to_llm", c.GroupHistoryConfig().recalled_visible_to_llm
+        )
     settings.setdefault("capability_packs", asdict(c.CapabilityPacksConfig()))
 
 

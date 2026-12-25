@@ -691,7 +691,10 @@ def build_turn_envelope_segments(
 
     if participants:
         names = [
-            item.get("canonical_name") or item.get("sender_name") or f"QQ {item.get('user_id')}"
+            _sanitize_display_name(
+                str(item.get("canonical_name") or item.get("sender_name") or "")
+            )
+            or f"QQ {item.get('user_id')}"
             for item in participants[:8]
         ]
         parts["participants"] = f"- 当前对话参与成员：{'、'.join(names)}"
@@ -699,13 +702,13 @@ def build_turn_envelope_segments(
     if mention_profiles:
         profile_lines: list[str] = []
         for item in mention_profiles[:5]:
-            name = str(item.get("canonical_name", "")).strip()
-            qq = str(item.get("user_id", "")).strip()
+            name = _sanitize_display_name(str(item.get("canonical_name", "")))
+            qq = _sanitize_display_name(str(item.get("user_id", "")))
             if not name or not qq:
                 continue
             label = f"{name}（QQ {qq}）"
-            aliases = str(item.get("aliases", "")).strip()
-            note = str(item.get("note", "")).strip()
+            aliases = _sanitize_display_name(str(item.get("aliases", "")))
+            note = _neutralize_structural_markers(_sanitize_display_name(str(item.get("note", ""))))
             extra = [part for part in (f"别名{aliases}" if aliases else "", note) if part]
             profile_lines.append(f"- {label}：{'；'.join(extra)}" if extra else f"- {label}")
         if profile_lines:

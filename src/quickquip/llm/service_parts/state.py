@@ -364,25 +364,70 @@ class StateMixin:
         source_user_id: str | None = None,
         source_message_id: str | None = None,
         memory_id: int | None = None,
+        actor_user_id: str | None = None,
+        actor_role=None,
     ) -> int:
+        from quickquip.common.admins import (
+            ActorRole,
+            can_mutate_sticky_item,
+            parse_actor_role,
+        )
+
         scope_key = self.build_chat_scope_key(chat_id, chat_type)
+        effective_actor_id = str(
+            actor_user_id if actor_user_id is not None else source_user_id or ""
+        )
+        effective_role_name = actor_role.name if actor_role is not None else source_role
         if memory_id is not None:
             item = self.store.read_memory(scope_key, memory_id)
+            existing_writer = str(item.get("writer") or "")
+            if chat_type == "group" and actor_role is not None:
+                if not can_mutate_sticky_item(
+                    actor_user_id=effective_actor_id,
+                    actor_role=actor_role,
+                    owner_user_id=str(item.get("owner_user_id") or ""),
+                    origin_role=str(item.get("origin_role") or ""),
+                    legacy_min_role=ActorRole.GROUP_ADMIN,
+                    origin="web" if existing_writer == "web" else "",
+                ):
+                    raise ValueError("无权修改或删除该记忆条目")
+            old_role = parse_actor_role(
+                item.get("origin_role") or item.get("source_role"),
+                default=ActorRole.MEMBER,
+            )
+            elevated_role = (
+                max(old_role, actor_role).name
+                if actor_role is not None
+                else effective_role_name
+            )
+            preserved_writer = "web" if existing_writer == "web" else "command"
             self.store.update_memory(
-                scope_key, memory_id, version=item['version'], content=content,
+                scope_key,
+                memory_id,
+                version=item["version"],
+                content=content,
                 content_parts=content_parts,
-                provenance={'writer': 'command', 'source_role': source_role,
-                            'source_user_id': source_user_id,
-                            'source_message_id': source_message_id})
+                provenance={
+                    "writer": preserved_writer,
+                    "source_role": effective_role_name,
+                    "source_user_id": source_user_id,
+                    "source_message_id": source_message_id,
+                    "owner_user_id": str(item.get("owner_user_id") or source_user_id or ""),
+                    "origin_role": elevated_role,
+                    "origin_group_id": str(item.get("origin_group_id") or chat_id),
+                },
+            )
             return memory_id
         memory_id = self.store.add_memory(
             scope_key,
             content.strip(),
             scope="group",
             source="manual",
-            source_role=source_role,
+            source_role=effective_role_name,
             source_user_id=source_user_id,
             source_message_id=source_message_id,
+            owner_user_id=str(source_user_id or ""),
+            origin_role=effective_role_name,
             content_parts=content_parts,
             max_items=self.config.runtime.memory_max_items_per_group,
         )
@@ -403,17 +448,46 @@ class StateMixin:
     ) -> list[dict[str, object]]:
         return self.list_memories(group_id, keyword=keyword, chat_type="group")
 
-    def forget_memories(self, chat_id: int | str, keyword: str, chat_type: str = "group",
-                        *, literal: bool = False) -> int:
+    def forget_memories(
+        self,
+        chat_id: int | str,
+        keyword: str,
+        chat_type: str = "group",
+        *,
+        literal: bool = False,
+        actor_user_id: str | None = None,
+        actor_role=None,
+        return_skipped: bool = False,
+    ):
+        effective_role = actor_role if chat_type == "group" else None
         return self.store.delete_memories(
-            self.build_chat_scope_key(chat_id, chat_type), keyword.strip(), literal=literal
+            self.build_chat_scope_key(chat_id, chat_type),
+            keyword.strip(),
+            literal=literal,
+            actor_user_id=actor_user_id,
+            actor_role=effective_role,
+            return_skipped=return_skipped,
         )
 
     def forget_group_memories(self, group_id: int | str, keyword: str) -> int:
         return self.forget_memories(group_id, keyword, chat_type="group")
 
-    def clear_memories(self, chat_id: int | str, chat_type: str = "group") -> int:
-        return self.store.clear_memories(self.build_chat_scope_key(chat_id, chat_type))
+    def clear_memories(
+        self,
+        chat_id: int | str,
+        chat_type: str = "group",
+        *,
+        actor_user_id: str | None = None,
+        actor_role=None,
+        return_skipped: bool = False,
+    ):
+        effective_role = actor_role if chat_type == "group" else None
+        return self.store.clear_memories(
+            self.build_chat_scope_key(chat_id, chat_type),
+            actor_user_id=actor_user_id,
+            actor_role=effective_role,
+            return_skipped=return_skipped,
+        )
 
     def clear_group_memories(self, group_id: int | str) -> int:
         return self.clear_memories(group_id, chat_type="group")

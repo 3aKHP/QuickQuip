@@ -211,17 +211,16 @@ class SensitiveFilter:
         preserving the previous in-memory state.
         """
         config_path = Path(path)
-        if not config_path.exists():
+        try:
+            with config_path.open("rb") as fh:
+                data = tomllib.load(fh)
+        except FileNotFoundError:
             logger.warning(
                 "sensitive_filter: %s not found; running without word list",
                 config_path,
             )
             self._state = _FilterState()
             return True
-
-        try:
-            with config_path.open("rb") as fh:
-                data = tomllib.load(fh)
         except (OSError, tomllib.TOMLDecodeError) as exc:
             logger.error("sensitive_filter: failed to load %s: %s", config_path, exc)
             return False

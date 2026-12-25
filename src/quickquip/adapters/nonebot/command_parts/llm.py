@@ -218,7 +218,7 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
         if tokens[:2] == ["history", "status"]:
             await llm_cmd.finish(svc.format_history_status(chat_id, chat_type=chat_type))
 
-        if tokens[:2] == ["recalled", "status"]:
+        if tokens == ["recalled"] or tokens[:2] == ["recalled", "status"]:
             await llm_cmd.finish(svc.format_recalled_status(chat_id, chat_type=chat_type))
 
         if tokens[:1] == ["effort"]:

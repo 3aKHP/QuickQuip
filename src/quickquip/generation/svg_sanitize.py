@@ -53,9 +53,10 @@ _TEXT_CONTAINER_ELEMENTS = frozenset({"text", "title", "desc"})
 _INLINE_TEXT_ELEMENTS = frozenset({"tspan", "textpath"})
 _NUMBER_SPLIT_RE = re.compile(r"[,\s]+")
 _CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_CSS_HEX_ESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6})\s?")
-_CSS_CHAR_ESCAPE_RE = re.compile(r"\\([^\n])")
-_CSS_URL_RE = re.compile(r"url\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)\s]*))\s*\)", re.IGNORECASE)
+_CSS_LINE_CONT_RE = re.compile(r"\\\n")
+_CSS_HEX_ESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?")
+_CSS_CHAR_ESCAPE_RE = re.compile(r"\\([^\"'\\\n])")
+_CSS_URL_CALL_RE = re.compile(r"url\(", re.IGNORECASE)
 _CSS_IMPORT_RE = re.compile(r"@import\b", re.IGNORECASE)
 
 
@@ -148,7 +149,9 @@ def _parse_svg_root(svg: str) -> ET.Element:
 
 
 def _normalize_css_for_check(css: str) -> str:
-    stripped = _CSS_COMMENT_RE.sub("", css)
+    normalized = css.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = _CSS_COMMENT_RE.sub("", normalized)
+    normalized = _CSS_LINE_CONT_RE.sub("", normalized)
 
     def _hex_repl(match: re.Match[str]) -> str:
         code = int(match.group(1), 16)
@@ -156,18 +159,71 @@ def _normalize_css_for_check(css: str) -> str:
             return chr(code)
         return ""
 
-    stripped = _CSS_HEX_ESCAPE_RE.sub(_hex_repl, stripped)
-    return _CSS_CHAR_ESCAPE_RE.sub(r"\1", stripped)
+    normalized = _CSS_HEX_ESCAPE_RE.sub(_hex_repl, normalized)
+    return _CSS_CHAR_ESCAPE_RE.sub(r"\1", normalized)
+
+
+def _scan_css_urls(normalized: str, *, context: str) -> None:
+    """Quote/escape-aware ``url(`` scanner that fails closed on unclosed or non-fragment targets."""
+    pos = 0
+    length = len(normalized)
+    while True:
+        match = _CSS_URL_CALL_RE.search(normalized, pos)
+        if match is None:
+            return
+        idx = match.end()
+        while idx < length and normalized[idx] in " \t\n\f":
+            idx += 1
+        if idx >= length:
+            raise SvgSanitizeError(f"{context} 存在未闭合的 url(...) 引用")
+        quote = normalized[idx]
+        if quote in ('"', "'"):
+            idx += 1
+            start = idx
+            closed = False
+            while idx < length:
+                ch = normalized[idx]
+                if ch == "\\":
+                    idx += 2
+                    continue
+                if ch == quote:
+                    closed = True
+                    break
+                idx += 1
+            if not closed:
+                raise SvgSanitizeError(f"{context} 存在未闭合的 url(...) 引号")
+            target = normalized[start:idx].strip()
+            idx += 1
+            while idx < length and normalized[idx] in " \t\n\f":
+                idx += 1
+            if idx >= length or normalized[idx] != ")":
+                raise SvgSanitizeError(f"{context} 存在格式非法的 url(...) 引用")
+            pos = idx + 1
+        else:
+            start = idx
+            closed = False
+            while idx < length:
+                ch = normalized[idx]
+                if ch == "\\":
+                    idx += 2
+                    continue
+                if ch == ")":
+                    closed = True
+                    break
+                idx += 1
+            if not closed:
+                raise SvgSanitizeError(f"{context} 存在未闭合的 url(...) 引用")
+            target = normalized[start:idx].strip()
+            pos = idx + 1
+        if not target.startswith("#"):
+            raise SvgSanitizeError(f"{context} 不允许非文内片段的 url(...) 引用")
 
 
 def _validate_css(css: str, *, context: str) -> None:
     normalized = _normalize_css_for_check(css)
     if _CSS_IMPORT_RE.search(normalized):
         raise SvgSanitizeError(f"{context} 不允许 @import 规则")
-    for match in _CSS_URL_RE.finditer(normalized):
-        target = next((g for g in match.groups() if g is not None), "").strip()
-        if not target.startswith("#"):
-            raise SvgSanitizeError(f"{context} 不允许非文内片段的 url(...) 引用")
+    _scan_css_urls(normalized, context=context)
 
 
 def _parse_finite_float(raw: str, label: str) -> float:
@@ -189,6 +245,12 @@ def _parse_number_list(raw: str, label: str) -> list[float]:
 
 
 def _check_element_filter_params(elem: ET.Element, local_tag: str) -> None:
+    filter_units = "objectBoundingBox"
+    if local_tag == "filter":
+        for k, v in elem.attrib.items():
+            if _local_name(k) == "filterunits":
+                filter_units = v.strip()
+                break
     for attr_name, raw_value in elem.attrib.items():
         local_attr = _local_name(attr_name)
         if local_attr == "numoctaves":
@@ -210,10 +272,12 @@ def _check_element_filter_params(elem: ET.Element, local_tag: str) -> None:
                         f"feTurbulence baseFrequency 不能低于 {MIN_BASE_FREQUENCY}"
                     )
         elif local_tag == "filter" and local_attr in ("x", "y", "width", "height"):
-            _check_filter_region_attr(local_attr, raw_value)
+            _check_filter_region_attr(local_attr, raw_value, filter_units=filter_units)
 
 
-def _check_filter_region_attr(attr_name: str, raw_value: str) -> None:
+def _check_filter_region_attr(
+    attr_name: str, raw_value: str, *, filter_units: str = "objectBoundingBox"
+) -> None:
     text = raw_value.strip()
     if text.endswith("%"):
         value = _parse_finite_float(text[:-1], f"filter {attr_name}")
@@ -223,24 +287,34 @@ def _check_filter_region_attr(attr_name: str, raw_value: str) -> None:
             )
         return
     value = _parse_finite_float(text, f"filter {attr_name}")
-    if abs(value) > MAX_FILTER_REGION_ABS:
+    if filter_units == "userSpaceOnUse":
+        if abs(value) > MAX_FILTER_REGION_ABS:
+            raise SvgSanitizeError(
+                f"filter {attr_name} 区域不能超过 {MAX_FILTER_REGION_ABS:g}"
+            )
+        return
+    if abs(value) > MAX_FILTER_REGION_RATIO:
         raise SvgSanitizeError(
-            f"filter {attr_name} 区域不能超过 {MAX_FILTER_REGION_ABS:g}"
+            f"filter {attr_name} 区域不能超过 {MAX_FILTER_REGION_RATIO:g}"
         )
 
 
 def _sanitize_element(elem: ET.Element) -> None:
     """递归清洗节点树：剥离禁用子元素、事件属性、外链 href 与危险样式。"""
     local_tag = _local_name(elem.tag)
-    if local_tag == "style" and elem.text:
-        _validate_css(elem.text, context="<style>")
+    if local_tag == "style":
+        if len(elem):
+            raise SvgSanitizeError("<style> 内不允许嵌套元素")
+        style_text = "".join(elem.itertext())
+        if style_text:
+            _validate_css(style_text, context="<style>")
 
     _check_element_filter_params(elem, local_tag)
 
     for attr_name in list(elem.attrib):
         local_attr = _local_name(attr_name)
         value = elem.attrib[attr_name]
-        if local_attr.startswith("on"):
+        if local_attr.startswith("on") or local_attr == "src":
             del elem.attrib[attr_name]
             continue
         if local_attr == "href":
@@ -249,6 +323,10 @@ def _sanitize_element(elem: ET.Element) -> None:
             continue
         if local_attr == "style":
             _validate_css(value, context="style 属性")
+            continue
+        normalized_value = _normalize_css_for_check(value).lower()
+        if "url(" in normalized_value or "@import" in normalized_value:
+            _validate_css(value, context=f"{local_attr} 属性")
 
     for child in list(elem):
         if _local_name(child.tag) in _STRIPPED_ELEMENTS:
@@ -334,8 +412,7 @@ def _collect_text_recursive(elem: ET.Element, buf: list[str]) -> None:
     if elem.text:
         buf.append(elem.text)
     for child in elem:
-        child_local = _local_name(child.tag)
-        if child_local in _INLINE_TEXT_ELEMENTS or child_local in _TEXT_CONTAINER_ELEMENTS:
+        if _local_name(child.tag) not in _STRIPPED_ELEMENTS:
             _collect_text_recursive(child, buf)
         if child.tail:
             buf.append(child.tail)

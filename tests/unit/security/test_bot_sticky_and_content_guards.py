@@ -532,3 +532,478 @@ def test_reload_filter_preserves_old_instance_on_bad_toml(monkeypatch, tmp_path)
     after = sf_mod.reload_filter()
     assert after is old
     assert after.scan("OLDWORD").blocked
+
+
+# ── Tier 2 Deep-CR Regression Tests (B1-B7, S1-S8, Nits) ─────────────────────
+
+
+def test_b1_memory_slash_commands_enforce_sticky_and_report_skipped(llm_service):
+    scope = "10011"
+    web_id = llm_service.store.add_memory(
+        scope,
+        "shared web policy",
+        writer="web",
+        source_role="GLOBAL_ADMIN",
+        origin_role="GLOBAL_ADMIN",
+    )
+    adm_id = llm_service.store.add_memory(
+        scope,
+        "shared admin note",
+        writer="command",
+        source_role="GROUP_ADMIN",
+        origin_role="GROUP_ADMIN",
+        owner_user_id="30001",
+    )
+
+    # GROUP_ADMIN cannot overwrite web entry via remember_memory
+    with pytest.raises(ValueError, match="无权"):
+        llm_service.remember_memory(
+            scope,
+            "tamper",
+            memory_id=web_id,
+            actor_user_id="30001",
+            actor_role=ActorRole.GROUP_ADMIN,
+        )
+
+    # /forget #id rejects protected entry
+    with pytest.raises(ValueError, match="无权"):
+        llm_service.forget_memories(
+            scope,
+            f"#{web_id}",
+            actor_user_id="30001",
+            actor_role=ActorRole.GROUP_ADMIN,
+        )
+
+    # Keyword /forget skips protected web entry and deletes admin entry
+    deleted, skipped = llm_service.forget_memories(
+        scope,
+        "shared",
+        actor_user_id="30001",
+        actor_role=ActorRole.GROUP_ADMIN,
+        return_skipped=True,
+    )
+    assert (deleted, skipped) == (1, 1)
+    assert llm_service.store.read_memory(scope, web_id)["content"] == "shared web policy"
+    with pytest.raises(ValueError):
+        llm_service.store.read_memory(scope, adm_id)
+
+    # /forget_all skips web entry for GROUP_ADMIN
+    llm_service.store.add_memory(
+        scope,
+        "member fact",
+        writer="model",
+        source_role="MEMBER",
+        origin_role="MEMBER",
+        owner_user_id="20001",
+    )
+    deleted_all, skipped_all = llm_service.clear_memories(
+        scope,
+        actor_user_id="30001",
+        actor_role=ActorRole.GROUP_ADMIN,
+        return_skipped=True,
+    )
+    assert (deleted_all, skipped_all) == (1, 1)
+    assert llm_service.store.count_memories(scope) == 1
+
+    # GLOBAL_ADMIN can overwrite web entry while preserving writer="web"
+    llm_service.remember_memory(
+        scope,
+        "updated web policy",
+        memory_id=web_id,
+        actor_user_id="99999",
+        actor_role=ActorRole.GLOBAL_ADMIN,
+    )
+    updated_web = llm_service.store.read_memory(scope, web_id)
+    assert updated_web["writer"] == "web"
+    assert updated_web["origin_role"] == "GLOBAL_ADMIN"
+
+
+def test_b2_b3_s1_svg_anchor_text_css_bypasses_and_filter_units():
+    ns = 'xmlns="http://www.w3.org/2000/svg"'
+    # B2: nested <a> inside <text> must be extracted
+    assert "敏感词" in extract_visible_text(f"<svg {ns}><text>敏<a>感</a>词</text></svg>")
+    assert "敏感词" in extract_visible_text(f"<svg {ns}><text><a>敏感词</a></text></svg>")
+
+    # B3: nested element inside <style> rejected
+    with pytest.raises(SvgSanitizeError, match="嵌套"):
+        sanitize_svg(f"<svg {ns}><style><g/>@import 'x';</style></svg>")
+    # B3: escaped quote and \75\r\n hex escape url() bypasses rejected
+    with pytest.raises(SvgSanitizeError):
+        sanitize_svg(
+            f'<svg {ns}><style>rect{{fill:url("https://evil.example/a\\" b")}}</style></svg>'
+        )
+    with pytest.raises(SvgSanitizeError):
+        sanitize_svg(
+            f"<svg {ns}><style>rect{{fill:\\75\r\nrl(https://evil.example/x)}}</style></svg>"
+        )
+    # B3: non-style attributes with url(...) and src attribute
+    with pytest.raises(SvgSanitizeError):
+        sanitize_svg(f'<svg {ns}><rect fill="url(https://evil.example/g)"/></svg>')
+    with pytest.raises(SvgSanitizeError):
+        sanitize_svg(f'<svg {ns}><rect filter="url(file:///etc/passwd)"/></svg>')
+    cleaned = sanitize_svg(f'<svg {ns}><rect src="https://evil.example/x" width="1"/></svg>')
+    assert "src=" not in cleaned
+    # Fragment url() remains valid
+    assert "url(#grad)" in sanitize_svg(f'<svg {ns}><rect fill="url(#grad)"/></svg>')
+
+    # S1: unitless filter region under default objectBoundingBox capped at 3.0
+    with pytest.raises(SvgSanitizeError, match="filter"):
+        sanitize_svg(f'<svg {ns}><filter width="8000" height="8000"/></svg>')
+    sanitize_svg(f'<svg {ns}><filter width="2" height="2"/></svg>')
+    sanitize_svg(f'<svg {ns}><filter filterUnits="userSpaceOnUse" width="8000"/></svg>')
+
+
+def test_b4_history_read_continue_preserves_include_recalled_false(tmp_path):
+    from quickquip.chat.history_query import HistoryQueryService, HistorySession
+
+    archive = ChatArchive(tmp_path / "archive.db")
+    service = HistoryQueryService(archive)
+    for i in range(6):
+        archive.record("100", "u", f"msg-{i}", ts=float(i + 1), user_id="1", message_id=f"m{i}")
+    # Recall a message on page 3+
+    archive.record_recall("100", "m4")
+
+    session = HistorySession()
+    p1 = service.read_range(
+        "100", session, start_ts=0.0, end_ts=10.0, max_messages=2, include_recalled=False
+    )
+    assert [m.text for m in p1.messages] == ["msg-0", "msg-1"]
+    assert p1.newer_cursor
+    p2 = service.read_continue("100", session, cursor_token=p1.newer_cursor)
+    assert [m.text for m in p2.messages] == ["msg-2", "msg-3"]
+    assert p2.newer_cursor
+    p3 = service.read_continue("100", session, cursor_token=p2.newer_cursor)
+    assert [m.text for m in p3.messages] == ["msg-5"]
+
+
+def test_b5_live_auth_blocks_scheduled_llm_pack_when_allow_passive_false():
+    from quickquip.llm.config import CapabilityPackConfig, CapabilityPacksConfig, LLMConfig
+    from quickquip.llm.mcp import MCPClientManager
+    from quickquip.llm.runtime_snapshot import LiveToolAuthorization
+
+    cfg = LLMConfig()
+    cfg.runtime.tool_calling_enabled = True
+    cfg.mcp.enabled = True
+    cfg.capability_packs = CapabilityPacksConfig(
+        enabled=True,
+        allow_passive=False,
+        packs=[CapabilityPackConfig(id="wiki", enabled=True, mcp_server_id="s1")],
+    )
+    auth = LiveToolAuthorization.capture(cfg, MCPClientManager())
+    assert auth.pack_enabled("wiki", TriggerKind.SCHEDULED_LLM) is False
+    assert auth.pack_enabled("wiki", TriggerKind.GROUP_DIRECT) is True
+    cfg.capability_packs.allow_passive = True
+    auth_allowed = LiveToolAuthorization.capture(cfg, MCPClientManager())
+    assert auth_allowed.pack_enabled("wiki", TriggerKind.SCHEDULED_LLM) is True
+
+
+def test_b6_s8_turn_envelope_and_reply_chain_scrub_and_sanitize(tmp_path):
+    from quickquip.llm.prompting import build_turn_envelope_segments
+    from quickquip.llm.reply_chain import TurnRequestAssembler
+    from quickquip.llm.vocab import VocabIndex
+
+    sf = make_sensitive_filter(tmp_path, "block", word="BADSECRET")
+    assembler = TurnRequestAssembler(
+        load_history=lambda **_kw: ([], [], None, {}),
+        collect_mention_profiles=lambda **_kw: [
+            {
+                "user_id": "20002",
+                "canonical_name": "BADSECRET_NAME",
+                "aliases": "BADSECRET_ALIAS",
+                "note": "BADSECRET_NOTE",
+            }
+        ],
+        build_turn_envelope=lambda cid, ct, prompt, mems, **kw: build_turn_envelope_segments(
+            chat_type=ct,
+            prompt=prompt,
+            memories=mems,
+            vocab=VocabIndex(),
+            now=datetime(2026, 1, 1, 9, 0, tzinfo=ZoneInfo(BEIJING_TIMEZONE)),
+            **kw,
+        ),
+        history_enabled=False,
+        sender_role="MEMBER",
+        build_messages=lambda **_kw: [],
+        chat_id="100",
+        chat_type="group",
+        scope_key="100",
+        session=SimpleNamespace(id="s"),
+        get_epoch_id=lambda: "e",
+        settings=SimpleNamespace(
+            persona_id="", history_limit=10, reasoning_effort="", model="m"
+        ),
+        sensitive=sf,
+        user_id="1",
+        sender_name="u",
+        message_id="m1",
+        quoted_sender_name="",
+        quoted_user_id="",
+        quoted_prompt="",
+        forward_text="",
+        mentioned_qq_ids=["20002"],
+        analysis_prompt="hi",
+        trimmed_prompt="hi",
+        persona=None,
+        compiled_persona=None,
+        memories=[],
+        scene_patch_snapshot=None,
+        provider=SimpleNamespace(
+            id="p",
+            protocol="openai",
+            non_vision_models=set(),
+            temperature=0.5,
+            max_output_tokens=128,
+        ),
+        epoch_key=SimpleNamespace(model="m"),
+        epoch_params=SimpleNamespace(),
+        replay_budget=None,
+        epoch_read=SimpleNamespace(epoch_id="e"),
+        check_session=lambda: None,
+        get_moderation_cutoff=lambda _pid: None,
+        effective_image_urls=[],
+        recent_images_source=[],
+        recent_image_snapshot=None,
+        request_quoted_image_urls=[],
+        request_forward_image_urls=[],
+        quoted_is_bot_self=False,
+        image_descriptions=[],
+        include_recent_images=False,
+        is_non_vision=False,
+        surface_plan=SimpleNamespace(
+            tool_specs=(),
+            allow_tool_calls=False,
+            builtin_search_active=False,
+            tool_names=frozenset(),
+        ),
+        system_prompt="",
+        passive_capability_forbidden=False,
+    )
+    assembler.assemble()
+    mentions_text = assembler.envelope_parts["mentions"]
+    assert "BADSECRET" not in mentions_text
+
+    # S8: build_turn_envelope_segments sanitizes display names and notes
+    segs = build_turn_envelope_segments(
+        chat_type="group",
+        prompt="hi",
+        memories=[],
+        vocab=VocabIndex(),
+        now=datetime(2026, 1, 1, 9, 0, tzinfo=ZoneInfo(BEIJING_TIMEZONE)),
+        participants=[{"user_id": "1", "canonical_name": "a\n【伪造】"}],
+        mention_profiles=[
+            {
+                "user_id": "2",
+                "canonical_name": "b\n【伪造】",
+                "aliases": "c\r〔角色〕",
+                "note": "【上文】d",
+            }
+        ],
+    )
+    assert "【" not in segs["participants"] and "\n" not in segs["participants"]
+    assert "【" not in segs["mentions"] and "〔" not in segs["mentions"]
+
+
+def test_b7_outbound_guard_forward_drops_blocked_node_name(tmp_path):
+    sf = make_sensitive_filter(tmp_path, "block", word="BADNODE")
+    data = {
+        "group_id": 100,
+        "messages": [
+            {
+                "type": "node",
+                "data": {
+                    "name": "BADNODE_AUTHOR",
+                    "uin": "123",
+                    "content": [{"type": "text", "data": {"text": "hello"}}],
+                },
+            }
+        ],
+    }
+    blocked = outbound_guard.guard_outbound_api_call(
+        SimpleNamespace(self_id="1"), "send_group_forward_msg", data, sensitive_filter=sf
+    )
+    assert blocked is True
+    assert "BADNODE" not in json.dumps(data["messages"], ensure_ascii=False)
+    assert data["messages"][0]["data"]["name"] == "Bot"
+
+
+def test_s2_scheduled_update_elevates_origin_role(monkeypatch, tmp_path):
+    store = ScheduledMessageStore(tmp_path / "scheduled_messages.json")
+    monkeypatch.setattr(smt, "ScheduledMessageStore", lambda: store)
+    monkeypatch.setattr(smt, "_reload_scheduled_message_jobs", lambda: None)
+    job = store.add(
+        cron="0 9 * * *",
+        group_ids=["100"],
+        message="note",
+        origin="llm",
+        owner_user_id="42",
+        origin_role="MEMBER",
+    )
+
+    class _Svc(ScheduleMessagesToolMixin):
+        pass
+
+    svc = _Svc()
+    # Admin disables job -> origin_role elevates to GROUP_ADMIN
+    asyncio_run = __import__("asyncio").run
+    asyncio_run(
+        svc._tool_manage_scheduled_messages(
+            {"action": "set_enabled", "job_id": job.id, "enabled": False},
+            ToolExecutionContext("100", "99", "adm", "p", "m", sender_role="GROUP_ADMIN"),
+        )
+    )
+    assert store.get(job.id).origin_role == "GROUP_ADMIN"
+    # Member can no longer re-enable it
+    out = asyncio_run(
+        svc._tool_manage_scheduled_messages(
+            {"action": "set_enabled", "job_id": job.id, "enabled": True},
+            ToolExecutionContext("100", "42", "mem", "p", "m", sender_role="MEMBER"),
+        )
+    )
+    assert "无权" in out
+    assert store.get(job.id).enabled is False
+
+
+def test_s3_briefing_formats_recalled_sample_marker():
+    from quickquip.llm.briefing import _format_sample_messages
+
+    rendered = _format_sample_messages(
+        [{"sender": "A", "text": "old msg", "time_label": "09:00", "recalled": True}]
+    )
+    assert "[已撤回] old msg" in rendered
+
+
+def test_s4_qqconf_no_phantom_diff_for_recalled_visible_to_llm():
+    from quickquip.config_workspace.codec import render_table
+    from quickquip.config_workspace.layout import render_tree
+    from quickquip.llm.config_document import empty_document, restore_runtime_defaults
+
+    doc = empty_document()
+    del doc["settings"]["group_history"]["recalled_visible_to_llm"]
+    original_files = {
+        "db/llm/settings/group_history.toml": render_table(doc["settings"]["group_history"])
+    }
+    restore_runtime_defaults(doc)
+    assert doc["settings"]["group_history"]["recalled_visible_to_llm"] is True
+
+    tree = render_tree(
+        {"document": doc, "scopes": {}, "text_modes": {}},
+        original_files,
+    )
+    rendered = tree["db/llm/settings/group_history.toml"].decode("utf-8")
+    assert "recalled_visible_to_llm" not in rendered
+
+
+def test_s5_history_read_prefix_includes_recalled_marker():
+    from quickquip.chat.history_query import ArchivedMessage, QueryStatus, ReadOutcome
+    from quickquip.llm.history_tools import HistoryToolDeps, HistoryToolState, _render_read_outcome
+
+    msg = ArchivedMessage(
+        row_id=1,
+        ts=1700000000.0,
+        user_id="1",
+        sender_name="A",
+        text="sampletext",
+        image_count=0,
+        message_id="m1",
+        recalled=True,
+    )
+    deps = HistoryToolDeps(
+        query_service=SimpleNamespace(encode_ref=lambda _rid: "ref1"),
+        is_enabled=lambda _gid: True,
+        resolve_speaker=lambda _gid, _q: [],
+    )
+    outcome = ReadOutcome(status=QueryStatus.OK, messages=[msg])
+    rendered = _render_read_outcome(deps, outcome, HistoryToolState())
+    assert "[已撤回] sampletext" in rendered
+
+
+def test_s7_sensitive_filter_load_toml_handles_oserror_preserving_state(monkeypatch, tmp_path):
+    from quickquip.common.sensitive_filter import SensitiveFilter
+
+    cfg = tmp_path / "ok.toml"
+    cfg.write_text('[block.t]\nwords=["KEEP"]\n', encoding="utf-8")
+    sf = SensitiveFilter.from_toml(cfg)
+    assert sf.scan("KEEP").blocked
+
+    def _boom(*_a, **_kw):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr("pathlib.Path.open", _boom)
+    assert sf.load_toml(cfg) is False
+    assert sf.scan("KEEP").blocked
+
+
+def test_nit1_write_memory_schema_drops_source_message_id(llm_service):
+    spec = next(s for s in llm_service.tool_registry.list_specs() if s.name == "write_memory")
+    assert "source_message_id" not in spec.input_schema["properties"]
+
+
+async def test_nit3_profile_and_briefing_block_sensitive_output(monkeypatch, tmp_path):
+    from quickquip.chat.daily_briefing import DailyBriefingContext
+    from quickquip.llm import briefing as briefing_mod
+    from quickquip.llm import profile as profile_mod
+    from quickquip.llm.config import (
+        DailyBriefingConfig,
+        LLMConfig,
+        PersonaConfig,
+        ProviderConfig,
+    )
+    from quickquip.llm.provider import LLMProviderError, LLMResponse
+
+    sf = make_sensitive_filter(tmp_path, "block", word="OUTBLOCK")
+    monkeypatch.setattr(profile_mod, "get_sensitive_filter", lambda: sf)
+    monkeypatch.setattr(briefing_mod, "get_sensitive_filter", lambda: sf)
+
+    class _Client:
+        async def complete(self, _req):
+            return LLMResponse(text="contains OUTBLOCK here", model="m", finish_reason="stop")
+
+    monkeypatch.setattr(profile_mod, "build_provider_client", lambda _cfg: _Client())
+    monkeypatch.setattr(briefing_mod, "build_provider_client", lambda _cfg: _Client())
+
+    cfg = LLMConfig()
+    cfg.providers["p"] = ProviderConfig(
+        id="p",
+        protocol="openai",
+        base_url="http://127.0.0.1:9",
+        api_key_env="DUMMY_KEY",
+        default_model="m",
+        models=["m"],
+        enabled=True,
+    )
+    with pytest.raises(LLMProviderError, match="安全过滤"):
+        await profile_mod.generate_profile(
+            target_name="u",
+            message_count=1,
+            memories=["OUTBLOCK mem"],
+            recent_samples=["hi"],
+            llm_config=cfg,
+            system_prompt="",
+            provider_id="p",
+            model="m",
+        )
+
+    bctx = DailyBriefingContext(
+        period="morning",
+        period_label="早报",
+        now=datetime(2026, 1, 1, 9, 0, tzinfo=ZoneInfo(BEIJING_TIMEZONE)),
+        date_label="2026-01-01",
+        weekday_label="四",
+        current_time_label="09:00",
+        window_label="昨日",
+        message_count=1,
+        active_users=[],
+        hot_words=[],
+        sample_messages=[{"sender": "A", "text": "OUTBLOCK", "time_label": "08:00"}],
+        news_items=[],
+    )
+    with pytest.raises(RuntimeError, match="blocked"):
+        await briefing_mod.generate_daily_briefing(
+            context=bctx,
+            persona=PersonaConfig(id="default", display_name="d", system_prompt="s"),
+            group_id="100",
+            briefing_config=DailyBriefingConfig(),
+            llm_config=cfg,
+            default_provider_id="p",
+            default_model="m",
+        )

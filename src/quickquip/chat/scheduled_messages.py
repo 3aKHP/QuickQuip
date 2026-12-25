@@ -384,6 +384,8 @@ class ScheduledMessageStore:
         "kind",
         "recurring",
         "run_at",
+        "origin_role",
+        "origin",
     }
 
     def _update_locked(

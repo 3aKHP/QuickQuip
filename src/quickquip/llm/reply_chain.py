@@ -348,14 +348,6 @@ class TurnRequestAssembler:
             if self.persona is not None
             else []
         )
-        envelope_kwargs: dict[str, Any] = {
-            "participants": self.participants,
-            "mention_profiles": mention_profiles,
-        }
-        if matched_lore:
-            envelope_kwargs["persona_lore"] = matched_lore
-        if self.passive_capability_forbidden:
-            envelope_kwargs["passive_capability_forbidden"] = True
         if self.sensitive.is_loaded and mention_profiles:
             mention_profiles = [
                 {
@@ -368,6 +360,14 @@ class TurnRequestAssembler:
                 }
                 for profile in mention_profiles
             ]
+        envelope_kwargs: dict[str, Any] = {
+            "participants": self.participants,
+            "mention_profiles": mention_profiles,
+        }
+        if matched_lore:
+            envelope_kwargs["persona_lore"] = matched_lore
+        if self.passive_capability_forbidden:
+            envelope_kwargs["passive_capability_forbidden"] = True
         memories_for_envelope = self.memories
         if self.sensitive.is_loaded and self.memories:
             memories_for_envelope = [

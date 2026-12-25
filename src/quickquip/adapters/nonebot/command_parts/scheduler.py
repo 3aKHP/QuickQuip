@@ -9,6 +9,7 @@ from quickquip.common.admins import (
     actor_role,
     can_mutate_sticky_item,
     message_actor_role,
+    parse_actor_role,
 )
 from quickquip.common.event_utils import is_admin as _is_admin
 from quickquip.common.event_utils import strip_command_name as _strip_command_name
@@ -158,7 +159,11 @@ def register_scheduler_commands(on_command, Message, MessageSegment) -> None:
             if job.enabled == enabled:
                 status = "启用" if enabled else "停用"
                 await schedule_cmd.finish(f"任务 {job_id} 已是{status}状态")
-            scheduled_message_store.set_enabled(job_id, enabled)
+            elevated_role = max(
+                parse_actor_role(job.origin_role, default=ActorRole.MEMBER),
+                role,
+            ).name
+            scheduled_message_store.update(job_id, enabled=enabled, origin_role=elevated_role)
             _reload_jobs()
             action = "启用" if enabled else "停用"
             await schedule_cmd.finish(f"已{action}定时消息：{job_id}")

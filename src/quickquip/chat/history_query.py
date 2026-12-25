@@ -884,6 +884,7 @@ class HistoryQueryService:
                 else None
             ),
             window=window,
+            include_recalled=include_recalled,
         )
 
     # ------------------------------------------------------------------

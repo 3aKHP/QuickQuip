@@ -233,7 +233,6 @@ def register_memory_tools(registry, store, settings, capacity, enabled) -> None:
                 "content": {"type": "string", "minLength": 1, "maxLength": 4096},
                 "title": {"type": "string", "minLength": 1, "maxLength": 64},
                 "description": {"type": "string", "maxLength": 160},
-                "source_message_id": {"type": "string"},
                 "content_parts": {
                     "type": "object",
                     "description": (

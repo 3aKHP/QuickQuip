@@ -120,7 +120,12 @@ def _build_safe_message() -> list[dict[str, Any]]:
     return [{"type": "text", "data": {"text": DEFAULT_OUTPUT_FALLBACK}}]
 
 
-def _build_safe_forward_messages(bot: Any, original_messages: Any) -> list[dict[str, Any]]:
+def _build_safe_forward_messages(
+    bot: Any,
+    original_messages: Any,
+    *,
+    sensitive_filter: SensitiveFilter | None = None,
+) -> list[dict[str, Any]]:
     uin = str(getattr(bot, "self_id", "") or "0")
     name = "Bot"
     if isinstance(original_messages, (list, tuple)) and original_messages:
@@ -130,7 +135,12 @@ def _build_safe_forward_messages(bot: Any, original_messages: Any) -> list[dict[
         )
         if isinstance(first_data, dict):
             uin = str(first_data.get("uin") or first_data.get("user_id") or uin)
-            name = str(first_data.get("name") or first_data.get("nickname") or name)
+            candidate_name = str(first_data.get("name") or first_data.get("nickname") or "").strip()
+            if candidate_name:
+                if sensitive_filter is None or not sensitive_filter.is_loaded:
+                    name = "Bot"
+                elif not sensitive_filter.scan(candidate_name).blocked:
+                    name = candidate_name
     return [
         {
             "type": "node",
@@ -186,14 +196,14 @@ def guard_outbound_api_call(
 
         # Rebind data[field] without mutating caller-owned Message/list/dict objects.
         if field == "messages":
-            data["messages"] = _build_safe_forward_messages(bot, payload)
+            data["messages"] = _build_safe_forward_messages(bot, payload, sensitive_filter=sf)
         else:
             data["message"] = _build_safe_message()
         return True
     except Exception:
         logger.exception("outbound_guard failed on api=%s; failing closed", api)
         if field == "messages":
-            data["messages"] = _build_safe_forward_messages(bot, None)
+            data["messages"] = _build_safe_forward_messages(bot, None, sensitive_filter=sf)
         else:
             data["message"] = _build_safe_message()
         return True

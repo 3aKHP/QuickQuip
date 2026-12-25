@@ -260,7 +260,18 @@ class MemoryStoreMixin:
                     break
         return selected
 
-    def delete_memories(self, group_id, keyword, *, literal=False):
+    def delete_memories(
+        self,
+        group_id,
+        keyword,
+        *,
+        literal=False,
+        actor_user_id: str | None = None,
+        actor_role=None,
+        return_skipped: bool = False,
+    ):
+        from quickquip.common.admins import ActorRole, can_mutate_sticky_item
+
         if self._unavailable:
             raise RuntimeError("LLM存储 数据库不可用")
         snapshot = self.identity_repository.snapshot(group_id)
@@ -270,33 +281,95 @@ class MemoryStoreMixin:
         if snapshot.ambiguous(candidates):
             choices = "、".join(f"{snapshot.name(qq)}（{qq}）" for qq in sorted(candidates))
             raise ValueError(f"成员存在歧义：{choices}。请使用 QQ 或 #编号")
+
+        def _can_delete(row) -> bool:
+            if actor_role is None:
+                return True
+            return can_mutate_sticky_item(
+                actor_user_id=str(actor_user_id or ""),
+                actor_role=actor_role,
+                owner_user_id=str(row["owner_user_id"] or ""),
+                origin_role=str(row["origin_role"] or ""),
+                legacy_min_role=ActorRole.GROUP_ADMIN,
+                origin="web" if row["writer"] == "web" else "",
+            )
+
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if not literal and keyword.startswith("#") and keyword[1:].isdigit():
-                return conn.execute(
+                target_id = int(keyword[1:])
+                row = conn.execute(
+                    "SELECT * FROM memories WHERE group_id=? AND id=?",
+                    (str(group_id), target_id),
+                ).fetchone()
+                if row is None:
+                    return (0, 0) if return_skipped else 0
+                if not _can_delete(row):
+                    raise ValueError("无权修改或删除该记忆条目")
+                deleted = conn.execute(
                     "DELETE FROM memories WHERE group_id=? AND id=?",
-                    (str(group_id), int(keyword[1:])),
+                    (str(group_id), target_id),
                 ).rowcount
+                return (deleted, 0) if return_skipped else deleted
             matcher = RecordQuery(keyword, snapshot)
-            rows = conn.execute("SELECT * FROM memories WHERE group_id=?", (str(group_id),))
-            ids = [row["id"] for row in rows if (
-                keyword.casefold() in row['content'].casefold() if literal
-                else _matches_entry(row, matcher, keyword))]
-            conn.executemany("DELETE FROM memories WHERE id=?", [(i,) for i in ids])
-            return len(ids)
+            rows = conn.execute(
+                "SELECT * FROM memories WHERE group_id=?", (str(group_id),)
+            ).fetchall()
+            matched = [
+                row for row in rows
+                if (
+                    keyword.casefold() in row['content'].casefold()
+                    if literal
+                    else _matches_entry(row, matcher, keyword)
+                )
+            ]
+            allowed_ids = [row["id"] for row in matched if _can_delete(row)]
+            skipped = len(matched) - len(allowed_ids)
+            if allowed_ids:
+                conn.executemany("DELETE FROM memories WHERE id=?", [(i,) for i in allowed_ids])
+            return (len(allowed_ids), skipped) if return_skipped else len(allowed_ids)
 
-    def clear_memories(self, group_id: int | str) -> int:
+    def clear_memories(
+        self,
+        group_id: int | str,
+        *,
+        actor_user_id: str | None = None,
+        actor_role=None,
+        return_skipped: bool = False,
+    ):
+        from quickquip.common.admins import ActorRole, can_mutate_sticky_item
+
         if self._unavailable:
             raise RuntimeError("LLM存储 数据库不可用")
         with self._connect() as conn:
-            cursor = conn.execute(
-                """
-                DELETE FROM memories
-                WHERE group_id = ?
-                """,
+            if actor_role is None:
+                cursor = conn.execute(
+                    "DELETE FROM memories WHERE group_id = ?",
+                    (str(group_id),),
+                )
+                deleted = int(cursor.rowcount)
+                return (deleted, 0) if return_skipped else deleted
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT * FROM memories WHERE group_id = ?",
                 (str(group_id),),
-            )
-            return int(cursor.rowcount)
+            ).fetchall()
+            allowed_ids = [
+                row["id"]
+                for row in rows
+                if can_mutate_sticky_item(
+                    actor_user_id=str(actor_user_id or ""),
+                    actor_role=actor_role,
+                    owner_user_id=str(row["owner_user_id"] or ""),
+                    origin_role=str(row["origin_role"] or ""),
+                    legacy_min_role=ActorRole.GROUP_ADMIN,
+                    origin="web" if row["writer"] == "web" else "",
+                )
+            ]
+            skipped = len(rows) - len(allowed_ids)
+            if allowed_ids:
+                conn.executemany("DELETE FROM memories WHERE id=?", [(i,) for i in allowed_ids])
+            return (len(allowed_ids), skipped) if return_skipped else len(allowed_ids)
 
     def count_memories(self, group_id: int | str) -> int:
         if self._unavailable:

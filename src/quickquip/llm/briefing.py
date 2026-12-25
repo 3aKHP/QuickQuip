@@ -6,6 +6,7 @@ from quickquip.llm.session import create_session_identity
 import logging
 from dataclasses import replace
 
+from quickquip.chat.archive import format_archive_message_text
 from quickquip.chat.daily_briefing import DailyBriefingContext
 from quickquip.common.sensitive_filter import get_filter as get_sensitive_filter, scan_and_log
 from quickquip.llm.config import DailyBriefingConfig, LLMConfig, PersonaConfig
@@ -74,7 +75,7 @@ def _format_sample_messages(
 
     lines: list[str] = []
     for entry in sample_messages:
-        text = str(entry.get("text", "")).strip()
+        text = format_archive_message_text(entry).strip()
         if not text:
             continue
         ts = str(entry.get("time_label", "")).strip()

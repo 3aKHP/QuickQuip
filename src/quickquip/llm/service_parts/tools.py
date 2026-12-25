@@ -352,7 +352,12 @@ class ToolMixin(McpLifecycleMixin):
         if (not pack_id or not isinstance(task, str) or not task.strip()
                 or not isinstance(note, str) or arguments.keys() - {"pack", "task", "context"}):
             return failure("invalid_arguments")
-        if context.trigger_kind in PASSIVE_TRIGGER_KINDS and not settings.allow_passive:
+        from quickquip.llm.agent_records import TriggerKind
+
+        if (
+            context.trigger_kind in (PASSIVE_TRIGGER_KINDS | {TriggerKind.SCHEDULED_LLM})
+            and not settings.allow_passive
+        ):
             return failure("passive_forbidden")
         pack = next((item for item in settings.packs if item.id == pack_id), None)
         if pack is None:

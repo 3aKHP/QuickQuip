@@ -43,12 +43,14 @@ class LiveToolAuthorization:
         return not self.replaces_tools or any(name.strip() == alias for name in self.tools.enabled)
 
     def pack_enabled(self, pack_id: str, trigger_kind) -> bool:
+        from quickquip.llm.agent_records import TriggerKind
         from quickquip.llm.capability_pack import USE_CAPABILITY_TOOL_NAME
 
+        blocked_triggers = PASSIVE_TRIGGER_KINDS | {TriggerKind.SCHEDULED_LLM}
         return (
             self.tools_allowed and self.mcp.enabled and self.capabilities.enabled
             and self.allows_alias(USE_CAPABILITY_TOOL_NAME)
-            and (self.capabilities.allow_passive or trigger_kind not in PASSIVE_TRIGGER_KINDS)
+            and (self.capabilities.allow_passive or trigger_kind not in blocked_triggers)
             and any(pack.id == pack_id and pack.enabled for pack in self.capabilities.packs)
         )
 

@@ -220,7 +220,11 @@ class ScheduleMessagesToolMixin:
                 enabled = arguments.get("enabled")
                 if enabled is None:
                     return "set_enabled 需要提供 enabled 布尔值（true 启用 / false 停用）。"
-                store.set_enabled(job_id, bool(enabled))
+                elevated_role = max(
+                    parse_actor_role(job.origin_role, default=ActorRole.MEMBER),
+                    actor_role,
+                ).name
+                store.update(job_id, enabled=bool(enabled), origin_role=elevated_role)
                 _reload_scheduled_message_jobs()
                 state = "启用" if enabled else "停用"
                 return f"已将定时消息任务 {job_id} {state}。"
