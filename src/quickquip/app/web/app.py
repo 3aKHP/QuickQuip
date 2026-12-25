@@ -1,3 +1,5 @@
+import json
+
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse, JSONResponse
 from quickquip.common.config_writes import ConfigurationBusy
@@ -66,13 +68,146 @@ _SECURITY_HEADERS = {
 }
 
 
+_BODY_LIMIT_LOGIN_BYTES = 64 * 1024
+_BODY_LIMIT_SKILL_INSPECT_BYTES = 48 * 1024 * 1024
+_BODY_LIMIT_DEFAULT_API_BYTES = 4 * 1024 * 1024
+_BODYLESS_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+class _BodyTooLargeError(BaseException):
+    """Internal control-flow signal raised before Starlette's Exception handlers run."""
+
+
+def _body_limit_for_path(path: str) -> int | None:
+    normalized = path.rstrip("/") or "/"
+    if normalized == "/ops/api/auth/login":
+        return _BODY_LIMIT_LOGIN_BYTES
+    if normalized == "/ops/api/skills/import/inspect":
+        return _BODY_LIMIT_SKILL_INSPECT_BYTES
+    if normalized == "/ops/api" or normalized.startswith("/ops/api/"):
+        return _BODY_LIMIT_DEFAULT_API_BYTES
+    return None
+
+
+async def _send_json_error(send, status_code: int, detail: str) -> None:
+    body = json.dumps({"detail": detail}, ensure_ascii=False).encode("utf-8")
+    headers = [
+        (b"content-type", b"application/json; charset=utf-8"),
+        (b"content-length", str(len(body)).encode("ascii")),
+        *(
+            (name.lower().encode("ascii"), value.encode("ascii"))
+            for name, value in _SECURITY_HEADERS.items()
+        ),
+    ]
+    await send({"type": "http.response.start", "status": status_code, "headers": headers})
+    await send({"type": "http.response.body", "body": body})
+
+
+class RequestBodyLimitMiddleware:
+    """Pure ASGI middleware enforcing per-route request body caps before parsing."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        limit = _body_limit_for_path(scope.get("path", ""))
+        if limit is None:
+            await self.app(scope, receive, send)
+            return
+
+        raw_headers = scope.get("headers") or ()
+        content_length_values: list[bytes] = []
+        has_transfer_encoding = False
+        for key, value in raw_headers:
+            lower = key.lower()
+            if lower == b"content-length":
+                content_length_values.append(value)
+            elif lower == b"transfer-encoding":
+                has_transfer_encoding = True
+
+        method = scope.get("method", "GET").upper()
+        if method in _BODYLESS_METHODS and not content_length_values and not has_transfer_encoding:
+            await self.app(scope, receive, send)
+            return
+
+        if content_length_values:
+            if len(content_length_values) > 1:
+                await _send_json_error(send, 400, "Invalid Content-Length header")
+                return
+            raw_length = content_length_values[0].decode("latin-1").strip()
+            if not raw_length or not raw_length.isascii() or not raw_length.isdigit():
+                await _send_json_error(send, 400, "Invalid Content-Length header")
+                return
+            if int(raw_length) > limit:
+                await _send_json_error(send, 413, "请求体过大")
+                return
+
+        received = 0
+        response_started = False
+
+        async def receive_wrapper():
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise _BodyTooLargeError()
+            return message
+
+        async def send_wrapper(message):
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive_wrapper, send_wrapper)
+        except BaseException as exc:
+            if not _contains_body_too_large(exc):
+                raise
+            if not response_started:
+                await _send_json_error(send, 413, "请求体过大")
+
+
+def _contains_body_too_large(exc: BaseException) -> bool:
+    if isinstance(exc, _BodyTooLargeError):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        return any(_contains_body_too_large(sub) for sub in exc.exceptions)
+    return False
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware adding security headers without BaseHTTPMiddleware buffering."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message):
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers") or ())
+                existing = {name.lower() for name, _ in headers}
+                for name, value in _SECURITY_HEADERS.items():
+                    key = name.lower().encode("ascii")
+                    if key not in existing:
+                        headers.append((key, value.encode("ascii")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
 def _register_security_headers(app: FastAPI) -> None:
-    @app.middleware("http")
-    async def _security_headers(request, call_next):
-        response = await call_next(request)
-        for name, value in _SECURITY_HEADERS.items():
-            response.headers.setdefault(name, value)
-        return response
+    app.add_middleware(SecurityHeadersMiddleware)
 
 
 def create_app() -> FastAPI:
@@ -96,6 +231,7 @@ def create_app() -> FastAPI:
         })
 
     _register_security_headers(app)
+    app.add_middleware(RequestBodyLimitMiddleware)
 
     app.include_router(auth.router, prefix="/ops/api")
     app.include_router(

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hmac
 import io
 import logging
 import os
@@ -25,6 +26,7 @@ import stat
 import tempfile
 import time
 import zipfile
+import zlib
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
@@ -39,10 +41,12 @@ from quickquip.llm.skills.parser import SkillDiagnostic, parse_skill_bytes
 
 logger = logging.getLogger(__name__)
 
-# 摄取护栏：条目数、解压总量与单文件上限（超限一律 422）。
+# 摄取护栏：条目数、解压总量、单文件上限与原始扫描条目上限（超限一律 422）。
 MAX_IMPORT_ENTRIES = 500
+MAX_IMPORT_RAW_ENTRIES = 20_000
 MAX_IMPORT_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_IMPORT_FILE_BYTES = 1024 * 1024
+_ZIP_READ_CHUNK_BYTES = 64 * 1024
 
 # 安装暂存目录：catalog 根下的 ``.install-*``（mkdtemp 生成，rename 后消失；
 # 崩溃残留按 mtime 判陈旧后在下次安装前惰性清理）。路由列表按此前缀排除。
@@ -101,6 +105,40 @@ def _check_file_size(path: str, size: int, *, what: str) -> None:
         )
 
 
+def _record_entry_path(
+    path: str,
+    *,
+    is_dir: bool,
+    seen_files: set[str],
+    seen_dirs: set[str],
+    what: str,
+) -> None:
+    """登记路径并拒绝重复文件条目与文件/目录前缀冲突。"""
+    parts = path.split("/")
+    parents = ["/".join(parts[:idx]) for idx in range(1, len(parts))]
+    for parent in parents:
+        if parent in seen_files:
+            raise _unprocessable(
+                f"{what} path collides with an existing file: {path}"
+            )
+    if is_dir:
+        if path in seen_files:
+            raise _unprocessable(
+                f"{what} directory collides with an existing file: {path}"
+            )
+        seen_dirs.add(path)
+        seen_dirs.update(parents)
+        return
+    if path in seen_files:
+        raise _unprocessable(f"duplicate {what} entry: {path}")
+    if path in seen_dirs:
+        raise _unprocessable(
+            f"{what} file collides with an existing directory: {path}"
+        )
+    seen_dirs.update(parents)
+    seen_files.add(path)
+
+
 # ── 摄取：zip / 文件夹清单归一 ────────────────────────────────────
 
 
@@ -117,18 +155,27 @@ def ingest_zip_bytes(data: bytes, *, scope: str = "") -> list[IngestEntry]:
 
     ``scope`` 非空时（GitHub ``/tree/<ref>/<subpath>`` 导入）只保留顶层目录
     下 subpath 子树内的条目：树外条目直接丢弃，不做校验、不计入条目数与
-    总量上限。保留的条目维持归档内相对路径（候选根与 confirm 语义不变）。
+    总量上限。原始扫描条目数仍受 ``MAX_IMPORT_RAW_ENTRIES`` 限制。
+    保留的条目维持归档内相对路径（候选根与 confirm 语义不变）。
     """
     scope_parts = scope.split("/") if scope else []
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
-    except zipfile.BadZipFile:
+    except (zipfile.BadZipFile, RuntimeError, zlib.error):
         raise _unprocessable("payload is not a valid zip archive") from None
     entries: list[IngestEntry] = []
+    seen_files: set[str] = set()
+    seen_dirs: set[str] = set()
     total_bytes = 0
     kept = 0
+    raw_count = 0
     with archive:
         for info in archive.infolist():
+            raw_count += 1
+            if raw_count > MAX_IMPORT_RAW_ENTRIES:
+                raise _unprocessable(
+                    f"archive has more than {MAX_IMPORT_RAW_ENTRIES} raw entries"
+                )
             name = info.filename
             if scope_parts:
                 # 顶层目录名（<repo>-<ref>）不参与匹配，按段比对子树归属。
@@ -150,21 +197,54 @@ def ingest_zip_bytes(data: bytes, *, scope: str = "") -> list[IngestEntry]:
                 stripped = name.rstrip("/")
                 if stripped:
                     _safe_entry_path(stripped, what="archive entry")
+                    _record_entry_path(
+                        stripped,
+                        is_dir=True,
+                        seen_files=seen_files,
+                        seen_dirs=seen_dirs,
+                        what="archive",
+                    )
                 continue
             _safe_entry_path(name, what="archive entry")
+            _record_entry_path(
+                name,
+                is_dir=False,
+                seen_files=seen_files,
+                seen_dirs=seen_dirs,
+                what="archive",
+            )
             _check_file_size(name, info.file_size, what="archive")
+            chunks: list[bytes] = []
+            entry_size = 0
             try:
-                content = archive.read(info)
-            except (zipfile.BadZipFile, RuntimeError) as exc:
-                # CRC 校验失败或加密条目：统一按无法解出的载荷拒绝。
+                with archive.open(info, "r") as stream:
+                    while True:
+                        remaining_file = MAX_IMPORT_FILE_BYTES - entry_size
+                        remaining_total = MAX_IMPORT_TOTAL_BYTES - (total_bytes + entry_size)
+                        read_size = min(
+                            _ZIP_READ_CHUNK_BYTES,
+                            max(1, remaining_file + 1),
+                            max(1, remaining_total + 1),
+                        )
+                        chunk = stream.read(read_size)
+                        if not chunk:
+                            break
+                        entry_size += len(chunk)
+                        _check_file_size(name, entry_size, what="archive")
+                        if total_bytes + entry_size > MAX_IMPORT_TOTAL_BYTES:
+                            raise IngestLimitError(
+                                status_code=422,
+                                detail=(
+                                    f"archive expands beyond the "
+                                    f"{MAX_IMPORT_TOTAL_BYTES}-byte total limit"
+                                ),
+                            )
+                        chunks.append(chunk)
+            except (zipfile.BadZipFile, RuntimeError, zlib.error) as exc:
+                # CRC 校验失败、加密条目或损坏压缩流：统一按无法解出的载荷拒绝。
                 raise _unprocessable(f"archive entry cannot be extracted: {name}") from exc
-            _check_file_size(name, len(content), what="archive")
-            total_bytes += len(content)
-            if total_bytes > MAX_IMPORT_TOTAL_BYTES:
-                raise IngestLimitError(
-                    status_code=422,
-                    detail=f"archive expands beyond the {MAX_IMPORT_TOTAL_BYTES}-byte total limit",
-                )
+            content = b"".join(chunks)
+            total_bytes += entry_size
             entries.append(IngestEntry(path=name, data=content))
     return entries
 
@@ -174,9 +254,18 @@ def ingest_folder(files: dict[str, str]) -> list[IngestEntry]:
     if len(files) > MAX_IMPORT_ENTRIES:
         raise _unprocessable(f"folder manifest has more than {MAX_IMPORT_ENTRIES} files")
     entries: list[IngestEntry] = []
+    seen_files: set[str] = set()
+    seen_dirs: set[str] = set()
     total_bytes = 0
     for relpath, encoded in files.items():
         _safe_entry_path(relpath, what="folder entry")
+        _record_entry_path(
+            relpath,
+            is_dir=False,
+            seen_files=seen_files,
+            seen_dirs=seen_dirs,
+            what="folder",
+        )
         # 解码前先做字符长度粗检，避免超大 base64 字符串先吃掉内存。
         if len(encoded) > MAX_IMPORT_FILE_BYTES * 2:
             _check_file_size(relpath, MAX_IMPORT_FILE_BYTES + 1, what="folder")
@@ -273,6 +362,23 @@ def cleanup_stale_staging(catalog_dir: Path, *, now: float | None = None) -> Non
             shutil.rmtree(child, ignore_errors=True)
 
 
+def build_candidates_manifest(
+    entries: list[IngestEntry],
+    candidates: list[ImportCandidate],
+) -> dict[str, dict[str, str | None]]:
+    """为候选列表生成 ``{root: {"name": name, "sha256": hex}}`` 完整性清单。"""
+    raw_entries = [(entry.path, entry.data) for entry in entries]
+    return {
+        candidate.root: {
+            "name": candidate.name,
+            "sha256": skill_import_stash.compute_candidate_sha256(
+                raw_entries, candidate.root
+            ),
+        }
+        for candidate in candidates
+    }
+
+
 def install_from_stash(
     base: Path,
     token: str,
@@ -284,67 +390,110 @@ def install_from_stash(
 ) -> tuple[str, Path | None]:
     """以候选根 frontmatter ``name`` 建目标目录安装，返回 ``(name, backup)``。
 
-    同名已存在且未 overwrite → 409；overwrite 先把旧目录整体改名到
-    ``unique_backup_path``。安装走临时目录 + rename 原子落盘：暂存目录
-    先于 backup 改名创建，任何失败统一回滚（清暂存 + 备份回迁）。成功后
-    删除 stash；409 时保留 stash 供 overwrite 重试。
+    认领 stash 时先通过原子改名隔离并发请求；随后校验 ``meta.json`` 中记录
+    的候选清单（name 与 SHA-256），防止预览到安装之间被篡改。同名已存在且未
+    overwrite → 409；overwrite 先把旧目录整体改名到 ``unique_backup_path``。
+    安装走临时目录 + rename 原子落盘：暂存目录先于 backup 改名创建，任何失败
+    统一回滚（清暂存 + 备份回迁）。成功后删除认领目录；409/可重试失败时恢复
+    stash 供 overwrite 重试。
     """
-    stored = skill_import_stash.load_stash_entries(base, token)
-    entries = [IngestEntry(path=path, data=data) for path, data in stored]
-    if root:
-        try:
-            assert_safe_relative_path(root)
-        except ValueError:
-            raise _unprocessable(f"invalid candidate root: {root}") from None
-    prefix = f"{root}/" if root else ""
-    skill_entry = next(
-        (entry for entry in entries if entry.path == f"{prefix}{SKILL_FILE_NAME}"),
-        None,
-    )
-    if skill_entry is None:
-        raise _unprocessable("no SKILL.md found under the selected root")
-    parsed = parse_skill_bytes(skill_entry.data)
-    if not parsed.ok or parsed.metadata is None:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "message": "candidate SKILL.md is invalid",
-                "diagnostics": [
-                    {"kind": diagnostic.kind, "message": diagnostic.message}
-                    for diagnostic in parsed.diagnostics
-                ],
-            },
+    claimed_dir, meta = skill_import_stash.claim_stash(base, token)
+    installed = False
+    tampered = False
+    try:
+        stored = skill_import_stash.read_stash_entries_from_dir(claimed_dir)
+        entries = [IngestEntry(path=path, data=data) for path, data in stored]
+        if root:
+            try:
+                assert_safe_relative_path(root)
+            except ValueError:
+                raise _unprocessable(f"invalid candidate root: {root}") from None
+        prefix = f"{root}/" if root else ""
+        skill_entry = next(
+            (entry for entry in entries if entry.path == f"{prefix}{SKILL_FILE_NAME}"),
+            None,
         )
-    name = parsed.metadata.name
-    members = [entry for entry in entries if entry.path.startswith(prefix)]
+        if skill_entry is None:
+            raise _unprocessable("no SKILL.md found under the selected root")
 
-    catalog_dir.mkdir(parents=True, exist_ok=True)
-    cleanup_stale_staging(catalog_dir)
-    with lock_factory(catalog_dir, name) if lock_factory else nullcontext():
-        target = catalog_dir / name
-        staging = Path(tempfile.mkdtemp(prefix=INSTALL_STAGING_PREFIX, dir=catalog_dir))
-        backup: Path | None = None
-        try:
-            for entry in members:
-                relative = entry.path[len(prefix):]
-                assert_safe_relative_path(relative)
-                destination = staging.joinpath(*relative.split("/"))
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(entry.data)
-            if os.path.lexists(target):
-                if not overwrite:
-                    raise HTTPException(status_code=409, detail=f"skill '{name}' already exists")
-                backup = preset_sync.unique_backup_path(catalog_dir, name)
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                target.rename(backup)
-            staging.rename(target)
-        except Exception:
-            shutil.rmtree(staging, ignore_errors=True)
-            if backup is not None and not os.path.lexists(target):
-                try:
-                    backup.rename(target)
-                except OSError:
-                    logger.error("skill install rollback failed, old copy kept at %s", backup)
-            raise
-    skill_import_stash.drop_stash(base, token)
-    return name, backup
+        manifest = meta.get("candidates_manifest")
+        if not isinstance(manifest, dict) or root not in manifest:
+            tampered = True
+            raise _unprocessable("import stash manifest missing for selected candidate")
+        expected_record = manifest[root]
+        if not isinstance(expected_record, dict):
+            tampered = True
+            raise _unprocessable("import stash manifest is invalid")
+        actual_sha256 = skill_import_stash.compute_candidate_sha256(stored, root)
+        expected_sha256 = expected_record.get("sha256")
+        if (
+            not isinstance(expected_sha256, str)
+            or not expected_sha256.isascii()
+            or not hmac.compare_digest(actual_sha256, expected_sha256)
+        ):
+            tampered = True
+            raise HTTPException(
+                status_code=409,
+                detail="import stash integrity check failed; please re-inspect the package",
+            )
+
+        parsed = parse_skill_bytes(skill_entry.data)
+        actual_name = (
+            parsed.metadata.name if (parsed.ok and parsed.metadata is not None) else None
+        )
+        if actual_name != expected_record.get("name"):
+            tampered = True
+            raise HTTPException(
+                status_code=409,
+                detail="import stash integrity check failed; please re-inspect the package",
+            )
+        if not parsed.ok or parsed.metadata is None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "candidate SKILL.md is invalid",
+                    "diagnostics": [
+                        {"kind": diagnostic.kind, "message": diagnostic.message}
+                        for diagnostic in parsed.diagnostics
+                    ],
+                },
+            )
+        name = parsed.metadata.name
+        members = [entry for entry in entries if entry.path.startswith(prefix)]
+
+        catalog_dir.mkdir(parents=True, exist_ok=True)
+        cleanup_stale_staging(catalog_dir)
+        with lock_factory(catalog_dir, name) if lock_factory else nullcontext():
+            target = catalog_dir / name
+            staging = Path(tempfile.mkdtemp(prefix=INSTALL_STAGING_PREFIX, dir=catalog_dir))
+            backup: Path | None = None
+            try:
+                for entry in members:
+                    relative = entry.path[len(prefix):]
+                    assert_safe_relative_path(relative)
+                    destination = staging.joinpath(*relative.split("/"))
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(entry.data)
+                if os.path.lexists(target):
+                    if not overwrite:
+                        raise HTTPException(
+                            status_code=409, detail=f"skill '{name}' already exists"
+                        )
+                    backup = preset_sync.unique_backup_path(catalog_dir, name)
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    target.rename(backup)
+                staging.rename(target)
+            except Exception:
+                shutil.rmtree(staging, ignore_errors=True)
+                if backup is not None and not os.path.lexists(target):
+                    try:
+                        backup.rename(target)
+                    except OSError:
+                        logger.error("skill install rollback failed, old copy kept at %s", backup)
+                raise
+        installed = True
+        return name, backup
+    finally:
+        skill_import_stash.release_claimed_stash(
+            base, token, claimed_dir, restore=(not installed and not tampered)
+        )

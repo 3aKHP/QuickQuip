@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from quickquip.app.web import auth
 from quickquip.app.web.audit import audit_logger
 from quickquip.common.config_writes import ConfigurationBusy, configuration_write
 from quickquip.common.http_client import (
@@ -335,12 +336,13 @@ def proxy_image(url: str = Query(..., max_length=512)):
 # 同步有真实副作用（对外抓取、改写帖子池状态），必须是 POST；
 # 同源校验对 GET/HEAD/OPTIONS 豁免的前提正是 GET 无副作用。
 @router.post("/tieba/sync")
-async def sync_tieba(forum: str | None = Query(default=None, max_length=32)):
+async def sync_tieba(request: Request, forum: str | None = Query(default=None, max_length=32)):
     if forum is not None:
         _validate_forum(forum)
 
     from quickquip.app.message_pipeline import tieba_service
 
+    session_id = str(getattr(request.state, "admin_session_id", "") or "")
     queue: asyncio.Queue[str | None] = asyncio.Queue()
 
     def push(msg: str) -> None:
@@ -359,6 +361,9 @@ async def sync_tieba(forum: str | None = Query(default=None, max_length=32)):
     async def event_stream():
         while True:
             msg = await queue.get()
+            if session_id and not await asyncio.to_thread(auth.is_session_active, session_id):
+                yield "event: session_expired\ndata: {}\n\n"
+                return
             if msg is None:
                 yield "data: [done]\n\n"
                 break
