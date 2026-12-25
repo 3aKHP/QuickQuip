@@ -59,7 +59,13 @@ def _isolate_scheduler(monkeypatch):
     monkeypatch.setitem(
         __import__("sys").modules,
         "nonebot_plugin_apscheduler",
-        types.SimpleNamespace(scheduler=types.SimpleNamespace(get_jobs=lambda: [])),
+        types.SimpleNamespace(
+            scheduler=types.SimpleNamespace(
+                get_jobs=lambda: [],
+                add_job=lambda *a, **kw: None,
+                scheduled_job=lambda *a, **kw: (lambda fn: fn),
+            )
+        ),
     )
 
 
@@ -105,7 +111,13 @@ def test_dashboard_handles_unstarted_apscheduler_job_without_next_run_time(tmp_p
     monkeypatch.setitem(
         __import__("sys").modules,
         "nonebot_plugin_apscheduler",
-        types.SimpleNamespace(scheduler=types.SimpleNamespace(get_jobs=lambda: [fake_job])),
+        types.SimpleNamespace(
+            scheduler=types.SimpleNamespace(
+                get_jobs=lambda: [fake_job],
+                add_job=lambda *a, **kw: None,
+                scheduled_job=lambda *a, **kw: (lambda fn: fn),
+            )
+        ),
     )
     monkeypatch.setattr(cron_dashboard, "CRON_JOBS_JSON_PATH", tmp_path / "cron_jobs.json")
 

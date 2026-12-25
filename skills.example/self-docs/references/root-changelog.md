@@ -8,6 +8,40 @@
 
 （暂无）
 
+## [1.17.3] - 2026-12-25
+
+本版为 **v1.17「分层工坊／能力编排更新」** 第三个累积维护版本，聚焦 **应用层统一安全出站客户端与线程安全图像防线、定时任务与群记忆粘滞位权限模型、基于真 XML 解析器的 SVG 清洗器、已撤回消息群级可见性开关、Web Admin Skill 导入与会话／请求体安全加固，以及群消息贴表情命令**。
+
+> [!NOTE]
+> **从 `1.17.2` 升级至 `1.17.3` 无 Docker Compose／卷契约变更**，支持原地升级与无损回退（`data/llm.db` 与 `data/web_admin_sessions.db` 的增量列与新表均带安全默认值且兼容 `1.17.2` 显式列读写）。升级后请关注以下三项安全与交互变化：
+>
+> 1. **Web Admin 会话密码指纹绑定**：`data/web_admin_sessions.db` 新增密码指纹绑定，升级后存量未绑定指纹的旧会话会按失效处理，已打开的后台页面需重新登录一次；此后修改 `WEB_ADMIN_PASSWORD` 会立即使全部既有 HTTP 与 SSE 会话失效。
+> 2. **语音转写本地文件路径默认关闭**：语音转写禁用直接读取消息内任意本地路径，OneBot `get_record()` 返回的本地文件默认关闭，仅在显式配置环境变量 `QUICKQUIP_ONEBOT_RECORD_DIR` 目录白名单时放行；单条消息最多转写 2 条语音并纳入内置 `asr_voice` 限流桶。
+> 3. **粘滞位权限与已撤回消息标记**：普通成员仅可修改或删除本人创建的定时任务与群记忆，历史无主条目受群管理员级保护，多群定时任务禁止在群内由非全局管理员操作；已撤回消息默认保持对归档与报告消费端可见并统一附加 `[已撤回]` 标记，支持通过 `/llm recalled` 或 Web Admin 群设置按群隐藏。
+
+### 新增
+
+- **群消息贴表情命令**：新增 `/pin <表情>` 与 `/unpin <表情>` 供群成员引用目标消息添加或取消 QQ 系统小黄脸与单个基础 Unicode Emoji 表态（成功时静默不发文字回执），自动拒绝普通字符、数字、汉字与多码点组合表情；新增管理员命令 `/pinid <数字ID>` 与 `/pinid off <数字ID>` 按原始十进制表情 ID 操作表态；配套提供默认开启的群级规则开关 `emoji_pin` 与内置限流桶 `emoji_pin`（默认每分钟群级 30 次、单人 15 次）。
+- **已撤回消息群级三态可见性开关与 `[已撤回]` 标记**：新增 `group_history.recalled_visible_to_llm` 全局默认配置（默认开启以兼容既有日报与周期报告习惯）与按群三态覆盖（支持 `/llm recalled [status|on|off|reset]` 与 Web Admin 群设置页面）；开启时归档查询、日报、周月报、每日播报、人物志、`/find` 与词云统一为已撤回消息附加 `[已撤回]` 标记，关闭时对上述消费端隐藏；实时撤回仍始终中止在途生成并移出活跃上下文。
+
+### 安全
+
+- **统一安全出站 HTTP 客户端与线程安全图像防线**：新增公共模块 `quickquip.common.http_client`（同步／异步双栈 DNS 钉选、UTS-46 IDNA 规范化、非规范 IPv4 与云元数据／非公网 IP 过滤、逐跳重定向校验、有界流式解压与 `untrusted_fetch`／`upstream_api` 双配置文件）及 `quickquip.common.image_safety`（单图 20 MP 像素上限与 16384 单边上限，移除跨线程不安全的全局警告过滤器变更），统一收口 Provider 图片抓取、`/draw` 参考图（上限 4 张）、语音转写下载、多模态生成、SearXNG 搜索、搜索配图与贴吧图床代理；移除 `media_guard` 的声明式 `Content-Type` 直通旁路。
+- **未发布配置探测、MCP 传输与贴吧图片 URL 加固**：未发布 LLM 草稿探测阻断云元数据地址、非 `http(s)` 协议与重定向，不将未脱敏草稿探测写入持久 Trace 库且不回显完整原始响应体；MCP `SseTransport` 对 `endpoint` 事件强制同源校验并单次锁定，补充 `StdioTransport`、`StreamableHttpTransport` 与 `ModernHttpSession` 的报文体、队列与提前 EOF 护栏；贴吧爬虫与发送链路统一收紧为百度系图床域名白名单，停止抓取帖子正文超链接并防空字段异常。
+- **语音转写本地文件隔离与被动限流**：移除 `voice.py` 直接读取任意本地文件路径的行为，`get_record()` 本地文件读取须显式配置 `QUICKQUIP_ONEBOT_RECORD_DIR` 目录白名单并在工作线程校验规范化路径边界；新增单消息 2 条语音上限、`asr_voice` 内置限流桶，并在关闭 `llm_chat` 的群跳过被动语音转写。
+- **定时任务与群记忆粘滞位权限模型**：引入 Linux `/tmp` 粘滞位判定与运行时事件身份强绑定，覆盖 LLM 工具、`/schedule`、`/remember`、`/forget`、`/forget_all` 与 Web Admin；普通成员仅可维护本人创建的条目，群管理员与群主不可越权改删全局管理员或 Web Admin 创建的条目，历史无主条目受群管理员级保护，多群定时任务在群内禁止非全局管理员操作；LLM 定时任务增设每群 20 条／普通成员每群 5 条上限、循环任务最小间隔 10 分钟与敏感词拦截，记忆增设普通成员每群 50 条软上限，并为定时 LLM 任务补齐 `LoopBudget`、能力包限制、`scheduled_llm` 限流桶与不可信任务正文定界。
+- **真 XML 解析器重写 SVG 清洗器与子进程隔离**：`svg_sanitize.py` 改用标准库 `expat` 与有界树构建器并配备单遍引号感知 CSS 分词器，阻断 `DOCTYPE`／`ENTITY`、命名空间前缀 `<image>`／`<script>`／`<foreignObject>`、`<style>` 嵌套元素、样式与表现属性中的外部 `url(...)`／`@import` 及无单位 `<filter>` 区域放大炸弹；修正 `<text><a>` 嵌套可见文本提取；SVG 渲染子进程收紧为最小环境变量白名单、独立空资源目录与内存上限保护。
+- **内容审计、提示词定界、ReDoS 与敏感词重载加固**：复读路径限制为可审计段白名单（保留正常 `@` 复读）并修补原地修改消息对象问题，出站守卫补充 `json`/`xml`/`markdown`/`forward`/`node` 文本提取、跨段拼接扫描与安全转发替代节点；工具参数预检补充 JSON `\uXXXX` 转义解码；补齐 `【现场】`、召回记忆、`mention_profiles`、每日播报、人物志与唤醒判定的敏感词清洗及结构定界符中和；新增 `/profile` 与 `/find` 内置限流桶；修复 `record_content.CQ` 正则指数回溯、规则回复 `render_rule_reply` 二阶格式化注入与 `sensitive_filter.reload_filter()` 读取失败清空旧词表的问题。
+- **Skill 导入、Web Admin 鉴权、SSE 生命周期与全局请求体上限**：Skill ZIP 解压改为 64 KiB 有界流式读取并设 20,000 原始条目上限与损坏编解码 422 兜底，拒绝重复条目、文件／目录前缀碰撞与大小写折叠冲突并在暂存清单绑定 `name` 与 `SHA-256`，本地无候选不落盘，暂存目录加 `FileLock` 与 16 项／128 MiB 配额及原子抢占确认（409 冲突自动归还以便覆盖重试），GitHub 导入拦截 `.`/`..` 段并加墙钟超时；Web Admin 密码比对统一按 UTF-8 字节恒定时间比较并补齐环境变量改密空密码兜底，会话绑定密码指纹；SSE 日志／追踪／贴吧同步流每 10 秒只读复核会话有效性、下发 `session_expired` 由前端关闭跳转，新增 1 小时单流上限与单会话 4／全局 16 并发上限（含提前断开的确定性槽位回收）并修复非 ASCII `Last-Event-ID` 异常；新增纯 ASGI 全局请求体上限中间件（登录 64 KiB、Skill 导入检查 48 MiB、其余 `/ops/api/*` 4 MiB），拦截超限分块流与冲突帧头。
+
+### 修复
+
+- **修复未启动调度器下后台定时任务面板异常**：定时任务面板回退读取同进程 APScheduler 任务时安全读取 `next_run_time`，避免调度器尚未启动时抛出 `AttributeError`。
+
+### 预置 Skill 变动
+
+`self-docs` 同步 `docs/user/group-commands.md`、`docs/user/llm-tool-discovery.md`、`docs/admin/configuration.md`、`docs/admin/onebot-adapters.md`、`docs/admin/web-admin.md`、`docs/dev/llm-module.md` 与 `CHANGELOG.md` 等公开文档快照及索引。已安装副本可通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py` 检查，再加 `--apply` 更新；操作见 [Skill 管理](docs/admin/skills.md)。
+
 ## [1.17.2] - 2026-12-24
 
 本版为 **v1.17「分层工坊／能力编排更新」** 第二个累积维护版本，聚焦 **Web Admin 贴吧图片代理／Markdown／CSP 与技能目录边界加固、凭据与 MCP 运行环境隔离、私聊全局管理命令权限收口、在途撤回取消循环修复，以及 `web.run` 与被动触发能力包调用修复**。
@@ -1346,7 +1380,8 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
 - 初始化项目骨架：NoneBot2 + OneBot V11，规则驱动回复
 - 时区猜测、复读检测、好姐姐接龙、文字 meme 回复
 
-[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.2...HEAD
+[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.3...HEAD
+[1.17.3]: https://github.com/3aKHP/QuickQuip/compare/v1.17.2...v1.17.3
 [1.17.2]: https://github.com/3aKHP/QuickQuip/compare/v1.17.1...v1.17.2
 [1.17.1]: https://github.com/3aKHP/QuickQuip/compare/v1.17.0...v1.17.1
 [1.17.0]: https://github.com/3aKHP/QuickQuip/compare/v1.16.5...v1.17.0
