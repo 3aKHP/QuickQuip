@@ -15,6 +15,7 @@ from quickquip.common.config_utils import expand_env_value
 from quickquip.common.http_client import (
     DEFAULT_PROXY_SCHEMES,
     UnsafeUrlError,
+    is_cloud_metadata_hostname,
     is_cloud_metadata_ip,
     validate_http_url,
 )
@@ -390,23 +391,27 @@ def _validate_configured_url(
     *,
     allowed_schemes: tuple[str, ...] = ("http", "https"),
     allow_userinfo: bool = False,
+    reject_query_fragment: bool = False,
 ) -> None:
     if not raw_url:
         return
     if any(ch in raw_url for ch in "\r\n\t\x00") or "\\" in raw_url:
         reject(path, "地址包含非法字符")
-    if "${" in raw_url:
+    candidate = raw_url.strip()
+    if "${" in candidate and not reject_query_fragment:
         return
     try:
         normalized = validate_http_url(
-            raw_url,
+            candidate,
             allowed_schemes=allowed_schemes,
             allow_userinfo=allow_userinfo,
         )
     except UnsafeUrlError as exc:
         reject(path, f"地址无效：{exc}")
-    if is_cloud_metadata_ip(normalized.host):
+    if is_cloud_metadata_hostname(normalized.host) or is_cloud_metadata_ip(normalized.host):
         reject(path, "禁止指向云元数据地址")
+    if reject_query_fragment and (normalized.query or normalized.fragment):
+        reject(path, "渠道地址禁止包含查询参数或片段")
 
 
 def _validate_mcp(raw: dict) -> dict:
@@ -621,9 +626,13 @@ def validate_document(
         validate_provider_headers(base["headers"], path + ".headers", profile=profile,
                                   protocol=base["protocol"])
         check_value(base["fallback_urls"], list[str], path + ".fallback_urls", "fallback_urls")
-        _validate_configured_url(base["base_url"], path + ".base_url")
+        _validate_configured_url(
+            base["base_url"], path + ".base_url", reject_query_fragment=True
+        )
         for fb_idx, fb_url in enumerate(base["fallback_urls"]):
-            _validate_configured_url(fb_url, f"{path}.fallback_urls[{fb_idx}]")
+            _validate_configured_url(
+                fb_url, f"{path}.fallback_urls[{fb_idx}]", reject_query_fragment=True
+            )
         check_provider_concurrency(base["max_concurrency"], path + ".max_concurrency")
         _text(base["proxy"], path + ".proxy")
         if base["proxy"]:

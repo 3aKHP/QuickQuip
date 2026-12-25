@@ -24,6 +24,7 @@ import httpx
 
 from quickquip.common.http_client import (
     HttpNetworkError,
+    PinnedAsyncBackend,
     ResponseTooLargeError,
     SafeHttpError,
     UnsafeRedirectError,
@@ -31,6 +32,8 @@ from quickquip.common.http_client import (
     UnsupportedContentTypeError,
     UpstreamStatusError,
     afetch_untrusted_bytes,
+    async_resolve_non_metadata_ips,
+    is_cloud_metadata_hostname,
     is_cloud_metadata_ip,
     validate_http_url,
     validate_proxy_url,
@@ -66,6 +69,8 @@ from quickquip.llm.usage import _schedule_usage_record
 from quickquip.llm.session import SessionIdentity
 
 logger = logging.getLogger(__name__)
+_ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
+_MAX_STREAM_ERROR_BODY_BYTES = 8192
 
 # Max images attached to a single provider request. Caps multimodal token
 # cost; also bounds how many recent-buffer images a passive trigger carries.
@@ -908,6 +913,8 @@ class BaseProviderClient:
     ) -> AsyncIterator[tuple[httpx.AsyncClient, _ProviderSlotPool]]:
         try:
             normalized = validate_http_url(url)
+            if is_cloud_metadata_hostname(normalized.host):
+                raise UnsafeUrlError("target host is a cloud metadata hostname")
             if is_cloud_metadata_ip(normalized.host):
                 raise UnsafeUrlError("target host targets cloud metadata IP address")
             if self._proxy:
@@ -916,12 +923,31 @@ class BaseProviderClient:
             raise LLMProviderError(
                 f"请求地址不受支持：{sanitize_error_message(str(exc), limit=120)}"
             ) from exc
+
+        client_kwargs = self._client_kwargs(stream_read=stream)
+        if (
+            not self._proxy
+            and "transport" not in client_kwargs
+            and httpx.AsyncClient is _ORIGINAL_ASYNC_CLIENT
+        ):
+            try:
+                pinned_ips = await async_resolve_non_metadata_ips(
+                    normalized.host, normalized.effective_port
+                )
+            except UnsafeUrlError as exc:
+                raise LLMProviderError(
+                    f"请求地址不受支持：{sanitize_error_message(str(exc), limit=120)}"
+                ) from exc
+            transport = httpx.AsyncHTTPTransport(trust_env=True)
+            transport._pool._network_backend = PinnedAsyncBackend(normalized.host, pinned_ips)
+            client_kwargs["transport"] = transport
+
         pool = provider_slot_pool(self.config.id, self.config.max_concurrency)
         budget = current_loop_budget()
         async with (
             limit_loop_time(budget),
             pool.post_slot(url),
-            httpx.AsyncClient(**self._client_kwargs(stream_read=stream)) as client,
+            httpx.AsyncClient(**client_kwargs) as client,
         ):
             if budget is not None:
                 budget.start_attempt()
@@ -970,6 +996,26 @@ class BaseProviderClient:
                     if response_status == 429:
                         pool.note_rate_limit(url, response.headers.get("retry-after"))
                     response_headers = _headers_to_text(response.headers)
+                    if 300 <= response_status < 400:
+                        if trace_task is not None:
+                            call_id = await asyncio.shield(trace_task)
+                            trace_task = None
+                        await finish_http_trace(
+                            call_id,
+                            state="error",
+                            response_status=response_status,
+                            response_headers=response_headers,
+                            response_text="",
+                            response_bytes=0,
+                            duration_ms=(time.monotonic() - started) * 1000,
+                            error_type="RedirectDisallowed",
+                            error_message=f"不允许 HTTP 重定向：HTTP {response_status}",
+                        )
+                        raise LLMProviderError(
+                            f"不允许 HTTP 重定向：HTTP {response_status}",
+                            status_code=response_status,
+                            http_reject=True,
+                        )
                     raw = response.text
                     response.raise_for_status()
             finally:
@@ -1111,10 +1157,79 @@ class BaseProviderClient:
                         if response_status == 429:
                             pool.note_rate_limit(url, res.headers.get("retry-after"))
                         response_headers = _headers_to_text(res.headers)
-                        # HTTPStatusError handling needs the streamed error body.
+                        if 300 <= response_status < 400:
+                            if trace_task is not None:
+                                call_id = await asyncio.shield(trace_task)
+                                trace_task = None
+                            await finish_http_trace(
+                                call_id,
+                                state="error",
+                                response_status=response_status,
+                                response_headers=response_headers,
+                                response_text="",
+                                response_bytes=0,
+                                duration_ms=(time.monotonic() - started) * 1000,
+                                error_type="RedirectDisallowed",
+                                error_message=f"不允许 HTTP 重定向：HTTP {response_status}",
+                            )
+                            raise LLMProviderError(
+                                f"不允许 HTTP 重定向：HTTP {response_status}",
+                                status_code=response_status,
+                                http_reject=True,
+                            )
+                        # HTTPStatusError handling needs a bounded streamed error body.
                         if response_status >= 400:
-                            await res.aread()
-                            raw = res.text
+                            if getattr(res, "is_stream_consumed", False):
+                                raw = res.text[:_MAX_STREAM_ERROR_BODY_BYTES]
+                            elif hasattr(res, "aiter_bytes"):
+                                err_chunks: list[bytes] = []
+                                err_total = 0
+                                async for chunk in res.aiter_bytes():
+                                    if not chunk:
+                                        continue
+                                    remaining = _MAX_STREAM_ERROR_BODY_BYTES - err_total
+                                    if remaining <= 0:
+                                        break
+                                    err_chunks.append(chunk[:remaining])
+                                    err_total += len(err_chunks[-1])
+                                    if err_total >= _MAX_STREAM_ERROR_BODY_BYTES:
+                                        break
+                                raw = b"".join(err_chunks).decode("utf-8", errors="replace")
+                            else:
+                                await res.aread()
+                                raw = res.text[:_MAX_STREAM_ERROR_BODY_BYTES]
+                            if trace_task is not None:
+                                call_id = await asyncio.shield(trace_task)
+                                trace_task = None
+                            await finish_http_trace(
+                                call_id,
+                                state="error",
+                                response_status=response_status,
+                                response_headers=response_headers,
+                                response_text=raw,
+                                response_bytes=len(raw.encode("utf-8")),
+                                duration_ms=(time.monotonic() - started) * 1000,
+                                error_type="HTTPStatusError",
+                                error_message=f"HTTP {response_status} {raw[:240]}",
+                            )
+                            cause = None
+                            if isinstance(res, httpx.Response):
+                                buffered = httpx.Response(
+                                    status_code=response_status,
+                                    headers=res.headers,
+                                    content=raw.encode("utf-8"),
+                                    request=res.request,
+                                )
+                                cause = httpx.HTTPStatusError(
+                                    f"HTTP {response_status}",
+                                    request=res.request,
+                                    response=buffered,
+                                )
+                            raise LLMProviderError(
+                                f"HTTP {response_status} {sanitize_error_message(raw, limit=240)}",
+                                status_code=response_status,
+                                http_reject=True,
+                            ) from cause
                         res.raise_for_status()
                         capture = _SSETextCapture()
                         try:

@@ -303,23 +303,78 @@ async def test_transcribe_multi_segment_skips_invalid_and_keeps_valid(
 @pytest.mark.asyncio
 async def test_transcribe_respects_max_decoded_bytes_config(tmp_path: Path, monkeypatch):
     config_path = tmp_path / "generation.toml"
-    # 0.2s @ 16kHz WAV = 6444 bytes；配置 2000 bytes 应跳过
+    # 0.2s @ 16kHz WAV = 6444 bytes；配置 2000 bytes 应实际进入解码上限校验并跳过
     _write_asr_config(config_path, extra_asr_toml="max_decoded_bytes = 2000")
     local_silk = tmp_path / "voice.silk"
     local_silk.write_bytes(_make_silk_bytes(tencent=True, duration_s=0.2))
+    seen_limits: list[int] = []
+
+    class DummyBot:
+        async def get_record(self, *, file, out_format):
+            return {"file": str(local_silk)}
+
+    from quickquip.adapters.nonebot import voice as voice_mod
+
+    orig_normalize = voice_mod.normalize_audio_for_asr
+
+    async def spy_normalize(*args, **kwargs):
+        seen_limits.append(kwargs["max_decoded_bytes"])
+        return await orig_normalize(*args, **kwargs)
 
     async def forbid_transcribe(*args, **kwargs):
         raise AssertionError("超限解码音频不应发送给 ASR")
 
     restore = _swap_generation_config(config_path)
     try:
+        monkeypatch.setenv("QUICKQUIP_ONEBOT_RECORD_DIR", str(tmp_path))
+        monkeypatch.setattr(voice_mod, "normalize_audio_for_asr", spy_normalize)
         monkeypatch.setattr("quickquip.adapters.nonebot.voice.transcribe_audio", forbid_transcribe)
 
         transcripts = await transcribe_message_records(
-            object(),
-            DummyMessage([record_seg(str(local_silk))]),
+            DummyBot(),
+            DummyMessage([record_seg("voice.silk")]),
         )
 
+        assert seen_limits == [2000]
         assert transcripts == []
+    finally:
+        restore()
+
+
+@pytest.mark.asyncio
+async def test_transcribe_blocks_local_dir_traversal_and_symlink_escape(
+    tmp_path: Path, monkeypatch
+):
+    allowed = tmp_path / "records"
+    allowed.mkdir()
+    outside = tmp_path / "secret.wav"
+    outside.write_bytes(_make_wav_bytes())
+    symlink = allowed / "escape.wav"
+    symlink.symlink_to(outside)
+
+    config_path = tmp_path / "generation.toml"
+    _write_asr_config(config_path)
+
+    async def forbid_transcribe(*args, **kwargs):
+        raise AssertionError("越界路径不应被读取或发送给 ASR")
+
+    restore = _swap_generation_config(config_path)
+    try:
+        monkeypatch.setenv("QUICKQUIP_ONEBOT_RECORD_DIR", str(allowed))
+        monkeypatch.setattr("quickquip.adapters.nonebot.voice.transcribe_audio", forbid_transcribe)
+
+        for bad_path in (str(outside), str(allowed / ".." / "secret.wav"), str(symlink)):
+            class DummyBot:
+                def __init__(self, target=bad_path):
+                    self.target = target
+
+                async def get_record(self, *, file, out_format):
+                    return {"file": self.target}
+
+            transcripts = await transcribe_message_records(
+                DummyBot(),
+                DummyMessage([record_seg("voice.wav")]),
+            )
+            assert transcripts == []
     finally:
         restore()

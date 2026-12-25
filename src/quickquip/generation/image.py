@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import dataclass, replace
 import json
@@ -54,7 +55,8 @@ async def download_image(url: str, timeout: float = 20.0) -> ImageInput:
             timeout=timeout,
             wall_timeout=max(timeout, 20.0),
         )
-        verified = inspect_image_bytes(
+        verified = await asyncio.to_thread(
+            inspect_image_bytes,
             resp.body,
             max_bytes=DEFAULT_MAX_IMAGE_BYTES,
             verify=True,

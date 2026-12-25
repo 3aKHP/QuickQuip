@@ -289,3 +289,232 @@ def test_tieba_image_url_allowlist():
     assert is_allowed_tieba_image_url("https://evil.example/pic.jpg") is False
     assert is_allowed_tieba_image_url("https://imgsrc.baidu.com:8443/pic.jpg") is False
     assert is_allowed_tieba_image_url(None) is False
+
+
+async def test_modern_http_session_handles_gzip_without_double_decompression():
+    import gzip
+    import json
+
+    payload = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "result": {"supportedVersions": ["2026-07-28"]}}
+    ).encode()
+    compressed = gzip.compress(payload)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={
+                "content-type": "application/json",
+                "content-encoding": "gzip",
+                "content-length": str(len(compressed)),
+            },
+            stream=httpx.ByteStream(compressed),
+        )
+
+    session = ModernHttpSession(MCPServerConfig(id="gz", transport="http", url="https://mcp.example/rpc"))
+    session._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await session.discover(
+            protocol_version="2026-07-28",
+            supported_versions=["2026-07-28"],
+        )
+        assert result["supportedVersions"] == ["2026-07-28"]
+    finally:
+        await session.aclose()
+
+
+async def test_streamable_http_drops_excess_notifications_and_keeps_response():
+    import json
+
+    lines = [
+        "data: "
+        + json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"i": i}})
+        + "\n\n"
+        for i in range(300)
+    ]
+    lines.append(f"data: {json.dumps({'jsonrpc': '2.0', 'id': 7, 'result': {'ok': True}})}\n\n")
+    sse_body = "".join(lines).encode()
+
+    transport = StreamableHttpTransport(
+        MCPServerConfig(id="stream", transport="http", url="https://mcp.example/rpc")
+    )
+    transport._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=sse_body
+            )
+        )
+    )
+    try:
+        await transport.send({"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}})
+        # Drain inbox: response id=7 must be preserved even though >256 notifications arrived.
+        items = []
+        while not transport._inbox.empty():
+            items.append(transport._inbox.get_nowait())
+        assert any(item.get("id") == 7 for item in items)
+    finally:
+        await transport.aclose()
+
+
+async def test_jsonrpc_session_fails_fast_when_closed_or_reader_done():
+    from quickquip.llm.mcp.jsonrpc import JsonRpcSession
+
+    transport = StdioTransport(MCPServerConfig(id="closed", transport="stdio", command="true"))
+    session = JsonRpcSession(transport, server_id="closed", timeout_seconds=5)
+    with pytest.raises(MCPError, match="已断开"):
+        await session.request("tools/list", {})
+
+
+async def test_provider_stream_and_json_reject_3xx_cleanly(monkeypatch):
+    from quickquip.llm.provider.openai import OpenAIProviderClient
+    from tests.fixtures.client_fingerprints import protocol_only_config
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: original(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(
+                    302, headers={"location": "http://169.254.169.254/"}, request=r
+                )
+            ),
+            **{k: v for k, v in kw.items() if k != "transport"},
+        ),
+    )
+    monkeypatch.setattr(
+        "quickquip.llm.provider.base.begin_http_trace",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "quickquip.llm.provider.base.finish_http_trace",
+        AsyncMock(return_value=None),
+    )
+    client = OpenAIProviderClient(
+        protocol_only_config(
+            ProviderConfig(
+                id="p",
+                protocol="openai",
+                base_url="https://api.example/v1",
+                api_key_env="TEST_KEY",
+                default_model="m",
+                models=["m"],
+            )
+        )
+    )
+    with pytest.raises(LLMProviderError, match="不允许 HTTP 重定向"):
+        await client._post_stream_sse("https://api.example/v1/chat/completions", {}, {"model": "m"})
+    with pytest.raises(LLMProviderError, match="不允许 HTTP 重定向"):
+        await client._post_json("https://api.example/v1/chat/completions", {}, {"model": "m"})
+
+
+async def test_draft_probe_by_int_revision_and_health_probe_never_persist_trace(
+    llm_service, monkeypatch, tmp_path
+):
+    persistent = trace_module.LLMTraceStore(tmp_path / "draft-check.db")
+    monkeypatch.setattr(trace_module, "trace_store", persistent)
+    monkeypatch.setattr("quickquip.llm.provider.trace_store", persistent)
+    flag_file = tmp_path / "trace.flag"
+    flag_file.write_text("1", encoding="utf-8")
+    monkeypatch.setattr(trace_module, "_TRACE_FLAG_FILE", str(flag_file))
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
+    monkeypatch.setattr(
+        "quickquip.llm.provider_health.async_resolve_non_metadata_ips",
+        AsyncMock(return_value=("127.0.0.1",)),
+    )
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: original(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(
+                    200,
+                    json={
+                        "model": "gpt-test",
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "ok"},
+                        }],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                    },
+                    request=r,
+                )
+            ),
+            **{k: v for k, v in kw.items() if k != "transport"},
+        ),
+    )
+
+    service = llm_service.config_service
+    draft = service.read("draft")
+    draft["document"]["providers"][0]["base_url"] = "https://api.openai.com/v1"
+    service.replace(draft["document"], draft["revision"])
+
+    # Draft sample probe stays in-memory with full schema keys and no raw SSE text.
+    sample_op = service.probe(
+        "draft", "openai-main", "gpt-test", "int-draft-sample",
+        payload={"user_prompt": "hi", "stream": False, "max_output_tokens": 16},
+    )
+    await ConfigRuntimeWorker(service, llm_service).tick()
+    row = service.tasks.get(sample_op["id"])
+    assert row["status"] == "succeeded"
+    assert row["result"]["trace_call_ids"] == []
+    call = row["result"]["trace_calls"][0]
+    assert call["id"] == 0
+    assert call["call_id"].startswith("mem-")
+    assert call["agent_loop_id"]
+    assert call["loop_sequence"] >= 1
+    assert "response_raw_text" not in call
+    assert persistent.count_calls() == 0
+
+    # Plain health probe on draft revision must not write to trace_store even with global flag on.
+    health_op = service.probe("draft", "openai-main", "gpt-test", "int-draft-health")
+    await ConfigRuntimeWorker(service, llm_service).tick()
+    assert service.tasks.get(health_op["id"])["status"] == "succeeded"
+    assert persistent.count_calls() == 0
+    await llm_service.shutdown()
+
+
+def test_generation_validate_base_url_blocks_env_bypass_and_metadata():
+    assert _validate_base_url("p", "${FOO}") is not None
+    assert _validate_base_url("p", "file:///etc/passwd?${X}") is not None
+    assert _validate_base_url("p", "http://169.254.169.254/v1") is not None
+    assert _validate_base_url("p", "http://metadata.google.internal/v1") is not None
+
+
+async def test_generation_download_image_offloads_inspect_to_thread(monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+    from quickquip.common.http_client import HttpResponse
+    from quickquip.generation import image as gen_image
+
+    buf = BytesIO()
+    Image.new("RGB", (2, 2), (1, 2, 3)).save(buf, format="PNG")
+    raw = buf.getvalue()
+
+    monkeypatch.setattr(
+        gen_image,
+        "afetch_untrusted_bytes",
+        AsyncMock(
+            return_value=HttpResponse(
+                url="https://cdn.example/a.png",
+                status_code=200,
+                headers={"content-type": "image/png"},
+                media_type="image/png",
+                body=raw,
+            )
+        ),
+    )
+    called_in_thread = []
+    import asyncio as _asyncio
+
+    orig_to_thread = _asyncio.to_thread
+
+    async def spy_to_thread(fn, *args, **kwargs):
+        called_in_thread.append(fn)
+        return await orig_to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(gen_image.asyncio, "to_thread", spy_to_thread)
+    result = await gen_image.download_image("https://cdn.example/a.png")
+    assert result.data == raw
+    assert gen_image.inspect_image_bytes in called_in_thread

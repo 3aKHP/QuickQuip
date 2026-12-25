@@ -7,7 +7,12 @@ from typing import Any
 import tomllib
 
 from quickquip.common.config_utils import as_bool, as_dict, expand_env_value
-from quickquip.common.http_client import UnsafeUrlError, validate_http_url
+from quickquip.common.http_client import (
+    UnsafeUrlError,
+    is_cloud_metadata_hostname,
+    is_cloud_metadata_ip,
+    validate_http_url,
+)
 from quickquip.common.paths import CONFIG_GENERATION_TOML
 
 
@@ -612,12 +617,14 @@ def _validate_base_url(label: str, base_url: str) -> str | None:
         return f"{label} 缺少 base_url"
     if any(ch in base_url for ch in "\r\n\t\x00") or "\\" in base_url:
         return f"{label} 的 base_url 包含非法字符"
-    if "${" in base_url:
-        return None
     try:
-        validate_http_url(base_url)
+        normalized = validate_http_url(base_url)
     except UnsafeUrlError as exc:
         return f"{label} 的 base_url 无效：{exc}"
+    if is_cloud_metadata_hostname(normalized.host):
+        return f"{label} 的 base_url 禁止指向云元数据地址"
+    if is_cloud_metadata_ip(normalized.host):
+        return f"{label} 的 base_url 禁止指向云元数据地址"
     return None
 
 

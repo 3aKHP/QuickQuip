@@ -866,11 +866,26 @@ async def begin_http_trace(**values: object) -> str | None:
     capture = _TRACE_CAPTURE.get()
     if capture is not None and capture.in_memory:
         call_id = f"mem-{uuid4().hex}"
+        agent_loop_id = values.get("agent_loop_id") or call_id
+        loop_sequence = max(1, int(values.get("loop_sequence", 1) or 1))
         capture.records[call_id] = {
-            "id": call_id,
+            "id": 0,
+            "call_id": call_id,
             "state": "pending",
             "started_at": _utc_now(),
+            "completed_at": None,
+            "duration_ms": None,
+            "response_status": None,
+            "response_headers": "",
+            "response_text": "",
+            "response_bytes": 0,
+            "response_raw_text": "",
+            "response_raw_bytes": 0,
+            "error_type": "",
+            "error_message": "",
             **values,
+            "agent_loop_id": agent_loop_id,
+            "loop_sequence": loop_sequence,
         }
         capture.call_ids.append(call_id)
         return call_id

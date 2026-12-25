@@ -465,3 +465,167 @@ async def test_arequest_upstream_json_allows_private_and_caps_bytes(monkeypatch)
     }
     with pytest.raises(ResponseTooLargeError):
         await arequest_upstream_bytes("GET", "http://127.0.0.1:11434/api/tags", max_bytes=4)
+
+
+@pytest.mark.parametrize(
+    "raw_ip",
+    [
+        "::ffff:0:169.254.169.254",
+        "2002:a9fe:a9fe::1",
+        "2001:0000:4136:e378:8000:63bf:5601:5601",
+        "::169.254.169.254",
+    ],
+)
+def test_is_cloud_metadata_ip_covers_embedded_ipv6_prefixes(raw_ip: str):
+    assert is_cloud_metadata_ip(raw_ip) is True
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://169\u3002254\u3002169\u3002254/latest/meta-data/",
+        "http://169\uff0e254\uff0e169\uff0e254/latest/meta-data/",
+        "http://169\uff61254\uff61169\uff61254/latest/meta-data/",
+        f"http://{int.from_bytes(bytes([169, 254, 169, 254]), 'big')}/",
+        "http://0xa9fea9fe/",
+        "http://169.254.43518/",
+        "http://0177.0.0.1/",
+        "http://127.1/",
+    ],
+)
+def test_validate_http_url_rejects_unicode_dots_and_non_canonical_ipv4(url: str):
+    if "\u3002" in url or "\uff0e" in url or "\uff61" in url:
+        normalized = validate_http_url(url)
+        assert normalized.host == "169.254.169.254"
+        assert is_cloud_metadata_ip(normalized.host) is True
+    else:
+        with pytest.raises(UnsafeUrlError):
+            validate_http_url(url)
+
+
+def test_validate_http_url_idna_and_pinned_backend_match(monkeypatch):
+    parsed = validate_http_url("https://bücher.example/path")
+    assert parsed.host == "xn--bcher-kva.example"
+    calls: list[str] = []
+
+    def fake_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+        calls.append(host)
+        if host == "1.1.1.1":
+            raise httpcore.ConnectTimeout("timeout")
+        return object()
+
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", fake_connect)
+    backend = PinnedSyncBackend("bücher.example", ("1.1.1.1", "93.184.216.34"))
+    assert backend.connect_tcp("xn--bcher-kva.example", 443) is not None
+    assert calls == ["1.1.1.1", "93.184.216.34"]
+
+
+@pytest.mark.parametrize(
+    "hostname",
+    [
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+        "instance-data.ec2.internal",
+    ],
+)
+def test_upstream_rejects_cloud_metadata_hostnames(hostname: str):
+    with pytest.raises(UnsafeUrlError):
+        request_upstream_bytes("GET", f"http://{hostname}/computeMetadata/v1/")
+
+
+def test_upstream_with_proxy_checks_target_metadata_and_tolerates_nxdomain(monkeypatch):
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "proxy.local":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8080))]
+        if host == "rebind.meta":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))]
+        raise socket.gaierror("NXDOMAIN")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    with pytest.raises(UnsafeUrlError, match="metadata"):
+        request_upstream_bytes("GET", "http://rebind.meta/v1", proxy="http://proxy.local:8080")
+
+    original = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kw: original(
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"ok": True})),
+            **{k: v for k, v in kw.items() if k not in {"transport", "proxy"}},
+        ),
+    )
+    resp = request_upstream_bytes(
+        "GET", "http://split-horizon.internal/v1", proxy="http://proxy.local:8080"
+    )
+    assert resp.json() == {"ok": True}
+
+
+def test_bounded_decompression_blocks_gzip_bomb_and_unrequested_encodings():
+    import gzip
+    from quickquip.common.http_client import SafeHttpError, read_bounded_httpx_response_sync
+
+    bomb = gzip.compress(b"A" * (2 * 1024 * 1024))
+    assert len(bomb) < 10_000
+
+    class _RawStream(httpx.SyncByteStream):
+        def __iter__(self):
+            for i in range(0, len(bomb), 512):
+                yield bomb[i:i + 512]
+
+    resp = httpx.Response(
+        200,
+        headers={"Content-Encoding": "gzip"},
+        stream=_RawStream(),
+    )
+    with pytest.raises(ResponseTooLargeError):
+        read_bounded_httpx_response_sync(resp, max_bytes=1024)
+
+    for bad_enc in ("br", "zstd", "gzip, deflate"):
+        bad_resp = httpx.Response(
+            200,
+            headers={"Content-Encoding": bad_enc},
+            stream=httpx.ByteStream(b"abc"),
+        )
+        with pytest.raises(SafeHttpError):
+            read_bounded_httpx_response_sync(bad_resp, max_bytes=1024)
+
+
+def test_read_bounded_sync_enforces_wall_deadline():
+    import time
+    from quickquip.common.http_client import read_bounded_httpx_response_sync
+
+    class _SlowStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"a"
+            yield b"b"
+
+    resp = httpx.Response(200, stream=_SlowStream())
+    with pytest.raises(HttpNetworkError, match="wall-clock"):
+        read_bounded_httpx_response_sync(resp, max_bytes=1024, deadline=time.monotonic() - 1.0)
+
+
+def test_trust_env_keeps_pinned_transport_when_no_env_proxy_matches(monkeypatch):
+    monkeypatch.setattr(
+        "quickquip.common.http_client._matching_env_proxy",
+        lambda url: None,
+    )
+    monkeypatch.setattr(
+        "quickquip.common.http_client.resolve_non_metadata_ips",
+        lambda host, port: ("93.184.216.34",),
+    )
+    captured: dict = {}
+    original = httpx.Client
+
+    def make_client(**kw):
+        captured.update(kw)
+        return original(
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, content=b"ok")),
+            **{k: v for k, v in kw.items() if k != "transport"},
+        )
+
+    monkeypatch.setattr(httpx, "Client", make_client)
+    resp = request_upstream_bytes("GET", "https://api.example/v1", trust_env=True)
+    assert resp.body == b"ok"
+    assert captured["trust_env"] is True
+    assert isinstance(captured["transport"]._pool._network_backend, PinnedSyncBackend)

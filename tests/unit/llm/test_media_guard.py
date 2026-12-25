@@ -350,9 +350,9 @@ def test_compress_flattens_alpha_onto_white():
 
 
 def test_extreme_aspect_ratio_survives_ladder():
-    # 16000x4 窄条在 MAX_IMAGE_DIMENSION=16384 内可成功压入 100KB 预算；
-    # 16000x8 在原尺寸压不进时触发长边阶梯并钳制短边 ≥1；超限 25000x4 则丢弃。
-    for width, height in ((16000, 4), (4, 16000)):
+    # 16000x16 噪声图在原尺寸 q85/q70 下超出 100KB，触发长边阶梯并钳制短边 ≥1；
+    # 超限 25000x4 则按尺寸炸弹安全丢弃。
+    for width, height in ((16000, 16), (16, 16000)):
         kept, dropped = guard_inline_media(
             [("strip.png", _noise_png(width, height), "image/png")], 100_000
         )
@@ -361,7 +361,7 @@ def test_extreme_aspect_ratio_survives_ladder():
         assert len(kept[0].data) <= 100_000
         with Image.open(BytesIO(kept[0].data)) as img:
             assert min(img.size) >= 1
-            assert max(img.size) <= 16000
+            assert max(img.size) < 16000
     kept, dropped = guard_inline_media(
         [("too-wide.png", _noise_png(25000, 4), "image/png")], 100_000
     )

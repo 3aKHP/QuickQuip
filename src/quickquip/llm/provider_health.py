@@ -18,6 +18,7 @@ from typing import Any
 from quickquip.common.http_client import (
     UnsafeUrlError,
     async_resolve_non_metadata_ips,
+    is_cloud_metadata_hostname,
     is_cloud_metadata_ip,
     validate_http_url,
     validate_proxy_url,
@@ -35,11 +36,19 @@ _PROBE_MODEL_FALLBACK = "gpt-4o-mini"
 async def validate_probe_target(provider: ProviderConfig) -> None:
     """Validate provider base_url and proxy against scheme and cloud metadata policies."""
     target = validate_http_url(provider.base_url)
+    if is_cloud_metadata_hostname(target.host):
+        raise UnsafeUrlError("target host is a cloud metadata hostname")
     if is_cloud_metadata_ip(target.host):
         raise UnsafeUrlError("target host targets cloud metadata IP address")
     if provider.proxy:
         proxy_norm = validate_proxy_url(provider.proxy)
         await async_resolve_non_metadata_ips(proxy_norm.host, proxy_norm.effective_port)
+        try:
+            await async_resolve_non_metadata_ips(target.host, target.effective_port)
+        except UnsafeUrlError as exc:
+            if "metadata" in str(exc).lower() or "invalid IP" in str(exc):
+                raise
+            # Split-horizon proxy targets may fail local DNS resolution.
     else:
         await async_resolve_non_metadata_ips(target.host, target.effective_port)
 

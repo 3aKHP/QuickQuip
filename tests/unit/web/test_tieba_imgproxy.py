@@ -42,6 +42,9 @@ class _FakeResponse:
     def iter_bytes(self):
         yield from self._chunks
 
+    def iter_raw(self, chunk_size=None):
+        yield from self._chunks
+
 
 def _install_fake_client(monkeypatch, response: _FakeResponse | Exception, captured: dict):
     class _FakeClient:

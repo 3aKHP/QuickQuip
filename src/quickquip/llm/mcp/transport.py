@@ -28,10 +28,15 @@ except ModuleNotFoundError:
     httpx = None  # type: ignore[assignment]
 
 from quickquip.common.http_client import (
+    DEFAULT_ACCEPT_ENCODING,
+    ResponseTooLargeError,
+    SafeHttpError,
     UnsafeUrlError,
     async_resolve_non_metadata_ips,
+    is_cloud_metadata_hostname,
     is_cloud_metadata_ip,
     is_same_origin,
+    read_bounded_httpx_response_async,
     validate_http_url,
 )
 from quickquip.llm.config import MCPServerConfig
@@ -186,6 +191,60 @@ class Transport(ABC):
                 failure_kind=MCP_FAILURE_TRANSPORT,
             ) from None
 
+    async def _push_from_stream(self, message: dict[str, Any]) -> None:
+        """Push an envelope from an inline SSE stream without dropping responses."""
+        if self._closed:
+            return
+        try:
+            self._inbox.put_nowait(message)
+            return
+        except asyncio.QueueFull:
+            pass
+        is_priority = (
+            "id" in message or message.get("method") == "notifications/tools/list_changed"
+        )
+        if not is_priority:
+            logger.debug("MCP inbox full; dropping non-essential notification")
+            return
+        await asyncio.sleep(0)
+        if self._closed:
+            return
+        try:
+            self._inbox.put_nowait(message)
+            return
+        except asyncio.QueueFull:
+            pass
+        # Evict one non-essential notification to preserve the response.
+        buffered: list[dict[str, Any] | None] = []
+        evicted = False
+        while not self._inbox.empty():
+            try:
+                item = self._inbox.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if (
+                not evicted
+                and isinstance(item, dict)
+                and "id" not in item
+                and item.get("method") != "notifications/tools/list_changed"
+            ):
+                evicted = True
+                logger.debug("MCP inbox full; evicted non-essential notification for response")
+                continue
+            buffered.append(item)
+        for item in buffered:
+            try:
+                self._inbox.put_nowait(item)
+            except asyncio.QueueFull:
+                break
+        try:
+            self._inbox.put_nowait(message)
+        except asyncio.QueueFull:
+            raise MCPError(
+                f"MCP inbox queue exceeded {_MAX_INBOX_SIZE} pending messages",
+                failure_kind=MCP_FAILURE_TRANSPORT,
+            ) from None
+
     def _close_inbox(self) -> None:
         if not self._closed:
             self._closed = True
@@ -291,6 +350,7 @@ class StdioTransport(Transport):
         await self.process.stdin.drain()
 
     async def _reader_loop(self) -> None:
+        failed = False
         try:
             while True:
                 message = await self._read_message()
@@ -300,6 +360,7 @@ class StdioTransport(Transport):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            failed = True
             logger.warning(
                 "MCP reader for %s stopped: %s",
                 self.config.id,
@@ -307,6 +368,11 @@ class StdioTransport(Transport):
             )
         finally:
             self._close_inbox()
+            if failed and self.process is not None and self.process.returncode is None:
+                try:
+                    self.process.terminate()
+                except OSError:
+                    pass
 
     async def _read_message(self) -> dict[str, Any] | None:
         while True:
@@ -432,6 +498,8 @@ class StdioTransport(Transport):
 async def _validate_mcp_http_url(server_id: str, url: str) -> str:
     try:
         normalized = validate_http_url(url)
+        if is_cloud_metadata_hostname(normalized.host):
+            raise UnsafeUrlError("target host is a cloud metadata hostname")
         if is_cloud_metadata_ip(normalized.host):
             raise UnsafeUrlError("target host targets cloud metadata IP address")
         await async_resolve_non_metadata_ips(normalized.host, normalized.effective_port)
@@ -449,29 +517,18 @@ async def _read_bounded_httpx_response(
     server_id: str,
     max_bytes: int = _MAX_HTTP_RESPONSE_BYTES,
 ) -> bytes:
-    content_length = response.headers.get("content-length")
-    if content_length is not None:
-        try:
-            if int(content_length) > max_bytes:
-                raise MCPError(
-                    f"MCP server {server_id} 响应超过 {max_bytes} 字节上限",
-                    failure_kind=MCP_FAILURE_TRANSPORT,
-                )
-        except ValueError:
-            pass
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in response.aiter_bytes():
-        if not chunk:
-            continue
-        total += len(chunk)
-        if total > max_bytes:
-            raise MCPError(
-                f"MCP server {server_id} 响应超过 {max_bytes} 字节上限",
-                failure_kind=MCP_FAILURE_TRANSPORT,
-            )
-        chunks.append(chunk)
-    return b"".join(chunks)
+    try:
+        return await read_bounded_httpx_response_async(response, max_bytes=max_bytes)
+    except ResponseTooLargeError as exc:
+        raise MCPError(
+            f"MCP server {server_id} 响应超过 {max_bytes} 字节上限",
+            failure_kind=MCP_FAILURE_TRANSPORT,
+        ) from exc
+    except SafeHttpError as exc:
+        raise MCPError(
+            f"MCP server {server_id} 响应解码失败：{_sanitize_error_message(exc)}",
+            failure_kind=MCP_FAILURE_TRANSPORT,
+        ) from exc
 
 
 class StreamableHttpTransport(Transport):
@@ -495,12 +552,13 @@ class StreamableHttpTransport(Transport):
         )
 
     async def send(self, payload: dict[str, Any]) -> None:
-        if self._client is None:
-            raise MCPError(f"MCP server {self.config.id} 尚未启动")
+        if self._client is None or self._closed:
+            raise MCPError(f"MCP server {self.config.id} 尚未启动或已关闭")
 
         headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
+            "Accept-Encoding": DEFAULT_ACCEPT_ENCODING,
         }
         if self._session_id:
             headers["mcp-session-id"] = self._session_id
@@ -560,7 +618,7 @@ class StreamableHttpTransport(Transport):
             return
         if "text/event-stream" in content_type:
             for envelope in _parse_sse_block(raw_body.decode("utf-8", errors="replace")):
-                self._push(envelope)
+                await self._push_from_stream(envelope)
         else:
             try:
                 envelope = json.loads(raw_body.decode("utf-8"))
@@ -649,10 +707,13 @@ class SseTransport(Transport):
             await asyncio.gather(ready_task, return_exceptions=True)
 
     async def send(self, payload: dict[str, Any]) -> None:
-        if self._client is None or self._post_url is None:
-            raise MCPError(f"MCP server {self.config.id} 尚未启动")
+        if self._client is None or self._post_url is None or self._closed:
+            raise MCPError(f"MCP server {self.config.id} 尚未启动或已关闭")
 
-        headers = {"Content-Type": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept-Encoding": DEFAULT_ACCEPT_ENCODING,
+        }
         try:
             response = await self._client.post(
                 self._post_url,
@@ -688,7 +749,10 @@ class SseTransport(Transport):
 
     async def _sse_loop(self) -> None:
         assert self._client is not None
-        headers = {"Accept": "text/event-stream"}
+        headers = {
+            "Accept": "text/event-stream",
+            "Accept-Encoding": DEFAULT_ACCEPT_ENCODING,
+        }
         try:
             async with self._client.stream("GET", self.config.url, headers=headers) as response:
                 status = response.status_code

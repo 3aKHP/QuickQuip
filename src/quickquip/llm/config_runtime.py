@@ -174,7 +174,11 @@ class ConfigRuntimeWorker:
         session = create_session_identity()
         epoch_id = create_epoch_id()
         payload = operation["payload"]
-        is_draft = payload.get("source") == "draft"
+        published_rev = (self.service.read("published") or {}).get("revision")
+        is_draft = (
+            payload.get("source") == "draft"
+            or operation.get("target_revision") != published_rev
+        )
         provider = resolve_model_provider(config, payload["provider_id"], payload["model"])
         with configuration_pricing(config):
             if "user_prompt" in payload:
@@ -247,10 +251,12 @@ class ConfigRuntimeWorker:
                 trace_calls = []
                 for detail in raw_trace_calls:
                     sanitized = sanitize_trace_call_for_persistence(detail)
-                    if is_draft and int(sanitized.get("response_status") or 0) >= 400:
-                        sanitized["response_text"] = sanitize_error_message(
-                            str(sanitized.get("response_text", "")), limit=200
-                        )
+                    if is_draft:
+                        sanitized.pop("response_raw_text", None)
+                        if int(sanitized.get("response_status") or 0) >= 400:
+                            sanitized["response_text"] = sanitize_error_message(
+                                str(sanitized.get("response_text", "")), limit=200
+                            )
                     trace_calls.append(sanitized)
                 return {"revision": config.revision, "may_be_billable": True,
                         "automatic_retries": False, "text": response.text,
@@ -261,7 +267,10 @@ class ConfigRuntimeWorker:
                         "duration_ms": duration_ms,
                         "trace_call_ids": [] if is_draft else list(trace_call_ids),
                         "trace_calls": trace_calls}
-            result = await probe_provider(provider, model=payload["model"])
+            from quickquip.llm.provider import collect_trace_calls
+
+            with collect_trace_calls(force=False, in_memory=is_draft):
+                result = await probe_provider(provider, model=payload["model"])
         return {"probe": asdict(result), "revision": operation["target_revision"],
                 "may_be_billable": True, "automatic_retries": False}
 

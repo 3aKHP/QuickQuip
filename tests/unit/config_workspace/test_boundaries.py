@@ -257,7 +257,7 @@ def test_target_env_validates_references_without_changing_process_environment(
     generation = b"""[[image.providers]]
 id = "images"
 protocol = "openai_images"
-base_url = "${QQCONF_TEST_GENERATION_URL}"
+base_url = "https://generation.test/v1"
 api_key_env = "SYNTHETIC_API_KEY"
 """
     snapshot["files"]["config/generation.toml"] = entry(generation)

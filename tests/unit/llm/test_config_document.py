@@ -392,13 +392,18 @@ def test_parsed_authentication_urls_cannot_enter_database(tmp_path, location, ur
 
 def test_parsed_url_references_remain_exportable_and_invalid_urls_have_flat_errors():
     doc = document()
-    doc["providers"][0]["base_url"] = " HTTPS://example.test/v1?api_key=${QQ_TEST_KEY}"
+    doc["providers"][0]["base_url"] = "https://example.test/v1"
     assert validate_document(doc)["providers"][0]["base_url"] == doc["providers"][0]["base_url"]
-    doc["providers"][0]["base_url"] = "HTTPS://[invalid]/private-url-sentinel"
-    with pytest.raises(ConfigError) as caught:
-        validate_document(doc)
-    assert caught.value.field_path == "providers[0].base_url"
-    assert "private-url-sentinel" not in json.dumps(caught.value.as_dict())
+    for bad in (
+        "HTTPS://[invalid]/private-url-sentinel",
+        "https://example.test/v1?x=1",
+        "https://example.test/v1#frag",
+    ):
+        doc["providers"][0]["base_url"] = bad
+        with pytest.raises(ConfigError) as caught:
+            validate_document(doc)
+        assert caught.value.field_path == "providers[0].base_url"
+        assert "private-url-sentinel" not in json.dumps(caught.value.as_dict())
 
 
 def test_json_roundtrip_preserves_slash_models_and_order():

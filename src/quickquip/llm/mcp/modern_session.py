@@ -11,6 +11,7 @@ import json
 import logging
 from typing import Any
 
+from quickquip.common.http_client import DEFAULT_ACCEPT_ENCODING
 from quickquip.llm.config import MCPServerConfig
 from quickquip.llm.mcp.transport import (
     _MAX_HTTP_RESPONSE_BYTES,
@@ -156,6 +157,7 @@ class ModernHttpSession:
         merged: dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": _ACCEPT,
+            "Accept-Encoding": DEFAULT_ACCEPT_ENCODING,
             **routing_headers,
         }
         try:
@@ -176,9 +178,16 @@ class ModernHttpSession:
                     server_id=self.config.id,
                     max_bytes=_MAX_HTTP_RESPONSE_BYTES,
                 )
+                # raw_body is already decompressed; strip framing/encoding headers so
+                # reconstructing httpx.Response never attempts a second decompression.
+                clean_headers = [
+                    (k, v)
+                    for k, v in response.headers.multi_items()
+                    if k.lower() not in {"content-encoding", "content-length", "transfer-encoding"}
+                ]
                 return httpx.Response(
                     status_code=response.status_code,
-                    headers=response.headers,
+                    headers=clean_headers,
                     content=raw_body,
                 )
         except httpx.TimeoutException as exc:
