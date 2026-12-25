@@ -159,3 +159,137 @@ it('keeps existing placeholder editable with inactive hint when switched back to
 
   wrapper.unmount()
 })
+
+function createPricingStore(providers: JsonObject[], pricing: JsonObject[], baselineProviders?: JsonObject[]) {
+  const api = {
+    fetchLlmConfigEnvironment: vi.fn(async () => ({ available: false, stale: false, variables: [] })),
+  } as unknown as typeof apiModule
+  const store = createLlmConfigStore(api)
+  store.metadata.value = {
+    protocols: ['openai', 'claude'],
+    client_fingerprints: [
+      { id: 'default', label: '协议默认', protocols: ['openai', 'claude'], supports_pack_cache: false },
+    ],
+  }
+  store.environment.value = { available: false, stale: false, variables: [] }
+  store.accept({
+    revision: 1,
+    document: {
+      providers: baselineProviders ?? providers,
+      pricing,
+      settings: { runtime: { default_provider: String((baselineProviders ?? providers)[0]?.id ?? '') } },
+    },
+  })
+  if (baselineProviders) {
+    store.updateSection('providers', providers)
+  }
+  return store
+}
+
+it('does not hijack existing provider pricing during id prefix collision', async () => {
+  const savedClaude = {
+    id: 'claude',
+    protocol: 'claude',
+    models: [{ model: 'claude-sonnet-4-5', enabled: true, vision: true }],
+  }
+  const store = createPricingStore(
+    [
+      savedClaude,
+      {
+        id: 'claude',
+        protocol: 'claude',
+        models: [{ model: 'claude-sonnet-4-5', enabled: true, vision: true }],
+      },
+    ],
+    [{ provider_id: 'claude', model: 'claude-sonnet-4-5', input_per_mtok: 3, output_per_mtok: 15 }],
+    [savedClaude],
+  )
+  const wrapper = mount(ProvidersPanel, {
+    global: { provide: { [LLM_CONFIG_STORE as symbol]: store } },
+  })
+
+  await wrapper.findAll('.provider-item')[1]!.trigger('click')
+  const idInput = wrapper.get<HTMLInputElement>('input[placeholder="my-provider"]')
+  await idInput.setValue('claude-backup')
+
+  expect((store.document.value?.pricing as JsonObject[])[0]!.provider_id).toBe('claude')
+  expect((store.document.value?.providers as JsonObject[])[1]!.id).toBe('claude-backup')
+  wrapper.unmount()
+})
+
+it('preserves existing provider pricing when removing a duplicate unsaved provider', async () => {
+  const savedClaude = {
+    id: 'claude',
+    protocol: 'claude',
+    models: [{ model: 'claude-sonnet-4-5', enabled: true, vision: true }],
+  }
+  const store = createPricingStore(
+    [
+      savedClaude,
+      {
+        id: 'claude',
+        protocol: 'claude',
+        models: [{ model: 'claude-sonnet-4-5', enabled: true, vision: true }],
+      },
+    ],
+    [{ provider_id: 'claude', model: 'claude-sonnet-4-5', input_per_mtok: 3, output_per_mtok: 15 }],
+    [savedClaude],
+  )
+  const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  try {
+    const wrapper = mount(ProvidersPanel, {
+      global: { provide: { [LLM_CONFIG_STORE as symbol]: store } },
+    })
+
+    await wrapper.findAll('.provider-item')[1]!.trigger('click')
+    const deleteBtn = wrapper.findAll('button').find(btn => btn.text().includes('删除渠道'))!
+    await deleteBtn.trigger('click')
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(confirmSpy.mock.calls[0]![0]).toContain('同名渠道')
+    expect((store.document.value?.providers as JsonObject[])).toHaveLength(1)
+    expect((store.document.value?.pricing as JsonObject[])).toEqual([
+      { provider_id: 'claude', model: 'claude-sonnet-4-5', input_per_mtok: 3, output_per_mtok: 15 },
+    ])
+    wrapper.unmount()
+  } finally {
+    confirmSpy.mockRestore()
+  }
+})
+
+it('does not merge draft pricing into existing provider when renaming through a colliding id', async () => {
+  const savedClaude = {
+    id: 'claude',
+    protocol: 'claude',
+    models: [{ model: 'claude-sonnet-4-5', enabled: true, vision: true }],
+  }
+  const store = createPricingStore(
+    [
+      savedClaude,
+      {
+        id: 'foo',
+        protocol: 'claude',
+        models: [{ model: 'claude-sonnet-4-5', enabled: true, vision: true }],
+      },
+    ],
+    [
+      { provider_id: 'claude', model: 'claude-sonnet-4-5', input_per_mtok: 3, output_per_mtok: 15 },
+      { provider_id: 'foo', model: 'claude-sonnet-4-5', input_per_mtok: 1, output_per_mtok: 5 },
+    ],
+    [savedClaude],
+  )
+  const wrapper = mount(ProvidersPanel, {
+    global: { provide: { [LLM_CONFIG_STORE as symbol]: store } },
+  })
+
+  await wrapper.findAll('.provider-item')[1]!.trigger('click')
+  const idInput = wrapper.get<HTMLInputElement>('input[placeholder="my-provider"]')
+  await idInput.setValue('claude')
+
+  const pricing = store.document.value?.pricing as JsonObject[]
+  expect(pricing).toEqual([
+    { provider_id: 'claude', model: 'claude-sonnet-4-5', input_per_mtok: 3, output_per_mtok: 15 },
+    { provider_id: 'foo', model: 'claude-sonnet-4-5', input_per_mtok: 1, output_per_mtok: 5 },
+  ])
+  wrapper.unmount()
+})

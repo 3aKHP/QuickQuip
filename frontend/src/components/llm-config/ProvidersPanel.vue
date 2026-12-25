@@ -460,6 +460,9 @@ function onProtocolChange(protocol: string) {
   }
   patch(fields)
 }
+function hasOtherProviderWithId(id: string): boolean {
+  return providers.value.some((p, i) => i !== selected.value && p.id === id)
+}
 function onIdInput(event: JsonValue) {
   if (!current.value) return
   const id = String(event)
@@ -467,10 +470,17 @@ function onIdInput(event: JsonValue) {
     toast('既有渠道的 ID 不可修改', 'error')
     return
   }
-  // 未保存渠道改名时，价格行跟随新 ID
-  const previous = current.value.id
+  // 未保存渠道改名时，仅在前后 ID 均不与其他渠道冲突时跟随改写价格行
+  const previous = typeof current.value.id === 'string' ? current.value.id : ''
   const pricing = store.document.value?.pricing
-  if (previous && Array.isArray(pricing) && pricing.some(row => isObject(row) && row.provider_id === previous)) {
+  if (
+    previous &&
+    previous !== id &&
+    !hasOtherProviderWithId(previous) &&
+    !hasOtherProviderWithId(id) &&
+    Array.isArray(pricing) &&
+    pricing.some(row => isObject(row) && row.provider_id === previous)
+  ) {
     store.updateSection('pricing', pricing.map(row => isObject(row) && row.provider_id === previous ? { ...row, provider_id: id } : row))
   }
   patch({ id })
@@ -482,10 +492,19 @@ function addProvider() {
 }
 function removeProvider() {
   if (!current.value) return
-  if (!confirm(`确定删除渠道「${current.value.id || '未命名渠道'}」及其模型价格？保存时将检查引用依赖。`)) return
-  const removed = current.value.id
+  const removed = typeof current.value.id === 'string' ? current.value.id : ''
+  const keepSharedPricing = Boolean(removed) && hasOtherProviderWithId(removed)
+  const message = keepSharedPricing
+    ? `确定删除渠道「${removed}」？检测到同名渠道，将保留关联模型价格。保存时将检查引用依赖。`
+    : `确定删除渠道「${removed || '未命名渠道'}」及其模型价格？保存时将检查引用依赖。`
+  if (!confirm(message)) return
   const pricing = store.document.value?.pricing
-  if (Array.isArray(pricing) && pricing.some(row => isObject(row) && row.provider_id === removed)) {
+  if (
+    removed &&
+    !keepSharedPricing &&
+    Array.isArray(pricing) &&
+    pricing.some(row => isObject(row) && row.provider_id === removed)
+  ) {
     store.updateSection('pricing', pricing.filter(row => !isObject(row) || row.provider_id !== removed))
   }
   commit(providers.value.filter((_, i) => i !== selected.value))
