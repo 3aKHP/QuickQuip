@@ -42,11 +42,16 @@ def test_blackjack_reshuffles_when_deck_exhausted():
     assert session.deck_pos == 1
 
 
-def test_blackjack_settle_clears_session_even_on_exception(monkeypatch):
-    game = BlackjackGame()
-    game.start("g1", "u1", "100")
+def test_blackjack_settle_clears_session_and_refunds_before_payout(tmp_path: Path, monkeypatch):
+    economy = _make_economy(tmp_path)
+    game = BlackjackGame(economy=economy)
+    game.start("g1", "u1", "200")
+    join = game.process("g1", "u2", "入场 150", time())
+    assert join is not None
     game.process("g1", "u1", "开局", time())
     assert game.is_active("g1")
+    assert economy.get_balance("u1", "g1")["gold"] == 800
+    assert economy.get_balance("u2", "g1")["gold"] == 850
 
     def boom(_group_id, _uids):
         raise RuntimeError("display failure")
@@ -55,6 +60,8 @@ def test_blackjack_settle_clears_session_even_on_exception(monkeypatch):
     with pytest.raises(RuntimeError, match="display failure"):
         game.process("g1", "u1", "结束", time())
     assert not game.is_active("g1")
+    assert economy.get_balance("u1", "g1")["gold"] == 1000
+    assert economy.get_balance("u2", "g1")["gold"] == 1000
 
 
 def test_blackjack_waiting_timeout_cancels_and_refunds_bets(tmp_path: Path):
@@ -101,14 +108,17 @@ def test_blackjack_rejects_start_and_join_when_deduct_gold_fails(tmp_path: Path,
 
 def test_blackjack_natural_bj_pays_3_to_2_when_dealer_busts(tmp_path: Path):
     economy = _make_economy(tmp_path)
+    economy.add_gold("u3", "g1", 1000)
     game = BlackjackGame(economy=economy)
     economy.deduct_gold("u1", "g1", 100)
     economy.deduct_gold("u2", "g1", 100)
+    economy.deduct_gold("u3", "g1", 100)
 
     session = _BJSession(
         players=[
             _BJPlayer(user_id="u1", bet=100, cards=["♠A", "♠K"], stood=True),
             _BJPlayer(user_id="u2", bet=100, cards=["♥9", "♥9"], stood=True),
+            _BJPlayer(user_id="u3", bet=100, cards=["♣7", "♣7", "♣7"], stood=True),
         ],
         dealer_cards=["♦10", "♦6"],
         deck=["♣10"],
@@ -123,8 +133,10 @@ def test_blackjack_natural_bj_pays_3_to_2_when_dealer_busts(tmp_path: Path):
     result = game._settle("g1", session, "test")
     assert result.finished is True
     assert not game.is_active("g1")
-    # u1: started 1000 - 100 + (100 + 150) = 1150 (3:2 payout)
+    # u1: natural 2-card 21 -> 3:2 payout (1000 - 100 + 250 = 1150)
     assert economy.get_balance("u1", "g1")["gold"] == 1150
-    # u2: started 1000 - 100 + 200 = 1100 (1:1 payout)
+    # u2: ordinary 18 -> 1:1 payout (1000 - 100 + 200 = 1100)
     assert economy.get_balance("u2", "g1")["gold"] == 1100
+    # u3: 3-card 21 (not natural blackjack) -> 1:1 payout (1000 - 100 + 200 = 1100)
+    assert economy.get_balance("u3", "g1")["gold"] == 1100
     assert "+150" in result.reply

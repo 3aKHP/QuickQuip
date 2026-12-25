@@ -770,3 +770,214 @@ async def test_loops_with_tools_filters_by_scope_key(tmp_path: Path):
     handle, _ = _seed_loop_with_turn(service.store)
     assert service.store.loops_with_tools("1001", [handle.loop_id]) == {handle.loop_id}
     assert service.store.loops_with_tools("9999", [handle.loop_id]) == set()
+
+
+async def test_commit_turn_on_redacted_open_loop_omits_non_public_evidence(tmp_path: Path):
+    import json
+    from quickquip.llm.agent_records import (
+        LoopStatus,
+        TextPolicy,
+        ToolDeclarationRecord,
+        TriggerKind,
+        TurnOutputStatus,
+        TurnResponseRecord,
+    )
+    from quickquip.llm.store_parts.agent_records import UserTriggerPayload
+
+    service = _store_service(tmp_path)
+    store = service.store
+    gen, _ = store.agent_scope_state("1001")
+    handle = store.begin_loop(
+        "1001",
+        gen,
+        TriggerKind.GROUP_DIRECT,
+        UserTriggerPayload(user_id="4004", sender_name="4s", content="开放撤回"),
+    )
+    t0 = store.commit_turn(
+        handle,
+        TurnResponseRecord(
+            text="首轮回复",
+            text_policy=TextPolicy.ALLOWED,
+            output_status=TurnOutputStatus.VISIBLE,
+            finish_reason="tool_calls",
+            parts=({"type": "text_ref", "start": 0, "end": 4, "origin": "model"},),
+        ),
+        [],
+        [],
+        turn_id="turn_open_redacted_0",
+    )
+    assert store.delete_turn_by_message_row("1001", t0.message_row_id) is True
+
+    store.commit_turn(
+        handle,
+        TurnResponseRecord(
+            text="次轮回复",
+            text_policy=TextPolicy.ALLOWED,
+            output_status=TurnOutputStatus.VISIBLE,
+            finish_reason="tool_calls",
+            parts=(
+                {"type": "text_ref", "start": 0, "end": 4, "origin": "model"},
+                {"type": "native_ref", "index": 0},
+                {"type": "tool_ref", "execution_id": "exec_open_redacted_1"},
+            ),
+            native_state={
+                "version": 1,
+                "blocks": [{"type": "text", "text": "SECRET_NATIVE"}],
+            },
+            owner={"provider_id": "p", "protocol": "claude", "wire_model": "m",
+                   "display_model": "m", "endpoint_fingerprint": "ef",
+                   "profile_fingerprint": "pf"},
+            search_summary={
+                "version": 1,
+                "queries": ["SECRET_QUERY"],
+                "sources": [{"title": "S", "url": "https://example.com/secret"}],
+            },
+        ),
+        [
+            ToolDeclarationRecord(
+                execution_id="exec_open_redacted_1",
+                call_index=0,
+                provider_call_id="call_open_redacted_1",
+                tool_name="search_web",
+                arguments_json='{"q":"SECRET_ARG"}',
+                arguments_omission_reason=None,
+            )
+        ],
+        [],
+        turn_id="turn_open_redacted_1",
+    )
+    store.close_loop(handle, LoopStatus.COMPLETED, None)
+
+    with store._connect() as conn:
+        t1 = conn.execute(
+            "SELECT parts_json, native_state_json, native_omission_reason, "
+            "owner_json, presentation_json, search_summary_json "
+            "FROM agent_turns WHERE turn_id = 'turn_open_redacted_1'"
+        ).fetchone()
+        ex = conn.execute(
+            "SELECT arguments_json, arguments_omission_reason "
+            "FROM agent_tool_executions WHERE execution_id = 'exec_open_redacted_1'"
+        ).fetchone()
+    assert t1["native_state_json"] is None
+    assert t1["native_omission_reason"] == "recall_cleanup"
+    assert t1["owner_json"] is None
+    assert t1["presentation_json"] is None
+    assert t1["search_summary_json"] is None
+    assert all(p["type"] != "native_ref" for p in json.loads(t1["parts_json"])["parts"])
+    assert ex["arguments_json"] is None
+    assert ex["arguments_omission_reason"] == "recall_cleanup"
+
+
+async def test_load_one_loop_masks_pre_upgrade_partially_cleaned_sibling_turn(tmp_path: Path):
+    import json
+    from quickquip.llm.agent_records import (
+        LoopStatus,
+        TextPolicy,
+        ToolDeclarationRecord,
+        ToolResultRecord,
+        TriggerKind,
+        TurnOutputStatus,
+        TurnResponseRecord,
+    )
+    from quickquip.llm.history_projection import PATH_STRUCTURED, project_loops
+    from quickquip.llm.store_parts.agent_records import UserTriggerPayload
+
+    service = _store_service(tmp_path)
+    store = service.store
+    gen, _ = store.agent_scope_state("1001")
+    handle = store.begin_loop(
+        "1001",
+        gen,
+        TriggerKind.GROUP_DIRECT,
+        UserTriggerPayload(user_id="4004", sender_name="4s", content="旧库兼容"),
+    )
+    store.commit_turn(
+        handle,
+        TurnResponseRecord(
+            text="兄弟轮",
+            text_policy=TextPolicy.ALLOWED,
+            output_status=TurnOutputStatus.VISIBLE,
+            finish_reason="tool_calls",
+            parts=(
+                {"type": "text_ref", "start": 0, "end": 3, "origin": "model"},
+                {"type": "tool_ref", "execution_id": "exec_legacy_sib_0"},
+            ),
+            native_state={
+                "version": 1,
+                "blocks": [{"type": "text", "text": "SIB_NATIVE"}],
+            },
+            owner={"provider_id": "p", "protocol": "gemini", "wire_model": "m",
+                   "display_model": "m", "endpoint_fingerprint": "ef",
+                   "profile_fingerprint": "pf"},
+            search_summary={
+                "version": 1,
+                "queries": ["SIB_QUERY"],
+                "sources": [{"title": "S", "url": "https://example.com/sib"}],
+            },
+        ),
+        [
+            ToolDeclarationRecord(
+                execution_id="exec_legacy_sib_0",
+                call_index=0,
+                provider_call_id="call_legacy_sib_0",
+                tool_name="search_web",
+                arguments_json='{"q":"SIB_ARG"}',
+                arguments_omission_reason=None,
+            )
+        ],
+        [],
+        turn_id="turn_legacy_sib_0",
+    )
+    store.mark_tool_started(handle, "exec_legacy_sib_0")
+    store.finish_tool(
+        handle,
+        "exec_legacy_sib_0",
+        ToolResultRecord(content="SIB_RESULT", is_error=False, original_bytes=10),
+    )
+    store.commit_turn(
+        handle,
+        TurnResponseRecord(
+            text="被撤回轮",
+            text_policy=TextPolicy.ALLOWED,
+            output_status=TurnOutputStatus.VISIBLE,
+            finish_reason="stop",
+            parts=({"type": "text_ref", "start": 0, "end": 4, "origin": "model"},),
+        ),
+        [],
+        [],
+        turn_id="turn_legacy_sib_1",
+    )
+    store.close_loop(handle, LoopStatus.COMPLETED, None)
+
+    # Simulate a pre-upgrade DB row where only turn 1 was marked redacted.
+    with store._connect() as conn:
+        conn.execute(
+            "UPDATE agent_turns SET text_policy = 'redacted', "
+            "native_omission_reason = 'recall_cleanup' "
+            "WHERE turn_id = 'turn_legacy_sib_1'"
+        )
+        conn.commit()
+
+    loop = store.load_closed_loops("1001")[0]
+    sib = loop.turns[0]
+    assert sib.native_state is None
+    assert sib.native_omission_reason == "recall_cleanup"
+    assert sib.owner is None
+    assert sib.presentation is None
+    assert sib.search_summary is None
+    assert sib.tools[0].arguments_json is None
+    assert sib.tools[0].arguments_omission_reason == "recall_cleanup"
+    assert sib.tools[0].result is None
+    assert sib.tools[0].result_omission_reason == "recall_cleanup"
+    assert sib.tools[0].outbound_media == []
+
+    projected = project_loops([loop], target=None, protocol="gemini")
+    assert projected.decisions[0].path == PATH_STRUCTURED
+    assert projected.decisions[0].reason == "recall_cleanup"
+    assert all("SIB_RESULT" not in m.content for m in projected.messages)
+    assert all("SIB_QUERY" not in m.content for m in projected.messages)
+    assert all(
+        "SIB_ARG" not in json.dumps(tc.arguments_json, ensure_ascii=False)
+        for m in projected.messages
+        for tc in m.tool_calls
+    )

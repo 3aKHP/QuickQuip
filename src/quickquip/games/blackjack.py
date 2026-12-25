@@ -416,6 +416,7 @@ class BlackjackGame(BaseGame):
         )
 
     def _settle(self, key: str, s: _BJSession, reason: str) -> GameResult:
+        payout_started = False
         try:
             # Dealer plays: hit on 16, stand on 17
             while _score(s.dealer_cards) < self._config.dealer_stand_threshold:
@@ -430,13 +431,12 @@ class BlackjackGame(BaseGame):
 
             # Any player with blackjack beats dealer who doesn't have blackjack
             # Player with blackjack gets 1.5x their bet back
-
             names_map = display_names(key, (p.user_id for p in s.players))
+            payouts: list[tuple[str, int]] = []
             for p in s.players:
                 p_score = _score(p.cards)
                 p_bj = _is_blackjack(p.cards)
                 uid = p.user_id
-                gid = key
                 name = names_map[uid]
 
                 if p_score > 21:
@@ -450,16 +450,12 @@ class BlackjackGame(BaseGame):
                     # Dealer busts — natural blackjack still pays 3:2, ordinary hands 1:1
                     if p_bj:
                         bonus = int(p.bet * 1.5)
-                        win = p.bet + bonus
-                        if self._economy:
-                            self._economy.add_gold(uid, gid, win)
+                        payouts.append((uid, p.bet + bonus))
                         lines.append(
                             f"{name} [{_cards_str(p.cards)}] Blackjack! 庄家爆牌 — +{bonus} 💰"
                         )
                     else:
-                        win = p.bet * 2
-                        if self._economy:
-                            self._economy.add_gold(uid, gid, win)
+                        payouts.append((uid, p.bet * 2))
                         lines.append(
                             f"{name} [{_cards_str(p.cards)}] {p_score} 点 庄家爆牌 — +{p.bet} 💰"
                         )
@@ -467,11 +463,10 @@ class BlackjackGame(BaseGame):
 
                 if p_bj and not dealer_bj:
                     # Player blackjack beats dealer — 1.5x payout
-                    win = p.bet + int(p.bet * 1.5)
-                    if self._economy:
-                        self._economy.add_gold(uid, gid, win)
+                    bonus = int(p.bet * 1.5)
+                    payouts.append((uid, p.bet + bonus))
                     lines.append(
-                        f"{name} [{_cards_str(p.cards)}] Blackjack! — +{int(p.bet * 1.5)} 💰"
+                        f"{name} [{_cards_str(p.cards)}] Blackjack! — +{bonus} 💰"
                     )
                     continue
 
@@ -484,9 +479,7 @@ class BlackjackGame(BaseGame):
 
                 if p_score > dealer_score:
                     # Player wins
-                    win = p.bet * 2
-                    if self._economy:
-                        self._economy.add_gold(uid, gid, win)
+                    payouts.append((uid, p.bet * 2))
                     lines.append(
                         f"{name} [{_cards_str(p.cards)}] {p_score} > {dealer_score} 胜! "
                         f"— +{p.bet} 💰"
@@ -498,18 +491,30 @@ class BlackjackGame(BaseGame):
                     )
                 else:
                     # Push — refund
-                    if self._economy:
-                        self._economy.add_gold(uid, gid, p.bet)
+                    payouts.append((uid, p.bet))
                     lines.append(
                         f"{name} [{_cards_str(p.cards)}] {p_score} = {dealer_score} 平 "
                         f"— 退还 {p.bet} 💰"
                     )
+
+            payout_started = True
+            if self._economy:
+                for uid, win in payouts:
+                    self._economy.add_gold(uid, key, win)
 
             return GameResult(
                 reply="\n".join(lines),
                 finished=True,
                 rule_name="blackjack_settle",
             )
+        except BaseException:
+            if not payout_started and self._economy:
+                for p in s.players:
+                    try:
+                        self._economy.add_gold(p.user_id, key, p.bet)
+                    except Exception:
+                        pass
+            raise
         finally:
             self._sessions.pop(key, None)
 

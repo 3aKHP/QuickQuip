@@ -293,3 +293,54 @@ it('does not merge draft pricing into existing provider when renaming through a 
   ])
   wrapper.unmount()
 })
+
+it('rewrites and removes pricing for a unique unsaved provider id', async () => {
+  const savedClaude = {
+    id: 'claude',
+    protocol: 'claude',
+    models: [{ model: 'claude-sonnet-4-5', enabled: true, vision: true }],
+  }
+  const store = createPricingStore(
+    [
+      savedClaude,
+      {
+        id: 'draft-one',
+        protocol: 'claude',
+        models: [{ model: 'claude-sonnet-4-5', enabled: true, vision: true }],
+      },
+    ],
+    [
+      { provider_id: 'claude', model: 'claude-sonnet-4-5', input_per_mtok: 3, output_per_mtok: 15 },
+      { provider_id: 'draft-one', model: 'claude-sonnet-4-5', input_per_mtok: 1, output_per_mtok: 5 },
+    ],
+    [savedClaude],
+  )
+  const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  try {
+    const wrapper = mount(ProvidersPanel, {
+      global: { provide: { [LLM_CONFIG_STORE as symbol]: store } },
+    })
+
+    await wrapper.findAll('.provider-item')[1]!.trigger('click')
+    const idInput = wrapper.get<HTMLInputElement>('input[placeholder="my-provider"]')
+    await idInput.setValue('draft-two')
+
+    expect(store.document.value?.pricing as JsonObject[]).toEqual([
+      { provider_id: 'claude', model: 'claude-sonnet-4-5', input_per_mtok: 3, output_per_mtok: 15 },
+      { provider_id: 'draft-two', model: 'claude-sonnet-4-5', input_per_mtok: 1, output_per_mtok: 5 },
+    ])
+
+    const deleteBtn = wrapper.findAll('button').find(btn => btn.text().includes('删除渠道'))!
+    await deleteBtn.trigger('click')
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(confirmSpy.mock.calls[0]![0]).toContain('及其模型价格')
+    expect(store.document.value?.providers as JsonObject[]).toHaveLength(1)
+    expect(store.document.value?.pricing as JsonObject[]).toEqual([
+      { provider_id: 'claude', model: 'claude-sonnet-4-5', input_per_mtok: 3, output_per_mtok: 15 },
+    ])
+    wrapper.unmount()
+  } finally {
+    confirmSpy.mockRestore()
+  }
+})
