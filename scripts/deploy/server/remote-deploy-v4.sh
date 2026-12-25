@@ -400,6 +400,7 @@ finish() {
         Succeeded=1
     fi
     if [ "$Succeeded" = 0 ] && [ -n "$StorageBackup" ]; then
+        ServicesStopped=1
         compose "$Id" stop quickquip web-admin || exit 2
         compose "$Id" run --rm --no-deps web-admin python -m quickquip.llm.config_cli \
             migrate-storage --services-stopped --rollback "$StorageBackup" \
@@ -407,6 +408,7 @@ finish() {
     fi
     if [ "$Succeeded" = 0 ] && [ -n "$SyncOperation" ] && [ "$Changed" = 1 ] \
         && [ "$ConfigSyncProtocol" = 2 ]; then
+        ServicesStopped=1
         QUICKQUIP_ENV_FILE="$Incoming/shared/.env" compose "$Id" stop quickquip web-admin || exit 2
         shared_state restore "$Root" "$Backup" || exit 2
     fi
@@ -707,13 +709,29 @@ step "release complete: $Id ($VersionId)"
 deployment_hook "$Action" "$VersionId" "$Id"
 # Only collect completed deployments; never remove current, previous or baselines.
 touch "$Release/.complete" || step "cleanup pending: completion marker $Release"
+CurrentRelease="$(release_id current)"
+PreviousRelease="$(release_id previous)"
+ValidReleases=()
+while IFS= read -r -d '' marker; do
+    rel_dir="${marker%/.complete}"
+    stale="${rel_dir##*/}"
+    [[ "$stale" =~ ^[0-9]{8}-[0-9]{6}-[a-f0-9]{12}$ ]] || continue
+    target="$Root/releases/$stale"
+    [ "$rel_dir" = "$target" ] && [ -d "$target" ] && [ ! -L "$target" ] || continue
+    ValidReleases+=("$stale")
+done < <(find "$Root/releases" -mindepth 2 -maxdepth 2 -name .complete -print0)
 count=0
-while IFS= read -r stale; do
-    count=$((count + 1))
-    [ "$count" -gt "$Keep" ] || continue
-    [ "$stale" != "$Id" ] && [ "$stale" != "$Prev" ] || continue
-    rm -rf "$Root/releases/$stale" \
-        || sudo -n rm -rf "$Root/releases/$stale" \
-        || { step "cleanup pending: $Root/releases/$stale"; continue; }
-    docker rmi "quickquip-app:$stale" >/dev/null 2>&1 || true
-done < <(find "$Root/releases" -mindepth 2 -maxdepth 2 -name .complete -printf '%h\n' | sort -r | sed 's|.*/||')
+if [ "${#ValidReleases[@]}" -gt 0 ]; then
+    while IFS= read -r -d '' stale; do
+        count=$((count + 1))
+        [ "$count" -gt "$Keep" ] || continue
+        [ "$stale" != "$Id" ] && [ "$stale" != "$Prev" ] \
+            && [ "$stale" != "$CurrentRelease" ] && [ "$stale" != "$PreviousRelease" ] || continue
+        target="$Root/releases/$stale"
+        [ -d "$target" ] && [ ! -L "$target" ] || continue
+        rm -rf -- "$target" \
+            || sudo -n rm -rf -- "$target" \
+            || { step "cleanup pending: $target"; continue; }
+        docker rmi "quickquip-app:$stale" >/dev/null 2>&1 || true
+    done < <(printf '%s\0' "${ValidReleases[@]}" | LC_ALL=C sort -zr)
+fi
