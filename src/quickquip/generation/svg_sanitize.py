@@ -52,12 +52,7 @@ _STRIPPED_ELEMENTS = frozenset({
 _TEXT_CONTAINER_ELEMENTS = frozenset({"text", "title", "desc"})
 _INLINE_TEXT_ELEMENTS = frozenset({"tspan", "textpath"})
 _NUMBER_SPLIT_RE = re.compile(r"[,\s]+")
-_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_CSS_LINE_CONT_RE = re.compile(r"\\\n")
-_CSS_HEX_ESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?")
-_CSS_CHAR_ESCAPE_RE = re.compile(r"\\([^\"'\\\n])")
-_CSS_URL_CALL_RE = re.compile(r"url\(", re.IGNORECASE)
-_CSS_IMPORT_RE = re.compile(r"@import\b", re.IGNORECASE)
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 class SvgSanitizeError(ValueError):
@@ -148,82 +143,161 @@ def _parse_svg_root(svg: str) -> ET.Element:
     return root
 
 
-def _normalize_css_for_check(css: str) -> str:
-    normalized = css.replace("\r\n", "\n").replace("\r", "\n")
-    normalized = _CSS_COMMENT_RE.sub("", normalized)
-    normalized = _CSS_LINE_CONT_RE.sub("", normalized)
-
-    def _hex_repl(match: re.Match[str]) -> str:
-        code = int(match.group(1), 16)
-        if 0 < code <= 0x10FFFF:
-            return chr(code)
-        return ""
-
-    normalized = _CSS_HEX_ESCAPE_RE.sub(_hex_repl, normalized)
-    return _CSS_CHAR_ESCAPE_RE.sub(r"\1", normalized)
+def _is_css_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in ("-", "_") or ord(ch) >= 0x80
 
 
-def _scan_css_urls(normalized: str, *, context: str) -> None:
-    """Quote/escape-aware ``url(`` scanner that fails closed on unclosed or non-fragment targets."""
-    pos = 0
-    length = len(normalized)
-    while True:
-        match = _CSS_URL_CALL_RE.search(normalized, pos)
-        if match is None:
-            return
-        idx = match.end()
-        while idx < length and normalized[idx] in " \t\n\f":
+def _consume_css_escape(
+    text: str, idx: int, length: int, *, context: str
+) -> tuple[str, int]:
+    """Decode one CSS backslash escape starting at ``text[idx] == '\\\\'``."""
+    if idx + 1 >= length:
+        raise SvgSanitizeError(f"{context} 存在悬空的转义反斜杠")
+    nxt = text[idx + 1]
+    if nxt == "\n":
+        return "", idx + 2
+    if nxt in _HEX_DIGITS:
+        end = idx + 1
+        while end < length and end < idx + 7 and text[end] in _HEX_DIGITS:
+            end += 1
+        code = int(text[idx + 1:end], 16)
+        if end < length and text[end] in " \t\n":
+            end += 1
+        if 0 < code <= 0x10FFFF and not (0xD800 <= code <= 0xDFFF):
+            return chr(code), end
+        return "\ufffd", end
+    return nxt, idx + 2
+
+
+def _skip_css_ws_and_comments(
+    text: str, idx: int, length: int, *, context: str
+) -> int:
+    while idx < length:
+        if text[idx] in " \t\n":
             idx += 1
-        if idx >= length:
-            raise SvgSanitizeError(f"{context} 存在未闭合的 url(...) 引用")
-        quote = normalized[idx]
-        if quote in ('"', "'"):
-            idx += 1
-            start = idx
-            closed = False
-            while idx < length:
-                ch = normalized[idx]
-                if ch == "\\":
-                    idx += 2
-                    continue
-                if ch == quote:
-                    closed = True
-                    break
-                idx += 1
-            if not closed:
-                raise SvgSanitizeError(f"{context} 存在未闭合的 url(...) 引号")
-            target = normalized[start:idx].strip()
-            idx += 1
-            while idx < length and normalized[idx] in " \t\n\f":
-                idx += 1
-            if idx >= length or normalized[idx] != ")":
-                raise SvgSanitizeError(f"{context} 存在格式非法的 url(...) 引用")
-            pos = idx + 1
+        elif text.startswith("/*", idx):
+            end = text.find("*/", idx + 2)
+            if end < 0:
+                raise SvgSanitizeError(f"{context} 存在未闭合的注释")
+            idx = end + 2
         else:
-            start = idx
-            closed = False
-            while idx < length:
-                ch = normalized[idx]
-                if ch == "\\":
-                    idx += 2
-                    continue
-                if ch == ")":
-                    closed = True
-                    break
-                idx += 1
-            if not closed:
-                raise SvgSanitizeError(f"{context} 存在未闭合的 url(...) 引用")
-            target = normalized[start:idx].strip()
-            pos = idx + 1
-        if not target.startswith("#"):
-            raise SvgSanitizeError(f"{context} 不允许非文内片段的 url(...) 引用")
+            break
+    return idx
+
+
+def _consume_css_string(
+    text: str, idx: int, length: int, *, context: str
+) -> tuple[str, int]:
+    """Consume a single/double quoted CSS string in one pass without re-scanning."""
+    quote = text[idx]
+    idx += 1
+    buf: list[str] = []
+    while idx < length:
+        ch = text[idx]
+        if ch == "\\":
+            decoded, idx = _consume_css_escape(text, idx, length, context=context)
+            buf.append(decoded)
+        elif ch == quote:
+            return "".join(buf), idx + 1
+        elif ch == "\n":
+            raise SvgSanitizeError(f"{context} 字符串存在未转义换行")
+        else:
+            buf.append(ch)
+            idx += 1
+    raise SvgSanitizeError(f"{context} 存在未闭合的字符串")
+
+
+def _consume_css_ident(
+    text: str, idx: int, length: int, *, context: str
+) -> tuple[str, int]:
+    buf: list[str] = []
+    while idx < length:
+        ch = text[idx]
+        if _is_css_ident_char(ch):
+            buf.append(ch)
+            idx += 1
+        elif ch == "\\":
+            decoded, idx = _consume_css_escape(text, idx, length, context=context)
+            buf.append(decoded)
+        else:
+            break
+    return "".join(buf), idx
+
+
+def _consume_css_url_arg(
+    text: str, idx: int, length: int, *, context: str
+) -> tuple[str, int]:
+    """Consume the argument of ``url(...)`` starting immediately after ``(``."""
+    idx = _skip_css_ws_and_comments(text, idx, length, context=context)
+    if idx >= length:
+        raise SvgSanitizeError(f"{context} 存在未闭合的 url(...) 引用")
+    if text[idx] in ('"', "'"):
+        target, idx = _consume_css_string(text, idx, length, context=context)
+        idx = _skip_css_ws_and_comments(text, idx, length, context=context)
+        if idx >= length or text[idx] != ")":
+            raise SvgSanitizeError(f"{context} 存在格式非法的 url(...) 引用")
+        return target, idx + 1
+    buf: list[str] = []
+    saw_ws = False
+    while idx < length:
+        ch = text[idx]
+        if ch == ")":
+            return "".join(buf), idx + 1
+        if ch in " \t\n":
+            saw_ws = True
+            idx = _skip_css_ws_and_comments(text, idx, length, context=context)
+            continue
+        if saw_ws or ch in ('"', "'", "("):
+            raise SvgSanitizeError(f"{context} 存在格式非法的 url(...) 引用")
+        if ch == "\\":
+            decoded, idx = _consume_css_escape(text, idx, length, context=context)
+            buf.append(decoded)
+        else:
+            buf.append(ch)
+            idx += 1
+    raise SvgSanitizeError(f"{context} 存在未闭合的 url(...) 引用")
 
 
 def _validate_css(css: str, *, context: str) -> None:
-    normalized = _normalize_css_for_check(css)
-    if _CSS_IMPORT_RE.search(normalized):
-        raise SvgSanitizeError(f"{context} 不允许 @import 规则")
-    _scan_css_urls(normalized, context=context)
+    """Single-pass quote-aware CSS tokenizer blocking ``@import`` and non-``#`` ``url(...)``."""
+    text = css.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
+    idx = 0
+    length = len(text)
+    prev_at = False
+    while idx < length:
+        ch = text[idx]
+        if ch in " \t\n":
+            prev_at = False
+            idx += 1
+            continue
+        if text.startswith("/*", idx):
+            end = text.find("*/", idx + 2)
+            if end < 0:
+                raise SvgSanitizeError(f"{context} 存在未闭合的注释")
+            prev_at = False
+            idx = end + 2
+            continue
+        if ch in ('"', "'"):
+            _, idx = _consume_css_string(text, idx, length, context=context)
+            prev_at = False
+            continue
+        if ch == "@":
+            prev_at = True
+            idx += 1
+            continue
+        if _is_css_ident_char(ch) or ch == "\\":
+            ident, idx = _consume_css_ident(text, idx, length, context=context)
+            lowered = ident.lower()
+            if prev_at and lowered == "import":
+                raise SvgSanitizeError(f"{context} 不允许 @import 规则")
+            if lowered == "url" and idx < length and text[idx] == "(":
+                target, idx = _consume_css_url_arg(text, idx + 1, length, context=context)
+                if not target.strip().startswith("#"):
+                    raise SvgSanitizeError(f"{context} 不允许非文内片段的 url(...) 引用")
+            prev_at = False
+            continue
+        prev_at = False
+        idx += 1
 
 
 def _parse_finite_float(raw: str, label: str) -> float:
@@ -324,8 +398,8 @@ def _sanitize_element(elem: ET.Element) -> None:
         if local_attr == "style":
             _validate_css(value, context="style 属性")
             continue
-        normalized_value = _normalize_css_for_check(value).lower()
-        if "url(" in normalized_value or "@import" in normalized_value:
+        low = value.lower()
+        if any(tok in low for tok in ("url", "import", "\\", "@", "/*")):
             _validate_css(value, context=f"{local_attr} 属性")
 
     for child in list(elem):

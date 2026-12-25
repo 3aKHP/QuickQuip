@@ -326,9 +326,11 @@ async def test_memory_member_per_group_cap_50(llm_service):
 
 def test_svg_sanitizer_xml_hardening_and_tspan_merge():
     ns = 'xmlns="http://www.w3.org/2000/svg"'
-    # Rejects CSS @import and non-# url() including comment obfuscation
+    # Rejects CSS @import (including hex-escape and comment-prefixed) and non-# url()
     with pytest.raises(SvgSanitizeError):
-        sanitize_svg(f"<svg {ns}><style>@im/*x*/port \"a.css\";</style></svg>")
+        sanitize_svg(f"<svg {ns}><style>@im\\70ort \"a.css\";</style></svg>")
+    with pytest.raises(SvgSanitizeError):
+        sanitize_svg(f"<svg {ns}><style>/*x*/@import \"a.css\";</style></svg>")
     with pytest.raises(SvgSanitizeError):
         sanitize_svg(f'<svg {ns}><rect style="fill:url(http://evil/x)"/></svg>')
     # Strips <image>, <video>, <iframe>
@@ -627,6 +629,26 @@ def test_b2_b3_s1_svg_anchor_text_css_bypasses_and_filter_units():
     # B3: nested element inside <style> rejected
     with pytest.raises(SvgSanitizeError, match="嵌套"):
         sanitize_svg(f"<svg {ns}><style><g/>@import 'x';</style></svg>")
+    # B3-residual: "/*" inside quoted string must not swallow following @import/url()
+    with pytest.raises(SvgSanitizeError):
+        sanitize_svg(
+            f'<svg {ns}><style>--a {{ content: "/*"; }} '
+            '@import "https://evil.example/x.css"; '
+            'rect { fill: url("file:///etc/passwd"); --b: "*/"; }</style></svg>'
+        )
+    # B3-residual: \5c hex-escaped backslash must not desynchronize url() quoting
+    with pytest.raises(SvgSanitizeError):
+        sanitize_svg(
+            f'<svg {ns}><style>.x {{ fill: url("#\\5c "); '
+            'filter: url(file:///etc/passwd#f); --x: ")"; }</style></svg>'
+        )
+    # Legitimate fragment url() and comment-like string content remain accepted
+    ok_style = sanitize_svg(
+        f'<svg {ns}><style>.x {{ fill: url("#grad-1"); content: "/* ok */"; }}</style>'
+        '<rect fill="url(#grad-1)"/></svg>'
+    )
+    assert 'url("#grad-1")' in ok_style
+    assert 'url(#grad-1)' in ok_style
     # B3: escaped quote and \75\r\n hex escape url() bypasses rejected
     with pytest.raises(SvgSanitizeError):
         sanitize_svg(
