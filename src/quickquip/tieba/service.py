@@ -170,7 +170,19 @@ class TiebaService:
                     threads = await self.crawler.collect_threads(
                         selected_forum, on_progress=on_progress
                     )
-                except Exception as exc:
+                except BaseException as exc:
+                    if not isinstance(exc, Exception):
+                        message = (
+                            "同步已取消"
+                            if isinstance(exc, asyncio.CancelledError)
+                            else f"同步中断：{type(exc).__name__}"
+                        )
+                        self.store.record_sync_failure(
+                            selected_forum, message, login_required=False
+                        )
+                        if on_progress:
+                            on_progress(f"✗ {selected_forum}吧 {message}")
+                        raise
                     message, status, login_required, wrap = self._classify_sync_error(exc)
                     self.store.record_sync_failure(
                         selected_forum, message, login_required=login_required
@@ -260,7 +272,19 @@ class TiebaService:
 
     async def peek_random_thread(self, forum_keyword: str) -> TiebaThread | None:
         """现爬指定吧首页，随机返回一个帖子，不写入 pool。"""
-        threads = await self.crawler.collect_threads(forum_keyword, limit=5)
+        selected_forums = self.resolve_forum_keywords(forum_keyword, require_enabled=False)
+        if not selected_forums:
+            raise TiebaServiceError("请在 config/tieba.toml 中设置 forum_keywords")
+        target_forum = selected_forums[0]
+        if self._sync_lock.locked():
+            raise TiebaServiceError("贴吧采集进行中，请稍后再试")
+        async with self._sync_lock:
+            try:
+                threads = await self.crawler.collect_threads(target_forum, limit=5)
+            except TiebaServiceError:
+                raise
+            except PLAYWRIGHT_ERROR_TYPES as exc:
+                raise TiebaServiceError(f"Playwright 访问失败：{exc}") from exc
         valid = [t for t in threads if t.cover_image_url or t.image_urls]
         if valid:
             return random.choice(valid)

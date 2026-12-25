@@ -105,15 +105,26 @@ class McpLifecycleMixin:
         manager.write_status_file()
 
     async def ensure_mcp_ready(self, force: bool = False, force_pull: bool = False) -> None:
+        pulled_config = None
+        pull_errors = None
+        if force_pull and (force or self.is_mcp_dirty()) and self.config.mcp.enabled:
+            pulled_config = self.config.mcp
+            pull_errors = await self.mcp_manager.pull_docker_images(pulled_config)
         async with self._mcp_lock:
             if not force and not self.is_mcp_dirty():
                 self._register_mcp_tools()
                 return
             manager = self.mcp_manager
+            same_config = pulled_config is not None and self.config.mcp == pulled_config
+            sync_kwargs: dict[str, object] = {"force_pull": force_pull}
+            if same_config:
+                sync_kwargs["pre_pulled"] = True
+                if pull_errors:
+                    sync_kwargs["pull_errors"] = pull_errors
             if force and manager.needs_refresh:
-                await manager.sync(self.config.mcp, force_pull=force_pull, force=True)
+                await manager.sync(self.config.mcp, force=True, **sync_kwargs)
             else:
-                await manager.sync(self.config.mcp, force_pull=force_pull)
+                await manager.sync(self.config.mcp, **sync_kwargs)
             self._register_mcp_tools()
             self._mcp_dirty = False
 

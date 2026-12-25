@@ -385,3 +385,42 @@ def test_failed_thread_write_rolls_back_sync(tmp_path: Path):
     assert state.last_sync_status == "running"
     assert state.last_sync_completed_at == 0
     assert state.threads == {}
+
+
+def test_store_connect_retries_extended_sqlite_busy_code(tmp_path: Path, monkeypatch):
+    from quickquip.common import sqlite_utils
+
+    busy_recovery = sqlite3.SQLITE_BUSY | (1 << 8)  # SQLITE_BUSY_RECOVERY
+    real_connect = sqlite3.connect
+    attempts = {"count": 0}
+
+    class _FlakyConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args, **kwargs):
+            if "journal_mode=WAL" in sql and attempts["count"] < 2:
+                attempts["count"] += 1
+                err = sqlite3.OperationalError("database is locked")
+                err.sqlite_errorcode = busy_recovery
+                raise err
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(sqlite_utils.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "quickquip.tieba.store.sqlite3.connect",
+        lambda *a, **kw: _FlakyConn(real_connect(*a, **kw)),
+    )
+    store = TiebaStore(tmp_path / "pool.db")
+    store.load()
+    assert attempts["count"] == 2

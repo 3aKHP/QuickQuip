@@ -11,8 +11,9 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from os.path import lexists
 from pathlib import Path
-from time import monotonic, sleep, time
+from time import time
 
+from quickquip.common.sqlite_utils import enable_wal
 from quickquip.tieba.config import normalize_forum_keyword, normalize_forum_keywords
 
 
@@ -157,19 +158,15 @@ class TiebaStore:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         with closing(sqlite3.connect(self.path)) as conn:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 5000")
             # Concurrent first opens can collide during the switch to WAL before SQLite
-            # invokes its busy handler.
-            deadline = monotonic() + 5
-            while True:
-                try:
-                    conn.execute("PRAGMA journal_mode = WAL").fetchone()
-                    break
-                except sqlite3.OperationalError as exc:
-                    if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or monotonic() >= deadline:
-                        raise
-                    sleep(0.01)
-            conn.execute("PRAGMA synchronous = NORMAL")
+            # invokes its busy handler; enable_wal handles extended SQLITE_BUSY_* codes.
+            enable_wal(
+                conn,
+                busy_timeout_ms=5000,
+                retry_attempts=500,
+                retry_delay=0.01,
+                synchronous="NORMAL",
+            )
             conn.execute("PRAGMA foreign_keys = ON")
             self._initialize(conn)
             yield conn

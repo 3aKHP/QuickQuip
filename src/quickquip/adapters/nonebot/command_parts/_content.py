@@ -38,9 +38,19 @@ async def _resolve_forward_content(
         fwd_id = seg.data.get("id", "")
         if fwd_id:
             try:
-                raw_nodes = await bot.get_forward_msg(message_id=fwd_id) or []
+                result = await bot.get_forward_msg(message_id=fwd_id)
             except Exception:
                 return "", []
+            if isinstance(result, dict):
+                raw_nodes = result.get("messages") or []
+            elif hasattr(result, "messages"):
+                raw_nodes = result.messages or []
+            elif isinstance(result, list):
+                raw_nodes = result
+            else:
+                raw_nodes = []
+    if not isinstance(raw_nodes, (list, tuple)):
+        return "", []
     texts: list[str] = []
     urls: list[str] = []
     for node in raw_nodes:

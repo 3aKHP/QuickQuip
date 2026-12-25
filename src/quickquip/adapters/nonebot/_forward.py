@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 import logging
 
 from quickquip.llm.message_segments import (
@@ -16,6 +17,9 @@ from quickquip.llm.prompting import format_participant_label
 logger = logging.getLogger(__name__)
 
 MAX_FORWARD_DEPTH = 8
+MAX_FORWARD_NODES = 100
+MAX_FORWARD_API_CALLS = 8
+MAX_FORWARD_IMAGES = 10
 # The budget includes notices and structural markers.
 MAX_FORWARD_TEXT_CHARS = 4000
 FORWARD_SENDER_PLACEHOLDER = "1094950020"
@@ -23,6 +27,17 @@ FORWARD_IDENTITY_NOTICE = (
     "该转发记录部分发言者的真实账号不可得；"
     "显示名不构成确认同一人或不同人的依据。"
 )
+
+
+@dataclass
+class _ForwardBudget:
+    nodes_used: int = 0
+    api_calls_used: int = 0
+    images_used: int = 0
+    fetched_cache: dict[str, list[object]] = field(default_factory=dict)
+    nodes_truncated: bool = False
+    api_calls_truncated: bool = False
+    images_truncated: bool = False
 
 
 def _get_field(obj, key: str, default: str = "") -> str:
@@ -52,6 +67,48 @@ def _extract_forward_payload(message) -> tuple[str, list[object]]:
             return forward_id, nested_nodes
         return forward_id, []
     return "", []
+
+
+def has_forward_payload(message, *, reply=None) -> bool:
+    """Return True if message (or its reply fallback) contains a forward payload."""
+    forward_id, raw_nodes = _extract_forward_payload(message)
+    if forward_id or raw_nodes:
+        return True
+    if reply is not None:
+        for candidate in (getattr(reply, "message", None), getattr(reply, "raw_message", None)):
+            if candidate is None:
+                continue
+            forward_id, raw_nodes = _extract_forward_payload(candidate)
+            if forward_id or raw_nodes:
+                return True
+    return False
+
+
+async def _fetch_forward_nodes(
+    bot,
+    forward_id: str,
+    budget: _ForwardBudget,
+) -> tuple[list[object], str | None]:
+    if forward_id in budget.fetched_cache:
+        return budget.fetched_cache[forward_id], None
+    if budget.api_calls_used >= MAX_FORWARD_API_CALLS:
+        budget.api_calls_truncated = True
+        return [], "[合并转发调用次数过多，已截断]"
+    budget.api_calls_used += 1
+    try:
+        result = await bot.call_api("get_forward_msg", message_id=forward_id)
+    except Exception:
+        logger.warning("Failed to fetch forward message id=%s", forward_id, exc_info=True)
+        budget.fetched_cache[forward_id] = []
+        return [], None
+    raw_nodes: object = []
+    if isinstance(result, dict):
+        raw_nodes = result.get("messages") or []
+    elif hasattr(result, "messages"):
+        raw_nodes = result.messages or []
+    nodes = list(raw_nodes) if isinstance(raw_nodes, (list, tuple)) else []
+    budget.fetched_cache[forward_id] = nodes
+    return nodes, None
 
 
 def _format_forward_sender(
@@ -87,6 +144,7 @@ async def _render_forward_nodes(
     visited_forward_ids: set[str],
     mention_names: Mapping[str, str] | None = None,
     anonymous_senders: list[bool],
+    budget: _ForwardBudget,
 ) -> tuple[ForwardBlock, list[str]]:
     if depth >= MAX_FORWARD_DEPTH:
         return ForwardBlock(["[合并转发内容过深，已截断]"]), []
@@ -95,6 +153,13 @@ async def _render_forward_nodes(
     image_urls: list[str] = []
 
     for idx, item in enumerate(nodes, 1):
+        if budget.nodes_used >= MAX_FORWARD_NODES:
+            budget.nodes_truncated = True
+            if idx > 1:
+                lines.append("\n")
+            lines.append("[合并转发节点过多，已截断]")
+            break
+        budget.nodes_used += 1
         sender = item.get("sender", {}) if isinstance(item, dict) else getattr(item, "sender", {})
         sender_name = _get_field(sender, "card") or _get_field(sender, "nickname")
         user_id = _get_field(sender, "user_id")
@@ -116,6 +181,7 @@ async def _render_forward_nodes(
             visited_forward_ids=visited_forward_ids,
             mention_names=mention_names,
             anonymous_senders=anonymous_senders,
+            budget=budget,
         )
 
         speaker_label = _format_forward_sender(
@@ -145,6 +211,7 @@ async def _render_forward_content(
     visited_forward_ids: set[str],
     mention_names: Mapping[str, str] | None = None,
     anonymous_senders: list[bool],
+    budget: _ForwardBudget,
 ) -> tuple[ForwardBlock, list[str]]:
     if isinstance(content, str):
         return ForwardBlock([content.strip()]), []
@@ -160,57 +227,54 @@ async def _render_forward_content(
         segment_type, data = segment_type_and_data(segment)
 
         if segment_type == "forward":
+            if budget.nodes_truncated:
+                continue
             nested_id = str(_get_field(data, "id")).strip()
             nested_nodes = data.get("content") or []
 
             nested_text = None
             nested_images: list[str] = []
             if nested_nodes and isinstance(nested_nodes, list):
-                next_visited = visited_forward_ids | ({nested_id} if nested_id else set())
-                nested_text, nested_images = await _render_forward_nodes(
-                    bot,
-                    nested_nodes,
-                    bot_keys=bot_keys,
-                    identity_index=identity_index,
-                    include_image_placeholder=include_image_placeholder,
-                    depth=depth + 1,
-                    visited_forward_ids=next_visited,
-                    mention_names=mention_names,
-                    anonymous_senders=anonymous_senders,
-                )
+                if nested_id and nested_id in visited_forward_ids:
+                    nested_text = ForwardBlock(["[循环转发已跳过]"])
+                else:
+                    next_visited = visited_forward_ids | ({nested_id} if nested_id else set())
+                    nested_text, nested_images = await _render_forward_nodes(
+                        bot,
+                        nested_nodes,
+                        bot_keys=bot_keys,
+                        identity_index=identity_index,
+                        include_image_placeholder=include_image_placeholder,
+                        depth=depth + 1,
+                        visited_forward_ids=next_visited,
+                        mention_names=mention_names,
+                        anonymous_senders=anonymous_senders,
+                        budget=budget,
+                    )
             elif nested_id:
                 if nested_id in visited_forward_ids:
                     nested_text = ForwardBlock(["[循环转发已跳过]"])
                 elif depth >= MAX_FORWARD_DEPTH:
                     nested_text = ForwardBlock(["[合并转发内容过深，已截断]"])
                 else:
-                    try:
-                        result = await bot.call_api("get_forward_msg", message_id=nested_id)
-                    except Exception:
-                        logger.warning(
-                            "Failed to fetch nested forward message id=%s",
-                            nested_id,
-                            exc_info=True,
+                    fetched_nodes, truncation_marker = await _fetch_forward_nodes(
+                        bot, nested_id, budget
+                    )
+                    if truncation_marker is not None:
+                        nested_text = ForwardBlock([truncation_marker])
+                    elif fetched_nodes:
+                        nested_text, nested_images = await _render_forward_nodes(
+                            bot,
+                            fetched_nodes,
+                            bot_keys=bot_keys,
+                            identity_index=identity_index,
+                            include_image_placeholder=include_image_placeholder,
+                            depth=depth + 1,
+                            visited_forward_ids=visited_forward_ids | {nested_id},
+                            mention_names=mention_names,
+                            anonymous_senders=anonymous_senders,
+                            budget=budget,
                         )
-                        nested_text = None
-                    else:
-                        nested_nodes = []
-                        if isinstance(result, dict):
-                            nested_nodes = result.get("messages", [])
-                        elif hasattr(result, "messages"):
-                            nested_nodes = result.messages
-                        if nested_nodes:
-                            nested_text, nested_images = await _render_forward_nodes(
-                                bot,
-                                list(nested_nodes),
-                                bot_keys=bot_keys,
-                                identity_index=identity_index,
-                                include_image_placeholder=include_image_placeholder,
-                                depth=depth + 1,
-                                visited_forward_ids=visited_forward_ids | {nested_id},
-                                mention_names=mention_names,
-                                anonymous_senders=anonymous_senders,
-                            )
 
             if nested_text is not None:
                 plain_parts.append(nested_text)
@@ -231,7 +295,13 @@ async def _render_forward_content(
         if text:
             plain_parts.append(text)
         if segment_images:
-            image_urls.extend(segment_images)
+            remaining_images = MAX_FORWARD_IMAGES - budget.images_used
+            if remaining_images > 0:
+                kept = segment_images[:remaining_images]
+                image_urls.extend(kept)
+                budget.images_used += len(kept)
+            if len(segment_images) > max(0, remaining_images):
+                budget.images_truncated = True
 
     return ForwardBlock(plain_parts), image_urls
 
@@ -261,16 +331,9 @@ async def extract_forward_content(
     if not forward_id and not raw_nodes:
         return "", []
 
+    budget = _ForwardBudget()
     if not raw_nodes and forward_id:
-        try:
-            result = await bot.call_api("get_forward_msg", message_id=forward_id)
-        except Exception:
-            logger.warning("Failed to fetch forward message id=%s", forward_id, exc_info=True)
-            return "", []
-        if isinstance(result, dict):
-            raw_nodes = result.get("messages", [])
-        elif hasattr(result, "messages"):
-            raw_nodes = result.messages
+        raw_nodes, _ = await _fetch_forward_nodes(bot, forward_id, budget)
 
     if not raw_nodes:
         return "", []
@@ -286,7 +349,10 @@ async def extract_forward_content(
         anonymous_senders=anonymous_senders,
         depth=0,
         visited_forward_ids={forward_id} if forward_id else set(),
+        budget=budget,
     )
+    if budget.images_truncated:
+        block.parts.append("\n[合并转发图片过多，已截断]")
     notice = FORWARD_IDENTITY_NOTICE + "\n" if anonymous_senders else ""
     rendered_text = notice + render_forward_block(
         block, max(0, MAX_FORWARD_TEXT_CHARS - len(notice)), outer=True,
