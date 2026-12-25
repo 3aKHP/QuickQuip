@@ -235,7 +235,8 @@ it('preserves existing provider pricing when removing a duplicate unsaved provid
     [{ provider_id: 'claude', model: 'claude-sonnet-4-5', input_per_mtok: 3, output_per_mtok: 15 }],
     [savedClaude],
   )
-  const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  const confirmSpy = vi.fn((_message?: string) => true)
+  vi.stubGlobal('confirm', confirmSpy)
   try {
     const wrapper = mount(ProvidersPanel, {
       global: { provide: { [LLM_CONFIG_STORE as symbol]: store } },
@@ -253,7 +254,7 @@ it('preserves existing provider pricing when removing a duplicate unsaved provid
     ])
     wrapper.unmount()
   } finally {
-    confirmSpy.mockRestore()
+    vi.unstubAllGlobals()
   }
 })
 
@@ -315,7 +316,8 @@ it('rewrites and removes pricing for a unique unsaved provider id', async () => 
     ],
     [savedClaude],
   )
-  const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  const confirmSpy = vi.fn((_message?: string) => true)
+  vi.stubGlobal('confirm', confirmSpy)
   try {
     const wrapper = mount(ProvidersPanel, {
       global: { provide: { [LLM_CONFIG_STORE as symbol]: store } },
@@ -341,6 +343,6 @@ it('rewrites and removes pricing for a unique unsaved provider id', async () => 
     ])
     wrapper.unmount()
   } finally {
-    confirmSpy.mockRestore()
+    vi.unstubAllGlobals()
   }
 })
