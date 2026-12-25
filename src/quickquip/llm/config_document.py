@@ -372,8 +372,13 @@ def environment_references(doc: dict) -> list[str]:
             for key, child in value.items():
                 if in_provider and key == "responses_instructions_placeholder":
                     continue
-                if key == "api_key_env" and child:
-                    found.add(child)
+                if (
+                    in_provider
+                    and key == "api_key_env"
+                    and isinstance(child, str)
+                    and child.strip()
+                ):
+                    found.add(child.strip())
                 if at_root and key == "providers" and isinstance(child, list):
                     for provider in child:
                         visit(provider, in_provider=True)

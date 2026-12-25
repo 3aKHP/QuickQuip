@@ -538,3 +538,235 @@ async def test_budget_retry_reuses_frozen_tools_and_static_system(
     assert len(assemblies) >= 2
     assert all(request.tools == assemblies[0].tools for request in [*assemblies, *requests])
     assert all(request.system_prompt == assemblies[0].system_prompt for request in requests)
+
+
+async def test_delete_turn_clears_loop_wide_non_public_evidence_without_bumping_generation(
+    tmp_path: Path,
+):
+    from quickquip.llm.agent_records import (
+        DeliveryKind,
+        DeliveryPlanItem,
+        LoopStatus,
+        TextPolicy,
+        ToolDeclarationRecord,
+        ToolResultRecord,
+        TriggerKind,
+        TurnOutputStatus,
+        TurnResponseRecord,
+    )
+    from quickquip.llm.store_parts.agent_records import UserTriggerPayload
+
+    service = _store_service(tmp_path)
+    store = service.store
+    gen_before, _ = store.agent_scope_state("1001")
+    handle = store.begin_loop(
+        "1001",
+        gen_before,
+        TriggerKind.GROUP_DIRECT,
+        UserTriggerPayload(user_id="4004", sender_name="4s", content="查两轮"),
+    )
+    t0 = store.commit_turn(
+        handle,
+        TurnResponseRecord(
+            text="第一轮敏感回复",
+            text_policy=TextPolicy.ALLOWED,
+            output_status=TurnOutputStatus.VISIBLE,
+            finish_reason="tool_calls",
+            parts=(
+                {"type": "text_ref", "start": 0, "end": 7, "origin": "model"},
+                {"type": "tool_ref", "execution_id": "exec_lw_0"},
+            ),
+            native_state={
+                "version": 1,
+                "blocks": [{"type": "text", "text": "第一轮敏感回复"}],
+            },
+            owner={"provider_id": "p", "protocol": "claude", "wire_model": "m",
+                   "display_model": "m", "endpoint_fingerprint": "ef",
+                   "profile_fingerprint": "pf"},
+        ),
+        [
+            ToolDeclarationRecord(
+                execution_id="exec_lw_0",
+                call_index=0,
+                provider_call_id="call_lw_0",
+                tool_name="search_web",
+                arguments_json='{"q":"secret0"}',
+                arguments_omission_reason=None,
+            )
+        ],
+        [
+            DeliveryPlanItem(
+                delivery_id="dlv_lw_0",
+                kind=DeliveryKind.TEXT_CHUNK,
+                turn_id="turn_lw_0",
+                chunk_index=0,
+                source_start=0,
+                source_end=7,
+            )
+        ],
+        turn_id="turn_lw_0",
+    )
+    store.mark_tool_started(handle, "exec_lw_0")
+    store.finish_tool(
+        handle,
+        "exec_lw_0",
+        ToolResultRecord(content="RESULT_0", is_error=False, original_bytes=8),
+    )
+
+    store.commit_turn(
+        handle,
+        TurnResponseRecord(
+            text="第二轮回复",
+            text_policy=TextPolicy.ALLOWED,
+            output_status=TurnOutputStatus.VISIBLE,
+            finish_reason="tool_calls",
+            parts=(
+                {"type": "text_ref", "start": 0, "end": 5, "origin": "model"},
+                {"type": "tool_ref", "execution_id": "exec_lw_1"},
+            ),
+            native_state={
+                "version": 1,
+                "blocks": [{"type": "text", "text": "第二轮回复"}],
+            },
+            owner={"provider_id": "p", "protocol": "claude", "wire_model": "m",
+                   "display_model": "m", "endpoint_fingerprint": "ef",
+                   "profile_fingerprint": "pf"},
+            search_summary={
+                "version": 1,
+                "queries": ["secret query"],
+                "sources": [{"title": "S", "url": "https://example.com/s"}],
+            },
+        ),
+        [
+            ToolDeclarationRecord(
+                execution_id="exec_lw_1",
+                call_index=0,
+                provider_call_id="call_lw_1",
+                tool_name="search_web",
+                arguments_json='{"q":"secret1"}',
+                arguments_omission_reason=None,
+            )
+        ],
+        [],
+        turn_id="turn_lw_1",
+    )
+    store.mark_tool_started(handle, "exec_lw_1")
+    store.finish_tool(
+        handle,
+        "exec_lw_1",
+        ToolResultRecord(content="RESULT_1", is_error=False, original_bytes=8),
+    )
+    store.close_loop(handle, LoopStatus.COMPLETED, None)
+
+    assert store.delete_turn_by_message_row("1001", t0.message_row_id) is True
+
+    gen_after, _ = store.agent_scope_state("1001")
+    assert gen_after == gen_before
+
+    loaded = store.load_closed_loops("1001")
+    assert len(loaded) == 1
+    turn0, turn1 = loaded[0].turns
+    assert turn0.message_row_id is None
+    assert turn0.text_policy == "redacted"
+    assert turn0.parts == ()
+    assert turn0.deliveries == ()
+    # Sibling turn keeps its visible text while losing all non-public evidence.
+    assert turn1.text == "第二轮回复"
+    assert turn1.text_policy == "allowed"
+    for turn in (turn0, turn1):
+        assert turn.native_state is None
+        assert turn.native_omission_reason == "recall_cleanup"
+        assert turn.owner is None
+        assert turn.presentation is None
+        assert turn.search_summary is None
+        assert turn.tools[0].arguments_json is None
+        assert turn.tools[0].arguments_omission_reason == "recall_cleanup"
+        assert turn.tools[0].result is None
+        assert turn.tools[0].result_omission_reason == "recall_cleanup"
+        assert turn.tools[0].outbound_media == []
+
+
+async def test_finish_tool_on_closed_loop_omits_body_and_media(tmp_path: Path):
+    from quickquip.llm.agent_records import (
+        LoopStatus,
+        TextPolicy,
+        ToolDeclarationRecord,
+        ToolExecutionStatus,
+        ToolResultRecord,
+        TriggerKind,
+        TurnOutputStatus,
+        TurnResponseRecord,
+    )
+    from quickquip.llm.store_parts.agent_records import UserTriggerPayload
+
+    service = _store_service(tmp_path)
+    store = service.store
+    gen, _ = store.agent_scope_state("1001")
+    handle = store.begin_loop(
+        "1001",
+        gen,
+        TriggerKind.GROUP_DIRECT,
+        UserTriggerPayload(user_id="4004", sender_name="4s", content="迟到工具"),
+    )
+    store.commit_turn(
+        handle,
+        TurnResponseRecord(
+            text="等待工具",
+            text_policy=TextPolicy.ALLOWED,
+            output_status=TurnOutputStatus.VISIBLE,
+            finish_reason="tool_calls",
+            parts=({"type": "tool_ref", "execution_id": "exec_late_0"},),
+        ),
+        [
+            ToolDeclarationRecord(
+                execution_id="exec_late_0",
+                call_index=0,
+                provider_call_id="call_late_0",
+                tool_name="fetch_page",
+                arguments_json='{"url":"https://example.com"}',
+                arguments_omission_reason=None,
+            )
+        ],
+        [],
+        turn_id="turn_late_0",
+    )
+    store.mark_tool_started(handle, "exec_late_0")
+    store.close_loop(handle, LoopStatus.INTERRUPTED, "timeout")
+
+    with store._connect() as conn:
+        before_bytes = conn.execute(
+            "SELECT record_bytes FROM agent_loops WHERE loop_id = ?", (handle.loop_id,)
+        ).fetchone()["record_bytes"]
+
+    store.finish_tool(
+        handle,
+        "exec_late_0",
+        ToolResultRecord(
+            content="LATE_SECRET_PAYLOAD",
+            is_error=False,
+            original_bytes=19,
+            status=ToolExecutionStatus.SUCCEEDED,
+        ),
+        outbound_media=[{"kind": "image", "url": "https://example.com/late.png"}],
+    )
+
+    with store._connect() as conn:
+        row = conn.execute(
+            "SELECT status, result_json, outbound_media_json, result_omission_reason "
+            "FROM agent_tool_executions WHERE execution_id = 'exec_late_0'"
+        ).fetchone()
+        after_bytes = conn.execute(
+            "SELECT record_bytes FROM agent_loops WHERE loop_id = ?", (handle.loop_id,)
+        ).fetchone()["record_bytes"]
+    assert row["status"] == "succeeded"
+    assert row["result_json"] is None
+    assert row["outbound_media_json"] is None
+    assert row["result_omission_reason"] == "late_completion"
+    assert after_bytes == before_bytes
+
+
+async def test_loops_with_tools_filters_by_scope_key(tmp_path: Path):
+    service = _store_service(tmp_path)
+    handle, _ = _seed_loop_with_turn(service.store)
+    assert service.store.loops_with_tools("1001", [handle.loop_id]) == {handle.loop_id}
+    assert service.store.loops_with_tools("9999", [handle.loop_id]) == set()

@@ -1252,6 +1252,7 @@ class AgentRecordsStoreMixin:
         try:
             conn.execute("BEGIN IMMEDIATE")
             closed = self._loop_closed(conn, handle)
+            redacted = self._loop_redacted(conn, handle)
             if not closed:
                 self._validate_loop_writable(conn, handle)
             else:
@@ -1275,14 +1276,30 @@ class AgentRecordsStoreMixin:
                            ToolExecutionStatus.NOT_EXECUTED):
                 conn.rollback()
                 raise LoopNotWritable(f"execution={execution_id} 已是终态 {current}")
-            result_json = self._bounded_result_json(
-                result, result_retention, skip_reason,
-            )
-            media_json = (
-                _dumps({"version": AGENT_RECORD_VERSION, "items": list(outbound_media)})
-                if outbound_media else None
-            )
-            added_bytes = _utf8_bytes(result_json) + _utf8_bytes(media_json)
+            if closed or redacted:
+                # Loop 已关闭或已撤回清理时仅记录无正文终态，避免迟到结果复活
+                # 已撤回证据或绕过 MAX_LOOP_RECORD_BYTES（§4.2）。
+                result_json = None
+                media_json = None
+                omission_reason = (
+                    "recall_cleanup"
+                    if redacted
+                    else (
+                        self._result_omission(result, result_retention, skip_reason)
+                        or "late_completion"
+                    )
+                )
+                added_bytes = 0
+            else:
+                result_json = self._bounded_result_json(
+                    result, result_retention, skip_reason,
+                )
+                media_json = (
+                    _dumps({"version": AGENT_RECORD_VERSION, "items": list(outbound_media)})
+                    if outbound_media else None
+                )
+                omission_reason = self._result_omission(result, result_retention, skip_reason)
+                added_bytes = _utf8_bytes(result_json) + _utf8_bytes(media_json)
             conn.execute(
                 """
                 UPDATE agent_tool_executions
@@ -1294,7 +1311,7 @@ class AgentRecordsStoreMixin:
                 (
                     terminal_status, result_json, result_retention, media_json,
                     _utc_now(),
-                    self._result_omission(result, result_retention, skip_reason),
+                    omission_reason,
                     execution_id,
                 ),
             )
@@ -1629,6 +1646,19 @@ class AgentRecordsStoreMixin:
             "SELECT closed_at FROM agent_loops WHERE loop_id = ?", (handle.loop_id,)
         ).fetchone()
         return row is not None and row["closed_at"] is not None
+
+    @staticmethod
+    def _loop_redacted(conn: sqlite3.Connection, handle: LoopHandle) -> bool:
+        row = conn.execute(
+            """
+            SELECT 1 FROM agent_turns
+            WHERE loop_id = ?
+              AND (native_omission_reason = 'recall_cleanup' OR text_policy = 'redacted')
+            LIMIT 1
+            """,
+            (handle.loop_id,),
+        ).fetchone()
+        return row is not None
 
     # ── 读取 ─────────────────────────────────────────────────────
 
@@ -2113,16 +2143,23 @@ class AgentRecordsStoreMixin:
                 SET arguments_json = NULL, arguments_omission_reason = 'recall_cleanup',
                     result_json = NULL, result_omission_reason = 'recall_cleanup',
                     outbound_media_json = NULL
-                WHERE turn_id = ?
+                WHERE turn_id IN (SELECT turn_id FROM agent_turns WHERE loop_id = ?)
                 """,
-                (turn["turn_id"],),
+                (turn["loop_id"],),
             )
             conn.execute(
                 """
                 UPDATE agent_turns
                 SET native_state_json = NULL, native_omission_reason = 'recall_cleanup',
-                    owner_json = NULL, parts_json = ?, text_policy = 'redacted',
-                    presentation_json = NULL, search_summary_json = NULL
+                    owner_json = NULL, presentation_json = NULL, search_summary_json = NULL
+                WHERE loop_id = ?
+                """,
+                (turn["loop_id"],),
+            )
+            conn.execute(
+                """
+                UPDATE agent_turns
+                SET parts_json = ?, text_policy = 'redacted'
                 WHERE turn_id = ?
                 """,
                 (
@@ -2269,10 +2306,11 @@ class AgentRecordsStoreMixin:
             rows = conn.execute(
                 f"""
                 SELECT DISTINCT t.loop_id AS loop_id FROM agent_turns t
+                JOIN agent_loops l ON l.loop_id = t.loop_id
                 JOIN agent_tool_executions e ON e.turn_id = t.turn_id
-                WHERE t.loop_id IN ({placeholders})
+                WHERE l.scope_key = ? AND t.loop_id IN ({placeholders})
                 """,
-                tuple(loop_ids),
+                (scope_key, *loop_ids),
             ).fetchall()
         return {row["loop_id"] for row in rows}
 
