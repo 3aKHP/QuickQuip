@@ -1217,3 +1217,51 @@ async def test_sse_transport_start_cancel_closes_task_and_client(monkeypatch):
     assert sse._client is None
 
 
+@pytest.mark.asyncio
+async def test_drain_configuration_resources_completes_retired_and_active_generations():
+    from types import SimpleNamespace
+    from quickquip.llm.runtime_snapshot import RuntimeResources, RuntimeSnapshotMixin
+
+    closed: list[str] = []
+
+    class _FakeManager:
+        def __init__(self, label: str):
+            self.label = label
+
+        async def aclose(self):
+            await asyncio.sleep(0.01)
+            closed.append(self.label)
+
+    class _Host(RuntimeSnapshotMixin):
+        pass
+
+    host = _Host()
+    r1 = RuntimeResources(_FakeManager("R1"), SimpleNamespace())
+    r1.retired = True
+    r1.leases = 1
+    r1.drained.clear()
+    r1.startup_task = asyncio.create_task(asyncio.sleep(60))
+
+    r2 = RuntimeResources(_FakeManager("R2"), SimpleNamespace())
+
+    host._runtime_snapshot = SimpleNamespace(resources=r2)
+    host._retired_resources = {r1}
+    host._resource_cleanup_tasks = set()
+    host._configuration_stopping = False
+
+    async def _release_r1():
+        await asyncio.sleep(0.02)
+        r1.leases = 0
+        r1.drained.set()
+        host._release_retired(r1)
+
+    releaser = asyncio.create_task(_release_r1())
+    await host.drain_configuration_resources(timeout=1.0)
+    await releaser
+
+    assert set(closed) == {"R1", "R2"}
+    assert r1.closing is True and r1.closed is True
+    assert r2.closing is True and r2.closed is True
+    assert r1 not in host._retired_resources
+
+

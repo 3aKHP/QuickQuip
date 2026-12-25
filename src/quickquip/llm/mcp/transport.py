@@ -478,28 +478,47 @@ class StdioTransport(Transport):
         finally:
             self._close_inbox()
             process = self.process
-            if process is None:
-                self._stdout_buffer.clear()
-            else:
-                if process.stdin is not None:
-                    process.stdin.close()
-                if process.returncode is None:
-                    process.terminate()
-                    try:
-                        await asyncio.wait_for(process.wait(), timeout=1.5)
-                    except asyncio.TimeoutError:
-                        process.kill()
+            try:
+                if process is not None:
+                    if process.stdin is not None:
+                        process.stdin.close()
+                    if process.returncode is None:
                         try:
-                            await asyncio.wait_for(process.wait(), timeout=1.0)
-                        except (asyncio.TimeoutError, asyncio.CancelledError):
-                            if process.returncode is None:
-                                process.kill()
-                    except asyncio.CancelledError:
-                        if process.returncode is None:
-                            process.kill()
-                        raise
+                            process.terminate()
+                        except (ProcessLookupError, OSError):
+                            pass
+                        else:
+                            try:
+                                await asyncio.wait_for(process.wait(), timeout=1.5)
+                            except asyncio.TimeoutError:
+                                try:
+                                    process.kill()
+                                except (ProcessLookupError, OSError):
+                                    pass
+                                else:
+                                    try:
+                                        await asyncio.wait_for(process.wait(), timeout=1.0)
+                                    except asyncio.TimeoutError:
+                                        pass
+                                    except asyncio.CancelledError:
+                                        if process.returncode is None:
+                                            try:
+                                                process.kill()
+                                            except (ProcessLookupError, OSError):
+                                                pass
+                                        raise
+                            except asyncio.CancelledError:
+                                if process.returncode is None:
+                                    try:
+                                        process.kill()
+                                    except (ProcessLookupError, OSError):
+                                        pass
+                                raise
+            finally:
                 self.process = None
                 self._stdout_buffer.clear()
+                self._reader_task = None
+                self._stderr_task = None
 
 
 async def _validate_mcp_http_url(server_id: str, url: str) -> str:
