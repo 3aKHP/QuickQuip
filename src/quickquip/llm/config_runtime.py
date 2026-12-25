@@ -13,12 +13,14 @@ from quickquip.common.runtime_environment import get as runtime_env_get
 import time
 import uuid
 
+from quickquip.common.http_client import UnsafeUrlError
+from quickquip.common.sanitize import sanitize_error_message
 from quickquip.llm.config_document import (
     compile_document, environment_references, resolve_model_provider,
 )
 from quickquip.llm.config_errors import ConfigError
 from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
-from quickquip.llm.provider_health import probe_provider
+from quickquip.llm.provider_health import probe_provider, validate_probe_target_syntax
 from quickquip.llm.sanitize import sanitize_trace_call_for_persistence
 from quickquip.llm.usage import configuration_pricing
 
@@ -172,11 +174,27 @@ class ConfigRuntimeWorker:
         session = create_session_identity()
         epoch_id = create_epoch_id()
         payload = operation["payload"]
+        published_rev = (self.service.read("published") or {}).get("revision")
+        is_draft = (
+            payload.get("source") == "draft"
+            or operation.get("target_revision") != published_rev
+        )
         provider = resolve_model_provider(config, payload["provider_id"], payload["model"])
         with configuration_pricing(config):
             if "user_prompt" in payload:
+                try:
+                    validate_probe_target_syntax(provider)
+                except UnsafeUrlError as exc:
+                    raise ConfigError(
+                        "unsafe_url",
+                        f"Probe target rejected: {sanitize_error_message(str(exc), limit=120)}",
+                        "providers",
+                    ) from exc
                 from quickquip.llm.provider import (
-                    LLMRequest, RetryPolicy, build_provider_client,
+                    LLMProviderError,
+                    LLMRequest,
+                    RetryPolicy,
+                    build_provider_client,
                 )
                 from quickquip.llm.tools import LLMConversationMessage
                 client = build_provider_client(
@@ -194,24 +212,52 @@ class ConfigRuntimeWorker:
                     temperature=provider.temperature, tools=[], allow_tool_calls=False,
                 )
                 from quickquip.llm.provider import collect_trace_calls, trace_store
+                from quickquip.llm.provider.trace import get_captured_trace_call
                 from quickquip.llm.usage import usage_scope
 
                 started = time.monotonic()
                 probe_timeout = max(30.0, min(provider.timeout_seconds, 120.0))
-                with (
-                    provider_call_priority(CallPriority.BACKGROUND),
-                    usage_scope("diagnostics"),
-                    collect_trace_calls(force=True) as trace_call_ids,
-                ):
-                    response = await asyncio.wait_for(
-                        client.complete(request), timeout=probe_timeout
-                    )
+                try:
+                    with (
+                        provider_call_priority(CallPriority.BACKGROUND),
+                        usage_scope("diagnostics"),
+                        collect_trace_calls(force=True, in_memory=is_draft) as trace_call_ids,
+                    ):
+                        response = await asyncio.wait_for(
+                            client.complete(request), timeout=probe_timeout
+                        )
+                        raw_trace_calls = [
+                            detail
+                            for call_id in trace_call_ids
+                            if (
+                                detail := (
+                                    get_captured_trace_call(call_id)
+                                    if is_draft
+                                    else trace_store.get_call(call_id)
+                                )
+                            )
+                            is not None
+                        ]
+                except LLMProviderError as exc:
+                    if is_draft:
+                        status_label = f"HTTP {exc.status_code}" if exc.status_code else "error"
+                        raise ConfigError(
+                            "probe_failed",
+                            f"Draft probe failed ({status_label})",
+                            "providers",
+                        ) from exc
+                    raise
                 duration_ms = round((time.monotonic() - started) * 1000, 1)
-                trace_calls = [
-                    sanitize_trace_call_for_persistence(detail)
-                    for call_id in trace_call_ids
-                    if (detail := trace_store.get_call(call_id)) is not None
-                ]
+                trace_calls = []
+                for detail in raw_trace_calls:
+                    sanitized = sanitize_trace_call_for_persistence(detail)
+                    if is_draft:
+                        sanitized.pop("response_raw_text", None)
+                        if int(sanitized.get("response_status") or 0) >= 400:
+                            sanitized["response_text"] = sanitize_error_message(
+                                str(sanitized.get("response_text", "")), limit=200
+                            )
+                    trace_calls.append(sanitized)
                 return {"revision": config.revision, "may_be_billable": True,
                         "automatic_retries": False, "text": response.text,
                         "model": response.model, "input_tokens": response.input_tokens,
@@ -219,9 +265,12 @@ class ConfigRuntimeWorker:
                         "finish_reason": response.finish_reason,
                         "thinking_blocks": response.thinking_blocks,
                         "duration_ms": duration_ms,
-                        "trace_call_ids": list(trace_call_ids),
+                        "trace_call_ids": [] if is_draft else list(trace_call_ids),
                         "trace_calls": trace_calls}
-            result = await probe_provider(provider, model=payload["model"])
+            from quickquip.llm.provider import collect_trace_calls
+
+            with collect_trace_calls(force=False, in_memory=is_draft):
+                result = await probe_provider(provider, model=payload["model"])
         return {"probe": asdict(result), "revision": operation["target_revision"],
                 "may_be_billable": True, "automatic_retries": False}
 

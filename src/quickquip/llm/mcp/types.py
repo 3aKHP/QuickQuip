@@ -14,14 +14,16 @@ import binascii
 import hashlib
 import json
 import re
-import warnings
 from dataclasses import dataclass, field
-from io import BytesIO
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from PIL import Image, UnidentifiedImageError
-
+from quickquip.common.image_safety import (
+    DEFAULT_ALLOWED_IMAGE_MIMES,
+    DEFAULT_MAX_IMAGE_BYTES,
+    ImageValidationError,
+    inspect_image_bytes,
+)
 from quickquip.llm.config import MCPServerConfig
 from quickquip.llm.sanitize import MAX_SAFE_ERROR_LENGTH, mask_urls, sanitize_error_message
 from quickquip.llm.tools import LLMInlineImage, LLMToolOutput
@@ -496,22 +498,9 @@ def _format_tool_result(payload: dict[str, Any]) -> MCPToolCallResult:
     return result
 
 
-_SUPPORTED_IMAGE_MIME_TYPES = frozenset({
-    "image/png",
-    "image/jpeg",
-    "image/gif",
-    "image/webp",
-})
+_SUPPORTED_IMAGE_MIME_TYPES = DEFAULT_ALLOWED_IMAGE_MIMES
 
-
-_IMAGE_FORMAT_MIME_TYPES = {
-    "PNG": "image/png",
-    "JPEG": "image/jpeg",
-    "GIF": "image/gif",
-    "WEBP": "image/webp",
-}
-
-_MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024
+_MAX_INLINE_IMAGE_BYTES = DEFAULT_MAX_IMAGE_BYTES
 
 
 # 文本族 application 类型：内联 text 资源的交付白名单（text/* 前缀另判，
@@ -578,20 +567,15 @@ def _validated_image(candidate: MCPInlineImageCandidate) -> bytes | None:
     if decoded is None:
         return None
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(BytesIO(decoded)) as image:
-                detected_mime = _IMAGE_FORMAT_MIME_TYPES.get(image.format or "")
-                image.verify()
-    except (
-        Image.DecompressionBombError,
-        Image.DecompressionBombWarning,
-        OSError,
-        ValueError,
-        UnidentifiedImageError,
-    ):
+        verified = inspect_image_bytes(
+            decoded,
+            allowed_mimes=(declared_mime,),
+            max_bytes=_MAX_INLINE_IMAGE_BYTES,
+            verify=True,
+        )
+    except ImageValidationError:
         return None
-    if detected_mime != declared_mime:
+    if verified.mime_type != declared_mime:
         return None
     return decoded
 

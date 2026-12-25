@@ -2,27 +2,15 @@ from __future__ import annotations
 
 import json
 
-import plugins.web_search as web_search_module
 from plugins.web_search import (
     SearchResponse,
     SearchResult,
     SearXNGSearchClient,
+    SearXNGSearchError,
     format_search_response,
 )
-
-
-class FakeSearchHTTPResponse:
-    def __init__(self, payload: dict):
-        self.payload = payload
-
-    def read(self) -> bytes:
-        return json.dumps(self.payload).encode("utf-8")
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
+from quickquip.common.http_client import HttpResponse
+import pytest
 
 
 def test_format_search_response():
@@ -45,11 +33,11 @@ def test_format_search_response():
 
 
 async def test_searxng_request_and_parse(monkeypatch):
-    captured: list[tuple[str, int]] = []
+    captured: list[tuple[str, str, dict]] = []
 
-    def fake_urlopen(http_request, timeout):
-        captured.append((http_request.full_url, timeout))
-        return FakeSearchHTTPResponse(
+    async def fake_request(method, url, **kwargs):
+        captured.append((method, url, kwargs))
+        body = json.dumps(
             {
                 "query": "QuickQuip",
                 "results": [
@@ -61,16 +49,26 @@ async def test_searxng_request_and_parse(monkeypatch):
                     }
                 ],
             }
+        ).encode("utf-8")
+        return HttpResponse(
+            url=url,
+            status_code=200,
+            headers={"content-type": "application/json"},
+            media_type="application/json",
+            body=body,
         )
 
-    monkeypatch.setattr(web_search_module.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("quickquip.search.web_search.arequest_upstream_bytes", fake_request)
 
     response = await SearXNGSearchClient(instance_url="http://127.0.0.1:8888").search(
         "QuickQuip", topic="news", max_results=2
     )
 
     assert captured
-    url = captured[0][0]
+    method, url, kwargs = captured[0]
+    assert method == "GET"
+    assert kwargs["trust_env"] is False
+    assert kwargs["max_bytes"] == 4 * 1024 * 1024
     assert "format=json" in url
     assert "categories=news" in url
     assert "q=QuickQuip" in url
@@ -89,3 +87,9 @@ async def test_searxng_request_and_parse(monkeypatch):
         response_time=None,
         request_id=None,
     )
+
+
+async def test_searxng_rejects_non_http_scheme():
+    client = SearXNGSearchClient(instance_url="file:///etc/passwd")
+    with pytest.raises(SearXNGSearchError):
+        await client.search("test")

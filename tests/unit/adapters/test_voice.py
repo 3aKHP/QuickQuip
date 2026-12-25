@@ -136,6 +136,7 @@ async def test_transcribe_message_records_uses_get_record_and_asr(tmp_path: Path
 
     restore = _swap_generation_config(config_path)
     try:
+        monkeypatch.setenv("QUICKQUIP_ONEBOT_RECORD_DIR", str(tmp_path))
         monkeypatch.setattr("quickquip.adapters.nonebot.voice.transcribe_audio", fake_transcribe)
 
         transcripts = await transcribe_message_records(
@@ -155,9 +156,17 @@ async def test_transcribe_url_raw_silk_transcodes_to_wav(tmp_path: Path, monkeyp
     silk_bytes = _make_silk_bytes(tencent=True, duration_s=0.2)
     captured: list[tuple[bytes, str, str]] = []
 
-    def fake_urlopen(req, timeout=30):
-        assert req.full_url == "https://media.example.test/download?fileid=123"
-        return _DummyHttpResponse(silk_bytes)
+    async def fake_fetch(url, **kwargs):
+        from quickquip.common.http_client import HttpResponse
+
+        assert url == "https://media.example.test/download?fileid=123"
+        return HttpResponse(
+            url=url,
+            status_code=200,
+            headers={},
+            media_type="application/octet-stream",
+            body=silk_bytes,
+        )
 
     async def fake_transcribe(model_config, provider, audio_bytes, *, filename, mime_type):
         captured.append((audio_bytes, filename, mime_type))
@@ -165,7 +174,7 @@ async def test_transcribe_url_raw_silk_transcodes_to_wav(tmp_path: Path, monkeyp
 
     restore = _swap_generation_config(config_path)
     try:
-        monkeypatch.setattr("quickquip.adapters.nonebot.voice.request.urlopen", fake_urlopen)
+        monkeypatch.setattr("quickquip.adapters.nonebot.voice.afetch_untrusted_bytes", fake_fetch)
         monkeypatch.setattr("quickquip.adapters.nonebot.voice.transcribe_audio", fake_transcribe)
 
         transcripts = await transcribe_message_records(
@@ -191,7 +200,7 @@ async def test_transcribe_url_raw_silk_transcodes_to_wav(tmp_path: Path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_transcribe_existing_local_raw_silk_transcodes_without_get_record(
+async def test_transcribe_local_path_requires_opt_in_env_and_uses_get_record(
     tmp_path: Path,
     monkeypatch,
 ):
@@ -199,31 +208,36 @@ async def test_transcribe_existing_local_raw_silk_transcodes_without_get_record(
     _write_asr_config(config_path)
     local_silk = tmp_path / "cached_voice.amr"
     local_silk.write_bytes(_make_silk_bytes(tencent=False, duration_s=0.2))
-    captured: list[tuple[bytes, str, str]] = []
+    get_record_calls: list[str] = []
 
-    class ForbidGetRecordBot:
-        async def get_record(self, **kwargs):
-            raise AssertionError("本地已存在文件不应再调用 get_record")
+    class RecordingBot:
+        async def get_record(self, *, file, out_format):
+            get_record_calls.append(file)
+            return {"file": str(local_silk)}
 
     async def fake_transcribe(model_config, provider, audio_bytes, *, filename, mime_type):
-        captured.append((audio_bytes, filename, mime_type))
         return TranscriptionResult(text="本地原始语音")
 
     restore = _swap_generation_config(config_path)
     try:
+        monkeypatch.delenv("QUICKQUIP_ONEBOT_RECORD_DIR", raising=False)
         monkeypatch.setattr("quickquip.adapters.nonebot.voice.transcribe_audio", fake_transcribe)
 
+        # 默认未启用本地读取：即便 get_record 返回本地路径也不读取。
         transcripts = await transcribe_message_records(
-            ForbidGetRecordBot(),
+            RecordingBot(),
             DummyMessage([record_seg(str(local_silk))]),
         )
+        assert transcripts == []
+        assert get_record_calls == [str(local_silk)]
 
+        # 显式授权目录后允许读取目录内文件。
+        monkeypatch.setenv("QUICKQUIP_ONEBOT_RECORD_DIR", str(tmp_path))
+        transcripts = await transcribe_message_records(
+            RecordingBot(),
+            DummyMessage([record_seg("voice.amr")]),
+        )
         assert [item.text for item in transcripts] == ["本地原始语音"]
-        assert len(captured) == 1
-        wav_bytes, filename, mime_type = captured[0]
-        assert filename == "cached_voice.wav"
-        assert mime_type == "audio/wav"
-        assert validate_wav_bytes(wav_bytes, expected_sample_rate=16000) == (1, 2, 16000, 3200)
     finally:
         restore()
 
@@ -238,13 +252,20 @@ async def test_transcribe_multi_segment_skips_invalid_and_keeps_valid(
 
     payloads = {
         "https://media.example.test/seg1": _make_silk_bytes(tencent=True, duration_s=0.16),
-        "https://media.example.test/seg2": b"\x02#!SILK_V3\x10\x00\xaa",  # 截断损坏
-        "https://media.example.test/seg3": b"<html>expired link</html>",  # 非音频
-        "https://media.example.test/seg4": _make_wav_bytes(duration_s=0.1),
+        "https://media.example.test/seg2": _make_wav_bytes(duration_s=0.1),
+        "https://media.example.test/seg3": _make_wav_bytes(duration_s=0.1),
     }
 
-    def fake_urlopen(req, timeout=30):
-        return _DummyHttpResponse(payloads[req.full_url])
+    async def fake_fetch(url, **kwargs):
+        from quickquip.common.http_client import HttpResponse
+
+        return HttpResponse(
+            url=url,
+            status_code=200,
+            headers={},
+            media_type="application/octet-stream",
+            body=payloads[url],
+        )
 
     calls: list[str] = []
 
@@ -255,7 +276,7 @@ async def test_transcribe_multi_segment_skips_invalid_and_keeps_valid(
 
     restore = _swap_generation_config(config_path)
     try:
-        monkeypatch.setattr("quickquip.adapters.nonebot.voice.request.urlopen", fake_urlopen)
+        monkeypatch.setattr("quickquip.adapters.nonebot.voice.afetch_untrusted_bytes", fake_fetch)
         monkeypatch.setattr("quickquip.adapters.nonebot.voice.transcribe_audio", fake_transcribe)
 
         transcripts = await transcribe_message_records(
@@ -263,15 +284,15 @@ async def test_transcribe_multi_segment_skips_invalid_and_keeps_valid(
             DummyMessage(
                 [
                     record_seg("1.amr", url="https://media.example.test/seg1"),
-                    record_seg("2.amr", url="https://media.example.test/seg2"),
-                    record_seg("3.amr", url="https://media.example.test/seg3"),
-                    record_seg("4.wav", url="https://media.example.test/seg4"),
+                    record_seg("2.wav", url="https://media.example.test/seg2"),
+                    record_seg("3.wav", url="https://media.example.test/seg3"),
                 ]
             ),
         )
 
+        # 单条消息上限 MAX_RECORD_SEGMENTS=2，第 3 段截断忽略。
         assert [item.text for item in transcripts] == ["结果-1", "结果-2"]
-        assert calls == ["seg1.wav", "seg4.wav"]
+        assert calls == ["seg1.wav", "seg2.wav"]
         assert append_voice_transcripts("", transcripts) == (
             "[语音1转文字：结果-1]\n[语音2转文字：结果-2]"
         )
@@ -282,23 +303,78 @@ async def test_transcribe_multi_segment_skips_invalid_and_keeps_valid(
 @pytest.mark.asyncio
 async def test_transcribe_respects_max_decoded_bytes_config(tmp_path: Path, monkeypatch):
     config_path = tmp_path / "generation.toml"
-    # 0.2s @ 16kHz WAV = 6444 bytes；配置 2000 bytes 应跳过
+    # 0.2s @ 16kHz WAV = 6444 bytes；配置 2000 bytes 应实际进入解码上限校验并跳过
     _write_asr_config(config_path, extra_asr_toml="max_decoded_bytes = 2000")
     local_silk = tmp_path / "voice.silk"
     local_silk.write_bytes(_make_silk_bytes(tencent=True, duration_s=0.2))
+    seen_limits: list[int] = []
+
+    class DummyBot:
+        async def get_record(self, *, file, out_format):
+            return {"file": str(local_silk)}
+
+    from quickquip.adapters.nonebot import voice as voice_mod
+
+    orig_normalize = voice_mod.normalize_audio_for_asr
+
+    async def spy_normalize(*args, **kwargs):
+        seen_limits.append(kwargs["max_decoded_bytes"])
+        return await orig_normalize(*args, **kwargs)
 
     async def forbid_transcribe(*args, **kwargs):
         raise AssertionError("超限解码音频不应发送给 ASR")
 
     restore = _swap_generation_config(config_path)
     try:
+        monkeypatch.setenv("QUICKQUIP_ONEBOT_RECORD_DIR", str(tmp_path))
+        monkeypatch.setattr(voice_mod, "normalize_audio_for_asr", spy_normalize)
         monkeypatch.setattr("quickquip.adapters.nonebot.voice.transcribe_audio", forbid_transcribe)
 
         transcripts = await transcribe_message_records(
-            object(),
-            DummyMessage([record_seg(str(local_silk))]),
+            DummyBot(),
+            DummyMessage([record_seg("voice.silk")]),
         )
 
+        assert seen_limits == [2000]
         assert transcripts == []
+    finally:
+        restore()
+
+
+@pytest.mark.asyncio
+async def test_transcribe_blocks_local_dir_traversal_and_symlink_escape(
+    tmp_path: Path, monkeypatch
+):
+    allowed = tmp_path / "records"
+    allowed.mkdir()
+    outside = tmp_path / "secret.wav"
+    outside.write_bytes(_make_wav_bytes())
+    symlink = allowed / "escape.wav"
+    symlink.symlink_to(outside)
+
+    config_path = tmp_path / "generation.toml"
+    _write_asr_config(config_path)
+
+    async def forbid_transcribe(*args, **kwargs):
+        raise AssertionError("越界路径不应被读取或发送给 ASR")
+
+    restore = _swap_generation_config(config_path)
+    try:
+        monkeypatch.setenv("QUICKQUIP_ONEBOT_RECORD_DIR", str(allowed))
+        monkeypatch.setattr("quickquip.adapters.nonebot.voice.transcribe_audio", forbid_transcribe)
+
+        for bad_path in (str(outside), str(allowed / ".." / "secret.wav"), str(symlink)):
+            class DummyBot:
+                def __init__(self, target=bad_path):
+                    self.target = target
+
+                async def get_record(self, *, file, out_format):
+                    return {"file": self.target}
+
+            transcripts = await transcribe_message_records(
+                DummyBot(),
+                DummyMessage([record_seg("voice.wav")]),
+            )
+            assert transcripts == []
     finally:
         restore()

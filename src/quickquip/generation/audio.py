@@ -6,10 +6,25 @@ import json
 import os
 import re
 import ssl
-from urllib import error, parse, request
+from urllib import parse
 
+from quickquip.common.http_client import (
+    HttpNetworkError,
+    ResponseTooLargeError,
+    SafeHttpError,
+    UnsafeRedirectError,
+    UnsafeUrlError,
+    UnsupportedContentTypeError,
+    UpstreamStatusError,
+    afetch_untrusted_bytes,
+    arequest_upstream_bytes,
+)
+from quickquip.common.sanitize import sanitize_error_message
 from quickquip.generation.config import AudioModelConfig, AudioProviderConfig
 from quickquip.generation.errors import GenerationProviderError
+
+_MAX_AUDIO_DOWNLOAD_BYTES = 50 * 1024 * 1024
+_MAX_AUDIO_API_JSON_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -78,20 +93,31 @@ def _mime_for_audio_format(fmt: str) -> str:
 
 
 async def _download_bytes(url: str, timeout: float) -> tuple[bytes, str]:
-    def _fetch() -> tuple[bytes, str]:
-        try:
-            req = request.Request(url, headers={"User-Agent": "QuickQuip/1.0"})
-            with request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
-                mime_type = resp.headers.get_content_type() or "application/octet-stream"
-                return resp.read(), mime_type
-        except error.HTTPError as exc:
-            raise GenerationProviderError(f"文件下载失败：HTTP {exc.code}") from exc
-        except error.URLError as exc:
-            raise GenerationProviderError(f"文件下载失败：{exc.reason}") from exc
-        except OSError as exc:
-            raise GenerationProviderError(f"文件下载失败：{exc}") from exc
-
-    return await asyncio.to_thread(_fetch)
+    ssl_ctx = _ssl_context()
+    try:
+        resp = await afetch_untrusted_bytes(
+            url,
+            headers={"User-Agent": "QuickQuip/1.0"},
+            max_redirects=3,
+            max_bytes=_MAX_AUDIO_DOWNLOAD_BYTES,
+            timeout=timeout,
+            wall_timeout=max(timeout, 30.0),
+            verify=ssl_ctx if ssl_ctx is not None else True,
+        )
+    except UpstreamStatusError as exc:
+        raise GenerationProviderError(f"文件下载失败：HTTP {exc.status_code}") from exc
+    except (
+        ResponseTooLargeError,
+        UnsafeUrlError,
+        UnsafeRedirectError,
+        UnsupportedContentTypeError,
+    ) as exc:
+        raise GenerationProviderError(f"文件下载失败：{exc}") from exc
+    except (HttpNetworkError, SafeHttpError) as exc:
+        raise GenerationProviderError(
+            f"文件下载失败：{sanitize_error_message(str(exc))}"
+        ) from exc
+    return resp.body, resp.media_type or "application/octet-stream"
 
 
 async def _http_json(
@@ -106,34 +132,37 @@ async def _http_json(
     request_headers = dict(headers)
     if body is not None:
         request_headers["Content-Type"] = "application/json"
-    http_request = request.Request(
-        url=url,
-        data=body,
-        headers=request_headers,
-        method=method,
-    )
+    ssl_ctx = _ssl_context()
+    try:
+        response = await arequest_upstream_bytes(
+            method,
+            url,
+            headers=request_headers,
+            content=body,
+            trust_env=True,
+            max_bytes=_MAX_AUDIO_API_JSON_BYTES,
+            timeout=timeout,
+            wall_timeout=max(timeout, 1.0),
+            verify=ssl_ctx if ssl_ctx is not None else True,
+        )
+    except UpstreamStatusError as exc:
+        raise GenerationProviderError(
+            f"HTTP {exc.status_code} {sanitize_error_message(exc.detail, limit=240)}"
+        ) from exc
+    except (UnsafeUrlError, UnsafeRedirectError, ResponseTooLargeError) as exc:
+        raise GenerationProviderError(f"请求被拒绝：{exc}") from exc
+    except (HttpNetworkError, SafeHttpError) as exc:
+        raise GenerationProviderError(
+            f"网络错误：{sanitize_error_message(str(exc))}"
+        ) from exc
 
-    def _send() -> dict:
-        try:
-            with request.urlopen(
-                http_request,
-                timeout=timeout,
-                context=_ssl_context(),
-            ) as response:
-                raw = response.read().decode("utf-8")
-                try:
-                    return json.loads(raw)
-                except json.JSONDecodeError as exc:
-                    raise GenerationProviderError(f"响应非 JSON：{raw[:240]}") from exc
-        except error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise GenerationProviderError(f"HTTP {exc.code} {detail[:240]}") from exc
-        except error.URLError as exc:
-            raise GenerationProviderError(f"网络错误：{exc.reason}") from exc
-        except OSError as exc:
-            raise GenerationProviderError(f"网络错误：{exc}") from exc
-
-    return await asyncio.to_thread(_send)
+    raw = response.body.decode("utf-8", errors="replace")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise GenerationProviderError(
+            f"响应非 JSON：{sanitize_error_message(raw, limit=240)}"
+        ) from exc
 
 
 def _build_headers(provider: AudioProviderConfig) -> dict[str, str]:
@@ -471,22 +500,30 @@ async def _http_raw_bytes(
     request_headers = dict(headers)
     if body is not None:
         request_headers["Content-Type"] = "application/json"
-    http_request = request.Request(url=url, data=body, headers=request_headers, method=method)
-
-    def _send() -> tuple[bytes, str]:
-        try:
-            with request.urlopen(http_request, timeout=timeout, context=_ssl_context()) as response:
-                mime_type = response.headers.get_content_type() or "application/octet-stream"
-                return response.read(), mime_type
-        except error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise GenerationProviderError(f"HTTP {exc.code} {detail[:240]}") from exc
-        except error.URLError as exc:
-            raise GenerationProviderError(f"网络错误：{exc.reason}") from exc
-        except OSError as exc:
-            raise GenerationProviderError(f"网络错误：{exc}") from exc
-
-    return await asyncio.to_thread(_send)
+    ssl_ctx = _ssl_context()
+    try:
+        response = await arequest_upstream_bytes(
+            method,
+            url,
+            headers=request_headers,
+            content=body,
+            trust_env=True,
+            max_bytes=_MAX_AUDIO_DOWNLOAD_BYTES,
+            timeout=timeout,
+            wall_timeout=max(timeout, 1.0),
+            verify=ssl_ctx if ssl_ctx is not None else True,
+        )
+    except UpstreamStatusError as exc:
+        raise GenerationProviderError(
+            f"HTTP {exc.status_code} {sanitize_error_message(exc.detail, limit=240)}"
+        ) from exc
+    except (UnsafeUrlError, UnsafeRedirectError, ResponseTooLargeError) as exc:
+        raise GenerationProviderError(f"请求被拒绝：{exc}") from exc
+    except (HttpNetworkError, SafeHttpError) as exc:
+        raise GenerationProviderError(
+            f"网络错误：{sanitize_error_message(str(exc))}"
+        ) from exc
+    return response.body, response.media_type or "application/octet-stream"
 
 
 # {text} / {voice} 占位符单次替换（防顺序替换注入：用户文本含 {voice} 不会被替换）

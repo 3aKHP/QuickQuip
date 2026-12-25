@@ -238,7 +238,15 @@ def register_message_matcher(on_message, Message, MessageSegment):
         if message_deduper.is_duplicate(group_id, message_id or None):
             return
 
-        voice_transcripts = await transcribe_message_records(bot, message)
+        voice_transcripts = (
+            await transcribe_message_records(
+                bot,
+                message,
+                allow_asr=lambda: rate_limiter.allow("asr_voice", user_id, group_id=group_id),
+            )
+            if rule_switch.is_enabled(group_id, "llm_chat")
+            else []
+        )
         voice_text = append_voice_transcripts("", voice_transcripts)
         rendered_text = append_voice_transcripts(rendered_message.text, voice_transcripts)
         passive_trigger_text = rendered_text

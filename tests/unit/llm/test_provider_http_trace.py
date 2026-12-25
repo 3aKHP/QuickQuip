@@ -100,7 +100,12 @@ async def test_enabled_trace_keeps_sent_tool_image_payload_but_metadata_does_not
     )
     client = OpenAIProviderClient(_config(stream_enabled=False))
     monkeypatch.setattr(client, "_get_api_key", lambda: "test-key")
-    image_bytes = b"trace-tool-image"
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (1, 1), (10, 20, 30)).save(buf, format="PNG")
+    image_bytes = buf.getvalue()
     request = LLMRequest(
         model="m",
         system_prompt="system",

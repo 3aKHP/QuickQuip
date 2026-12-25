@@ -1,16 +1,26 @@
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 import json
 import mimetypes
 import os
 import ssl
 import uuid
-from urllib import error, request
 
+from quickquip.common.http_client import (
+    HttpNetworkError,
+    ResponseTooLargeError,
+    SafeHttpError,
+    UnsafeRedirectError,
+    UnsafeUrlError,
+    UpstreamStatusError,
+    arequest_upstream_bytes,
+)
+from quickquip.common.sanitize import sanitize_error_message
 from quickquip.generation.config import AsrModelConfig, AsrProviderConfig
 from quickquip.generation.errors import GenerationProviderError
+
+_MAX_ASR_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -129,42 +139,49 @@ async def _openai_transcriptions(
     }
     if provider.user_agent:
         headers["User-Agent"] = provider.user_agent
-    http_request = request.Request(url=url, data=body, headers=headers, method="POST")
 
-    def _send() -> TranscriptionResult:
-        try:
-            with request.urlopen(
-                http_request,
-                timeout=provider.timeout_seconds,
-                context=_ssl_context(),
-            ) as response:
-                raw = response.read().decode("utf-8", errors="replace")
-        except error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise GenerationProviderError(f"ASR HTTP {exc.code} {detail[:240]}") from exc
-        except error.URLError as exc:
-            raise GenerationProviderError(f"ASR 网络错误：{exc.reason}") from exc
-        except OSError as exc:
-            raise GenerationProviderError(f"ASR 网络错误：{exc}") from exc
-
-        if fields["response_format"] == "text":
-            return TranscriptionResult(text=raw.strip())
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise GenerationProviderError(f"ASR 响应非 JSON：{raw[:240]}") from exc
-        text = str(data.get("text", "")).strip()
-        if not text:
-            raise GenerationProviderError("ASR 返回空文本")
-        duration = data.get("duration")
-        return TranscriptionResult(
-            text=text,
-            language=str(data.get("language", "")).strip(),
-            duration_seconds=float(duration) if isinstance(duration, int | float) else None,
-            raw=data,
+    try:
+        response = await arequest_upstream_bytes(
+            "POST",
+            url,
+            headers=headers,
+            content=body,
+            trust_env=True,
+            max_bytes=_MAX_ASR_RESPONSE_BYTES,
+            timeout=provider.timeout_seconds,
+            wall_timeout=max(provider.timeout_seconds, 1.0),
+            verify=_ssl_context(),
         )
+    except UpstreamStatusError as exc:
+        raise GenerationProviderError(
+            f"ASR HTTP {exc.status_code} {sanitize_error_message(exc.detail, limit=240)}"
+        ) from exc
+    except (UnsafeUrlError, UnsafeRedirectError, ResponseTooLargeError) as exc:
+        raise GenerationProviderError(f"ASR 请求被拒绝：{exc}") from exc
+    except (HttpNetworkError, SafeHttpError) as exc:
+        raise GenerationProviderError(
+            f"ASR 网络错误：{sanitize_error_message(str(exc))}"
+        ) from exc
 
-    return await asyncio.to_thread(_send)
+    raw = response.body.decode("utf-8", errors="replace")
+    if fields["response_format"] == "text":
+        return TranscriptionResult(text=raw.strip())
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise GenerationProviderError(
+            f"ASR 响应非 JSON：{sanitize_error_message(raw, limit=240)}"
+        ) from exc
+    text = str(data.get("text", "")).strip()
+    if not text:
+        raise GenerationProviderError("ASR 返回空文本")
+    duration = data.get("duration")
+    return TranscriptionResult(
+        text=text,
+        language=str(data.get("language", "")).strip(),
+        duration_seconds=float(duration) if isinstance(duration, int | float) else None,
+        raw=data,
+    )
 
 
 _ASR_DISPATCH: dict[str, object] = {

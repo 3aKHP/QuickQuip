@@ -1,15 +1,38 @@
 from __future__ import annotations
 
+from quickquip.common.http_client import UnsafeUrlError, validate_http_url
 
-def _extract_image_urls(message) -> list[str]:
-    return [
-        seg.data.get("url", "")
-        for seg in message
-        if seg.type == "image" and seg.data.get("url", "").startswith("http")
-    ]
+MAX_DRAW_REFERENCE_IMAGES = 4
 
 
-async def _resolve_forward_content(bot, seg) -> tuple[str, list[str]]:
+def _validated_http_image_url(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    candidate = raw.strip()
+    if not candidate:
+        return None
+    try:
+        return validate_http_url(candidate).url
+    except UnsafeUrlError:
+        return None
+
+
+def _extract_image_urls(message, *, limit: int = MAX_DRAW_REFERENCE_IMAGES) -> list[str]:
+    urls: list[str] = []
+    for seg in message:
+        if len(urls) >= limit:
+            break
+        if getattr(seg, "type", None) != "image":
+            continue
+        url = _validated_http_image_url(getattr(seg, "data", {}).get("url", ""))
+        if url is not None:
+            urls.append(url)
+    return urls
+
+
+async def _resolve_forward_content(
+    bot, seg, *, max_images: int = MAX_DRAW_REFERENCE_IMAGES
+) -> tuple[str, list[str]]:
     raw_nodes = seg.data.get("content") or []
     if not raw_nodes:
         fwd_id = seg.data.get("id", "")
@@ -30,14 +53,16 @@ async def _resolve_forward_content(bot, seg) -> tuple[str, list[str]]:
                 t = sd.get("data", {}).get("text", "").strip()
                 if t:
                     texts.append(t)
-            elif sd.get("type") == "image":
-                url = sd.get("data", {}).get("url", "")
-                if url.startswith("http"):
+            elif sd.get("type") == "image" and len(urls) < max_images:
+                url = _validated_http_image_url(sd.get("data", {}).get("url", ""))
+                if url is not None:
                     urls.append(url)
     return "\n".join(filter(None, texts)), urls
 
 
-async def _resolve_message_content(bot, message) -> tuple[str, list[str]]:
+async def _resolve_message_content(
+    bot, message, *, max_images: int = MAX_DRAW_REFERENCE_IMAGES
+) -> tuple[str, list[str]]:
     texts: list[str] = []
     urls: list[str] = []
     for seg in message:
@@ -45,13 +70,14 @@ async def _resolve_message_content(bot, message) -> tuple[str, list[str]]:
             t = seg.data.get("text", "").strip()
             if t:
                 texts.append(t)
-        elif seg.type == "image":
-            url = seg.data.get("url", "")
-            if url.startswith("http"):
+        elif seg.type == "image" and len(urls) < max_images:
+            url = _validated_http_image_url(seg.data.get("url", ""))
+            if url is not None:
                 urls.append(url)
         elif seg.type == "forward":
-            ft, fu = await _resolve_forward_content(bot, seg)
+            remaining = max(0, max_images - len(urls))
+            ft, fu = await _resolve_forward_content(bot, seg, max_images=remaining)
             if ft:
                 texts.append(ft)
-            urls.extend(fu)
+            urls.extend(fu[:remaining])
     return "\n".join(filter(None, texts)), urls

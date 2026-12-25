@@ -239,7 +239,7 @@ async def test_probe_persists_redacted_trace_calls_in_config_runtime_db(
     result_blob = json.dumps(row["result"], ensure_ascii=False)
     assert secret_key not in result_blob
     assert "raw-cookie" not in result_blob
-    assert len(row["result"]["trace_call_ids"]) == 1
+    assert row["result"]["trace_call_ids"] == []
     assert len(row["result"]["trace_calls"]) == 1
     call = row["result"]["trace_calls"][0]
     assert "authorization: [REDACTED]" in call["request_headers"]

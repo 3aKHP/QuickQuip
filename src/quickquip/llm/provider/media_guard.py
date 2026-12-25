@@ -15,25 +15,30 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
-import warnings
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from io import BytesIO
 
 from PIL import Image, ImageOps, UnidentifiedImageError, features
 
+from quickquip.common.image_safety import (
+    DEFAULT_ALLOWED_IMAGE_MIMES,
+    DEFAULT_MAX_IMAGE_BYTES,
+    ImageValidationError,
+    inspect_image_bytes,
+)
+
 logger = logging.getLogger(__name__)
 
 # 单图解码字节上限：URL 图在下载层即按此拒绝（保护内存与下载带宽）；
 # 内联/MCP/GIF 转码路径到达这里的超限媒体先降采样重编码到该上限内，
 # 压缩未达标才丢弃。
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_BYTES = DEFAULT_MAX_IMAGE_BYTES
 
 # 魔数嗅探优先于声明的 media_type：QQ CDN 的 content-type 不可信，
 # 且 MIME 白名单本身含 image/gif（动图体积主力，必须转码）。
 _GIF_MAGIC = (b"GIF87a", b"GIF89a")
-_DECLARED_PASS_THROUGH = frozenset({"image/png", "image/jpeg", "image/webp"})
-_PIL_FORMAT_MIME = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
+_STILL_IMAGE_MIMES = DEFAULT_ALLOWED_IMAGE_MIMES - frozenset({"image/gif"})
 
 # 转码结果内容寻址缓存：工具循环逐轮重建请求会对同一批图片反复过 guard，
 # 以原始字节哈希为键复用转码结果，避免逐轮重复 Pillow 解码。
@@ -90,25 +95,21 @@ def _cache_put(key: str, value: tuple[bytes, str]) -> None:
 
 def _gif_first_frame_png(raw: bytes) -> bytes | None:
     try:
-        # 与 MCP 交付层 _validated_image 同款防炸弹口径：把 Pillow 的
-        # DecompressionBombWarning 提升为错误，杜绝超大尺寸头 GIF 在
-        # 事件循环上分配巨型帧缓冲（DecompressionBombError 直接继承
-        # Exception，必须显式捕获）。
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(BytesIO(raw)) as img:
-                img.seek(0)
-                has_alpha = img.info.get("transparency") is not None
-                frame = img.convert("RGBA" if has_alpha else "RGB")
-                buf = BytesIO()
-                frame.save(buf, format="PNG")
-                return buf.getvalue()
+        inspect_image_bytes(raw, allowed_mimes=("image/gif",), max_bytes=None, verify=True)
+        with Image.open(BytesIO(raw)) as img:
+            img.seek(0)
+            has_alpha = img.info.get("transparency") is not None
+            frame = img.convert("RGBA" if has_alpha else "RGB")
+            buf = BytesIO()
+            frame.save(buf, format="PNG")
+            return buf.getvalue()
     except (
+        ImageValidationError,
         Image.DecompressionBombError,
-        Image.DecompressionBombWarning,
         UnidentifiedImageError,
         OSError,
         ValueError,
+        SyntaxError,
     ) as exc:
         logger.warning("media_guard: GIF 首帧提取失败，跳过该图：%s", exc)
         return None
@@ -116,9 +117,11 @@ def _gif_first_frame_png(raw: bytes) -> bytes | None:
 
 def _sniff_media_type(raw: bytes) -> str | None:
     try:
-        with Image.open(BytesIO(raw)) as img:
-            return _PIL_FORMAT_MIME.get(img.format or "")
-    except (Image.DecompressionBombError, UnidentifiedImageError, OSError):
+        verified = inspect_image_bytes(
+            raw, allowed_mimes=_STILL_IMAGE_MIMES, max_bytes=None, verify=True
+        )
+        return verified.mime_type
+    except ImageValidationError:
         return None
 
 
@@ -189,12 +192,11 @@ def _compress_bytes(
     「压缩未达标」走丢弃，不得让单张病态图（如极端长宽比）炸掉整次请求。
     """
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(BytesIO(raw)) as img:
-                img.load()
-                has_alpha = img.mode in ("RGBA", "LA") or img.info.get("transparency") is not None
-                base = ImageOps.exif_transpose(img).convert("RGBA" if has_alpha else "RGB")
+        inspect_image_bytes(raw, max_bytes=None, verify=False)
+        with Image.open(BytesIO(raw)) as img:
+            img.load()
+            has_alpha = img.mode in ("RGBA", "LA") or img.info.get("transparency") is not None
+            base = ImageOps.exif_transpose(img).convert("RGBA" if has_alpha else "RGB")
         if (
             preserve_alpha_webp
             and base.mode == "RGBA"
@@ -223,11 +225,12 @@ def _compress_bytes(
             quality_steps=quality_steps,
         )
     except (
+        ImageValidationError,
         Image.DecompressionBombError,
-        Image.DecompressionBombWarning,
         UnidentifiedImageError,
         OSError,
         ValueError,
+        SyntaxError,
     ) as exc:
         logger.warning(
             "media_guard: 超限媒体降采样重编码失败，放弃压缩（declared=%r, %d bytes）：%s",
@@ -301,8 +304,6 @@ def _normalize(label: str, raw: bytes, declared: str) -> tuple[bytes, str] | Non
         result = (png, "image/png")
         _cache_put(key, result)
         return result
-    if declared in _DECLARED_PASS_THROUGH:
-        return raw, declared
     sniffed = _sniff_media_type(raw)
     if sniffed is None:
         logger.warning(

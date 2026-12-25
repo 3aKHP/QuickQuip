@@ -15,10 +15,35 @@ import tomlkit
 
 from quickquip.chat.config import BEIJING_TIMEZONE
 from quickquip.common.env import load_project_env_files as load_shared_project_env_files
+from quickquip.common.http_client import UnsafeUrlError, validate_http_url
 from quickquip.common.paths import CONFIG_TIEBA_TOML, TIEBA_DATA_DIR
 
 
 TIEBA_RULE_NAME = "tieba_random_post"
+TIEBA_ALLOWED_IMAGE_DOMAINS: tuple[str, ...] = (
+    "baidu.com",
+    "bdimg.com",
+    "bdstatic.com",
+    "bcebos.com",
+)
+
+
+def is_allowed_tieba_image_url(url: object) -> bool:
+    """Validate that a Tieba image URL uses HTTP(S) on ports 80/443 and allowed domains."""
+    if not isinstance(url, str):
+        return False
+    candidate = url.strip()
+    if not candidate:
+        return False
+    try:
+        validate_http_url(
+            candidate,
+            allowed_ports=(80, 443),
+            allowed_domains=TIEBA_ALLOWED_IMAGE_DOMAINS,
+        )
+    except UnsafeUrlError:
+        return False
+    return True
 DATA_DIR = TIEBA_DATA_DIR
 STORE_PATH = DATA_DIR / "pool.db"
 PROFILE_DIR = DATA_DIR / "profile"

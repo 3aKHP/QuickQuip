@@ -46,8 +46,12 @@ def _noise_png(width=1200, height=800, seed=7) -> bytes:
 
 
 def _still(label: str, size: int, fill: bytes = b"x") -> tuple[str, bytes, str]:
-    # 声明 image/png 的静态图走直通路径（不解码）；fill 区分内容避免被去重。
-    return label, fill * size, "image/png"
+    # 真实 PNG 字节 + 尾随填充字节区分内容哈希与目标体积（绕过旧直通逻辑后必须为有效图）。
+    base = _png_bytes()
+    if size <= len(base):
+        rgb = (fill[0] % 256, (fill[0] * 3) % 256, (fill[0] * 7) % 256)
+        return label, _png_bytes(rgb), "image/png"
+    return label, base + fill * (size - len(base)), "image/png"
 
 
 def _make_config(**overrides) -> ProviderConfig:
@@ -82,11 +86,18 @@ def test_gif_magic_wins_over_declared_media_type():
 
 
 def test_valid_still_passes_through_unchanged():
-    raw = b"\x89PNG-not-validated-payload"
+    raw = _png_bytes()
     kept, dropped = guard_inline_media([("shot.png", raw, "image/png")], 0)
     assert dropped == []
     assert kept[0].data == raw
     assert kept[0].media_type == "image/png"
+
+
+def test_spoofed_png_header_dropped():
+    raw = b"\x89PNG-not-validated-payload"
+    kept, dropped = guard_inline_media([("fake.png", raw, "image/png")], 0)
+    assert kept == []
+    assert dropped == ["fake.png"]
 
 
 def test_empty_media_type_sniffed_from_bytes():
@@ -147,8 +158,10 @@ def test_identical_gifs_deduped_after_transcode():
 def test_budget_stops_at_first_overflow():
     # 前缀止停：候选顺序即优先级（当前→引用→近期），第一张装不下
     # 连同其后全部丢弃——避免丢当前大图却保留后续无关小图让模型看错图。
-    candidates = [_still("big1", 10, b"x"), _still("big2", 10, b"y"), _still("small", 4, b"z")]
-    kept, dropped = guard_inline_media(candidates, 15)
+    big1 = _still("big1", 120, b"x")
+    big2 = _still("big2", 120, b"y")
+    small = _still("small", 10, b"z")
+    kept, dropped = guard_inline_media([big1, big2, small], 150)
     assert [item.label for item in kept] == ["big1"]
     assert dropped == ["big2", "small"]
 
@@ -337,19 +350,23 @@ def test_compress_flattens_alpha_onto_white():
 
 
 def test_extreme_aspect_ratio_survives_ladder():
-    # 25000x4 合法窄条（实测 PNG ≈293KB，可通过直通）+ 紧预算（100KB）：
-    # 原尺寸 q85/q70（≈158/110KB）装不下进入长边阶梯，缩放短边按比例
-    # 取整曾得 0 使 ValueError 逃出 guard 炸掉整个请求组装；钳制 ≥1 后
-    # 产出 (2560, 1) 有效条带。横竖两种取向都不得抛异常。
-    for width, height in ((25000, 4), (4, 25000)):
+    # 16000x16 噪声图在原尺寸 q85/q70 下超出 100KB，触发长边阶梯并钳制短边 ≥1；
+    # 超限 25000x4 则按尺寸炸弹安全丢弃。
+    for width, height in ((16000, 16), (16, 16000)):
         kept, dropped = guard_inline_media(
             [("strip.png", _noise_png(width, height), "image/png")], 100_000
         )
         assert dropped == []
         assert len(kept) == 1
+        assert len(kept[0].data) <= 100_000
         with Image.open(BytesIO(kept[0].data)) as img:
-            assert min(img.size) == 1
-            assert max(img.size) == 2560
+            assert min(img.size) >= 1
+            assert max(img.size) < 16000
+    kept, dropped = guard_inline_media(
+        [("too-wide.png", _noise_png(25000, 4), "image/png")], 100_000
+    )
+    assert kept == []
+    assert dropped == ["too-wide.png"]
 
 
 async def test_prepare_image_inputs_guards_inline_images():
@@ -371,15 +388,16 @@ async def test_prepare_image_inputs_guards_inline_images():
 
 
 async def test_prepare_image_inputs_applies_configured_budget(monkeypatch):
+    valid = _png_bytes()
     client = BaseProviderClient(_make_config(max_inline_media_bytes=1))
     result = await client._prepare_image_inputs(
-        [], [LLMInlineImage(data=b"ab", media_type="image/png", source_label="ok")]
+        [], [LLMInlineImage(data=valid, media_type="image/png", source_label="ok")]
     )
-    assert result == []  # 预算 1 字节，2 字节图被丢弃
+    assert result == []
 
     unlimited = BaseProviderClient(_make_config(max_inline_media_bytes=0))
     result = await unlimited._prepare_image_inputs(
-        [], [LLMInlineImage(data=b"ab", media_type="image/png", source_label="ok")]
+        [], [LLMInlineImage(data=valid, media_type="image/png", source_label="ok")]
     )
     assert [item.source_url for item in result] == ["ok"]
 

@@ -53,34 +53,58 @@ class TestExtractUrlsFromContent:
     def test_collects_text_and_images(self, crawler: TiebaCrawler):
         items = [
             {"type": 1, "text": "楼主说了几句话"},
-            {"type": 3, "origin_src": "https://example.com/a.jpg"},
-            {"type": 5, "src": "https://example.com/b.png"},
+            {"type": 3, "origin_src": "https://imgsrc.baidu.com/a.jpg"},
+            {"type": 5, "src": "https://tiebapic.baidu.com/b.png"},
         ]
         text, images = crawler.extract_urls_from_content(items)
         assert "楼主说了几句话" in text
-        assert images == ["https://example.com/a.jpg", "https://example.com/b.png"]
+        assert images == ["https://imgsrc.baidu.com/a.jpg", "https://tiebapic.baidu.com/b.png"]
 
-    def test_filters_portrait_and_emoticons(self, crawler: TiebaCrawler):
+    def test_filters_portrait_emoticons_link_and_off_domain(self, crawler: TiebaCrawler):
         items = [
             {"type": 3, "origin_src": "https://tb.himg.baidu.com/sys/portrait/item/abc"},
-            {"type": 3, "origin_src": "https://example.com/emoticon/1.png"},
-            {"type": 3, "origin_src": "https://example.com/real.jpg"},
+            {"type": 3, "origin_src": "https://imgsrc.baidu.com/emoticon/1.png"},
+            {"type": 3, "link": "https://imgsrc.baidu.com/should-not-use-link.jpg"},
+            {"type": 3, "origin_src": "https://evil.example/real.jpg"},
+            {"type": 0, "origin_src": "https://imgsrc.baidu.com/not-image-type.jpg"},
+            {"type": 3, "origin_src": "https://imgsrc.baidu.com/real.jpg"},
+            {"type": None, "origin_src": None},
         ]
         _, images = crawler.extract_urls_from_content(items)
-        assert images == ["https://example.com/real.jpg"]
+        assert images == ["https://imgsrc.baidu.com/real.jpg"]
 
     def test_deduplicates_identical_urls(self, crawler: TiebaCrawler):
         items = [
-            {"type": 3, "origin_src": "https://example.com/dup.jpg"},
-            {"type": 3, "src": "https://example.com/dup.jpg"},
+            {"type": 3, "origin_src": "https://imgsrc.baidu.com/dup.jpg"},
+            {"type": 3, "src": "https://imgsrc.baidu.com/dup.jpg"},
         ]
         _, images = crawler.extract_urls_from_content(items)
-        assert images == ["https://example.com/dup.jpg"]
+        assert images == ["https://imgsrc.baidu.com/dup.jpg"]
 
     def test_ignores_non_http_urls(self, crawler: TiebaCrawler):
         items = [{"type": 3, "origin_src": "data:image/png;base64,AAA"}]
         _, images = crawler.extract_urls_from_content(items)
         assert images == []
+
+    def test_extract_thread_detail_handles_none_fields_and_filters_images(
+        self, crawler: TiebaCrawler
+    ):
+        data = {
+            "thread": {
+                "id": "456",
+                "title": None,
+                "thread_share_link": None,
+                "author": None,
+                "origin_thread_info": None,
+                "video_info": {"thumbnail_url": "https://evil.example/thumb.jpg"},
+                "t_share_img": "https://imgsrc.baidu.com/share.jpg",
+            },
+            "first_floor": {"content": None},
+        }
+        thread = crawler.extract_thread_detail_from_data(data, "回退标题", "测试")
+        assert thread is not None
+        assert thread.title == "回退标题"
+        assert thread.image_urls == ["https://imgsrc.baidu.com/share.jpg"]
 
 
 def _thread_data(share_link: str) -> dict:
