@@ -24,17 +24,12 @@ class _Finished(Exception):
     """模拟 NoneBot 的 FinishedException。"""
 
 
-class _Skipped(Exception):
-    """模拟 NoneBot 的 SkippedException。"""
-
-
 class _RecordingMatcher:
-    def __init__(self, *, support_skip: bool = True):
+    def __init__(self, *, rule=None):
         self.handlers = []
         self.sent = []
         self.finish_calls = 0
-        self.skipped = False
-        self._support_skip = support_skip
+        self.rule = rule
 
     def handle(self):
         def deco(fn):
@@ -48,11 +43,6 @@ class _RecordingMatcher:
         if message is not None:
             self.sent.append(message)
         raise _Finished()
-
-    def skip(self):
-        if self._support_skip:
-            self.skipped = True
-            raise _Skipped()
 
 
 class _FakeMessage(list):
@@ -129,7 +119,7 @@ def _setup_pin(monkeypatch, *, limits: dict | None = None, is_admin_flag: bool =
     matchers: dict[str, _RecordingMatcher] = {}
 
     def on_command(name, **kwargs):
-        matcher = _RecordingMatcher()
+        matcher = _RecordingMatcher(rule=kwargs.get("rule"))
         matchers[name] = matcher
         return matcher
 
@@ -293,8 +283,8 @@ def test_extract_reply_message_id_validation():
         None,
     )
     assert extract_reply_message_id(
-        SimpleNamespace(reply=SimpleNamespace(message_id=-2147483648))
-    ) == (-2147483648, None)
+        SimpleNamespace(reply=SimpleNamespace(message_id=-(2**31)))
+    ) == (-(2**31), None)
     assert extract_reply_message_id(SimpleNamespace(reply={"message_id": "-42"})) == (-42, None)
 
     for bad_mid in (0, "0", True, False, None, "abc", "+12", 2**31, -(2**31) - 1, 1.5):
@@ -450,17 +440,105 @@ async def test_pin_action_failed_returns_short_hint_and_logs(monkeypatch, caplog
     assert stats.get_stats(10001) is None
 
 
-async def test_pin_ignores_ping_via_skip(monkeypatch):
+async def test_pin_boundary_rule_and_real_nonebot_propagation(monkeypatch):
     matchers, _, _, _ = _setup_pin(monkeypatch)
-    bot = _FakeBot()
-    event = _FakeEvent([_FakeSegment.seg_text("/ping")], reply=None)
+    assert matchers["pin"].rule is not None
+    assert matchers["pin"].rule(_FakeEvent([_FakeSegment.seg_text("/ping")])) is False
+    assert matchers["pin"].rule(_FakeEvent([_FakeSegment.seg_text("/pin 🐷")])) is True
+    assert matchers["pin"].rule(_FakeEvent([_FakeSegment.seg_text("/pin🐷")])) is True
+    assert (
+        matchers["pin"].rule(
+            _FakeEvent([_FakeSegment.seg_text("/pin"), _FakeSegment.seg_face("46")])
+        )
+        is True
+    )
+    assert matchers["unpin"].rule(_FakeEvent([_FakeSegment.seg_text("/unping")])) is False
+    assert matchers["pinid"].rule(_FakeEvent([_FakeSegment.seg_text("/pinidx 46")])) is False
 
-    with pytest.raises(_Skipped):
-        await matchers["pin"].handlers[0](event, bot=bot)
+    # 使用真实 NoneBot2 handle_event 验证：/ping 不触发 pin matcher，也不阻断下游 matcher；
+    # /pin🐷 命中 pin matcher 并阻断下游 matcher。
+    nonebot = pytest.importorskip("nonebot")
+    ob11 = pytest.importorskip("nonebot.adapters.onebot.v11")
+    from nonebot.matcher import matchers as nb_matchers
+    from nonebot.message import handle_event
+    from nonebot.rule import TrieRule
 
-    assert matchers["pin"].skipped is True
-    assert matchers["pin"].sent == []
-    assert bot.calls == []
+    saved_matchers = {p: list(ms) for p, ms in nb_matchers.items()}
+    saved_prefix = TrieRule.prefix.copy()
+    try:
+        nb_matchers.clear()
+        TrieRule.prefix.clear()
+        try:
+            nonebot.get_driver()
+        except ValueError:
+            nonebot.init(command_start={"/"})
+
+        register_pin_commands(nonebot.on_command, ob11.Message, ob11.MessageSegment)
+
+        downstream_hits: list[str] = []
+        downstream = nonebot.on_message(priority=60, block=False)
+
+        @downstream.handle()
+        async def _(event):
+            downstream_hits.append(str(event.get_message()))
+
+        class _DummyBot:
+            self_id = "99999"
+            type = "OneBot V11"
+            adapter = SimpleNamespace(get_name=lambda: "OneBot V11")
+
+            def __init__(self):
+                self.calls: list[tuple[str, dict]] = []
+
+            async def call_api(self, api: str, **kwargs):
+                self.calls.append((api, kwargs))
+                return {"status": "ok"}
+
+            async def send(self, event, message, **kwargs):
+                self.calls.append(("send", {"message": message}))
+
+        def _make_group_event(raw_msg: str, reply=None):
+            ev = ob11.GroupMessageEvent(
+                time=1000,
+                self_id=99999,
+                post_type="message",
+                sub_type="normal",
+                user_id=20001,
+                message_type="group",
+                message_id=3001,
+                message=ob11.Message(raw_msg),
+                original_message=ob11.Message(raw_msg),
+                raw_message=raw_msg,
+                font=0,
+                sender=ob11.event.Sender(user_id=20001, nickname="群友", role="member"),
+                group_id=10001,
+            )
+            ev.reply = reply
+            return ev
+
+        bot = _DummyBot()
+        await handle_event(bot, _make_group_event("/ping"))
+        assert downstream_hits == ["/ping"]
+        assert bot.calls == []
+
+        reply_obj = ob11.event.Reply(
+            time=1000,
+            message_type="group",
+            message_id=-12345,
+            real_id=-12345,
+            sender=ob11.event.Sender(user_id=20002, nickname="某群友"),
+            message=ob11.Message("hello"),
+        )
+        await handle_event(bot, _make_group_event("/pin🐷", reply=reply_obj))
+        assert downstream_hits == ["/ping"]
+        assert bot.calls == [
+            ("set_msg_emoji_like", {"message_id": -12345, "emoji_id": "128055", "set": True})
+        ]
+    finally:
+        nb_matchers.clear()
+        for p, ms in saved_matchers.items():
+            nb_matchers[p] = ms
+        TrieRule.prefix = saved_prefix
 
 
 async def test_pinid_requires_admin_and_supports_add_and_off(monkeypatch):

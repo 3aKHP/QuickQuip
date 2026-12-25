@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-import inspect
 import logging
 import re
 from typing import Any
@@ -328,12 +327,14 @@ def extract_reply_message_id(event: Any) -> tuple[int | None, str | None]:
     return mid, None
 
 
-async def _skip_ignored(cmd: Any) -> None:
-    skip_fn = getattr(cmd, "skip", None)
-    if callable(skip_fn):
-        result = skip_fn()
-        if inspect.isawaitable(result):
-            await result
+def _make_command_boundary_rule(command_name: str):
+    """在 NoneBot 匹配阶段校验命令词边界，避免 `/ping` 命中 `/pin` 后被 `block=True` 截断。"""
+
+    def _check_boundary(event) -> bool:
+        _, ignored = _strip_command_prefix_from_segments(event.get_message(), command_name)
+        return not ignored
+
+    return _check_boundary
 
 
 async def _execute_emoji_like(
@@ -372,14 +373,28 @@ async def _execute_emoji_like(
 
 
 def register_pin_commands(on_command, Message, MessageSegment) -> None:
-    pin_cmd = on_command("pin", priority=10, block=True)
-    unpin_cmd = on_command("unpin", priority=10, block=True)
-    pinid_cmd = on_command("pinid", priority=10, block=True)
+    pin_cmd = on_command(
+        "pin",
+        rule=_make_command_boundary_rule("pin"),
+        priority=10,
+        block=True,
+    )
+    unpin_cmd = on_command(
+        "unpin",
+        rule=_make_command_boundary_rule("unpin"),
+        priority=10,
+        block=True,
+    )
+    pinid_cmd = on_command(
+        "pinid",
+        rule=_make_command_boundary_rule("pinid"),
+        priority=10,
+        block=True,
+    )
 
     async def _handle_emoji_command(cmd: Any, event: Any, bot: Any, command_name: str) -> None:
         parsed = parse_pin_emoji(event.get_message(), command_name)
         if parsed.ignored:
-            await _skip_ignored(cmd)
             return
         if _is_private_chat(event):
             await cmd.finish(MessageSegment.text("该命令仅支持群聊"))
@@ -422,7 +437,6 @@ def register_pin_commands(on_command, Message, MessageSegment) -> None:
     async def _(event, bot=None):
         parsed = parse_pinid_args(event.get_message())
         if parsed.ignored:
-            await _skip_ignored(pinid_cmd)
             return
         if _is_private_chat(event):
             await pinid_cmd.finish(MessageSegment.text("该命令仅支持群聊"))
