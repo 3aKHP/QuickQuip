@@ -223,7 +223,7 @@ def render_yaml(value, original):
             start = current.start_mark.index
             end = current.end_mark.index
             if isinstance(current, ScalarNode):
-                if start == end and start > 0 and text[start - 1] == ":":
+                if start == end and start > 0 and text[start - 1] in (":", "-"):
                     rendered = " " + rendered
                 elif current.style in ("|", ">"):
                     end = _replace_end(start, end)

@@ -10,23 +10,45 @@ import uuid
 _ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
 _ACK_MAX_ITEMS = 512
 _ACK_MAX_VALUE_LEN = 65536
+HOT = frozenset({'TIEBA_FORUM_KEYWORD', 'TIEBA_FORUM_KEYWORDS'})
+# These consumers read the process environment, outside the live credential snapshot.
+STARTUP = frozenset({
+    'DRIVER', 'HOST', 'PORT', 'TZ', 'ONEBOT_ACCESS_TOKEN', 'ONEBOT_WS_URLS', 'QQ_ACCOUNT',
+    'WEB_ADMIN_HOST', 'WEB_ADMIN_PORT', 'WEB_ADMIN_PASSWORD', 'WEB_ADMIN_COOKIE_SECURE',
+    'WEB_ADMIN_SESSION_TTL_HOURS', 'WEB_ADMIN_SESSION_MAX_AGE_HOURS',
+    'QUICKQUIP_ENV_MANAGEMENT_ENABLED', 'QUICKQUIP_ENV_SOCKET',
+    'QUICKQUIP_ENV_WRITE_SOCKET', 'QUICKQUIP_ENV_ROOT', 'QUICKQUIP_MANAGED_CONTAINER',
+    'QUICKQUIP_ONEBOT_RECORD_DIR',
+    'TIEBA_ENABLED', 'TIEBA_SYNC_INTERVAL_SECONDS', 'TIEBA_MAX_POOL_SIZE',
+    'TIEBA_DETAIL_FETCH_LIMIT', 'TIEBA_RECENT_SENT_LIMIT', 'TIEBA_RANDOM_AVOID_RECENT',
+    'TIEBA_PREFER_IMAGE_THREADS', 'TIEBA_BROWSER_HEADLESS', 'TIEBA_BROWSER_CHANNEL',
+})
+_HIGH_PRIORITY = HOT | STARTUP
 
 
 def _is_valid_ack_name(name):
     return isinstance(name, str) and bool(_ENV_NAME.fullmatch(name))
 
 
-def _prioritize_ack_keys(keys, priority):
-    ordered = sorted(keys & priority) + sorted(keys - priority)
+def _prioritize_ack_keys(keys, tiers):
+    ordered = []
+    remaining = set(keys)
+    for tier in tiers:
+        matched = sorted(remaining & tier)
+        ordered.extend(matched)
+        remaining.difference_update(matched)
+        if len(ordered) >= _ACK_MAX_ITEMS:
+            return ordered[:_ACK_MAX_ITEMS]
+    ordered.extend(sorted(remaining))
     return ordered[:_ACK_MAX_ITEMS]
 
 
-def _sanitize_ack_names(values, priority):
+def _sanitize_ack_names(values, tiers):
     valid = {name for name in values if _is_valid_ack_name(name)}
-    return sorted(_prioritize_ack_keys(valid, priority))
+    return sorted(_prioritize_ack_keys(valid, tiers))
 
 
-def _sanitize_ack_startup(startup_values, priority):
+def _sanitize_ack_startup(startup_values, tiers):
     valid = {
         key: value
         for key, value in startup_values.items()
@@ -34,7 +56,7 @@ def _sanitize_ack_startup(startup_values, priority):
         and isinstance(value, str)
         and len(value) <= _ACK_MAX_VALUE_LEN
     }
-    return {key: valid[key] for key in _prioritize_ack_keys(valid.keys(), priority)}
+    return {key: valid[key] for key in _prioritize_ack_keys(valid.keys(), tiers)}
 
 _values = None
 _version = None
@@ -103,16 +125,15 @@ def start(loader, acknowledge, role):
                 os.environ[name] = values[name]
             else:
                 os.environ.pop(name, None)
-        priority = (
-            set(result.get('values') or ())
-            | set(result.get('managed') or ())
-            | set(result.get('deleted') or ())
-            | {'TIEBA_FORUM_KEYWORD', 'TIEBA_FORUM_KEYWORDS'}
+        tiers = (
+            _HIGH_PRIORITY,
+            set(result.get('managed') or ()) | set(result.get('deleted') or ()),
+            set(result.get('values') or ()),
         )
         body = {'role': role, 'version': result['version'], 'boot_id': boot_id,
-                'updated_at': time.time(), 'names': _sanitize_ack_names(values, priority)}
+                'updated_at': time.time(), 'names': _sanitize_ack_names(values, tiers)}
         if first_ack:
-            body['startup_values'] = _sanitize_ack_startup(startup_values, priority)
+            body['startup_values'] = _sanitize_ack_startup(startup_values, tiers)
         acknowledge(body)
         first_ack = False
     update()  # Bootstrap must not fall back to stale Docker-injected credentials.

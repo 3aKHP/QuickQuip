@@ -512,6 +512,7 @@ def test_runtime_environment_start_sanitizes_ack_payload_for_strict_agent(store,
     monkeypatch.setattr(runtime, '_version', None)
     monkeypatch.setitem(os.environ, 'EXAMPLE_API_KEY', 'old-key')
     monkeypatch.setitem(os.environ, 'PORT', '8080')
+    monkeypatch.setitem(os.environ, 'WEB_ADMIN_PORT', '5104')
     monkeypatch.setitem(os.environ, 'PROGRAMFILES(X86)', 'C:\\Program Files (x86)')
     monkeypatch.setitem(os.environ, 'BASH_FUNC_which%%', '() { :; }')
     monkeypatch.setitem(os.environ, 'HUGE_UNRELATED_VAR', 'x' * (70 * 1024))
@@ -543,6 +544,8 @@ def test_runtime_environment_start_sanitizes_ack_payload_for_strict_agent(store,
     assert 'PORT' in body['names']
     assert 'EXAMPLE_API_KEY' in body['startup_values']
     assert 'PORT' in body['startup_values']
+    assert 'WEB_ADMIN_PORT' in body['names']
+    assert 'WEB_ADMIN_PORT' in body['startup_values']
     assert 'PROGRAMFILES(X86)' not in body['names']
     assert 'BASH_FUNC_which%%' not in body['names']
     assert 'HUGE_UNRELATED_VAR' not in body['startup_values']

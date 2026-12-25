@@ -139,3 +139,10 @@ def test_render_yaml_replaces_empty_null_scalar_with_separator(replacement):
     value = {"outer": {"a": replacement, "b": 2}}
     result = render_yaml(value, original)
     assert yaml.safe_load(result) == value
+
+
+def test_render_yaml_replaces_empty_sequence_null_with_separator():
+    original = b"items:\n  -\n  - 2\n"
+    value = {"items": ["first", 2]}
+    result = render_yaml(value, original)
+    assert yaml.safe_load(result) == value

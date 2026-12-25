@@ -18,6 +18,7 @@ from filelock import FileLock
 from quickquip.common.dotenv import DELETED, markers, read_environment
 from quickquip.common.config_writes import configuration_write, write_lock
 from quickquip.common.fs_durability import durable_write, sync_directory
+from quickquip.common.runtime_environment import HOT, STARTUP
 from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.text import parse
 
@@ -26,19 +27,6 @@ _READ_HANDSHAKE_ACTIONS = frozenset({'initialize', 'snapshot', 'ack'})
 
 NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
 ID = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
-HOT = {'TIEBA_FORUM_KEYWORD', 'TIEBA_FORUM_KEYWORDS'}
-# These consumers read the process environment, outside the live credential snapshot.
-STARTUP = {
-    'DRIVER', 'HOST', 'PORT', 'TZ', 'ONEBOT_ACCESS_TOKEN', 'ONEBOT_WS_URLS', 'QQ_ACCOUNT',
-    'WEB_ADMIN_HOST', 'WEB_ADMIN_PORT', 'WEB_ADMIN_PASSWORD', 'WEB_ADMIN_COOKIE_SECURE',
-    'WEB_ADMIN_SESSION_TTL_HOURS', 'WEB_ADMIN_SESSION_MAX_AGE_HOURS',
-    'QUICKQUIP_ENV_MANAGEMENT_ENABLED', 'QUICKQUIP_ENV_SOCKET',
-    'QUICKQUIP_ENV_WRITE_SOCKET', 'QUICKQUIP_ENV_ROOT', 'QUICKQUIP_MANAGED_CONTAINER',
-    'QUICKQUIP_ONEBOT_RECORD_DIR',
-    'TIEBA_ENABLED', 'TIEBA_SYNC_INTERVAL_SECONDS', 'TIEBA_MAX_POOL_SIZE',
-    'TIEBA_DETAIL_FETCH_LIMIT', 'TIEBA_RECENT_SENT_LIMIT', 'TIEBA_RANDOM_AVOID_RECENT',
-    'TIEBA_PREFER_IMAGE_THREADS', 'TIEBA_BROWSER_HEADLESS', 'TIEBA_BROWSER_CHANNEL',
-}
 
 
 class EnvironmentError(ValueError):
