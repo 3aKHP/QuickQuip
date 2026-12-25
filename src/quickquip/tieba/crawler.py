@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import json
+import logging
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from filelock import FileLock, Timeout
@@ -31,9 +33,27 @@ except ModuleNotFoundError:
 
 PLAYWRIGHT_ERROR_TYPES = (PlaywrightError, PlaywrightTimeoutError)
 
+logger = logging.getLogger(__name__)
+
 # Cap the persistent profile's disk cache so it cannot grow unbounded across
 # sync runs (10 MiB; Chromium LRU-evicts within this budget).
 CRAWLER_DISK_CACHE_BYTES = 10 * 1024 * 1024
+_PAGE_RECYCLE_INTERVAL = 20
+_CONTEXT_CLOSE_TIMEOUT_SECONDS = 15.0
+_PLAYWRIGHT_STOP_TIMEOUT_SECONDS = 10.0
+_MAX_CRAWL_TIMEOUT_SECONDS = 300.0
+_CRAWL_BASE_TIMEOUT_SECONDS = 30.0
+_CRAWL_PER_THREAD_TIMEOUT_SECONDS = 15.0
+_BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
+_ALLOWED_BAIDU_HOST_SUFFIXES = ("baidu.com", "bdimg.com", "bdstatic.com", "bcebos.com")
+
+
+def _is_allowed_baidu_host(host: str) -> bool:
+    normalized = host.strip().lower().rstrip(".")
+    return any(
+        normalized == suffix or normalized.endswith("." + suffix)
+        for suffix in _ALLOWED_BAIDU_HOST_SUFFIXES
+    )
 
 
 class TiebaCrawler:
@@ -79,6 +99,24 @@ class TiebaCrawler:
         if self.is_challenge_page(title, content, current_url):
             raise TiebaLoginRequiredError(f"{label} 命中百度安全验证，需要人工续签登录态")
 
+    async def _install_route_filter(self, page: Page) -> None:
+        async def _handle_route(route: Any) -> None:
+            req = route.request
+            resource_type = str(getattr(req, "resource_type", "") or "").lower()
+            if resource_type in _BLOCKED_RESOURCE_TYPES:
+                await route.abort()
+                return
+            url = str(getattr(req, "url", "") or "")
+            parsed = urlsplit(url)
+            scheme = (parsed.scheme or "").lower()
+            host = (parsed.hostname or "").lower()
+            if scheme not in ("http", "https") or not _is_allowed_baidu_host(host):
+                await route.abort()
+                return
+            await route.continue_()
+
+        await page.route("**/*", _handle_route)
+
     async def load_forum_feed_data(self, page: Page, forum_keyword: str) -> dict[str, object]:
         try:
             async with page.expect_response(
@@ -90,6 +128,17 @@ class TiebaCrawler:
             raw = await response.text()
             data = json.loads(raw)
         except Exception as exc:
+            try:
+                title = clean_text(await page.title())
+                content = clean_text(await page.content(), limit=10_000)
+                current_url = clean_text(page.url)
+            except Exception:
+                pass
+            else:
+                if self.is_challenge_page(title, content, current_url):
+                    raise TiebaLoginRequiredError(
+                        f"{forum_keyword} 吧主页命中百度安全验证，需要人工续签登录态"
+                    ) from exc
             raise TiebaServiceError(f"贴吧首页接口解析失败：{exc}") from exc
 
         title = clean_text(await page.title())
@@ -100,10 +149,14 @@ class TiebaCrawler:
                 f"{forum_keyword} 吧主页命中百度安全验证，需要人工续签登录态"
             )
 
-        if int(data.get("error_code", 0) or 0) != 0:
+        if not isinstance(data, dict):
+            raise TiebaServiceError(f"贴吧首页接口响应格式异常：{forum_keyword}")
+
+        error_code = int(data.get("error_code", 0) or 0)
+        error_msg = str(data.get("error_msg") or "")
+        if error_code != 0:
             raise TiebaServiceError(
-                f"贴吧首页接口返回异常：error_code={data.get('error_code')} "
-                f"{data.get('error_msg', '')}"
+                f"贴吧首页接口返回异常：error_code={error_code} {error_msg}"
             )
         return data
 
@@ -125,8 +178,8 @@ class TiebaCrawler:
             if not isinstance(info, dict):
                 continue
 
-            tid = str(info.get("thread_id", "")).strip()
-            title = clean_thread_title(str(info.get("title", "")))
+            tid = str(info.get("thread_id") or "").strip()
+            title = clean_thread_title(str(info.get("title") or ""))
             if not tid or not title or tid in seen:
                 continue
 
@@ -161,7 +214,7 @@ class TiebaCrawler:
             raise TiebaServiceError(f"帖子详情接口响应格式异常：{url}")
 
         error_code = int(data.get("error_code", 0) or 0)
-        error_msg = str(data.get("error_msg", "") or "")
+        error_msg = str(data.get("error_msg") or "")
         if error_code != 0:
             if error_code in {2, 4} or "登录" in error_msg or "登陆" in error_msg:
                 raise TiebaLoginRequiredError(
@@ -330,20 +383,32 @@ class TiebaCrawler:
             browser_lock.acquire(timeout=0)
         except Timeout:
             raise TiebaServiceError("贴吧采集进行中，请稍后再试")
+        requested_limit = limit if limit is not None else self.config.detail_fetch_limit
+        crawl_timeout = min(
+            _MAX_CRAWL_TIMEOUT_SECONDS,
+            _CRAWL_BASE_TIMEOUT_SECONDS
+            + max(0, requested_limit) * _CRAWL_PER_THREAD_TIMEOUT_SECONDS,
+        )
+        playwright = None
+        context = None
         try:
-            async with async_playwright() as playwright:
-                # Reuse a persistent user_data_dir instead of letting Chromium mint a
-                # fresh temp profile on every launch (write-then-delete churn that
-                # dominated container I/O — see issue #80).
-                launch_kwargs: dict[str, object] = {
-                    "user_data_dir": str(self.config.crawler_profile_dir),
-                    "headless": self.config.browser_headless,
-                    "args": [f"--disk-cache-size={CRAWLER_DISK_CACHE_BYTES}"],
-                }
-                if self.config.browser_channel:
-                    launch_kwargs["channel"] = self.config.browser_channel
-                context = await playwright.chromium.launch_persistent_context(**launch_kwargs)
-                try:
+            try:
+                async with asyncio.timeout(crawl_timeout):
+                    playwright = await async_playwright().start()
+                    # Reuse a persistent user_data_dir instead of letting Chromium mint a
+                    # fresh temp profile on every launch (write-then-delete churn that
+                    # dominated container I/O — see issue #80).
+                    launch_kwargs: dict[str, object] = {
+                        "user_data_dir": str(self.config.crawler_profile_dir),
+                        "headless": self.config.browser_headless,
+                        "args": [
+                            f"--disk-cache-size={CRAWLER_DISK_CACHE_BYTES}",
+                            "--disable-dev-shm-usage",
+                        ],
+                    }
+                    if self.config.browser_channel:
+                        launch_kwargs["channel"] = self.config.browser_channel
+                    context = await playwright.chromium.launch_persistent_context(**launch_kwargs)
                     # launch_persistent_context does not accept storage_state; inject
                     # the login cookies from storage_state.json into the context instead.
                     storage_state = self.get_storage_state_arg()
@@ -353,6 +418,7 @@ class TiebaCrawler:
                         if state.get("cookies"):
                             await context.add_cookies(state["cookies"])
                     page = context.pages[0] if context.pages else await context.new_page()
+                    await self._install_route_filter(page)
                     forum_feed_data = await self.load_forum_feed_data(page, forum_keyword)
                     links = self.extract_forum_links(forum_feed_data)
                     if not links:
@@ -361,11 +427,17 @@ class TiebaCrawler:
                             "请先完成登录并确认页面可正常打开"
                         )
 
-                    selected_links = links[
-                        : limit if limit is not None else self.config.detail_fetch_limit
-                    ]
+                    selected_links = links[:requested_limit]
                     threads: list[TiebaThread] = []
-                    for item in selected_links:
+                    for processed_count, item in enumerate(selected_links):
+                        if processed_count > 0 and processed_count % _PAGE_RECYCLE_INTERVAL == 0:
+                            old_page = page
+                            page = await context.new_page()
+                            await self._install_route_filter(page)
+                            try:
+                                await old_page.close()
+                            except Exception:
+                                pass
                         try:
                             detail_data = await self.load_thread_data(page, item["url"])
                             detail = self.extract_thread_detail_from_data(
@@ -400,8 +472,31 @@ class TiebaCrawler:
                                 on_progress(f"✗ 跳过 {item.get('title', item['url'])[:30]}: {exc}")
                             continue  # single-thread failure: skip and try next
                     return threads
-                finally:
-                    await context.close()
+            except TimeoutError as exc:
+                raise TiebaServiceError(
+                    f"贴吧采集超时（>{crawl_timeout:.0f}s）：{forum_keyword}"
+                ) from exc
+            finally:
+                if context is not None:
+                    try:
+                        await asyncio.wait_for(
+                            context.close(), timeout=_CONTEXT_CLOSE_TIMEOUT_SECONDS
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Tieba browser context close timed out or failed",
+                            exc_info=True,
+                        )
+                if playwright is not None:
+                    try:
+                        await asyncio.wait_for(
+                            playwright.stop(), timeout=_PLAYWRIGHT_STOP_TIMEOUT_SECONDS
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Tieba playwright stop timed out or failed",
+                            exc_info=True,
+                        )
         finally:
             browser_lock.release()
 

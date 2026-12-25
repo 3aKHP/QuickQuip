@@ -182,13 +182,11 @@ async def test_collect_threads_launch_kwargs_omit_storage_state_and_inject_cooki
 
     mock_playwright = MagicMock()
     mock_playwright.chromium.launch_persistent_context = AsyncMock(side_effect=_capture)
+    mock_playwright.stop = AsyncMock()
 
     class _FakeAsyncPlaywright:
-        async def __aenter__(self):
+        async def start(self):
             return mock_playwright
-
-        async def __aexit__(self, *exc):
-            return False
 
     monkeypatch.setattr("quickquip.tieba.crawler.async_playwright", _FakeAsyncPlaywright)
     # empty feed -> extract_forum_links returns [] -> raises before any crawling,
@@ -203,7 +201,9 @@ async def test_collect_threads_launch_kwargs_omit_storage_state_and_inject_cooki
     assert "storage_state" not in captured
     assert captured["user_data_dir"] == str(crawler.config.crawler_profile_dir)
     assert any("disk-cache-size" in a for a in captured["args"])
+    assert "--disable-dev-shm-usage" in captured["args"]
     mock_context.add_cookies.assert_awaited_once_with(cookies)
+    mock_playwright.stop.assert_awaited_once()
 
 
 async def test_collect_threads_skips_add_cookies_when_no_state_file(
@@ -217,13 +217,11 @@ async def test_collect_threads_skips_add_cookies_when_no_state_file(
     mock_context.new_page = AsyncMock(return_value=AsyncMock())
     mock_playwright = MagicMock()
     mock_playwright.chromium.launch_persistent_context = AsyncMock(return_value=mock_context)
+    mock_playwright.stop = AsyncMock()
 
     class _FakeAsyncPlaywright:
-        async def __aenter__(self):
+        async def start(self):
             return mock_playwright
-
-        async def __aexit__(self, *exc):
-            return False
 
     monkeypatch.setattr("quickquip.tieba.crawler.async_playwright", _FakeAsyncPlaywright)
     monkeypatch.setattr(
@@ -234,3 +232,158 @@ async def test_collect_threads_skips_add_cookies_when_no_state_file(
         await crawler.collect_threads("测试")
 
     mock_context.add_cookies.assert_not_awaited()
+
+
+async def test_collect_threads_route_filter_and_page_recycle_and_lock_release(
+    crawler: TiebaCrawler, monkeypatch
+) -> None:
+    """Route filter blocks images/media/font and off-Baidu hosts; pages recycle
+    every 20 threads; browser lock is always released even on close/stop failure."""
+    registered_handler = None
+    pages_created = []
+
+    def make_page():
+        page = AsyncMock()
+
+        async def _route(_pattern, handler):
+            nonlocal registered_handler
+            registered_handler = handler
+
+        page.route = AsyncMock(side_effect=_route)
+        pages_created.append(page)
+        return page
+
+    mock_context = AsyncMock()
+    mock_context.pages = []
+    mock_context.new_page = AsyncMock(side_effect=lambda: make_page())
+    mock_context.close = AsyncMock(side_effect=RuntimeError("close hung"))
+    mock_playwright = MagicMock()
+    mock_playwright.chromium.launch_persistent_context = AsyncMock(return_value=mock_context)
+    mock_playwright.stop = AsyncMock(side_effect=RuntimeError("stop hung"))
+
+    class _FakeAsyncPlaywright:
+        async def start(self):
+            return mock_playwright
+
+    monkeypatch.setattr("quickquip.tieba.crawler.async_playwright", _FakeAsyncPlaywright)
+    feed = {
+        "page_data": {
+            "feed_list": [
+                {
+                    "feed": {
+                        "business_info_map": {
+                            "thread_id": str(i),
+                            "title": f"T{i}",
+                        }
+                    }
+                }
+                for i in range(25)
+            ]
+        }
+    }
+    monkeypatch.setattr(crawler, "load_forum_feed_data", AsyncMock(return_value=feed))
+    monkeypatch.setattr(
+        crawler,
+        "load_thread_data",
+        AsyncMock(
+            return_value={
+                "thread": {"id": "1", "title": "ok", "author": {"name_show": "u"}},
+                "first_floor": {"content": [{"type": 0, "text": "body"}]},
+            }
+        ),
+    )
+
+    threads = await crawler.collect_threads("测试", limit=25)
+    assert len(threads) == 25
+    assert len(pages_created) == 2  # initial page + recycle at index 20
+    pages_created[0].close.assert_awaited_once()
+
+    # Verify lock released even though context.close() and playwright.stop() raised.
+    probe_lock = FileLock(crawler._browser_lock_path)
+    probe_lock.acquire(timeout=0)
+    probe_lock.release()
+
+    # Verify route filter behavior.
+    assert registered_handler is not None
+    for resource_type, url, should_allow in (
+        ("document", "https://tieba.baidu.com/f?kw=test", True),
+        ("xhr", "https://tieba.baidu.com/c/f/frs/page_pc", True),
+        ("script", "https://tb1.bdstatic.com/app.js", True),
+        ("image", "https://imgsrc.baidu.com/a.jpg", False),
+        ("media", "https://tieba.baidu.com/v.mp4", False),
+        ("font", "https://tb1.bdstatic.com/f.woff2", False),
+        ("script", "https://evil.example/tracker.js", False),
+        ("document", "file:///etc/passwd", False),
+    ):
+        route = AsyncMock()
+        route.request = MagicMock(resource_type=resource_type, url=url)
+        await registered_handler(route)
+        if should_allow:
+            route.continue_.assert_awaited_once()
+            route.abort.assert_not_awaited()
+        else:
+            route.abort.assert_awaited_once()
+            route.continue_.assert_not_awaited()
+
+
+async def test_load_forum_feed_data_detects_challenge_on_timeout_and_avoids_none_strings(
+    crawler: TiebaCrawler,
+) -> None:
+    from quickquip.tieba.errors import TiebaLoginRequiredError
+
+    class _ExpectCtx:
+        async def __aenter__(self):
+            raise TimeoutError("waiting for response timed out")
+
+        async def __aexit__(self, *exc):
+            return False
+
+    page = AsyncMock()
+    page.expect_response = MagicMock(return_value=_ExpectCtx())
+    page.title = AsyncMock(return_value="百度安全验证")
+    page.content = AsyncMock(return_value="seccaptcha")
+    page.url = "https://wappass.baidu.com/static/captcha/tuxing.html"
+
+    with pytest.raises(TiebaLoginRequiredError):
+        await crawler.load_forum_feed_data(page, "测试")
+
+    # R188: JSON null thread_id / title must not turn into "None".
+    links = crawler.extract_forum_links(
+        {
+            "page_data": {
+                "feed_list": [
+                    {"feed": {"business_info_map": {"thread_id": None, "title": "t"}}},
+                    {"feed": {"business_info_map": {"thread_id": "123", "title": None}}},
+                    {"feed": {"business_info_map": {"thread_id": "456", "title": "正常"}}},
+                ]
+            }
+        }
+    )
+    assert [item["tid"] for item in links] == ["456"]
+
+    # R188: error_msg: None must not appear as "None" in error message.
+    class _ErrResp:
+        async def text(self):
+            return json.dumps({"error_code": 9, "error_msg": None})
+
+    class _OkExpectCtx:
+        def __init__(self):
+            self.value = self._get_value()
+
+        async def _get_value(self):
+            return _ErrResp()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    page_err = AsyncMock()
+    page_err.expect_response = MagicMock(return_value=_OkExpectCtx())
+    page_err.title = AsyncMock(return_value="测试吧")
+    page_err.content = AsyncMock(return_value="ok")
+    page_err.url = "https://tieba.baidu.com/f?kw=测试"
+    with pytest.raises(TiebaServiceError) as err_exc:
+        await crawler.load_forum_feed_data(page_err, "测试")
+    assert "None" not in str(err_exc.value)

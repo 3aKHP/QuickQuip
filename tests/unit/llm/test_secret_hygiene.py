@@ -653,8 +653,19 @@ async def test_mcp_pull_image_filters_env_and_sanitizes_output(monkeypatch):
     class _FakeProc:
         returncode = 1
 
-        async def communicate(self):
-            return b"error https://registry.test/v2?token=PULLTOK Bearer PULLBEAR", b""
+        def __init__(self):
+            self.stdout = DummyAsyncReader(
+                b"error https://registry.test/v2?token=PULLTOK Bearer PULLBEAR"
+            )
+
+        async def wait(self):
+            return self.returncode
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
 
     async def fake_exec(*cmd, **kwargs):
         captured["cmd"] = cmd

@@ -255,3 +255,165 @@ def test_tree_budget_siblings_deep_blocks_and_small_limits():
     text = render_forward_block(tree, 350, outer=True)
     assert all(word in text for word in ("A", "B", "C", "second"))
     assert INNER_TRUNCATED in text
+
+
+def test_has_forward_payload_zero_rpc():
+    from quickquip.adapters.nonebot._forward import has_forward_payload
+
+    assert has_forward_payload(DummyMessage([text_seg("hi")])) is False
+    assert has_forward_payload(DummyMessage([forward_seg("f1")])) is True
+    inline_msg = DummyMessage([
+        {"type": "forward", "data": {"content": [{"sender": {}, "content": []}]}}
+    ])
+    assert has_forward_payload(inline_msg) is True
+    reply = DummyReply(message=DummyMessage([forward_seg("f_reply")]), user_id="10001")
+    assert has_forward_payload(DummyMessage([text_seg("hi")]), reply=reply) is True
+
+
+@pytest.mark.asyncio
+async def test_forward_budget_caps_nodes_calls_images_and_memoizes():
+    from quickquip.adapters.nonebot._forward import (
+        MAX_FORWARD_API_CALLS,
+        MAX_FORWARD_IMAGES,
+        MAX_FORWARD_NODES,
+        extract_forward_content,
+    )
+
+    # Memoization: identical nested forward ID referenced twice calls API only once.
+    dup_payloads = {
+        "root": {
+            "messages": [
+                {
+                    "sender": {"nickname": "A", "user_id": 1},
+                    "content": [
+                        {"type": "forward", "data": {"id": "shared"}},
+                        {"type": "forward", "data": {"id": "shared"}},
+                        {"type": "forward", "data": {"id": "missing"}},
+                        {"type": "forward", "data": {"id": "missing"}},
+                    ],
+                }
+            ]
+        },
+        "shared": {
+            "messages": [
+                {
+                    "sender": {"nickname": "B", "user_id": 2},
+                    "content": [{"type": "text", "data": {"text": "共享内容"}}],
+                }
+            ]
+        },
+    }
+    bot_dup = _StubBot(dup_payloads)
+    text_dup, _ = await extract_forward_content(
+        bot=bot_dup, message=DummyMessage([forward_seg("root")]), bot_self_id="99"
+    )
+    assert [c[1]["message_id"] for c in bot_dup.calls] == ["root", "shared", "missing"]
+    assert text_dup.count("共享内容") == 2
+
+    # Inline nested_nodes cycle detection.
+    inline_cycle = [
+        {
+            "sender": {"nickname": "A", "user_id": 1},
+            "content": [
+                {
+                    "type": "forward",
+                    "data": {
+                        "id": "self_id",
+                        "content": [
+                            {
+                                "sender": {"nickname": "B", "user_id": 2},
+                                "content": [{"type": "text", "data": {"text": "环内"}}],
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    ]
+    bot_cycle = _StubBot()
+    text_cycle, _ = await extract_forward_content(
+        bot=bot_cycle,
+        message=DummyMessage([
+            {"type": "forward", "data": {"id": "self_id", "content": inline_cycle}}
+        ]),
+        bot_self_id="99",
+    )
+    assert "[循环转发已跳过]" in text_cycle
+    assert "环内" not in text_cycle
+
+    # Node cap & image cap.
+    many_nodes = {
+        "many": {
+            "messages": [
+                {
+                    "sender": {"nickname": f"U{i}", "user_id": i + 1},
+                    "content": [
+                        {"type": "text", "data": {"text": f"m{i}"}},
+                        {"type": "image", "data": {"url": f"https://example.test/{i}.png"}},
+                    ],
+                }
+                for i in range(MAX_FORWARD_NODES + 20)
+            ]
+        }
+    }
+    bot_many = _StubBot(many_nodes)
+    text_many, images_many = await extract_forward_content(
+        bot=bot_many, message=DummyMessage([forward_seg("many")]), bot_self_id="99"
+    )
+    assert len(images_many) == MAX_FORWARD_IMAGES
+    assert "合并转发节点过多，已截断" in text_many or "合并转发内容过长，已截断" in text_many
+
+    # API call cap.
+    chain_payloads = {
+        "root": {
+            "messages": [
+                {
+                    "sender": {"nickname": "A", "user_id": 1},
+                    "content": [
+                        {"type": "forward", "data": {"id": f"n{i}"}}
+                        for i in range(MAX_FORWARD_API_CALLS + 5)
+                    ],
+                }
+            ]
+        }
+    }
+    for i in range(MAX_FORWARD_API_CALLS + 5):
+        chain_payloads[f"n{i}"] = {
+            "messages": [
+                {
+                    "sender": {"nickname": "B", "user_id": 2},
+                    "content": [{"type": "text", "data": {"text": f"child{i}"}}],
+                }
+            ]
+        }
+    bot_cap = _StubBot(chain_payloads)
+    text_cap, _ = await extract_forward_content(
+        bot=bot_cap, message=DummyMessage([forward_seg("root")]), bot_self_id="99"
+    )
+    assert len(bot_cap.calls) == MAX_FORWARD_API_CALLS
+    assert "[合并转发调用次数过多，已截断]" in text_cap
+
+
+@pytest.mark.asyncio
+async def test_command_content_resolves_dict_forward_response():
+    from types import SimpleNamespace
+    from quickquip.adapters.nonebot.command_parts._content import _resolve_forward_content
+
+    class _Bot:
+        async def get_forward_msg(self, *, message_id):
+            assert message_id == "fid1"
+            return {
+                "messages": [
+                    {
+                        "message": [
+                            {"type": "text", "data": {"text": "画一只猫"}},
+                            {"type": "image", "data": {"url": "https://example.test/ref.png"}},
+                        ]
+                    }
+                ]
+            }
+
+    seg = SimpleNamespace(type="forward", data={"id": "fid1"})
+    text, urls = await _resolve_forward_content(_Bot(), seg)
+    assert text == "画一只猫"
+    assert urls == ["https://example.test/ref.png"]

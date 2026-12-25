@@ -181,5 +181,5 @@ export async function fetchTiebaThread(forum: string, tid: string): Promise<Tieb
 }
 
 export async function peekTiebaThread(forum: string): Promise<TiebaThread> {
-  return request(`/api/tieba/peek?forum=${encodeURIComponent(forum)}`)
+  return request(`/api/tieba/peek?forum=${encodeURIComponent(forum)}`, { method: 'POST' })
 }

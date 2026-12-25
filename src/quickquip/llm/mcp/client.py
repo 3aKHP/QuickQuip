@@ -36,6 +36,8 @@ from quickquip.llm.mcp.types import (
     MCP_FAILURE_AUTH,
     MCP_FAILURE_CONFIG,
     MCP_FAILURE_MODERN_NEGOTIATION,
+    MCP_FAILURE_TIMEOUT,
+    MCP_FAILURE_TRANSPORT,
     _build_tool_alias,
     _detect_alias_conflicts,
     _legacy_tool_alias,
@@ -55,6 +57,67 @@ logger = logging.getLogger(__name__)
 _BINDING_GENERATIONS = count(1)
 
 _MODERN_SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
+
+DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS = 120.0
+_DOCKER_PULL_TERMINATE_GRACE_SECONDS = 5.0
+_MAX_DOCKER_PULL_OUTPUT_BYTES = 64 * 1024
+_MAX_TOOLS_LIST_PAGES = 64
+_MAX_DISCOVERED_TOOLS = 2000
+
+
+def _normalize_tool_name(raw: object) -> str:
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+async def _drain_stream_bounded(stream: asyncio.StreamReader | None, max_bytes: int) -> bytes:
+    """Drain an asyncio stream completely while retaining at most ``max_bytes``."""
+    if stream is None:
+        return b""
+    buf = bytearray()
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            break
+        remaining = max_bytes - len(buf)
+        if remaining > 0:
+            buf.extend(chunk[:remaining])
+    return bytes(buf)
+
+
+async def _terminate_subprocess(
+    proc: asyncio.subprocess.Process,
+    *,
+    grace_seconds: float = _DOCKER_PULL_TERMINATE_GRACE_SECONDS,
+) -> None:
+    """Terminate a subprocess gracefully, escalating to kill after ``grace_seconds``."""
+    if proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
+    except (ProcessLookupError, OSError):
+        return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except (ProcessLookupError, OSError):
+            return
+        try:
+            await proc.wait()
+        except (ProcessLookupError, OSError):
+            pass
+    except asyncio.CancelledError:
+        try:
+            proc.kill()
+        except (ProcessLookupError, OSError):
+            pass
+        else:
+            try:
+                await proc.wait()
+            except (ProcessLookupError, OSError):
+                pass
+        raise
 
 
 def _extract_modern_server_info(result: dict[str, Any]) -> dict[str, Any]:
@@ -233,16 +296,40 @@ class MCPClient:
         """Paginated tools/list using a session-agnostic request callable."""
         tools: list[dict[str, Any]] = []
         cursor: str | None = None
+        seen_cursors: set[str] = set()
+        pages = 0
         while True:
+            pages += 1
+            if pages > _MAX_TOOLS_LIST_PAGES:
+                raise MCPError(
+                    f"MCP tools/list 分页超过上限（{_MAX_TOOLS_LIST_PAGES} 页）",
+                    failure_kind=MCP_FAILURE_TRANSPORT,
+                )
             params: dict[str, Any] = {}
             if cursor:
                 params["cursor"] = cursor
             result = await requester("tools/list", params)
             current_tools = result.get("tools", []) if isinstance(result, dict) else []
-            tools.extend(item for item in current_tools if isinstance(item, dict))
-            cursor = str(result.get("nextCursor", "")).strip() if isinstance(result, dict) else ""
-            if not cursor:
+            if not isinstance(current_tools, list):
+                current_tools = []
+            page_tools = [item for item in current_tools if isinstance(item, dict)]
+            if len(tools) + len(page_tools) > _MAX_DISCOVERED_TOOLS:
+                raise MCPError(
+                    f"MCP tools/list 工具数量超过上限（{_MAX_DISCOVERED_TOOLS}）",
+                    failure_kind=MCP_FAILURE_TRANSPORT,
+                )
+            tools.extend(page_tools)
+            raw_cursor = result.get("nextCursor") if isinstance(result, dict) else None
+            next_cursor = raw_cursor.strip() if isinstance(raw_cursor, str) else ""
+            if not next_cursor:
                 break
+            if next_cursor in seen_cursors:
+                raise MCPError(
+                    "MCP tools/list 返回了循环游标",
+                    failure_kind=MCP_FAILURE_TRANSPORT,
+                )
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
         return tools
 
     async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> MCPToolCallResult:
@@ -331,7 +418,12 @@ class MCPClientManager:
         statuses = dict(self._statuses)
         return [statuses[key] for key in sorted(statuses)]
 
-    async def _pull_image(self, server: MCPServerConfig) -> None:
+    async def _pull_image(
+        self,
+        server: MCPServerConfig,
+        *,
+        timeout: float = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
+    ) -> None:
         logger.info("Pulling Docker image for MCP server %s: %s", server.id, server.image)
         proc = await asyncio.create_subprocess_exec(
             server.docker_command, "pull", server.image,
@@ -339,14 +431,71 @@ class MCPClientManager:
             stderr=asyncio.subprocess.STDOUT,
             env=build_docker_host_env(),
         )
-        stdout, _ = await proc.communicate()
+        stdout_task: asyncio.Task[bytes] | None = None
+        try:
+            stdout_task = asyncio.create_task(
+                _drain_stream_bounded(proc.stdout, _MAX_DOCKER_PULL_OUTPUT_BYTES)
+            )
+            async with asyncio.timeout(timeout):
+                stdout_bytes, _ = await asyncio.gather(stdout_task, proc.wait())
+        except TimeoutError:
+            if stdout_task is not None:
+                stdout_task.cancel()
+                await asyncio.gather(stdout_task, return_exceptions=True)
+            await _terminate_subprocess(proc)
+            raise MCPError(
+                f"docker pull {server.image} 超时（>{timeout:.0f}s）",
+                failure_kind=MCP_FAILURE_TIMEOUT,
+            ) from None
+        except BaseException:
+            if stdout_task is not None:
+                stdout_task.cancel()
+                await asyncio.gather(stdout_task, return_exceptions=True)
+            await _terminate_subprocess(proc)
+            raise
         if proc.returncode != 0:
-            output = stdout.decode("utf-8", errors="replace").strip() if stdout else ""
+            output = stdout_bytes.decode("utf-8", errors="replace").strip() if stdout_bytes else ""
             raise MCPError(
                 f"docker pull {server.image} 失败（exit {proc.returncode}）："
                 f"{sanitize_error_message(output)}"
             )
         logger.info("Pulled image %s for MCP server %s", server.image, server.id)
+
+    async def pull_docker_images(
+        self,
+        config: MCPConfig,
+        *,
+        timeout: float = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
+    ) -> dict[str, Exception]:
+        """Pull images for enabled docker MCP servers outside ``_mcp_lock``.
+
+        Returns a mapping of ``server_id -> exception`` for servers whose pull
+        failed so ``sync()`` can record per-server errors without blocking other
+        servers or holding the MCP lock during network I/O.
+        """
+        if not config.enabled:
+            return {}
+        pull_errors: dict[str, Exception] = {}
+        attempted: dict[tuple[str, str], Exception | None] = {}
+        for server in config.servers:
+            if not server.enabled or server.transport != "docker":
+                continue
+            image_key = (server.docker_command, server.image)
+            if image_key in attempted:
+                cached_error = attempted[image_key]
+                if cached_error is not None:
+                    pull_errors[server.id] = cached_error
+                continue
+            try:
+                await self._pull_image(server, timeout=timeout)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                attempted[image_key] = exc
+                pull_errors[server.id] = exc
+            else:
+                attempted[image_key] = None
+        return pull_errors
 
     @staticmethod
     def _is_retryable(exc: Exception) -> bool:
@@ -408,7 +557,13 @@ class MCPClientManager:
         raise last_exc
 
     async def sync(
-        self, config: MCPConfig, *, force_pull: bool = False, force: bool = False,
+        self,
+        config: MCPConfig,
+        *,
+        force_pull: bool = False,
+        force: bool = False,
+        pre_pulled: bool = False,
+        pull_errors: dict[str, Exception] | None = None,
     ) -> list[MCPToolBinding]:
         if force or force_pull or self._config != config or not self.needs_refresh:
             await self.aclose()
@@ -444,7 +599,10 @@ class MCPClientManager:
                     generation = next(_BINDING_GENERATIONS)
                     self._binding_generations[server.id] = generation
                     if force_pull and server.transport == "docker":
-                        await self._pull_image(server)
+                        if pull_errors and server.id in pull_errors:
+                            raise pull_errors[server.id]
+                        if not pre_pulled:
+                            await self._pull_image(server)
                     client, tools = await self._connect_with_retry(server)
                     self._clients[server.id] = client
                 elif server.id in self._invalidated_servers:
@@ -455,11 +613,11 @@ class MCPClientManager:
                     self._listed_tools[server.id] = tools
                     self._invalidated_servers.discard(server.id)
                     bindings.extend(self._build_bindings(server, tools))
-                status.discovered_count = sum(
-                    bool(str(tool.get("name", "")).strip()) for tool in tools
-                )
-                present = set().union(*(tool_selectors(server, str(tool.get("name", "")).strip())
-                                        for tool in tools if str(tool.get("name", "")).strip()))
+                tool_names = [
+                    name for tool in tools if (name := _normalize_tool_name(tool.get("name")))
+                ]
+                status.discovered_count = len(tool_names)
+                present = set().union(*(tool_selectors(server, name) for name in tool_names))
                 status.unmatched_exclude_tools = tuple(sorted(
                     _normalize_tool_filter(server.exclude_tools) - present
                 ))
@@ -610,7 +768,7 @@ class MCPClientManager:
     ) -> list[MCPToolBinding]:
         bindings: list[MCPToolBinding] = []
         for raw_tool in tools:
-            tool_name = str(raw_tool.get("name", "")).strip()
+            tool_name = _normalize_tool_name(raw_tool.get("name"))
             if not tool_name:
                 continue
             alias = _build_tool_alias(server.id, tool_name, prefix=server.tool_prefix)

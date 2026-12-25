@@ -312,15 +312,6 @@ def register_message_matcher(on_message, Message, MessageSegment):
             )
 
         llm_settings = svc.get_group_settings(group_id)
-        forward_text, forward_image_urls = await extract_forward_content(
-            bot=bot,
-            message=message,
-            bot_self_id=event.self_id,
-            bot_self_ids={event.self_id},
-            identity_index=identities,
-            mention_names=mention_names,
-            reply=getattr(event, "reply", None),
-        )
         llm_input = extract_llm_input(
             message,
             event.self_id,
@@ -329,8 +320,8 @@ def register_message_matcher(on_message, Message, MessageSegment):
             bot_self_ids={event.self_id},
             reply=getattr(event, "reply", None),
             is_to_me=bool(getattr(event, "to_me", False)),
-            forward_text=forward_text,
-            forward_image_urls=forward_image_urls,
+            forward_text="",
+            forward_image_urls=[],
             voice_text=voice_text,
             mention_names=mention_names,
         )
@@ -365,6 +356,17 @@ def register_message_matcher(on_message, Message, MessageSegment):
                     interval_ms=reply_interval_ms(svc),
                 )
                 return
+            forward_text, forward_image_urls = await extract_forward_content(
+                bot=bot,
+                message=message,
+                bot_self_id=event.self_id,
+                bot_self_ids={event.self_id},
+                identity_index=identities,
+                mention_names=mention_names,
+                reply=getattr(event, "reply", None),
+            )
+            llm_input.forward_text = forward_text
+            llm_input.forward_image_urls = list(forward_image_urls)
             from quickquip.llm.agent_records import TriggerKind
 
             mention_resolver = build_outbound_mention_resolver(group_id, event.self_id, svc)

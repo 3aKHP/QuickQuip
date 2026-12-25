@@ -218,3 +218,180 @@ async def test_list_changed_and_reload_expire_frozen_dispatch_bindings(llm_servi
         assert calls == ["read", "read", "read"]
     finally:
         await service.shutdown()
+
+
+async def test_mcp_pull_image_timeout_cancel_and_bounded_drain(monkeypatch):
+    from quickquip.llm.mcp.client import _MAX_DOCKER_PULL_OUTPUT_BYTES
+    from quickquip.llm.mcp.types import MCPError, MCP_FAILURE_TIMEOUT
+
+    class _HangingProc:
+        def __init__(self):
+            self.returncode = None
+            self.terminated = False
+            self.killed = False
+            self._done = asyncio.Event()
+            self.stdout = self
+
+        async def read(self, _n):
+            await self._done.wait()
+            return b""
+
+        async def wait(self):
+            await self._done.wait()
+            return self.returncode
+
+        def terminate(self):
+            self.terminated = True
+            self.returncode = -15
+            self._done.set()
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+            self._done.set()
+
+    hanging = _HangingProc()
+
+    async def fake_exec_hang(*cmd, **kwargs):
+        return hanging
+
+    monkeypatch.setattr("quickquip.llm.mcp.client.asyncio.create_subprocess_exec", fake_exec_hang)
+    manager = MCPClientManager()
+    server = MCPServerConfig(id="img", transport="docker", image="example/mcp:latest")
+    with pytest.raises(MCPError) as exc_info:
+        await manager._pull_image(server, timeout=0.05)
+    assert exc_info.value.failure_kind == MCP_FAILURE_TIMEOUT
+    assert hanging.terminated is True
+
+    hanging2 = _HangingProc()
+    monkeypatch.setattr(
+        "quickquip.llm.mcp.client.asyncio.create_subprocess_exec",
+        lambda *cmd, **kw: asyncio.sleep(0, result=hanging2),
+    )
+    task = asyncio.create_task(manager._pull_image(server, timeout=10.0))
+    await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert hanging2.terminated is True
+
+    class _FloodProc:
+        def __init__(self):
+            self.returncode = 1
+            self.remaining = _MAX_DOCKER_PULL_OUTPUT_BYTES * 3
+            self.stdout = self
+
+        async def read(self, n):
+            if self.remaining <= 0:
+                return b""
+            take = min(n, self.remaining)
+            self.remaining -= take
+            return b"x" * take
+
+        async def wait(self):
+            return self.returncode
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    flood = _FloodProc()
+
+    async def fake_exec_flood(*cmd, **kwargs):
+        return flood
+
+    monkeypatch.setattr("quickquip.llm.mcp.client.asyncio.create_subprocess_exec", fake_exec_flood)
+    with pytest.raises(MCPError) as flood_exc:
+        await manager._pull_image(server, timeout=5.0)
+    assert flood.remaining == 0
+    assert len(str(flood_exc.value)) < _MAX_DOCKER_PULL_OUTPUT_BYTES
+
+
+async def test_ensure_mcp_ready_pulls_docker_images_outside_lock(llm_service, monkeypatch):
+    service = llm_service
+    service.config = replace(service.config, mcp=MCPConfig(
+        enabled=True,
+        servers=[MCPServerConfig("d1", transport="docker", image="example/mcp:1")],
+    ))
+    pull_started = asyncio.Event()
+    allow_pull_finish = asyncio.Event()
+    sync_calls: list[dict] = []
+
+    async def fake_pull_docker_images(config, *, timeout=120.0):
+        assert not service._mcp_lock.locked()
+        pull_started.set()
+        await allow_pull_finish.wait()
+        return {}
+
+    async def fake_sync(config, **kwargs):
+        sync_calls.append(kwargs)
+        return []
+
+    monkeypatch.setattr(service.mcp_manager, "pull_docker_images", fake_pull_docker_images)
+    monkeypatch.setattr(service.mcp_manager, "sync", fake_sync)
+
+    task = asyncio.create_task(service.ensure_mcp_ready(force=True, force_pull=True))
+    await asyncio.wait_for(pull_started.wait(), timeout=2.0)
+    assert not service._mcp_lock.locked()
+    allow_pull_finish.set()
+    await task
+    assert len(sync_calls) == 1
+    assert sync_calls[0]["pre_pulled"] is True
+
+
+async def test_list_tools_paginated_safety_and_null_names(monkeypatch):
+    from quickquip.llm.mcp.client import (
+        MCPClient,
+        _MAX_DISCOVERED_TOOLS,
+        _MAX_TOOLS_LIST_PAGES,
+        _normalize_tool_name,
+    )
+    from quickquip.llm.mcp.types import MCPError
+
+    assert _normalize_tool_name(None) == ""
+    assert _normalize_tool_name(123) == ""
+    assert _normalize_tool_name("  ping  ") == "ping"
+
+    # Null nextCursor stops pagination instead of looping with "None".
+    calls = 0
+
+    async def null_cursor_req(method, params):
+        nonlocal calls
+        calls += 1
+        return {"tools": [{"name": "ok"}, {"name": None}], "nextCursor": None}
+
+    tools = await MCPClient._list_tools_paginated(null_cursor_req)
+    assert calls == 1
+    assert len(tools) == 2
+
+    manager = MCPClientManager()
+    server = MCPServerConfig(id="srv")
+    assert [b.tool_name for b in manager._build_bindings(server, tools)] == ["ok"]
+
+    # Cyclic cursor fails closed.
+    async def cycle_req(method, params):
+        return {"tools": [{"name": "a"}], "nextCursor": "same"}
+
+    with pytest.raises(MCPError, match="循环游标"):
+        await MCPClient._list_tools_paginated(cycle_req)
+
+    # Exceeding page limit fails closed.
+    page_no = 0
+
+    async def many_pages_req(method, params):
+        nonlocal page_no
+        page_no += 1
+        return {"tools": [], "nextCursor": f"c{page_no}"}
+
+    with pytest.raises(MCPError, match="分页超过上限"):
+        await MCPClient._list_tools_paginated(many_pages_req)
+    assert page_no == _MAX_TOOLS_LIST_PAGES
+
+    # Exceeding tool count fails closed.
+    async def many_tools_req(method, params):
+        return {"tools": [{"name": f"t{i}"} for i in range(_MAX_DISCOVERED_TOOLS + 1)]}
+
+    with pytest.raises(MCPError, match="工具数量超过上限"):
+        await MCPClient._list_tools_paginated(many_tools_req)
