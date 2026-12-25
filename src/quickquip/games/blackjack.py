@@ -128,24 +128,23 @@ class BlackjackGame(BaseGame):
         if bet < self._config.min_bet:
             return f"最低赌注为 {self._config.min_bet} 金币"
 
+        gid = str(group_id)
+        uid = str(user_id)
+        # Deduct the first player's bet atomically before creating the session
         if self._economy:
-            bal = self._economy.get_balance(user_id, group_id)
-            if bal["gold"] < bet:
+            if not self._economy.deduct_gold(uid, gid, bet):
+                bal = self._economy.get_balance(uid, gid)
                 return f"金币不足！你当前有 {bal['gold']} 金币"
 
         session = _BJSession(
-            players=[_BJPlayer(user_id=str(user_id), bet=bet)],
+            players=[_BJPlayer(user_id=uid, bet=bet)],
             expires_at=time() + self._config.timeout_seconds,
-            started_by=str(user_id),
+            started_by=uid,
             champ_bet=bet,
         )
-        self._sessions[str(group_id)] = session
-        self._touch(str(group_id))
+        self._sessions[gid] = session
+        self._touch(gid)
         self._prune()
-
-        # Deduct the first player's bet immediately
-        if self._economy:
-            self._economy.deduct_gold(str(user_id), str(group_id), bet)
 
         return (
             f"🃏 21点游戏开始！\n"
@@ -181,6 +180,12 @@ class BlackjackGame(BaseGame):
 
         # Timeout check
         if now_ts > session.expires_at:
+            if not session.playing:
+                return self._cancel_waiting(
+                    key,
+                    session,
+                    f"超时 {self._config.timeout_seconds}s，无人开局，已取消并退还下注",
+                )
             return self._settle(key, session, f"超时 {self._config.timeout_seconds}s，自动结算")
 
         if not session.playing:
@@ -238,13 +243,12 @@ class BlackjackGame(BaseGame):
             return GameResult(reply=f"最多 {self._config.max_players} 人参与")
 
         if self._economy:
-            bal = self._economy.get_balance(uid, gid)
-            if bal["gold"] < bet:
+            if not self._economy.deduct_gold(uid, gid, bet):
+                bal = self._economy.get_balance(uid, gid)
                 return GameResult(
                     reply=f"金币不足！你当前有 {bal['gold']} 金币",
                     at_user_id=uid,
                 )
-            self._economy.deduct_gold(uid, gid, bet)
 
         s.players.append(_BJPlayer(user_id=uid, bet=bet))
         s.expires_at = time() + self._config.timeout_seconds
@@ -269,10 +273,8 @@ class BlackjackGame(BaseGame):
         # Deal 2 cards to each player and dealer
         for _ in range(2):
             for p in s.players:
-                p.cards.append(s.deck[s.deck_pos])
-                s.deck_pos += 1
-            s.dealer_cards.append(s.deck[s.deck_pos])
-            s.deck_pos += 1
+                p.cards.append(self._draw_card(s))
+            s.dealer_cards.append(self._draw_card(s))
 
         # Build status
         names_map = display_names(key, (p.user_id for p in s.players))
@@ -352,8 +354,7 @@ class BlackjackGame(BaseGame):
                     at_user_id=uid,
                 )
 
-            card = s.deck[s.deck_pos]
-            s.deck_pos += 1
+            card = self._draw_card(s)
             player.cards.append(card)
             score = _score(player.cards)
             s.expires_at = now_ts + self._config.timeout_seconds
@@ -403,91 +404,125 @@ class BlackjackGame(BaseGame):
 
     # ── settlement ───────────────────────────────────────────────────────
 
-    def _settle(self, key: str, s: _BJSession, reason: str) -> GameResult:
-        # Dealer plays: hit on 16, stand on 17
-        while _score(s.dealer_cards) < self._config.dealer_stand_threshold:
-            s.dealer_cards.append(s.deck[s.deck_pos])
-            s.deck_pos += 1
-        dealer_score = _score(s.dealer_cards)
-        dealer_bj = _is_blackjack(s.dealer_cards)
-
-        lines = [f"🃏 结算（{reason}）"]
-        lines.append(f"庄家手牌：[{_cards_str(s.dealer_cards)}] = {dealer_score} 点"
-                      + (" ← Blackjack!" if dealer_bj else "")
-                      + (" 💥 爆牌！" if dealer_score > 21 else ""))
-
-        # Any player with blackjack beats dealer who doesn't have blackjack
-        # Player with blackjack gets 1.5x their bet back
-
-        names_map = display_names(key, (p.user_id for p in s.players))
-        for p in s.players:
-            p_score = _score(p.cards)
-            p_bj = _is_blackjack(p.cards)
-            uid = p.user_id
-            gid = key
-            name = names_map[uid]
-
-            if p_score > 21:
-                # Busted — lost bet already deducted
-                lines.append(f"{name} [{_cards_str(p.cards)}] {p_score} 点 爆牌 — -{p.bet} 💰")
-                continue
-
-            if dealer_score > 21:
-                # Dealer busts — all standing players win
-                win = p.bet * 2
-                if self._economy:
-                    self._economy.add_gold(uid, gid, win)
-                lines.append(
-                    f"{name} [{_cards_str(p.cards)}] {p_score} 点 庄家爆牌 — +{p.bet} 💰"
-                )
-                continue
-
-            if p_bj and not dealer_bj:
-                # Player blackjack beats dealer — 1.5x payout
-                win = p.bet + int(p.bet * 1.5)
-                if self._economy:
-                    self._economy.add_gold(uid, gid, win)
-                lines.append(
-                    f"{name} [{_cards_str(p.cards)}] Blackjack! — +{int(p.bet * 1.5)} 💰"
-                )
-                continue
-
-            if dealer_bj and not p_bj:
-                # Dealer blackjack beats player
-                lines.append(
-                    f"{name} [{_cards_str(p.cards)}] {p_score} 点 庄家 Blackjack — -{p.bet} 💰"
-                )
-                continue
-
-            if p_score > dealer_score:
-                # Player wins
-                win = p.bet * 2
-                if self._economy:
-                    self._economy.add_gold(uid, gid, win)
-                lines.append(
-                    f"{name} [{_cards_str(p.cards)}] {p_score} > {dealer_score} 胜! — +{p.bet} 💰"
-                )
-            elif p_score < dealer_score:
-                lines.append(
-                    f"{name} [{_cards_str(p.cards)}] {p_score} < {dealer_score} 负 — -{p.bet} 💰"
-                )
-            else:
-                # Push — refund
-                if self._economy:
-                    self._economy.add_gold(uid, gid, p.bet)
-                lines.append(
-                    f"{name} [{_cards_str(p.cards)}] {p_score} = {dealer_score} 平 "
-                    f"— 退还 {p.bet} 💰"
-                )
-
+    def _cancel_waiting(self, key: str, s: _BJSession, reason: str) -> GameResult:
         self._sessions.pop(key, None)
+        if self._economy:
+            for p in s.players:
+                self._economy.add_gold(p.user_id, key, p.bet)
         return GameResult(
-            reply="\n".join(lines),
+            reply=f"🃏 {reason}",
             finished=True,
-            rule_name="blackjack_settle",
+            rule_name="blackjack_cancel",
         )
 
+    def _settle(self, key: str, s: _BJSession, reason: str) -> GameResult:
+        try:
+            # Dealer plays: hit on 16, stand on 17
+            while _score(s.dealer_cards) < self._config.dealer_stand_threshold:
+                s.dealer_cards.append(self._draw_card(s))
+            dealer_score = _score(s.dealer_cards)
+            dealer_bj = _is_blackjack(s.dealer_cards)
+
+            lines = [f"🃏 结算（{reason}）"]
+            lines.append(f"庄家手牌：[{_cards_str(s.dealer_cards)}] = {dealer_score} 点"
+                          + (" ← Blackjack!" if dealer_bj else "")
+                          + (" 💥 爆牌！" if dealer_score > 21 else ""))
+
+            # Any player with blackjack beats dealer who doesn't have blackjack
+            # Player with blackjack gets 1.5x their bet back
+
+            names_map = display_names(key, (p.user_id for p in s.players))
+            for p in s.players:
+                p_score = _score(p.cards)
+                p_bj = _is_blackjack(p.cards)
+                uid = p.user_id
+                gid = key
+                name = names_map[uid]
+
+                if p_score > 21:
+                    # Busted — lost bet already deducted
+                    lines.append(
+                        f"{name} [{_cards_str(p.cards)}] {p_score} 点 爆牌 — -{p.bet} 💰"
+                    )
+                    continue
+
+                if dealer_score > 21:
+                    # Dealer busts — natural blackjack still pays 3:2, ordinary hands 1:1
+                    if p_bj:
+                        bonus = int(p.bet * 1.5)
+                        win = p.bet + bonus
+                        if self._economy:
+                            self._economy.add_gold(uid, gid, win)
+                        lines.append(
+                            f"{name} [{_cards_str(p.cards)}] Blackjack! 庄家爆牌 — +{bonus} 💰"
+                        )
+                    else:
+                        win = p.bet * 2
+                        if self._economy:
+                            self._economy.add_gold(uid, gid, win)
+                        lines.append(
+                            f"{name} [{_cards_str(p.cards)}] {p_score} 点 庄家爆牌 — +{p.bet} 💰"
+                        )
+                    continue
+
+                if p_bj and not dealer_bj:
+                    # Player blackjack beats dealer — 1.5x payout
+                    win = p.bet + int(p.bet * 1.5)
+                    if self._economy:
+                        self._economy.add_gold(uid, gid, win)
+                    lines.append(
+                        f"{name} [{_cards_str(p.cards)}] Blackjack! — +{int(p.bet * 1.5)} 💰"
+                    )
+                    continue
+
+                if dealer_bj and not p_bj:
+                    # Dealer blackjack beats player
+                    lines.append(
+                        f"{name} [{_cards_str(p.cards)}] {p_score} 点 庄家 Blackjack — -{p.bet} 💰"
+                    )
+                    continue
+
+                if p_score > dealer_score:
+                    # Player wins
+                    win = p.bet * 2
+                    if self._economy:
+                        self._economy.add_gold(uid, gid, win)
+                    lines.append(
+                        f"{name} [{_cards_str(p.cards)}] {p_score} > {dealer_score} 胜! "
+                        f"— +{p.bet} 💰"
+                    )
+                elif p_score < dealer_score:
+                    lines.append(
+                        f"{name} [{_cards_str(p.cards)}] {p_score} < {dealer_score} 负 "
+                        f"— -{p.bet} 💰"
+                    )
+                else:
+                    # Push — refund
+                    if self._economy:
+                        self._economy.add_gold(uid, gid, p.bet)
+                    lines.append(
+                        f"{name} [{_cards_str(p.cards)}] {p_score} = {dealer_score} 平 "
+                        f"— 退还 {p.bet} 💰"
+                    )
+
+            return GameResult(
+                reply="\n".join(lines),
+                finished=True,
+                rule_name="blackjack_settle",
+            )
+        finally:
+            self._sessions.pop(key, None)
+
     # ── helpers ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _draw_card(s: _BJSession) -> str:
+        if s.deck_pos >= len(s.deck):
+            s.deck = _new_deck()
+            s.deck_pos = 0
+        card = s.deck[s.deck_pos]
+        s.deck_pos += 1
+        return card
 
     @staticmethod
     def _find_player(s: _BJSession, uid: str) -> Optional[_BJPlayer]:
