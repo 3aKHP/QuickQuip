@@ -48,6 +48,8 @@ def test_blackjack_settle_clears_session_and_refunds_before_payout(tmp_path: Pat
     game.start("g1", "u1", "200")
     join = game.process("g1", "u2", "入场 150", time())
     assert join is not None
+    game._sessions["g1"].deck = ["♠2", "♥3", "♦4", "♣5", "♠6", "♥7", "♦8", "♣9"]
+    game._sessions["g1"].deck_pos = 0
     game.process("g1", "u1", "开局", time())
     assert game.is_active("g1")
     assert economy.get_balance("u1", "g1")["gold"] == 800
