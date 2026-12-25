@@ -7,17 +7,18 @@ from pathlib import Path
 import sqlite3
 import tempfile
 
+from quickquip.common.fs_durability import durable_write, sync_directory
 from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.inventory import body, entry, safe_path
 from quickquip.configuration.images import read_only, checked_path
-from quickquip.llm.config_durability import durable_write, sync_directory
 
 
 def write_json(path, value):
     durable_write(
-        Path(path), (json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n").encode()
+        Path(path),
+        (json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n").encode(),
+        mode=0o600,
     )
-    Path(path).chmod(0o600)
 
 
 def read_json(path):
@@ -60,8 +61,7 @@ def install(root, before, after):
         if checked(name) == after[name]:
             continue
         path = safe_path(root, name)
-        durable_write(path, body(after[name]))
-        path.chmod(after[name]["mode"])
+        durable_write(path, body(after[name]), mode=after[name]["mode"])
 
 
 

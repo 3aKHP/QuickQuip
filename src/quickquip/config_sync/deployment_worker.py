@@ -6,12 +6,12 @@ from pathlib import Path
 import re
 import sys
 
+from quickquip.common.fs_durability import durable_write
 from quickquip.config_sync.installation import Installation
 from quickquip.config_sync.host_files import return_ownership
 from quickquip.config_sync.layout import Layout
 from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.inventory import body
-from quickquip.llm.config_durability import durable_write
 
 
 def execute(root, application_release, action, operation, release=None):
@@ -30,8 +30,7 @@ def execute(root, application_release, action, operation, release=None):
             if environment is None:
                 raise ConfigError("missing_environment", "Deployment requires root .env")
             staged = installation.root / ".deploy/incoming" / release / "shared/.env"
-            durable_write(staged, body(environment))
-            staged.chmod(environment["mode"])
+            durable_write(staged, body(environment), mode=0o600)
             return_ownership(staged)
             return installation.summary(record)
     if action == "stage":

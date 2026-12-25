@@ -1308,3 +1308,117 @@ def test_release_excludes_packaging_and_cache_residue_from_inbox_and_link_dest(
         top_entry = Path(rel).parts[1]
         if top_entry != "quickquip":
             assert not (release / "src" / top_entry).exists()
+
+
+@pytest.mark.parametrize("case", ["protocol2", "storage_backup"])
+def test_finish_sets_services_stopped_before_rollback_stop(tmp_path, case):
+    import shlex
+
+    script = (
+        Path(__file__).resolve().parents[3] / 'scripts/deploy/server/remote-deploy-v4.sh'
+    ).read_text()
+    finish = script[script.index('finish() {'):script.index('\ntrap finish EXIT')]
+    root = tmp_path / 'root'
+    incoming = root / '.deploy/incoming/new'
+    (incoming / 'shared').mkdir(parents=True)
+    (incoming / 'shared/.env').write_text('NEW_REQUIRED=present\n')
+    (root / '.env').write_text('NEW_REQUIRED=present\n')
+    trace = tmp_path / 'trace'
+    storage_backup = '/tmp/backup' if case == 'storage_backup' else ''
+    protocol = 2 if case == 'protocol2' else 1
+    changed = 1 if case == 'protocol2' else 0
+    sync_op = 'a' * 32 if case == 'protocol2' else ''
+    program = f'''
+Root={shlex.quote(str(root))}
+Incoming={shlex.quote(str(incoming))}
+Trace={shlex.quote(str(trace))}
+Backup="$Incoming/backup"
+Action=deploy; RecoveryReady=0; Succeeded=0; StorageBackup={shlex.quote(storage_backup)}
+SyncOperation={shlex.quote(sync_op)}
+ConfigSyncProtocol={protocol}; Changed={changed}; Activated=0; ServicesStopped=0
+Prev=old; Id=new; OriginalCurrent=old; PrevPrevious=older; SharedSudo=0
+step() {{ echo "$*"; }}
+compose() {{ echo "compose:$*" >> "$Trace"; }}
+shared_state() {{ echo "shared:$2" >> "$Trace"; }}
+sync_rpc() {{ shift; echo "config:$*" >> "$Trace"; }}
+set_link() {{ echo "link:$1:$2" >> "$Trace"; }}
+verify_release() {{ return 0; }}
+up() {{ echo "start:$1" >> "$Trace"; }}
+health() {{ echo "health:$1" >> "$Trace"; }}
+{finish}
+trap finish EXIT
+exit 1
+'''
+    result = subprocess.run(['bash', '-c', program], text=True, capture_output=True, timeout=10)
+    assert result.returncode == 1, result.stdout + result.stderr
+    events = trace.read_text().splitlines()
+    assert 'start:old' in events
+    assert 'health:old' in events
+    if case == 'protocol2':
+        recover_idx = next(i for i, e in enumerate(events) if e.startswith('config:recover '))
+        assert '--services-stopped' in events[recover_idx]
+        start_idx = events.index('start:old')
+        health_idx = events.index('health:old')
+        verified_idx = next(
+            i for i, e in enumerate(events) if e.startswith('config:recovery-verified')
+        )
+        assert recover_idx < start_idx < health_idx < verified_idx
+
+
+def test_release_gc_ignores_malicious_names_symlinks_and_protects_links(tmp_path):
+    import shlex
+
+    script = (
+        Path(__file__).resolve().parents[3] / 'scripts/deploy/server/remote-deploy-v4.sh'
+    ).read_text()
+    gc_block = script[script.index('# Only collect completed deployments;'):]
+    root = tmp_path / 'root'
+    releases = root / 'releases'
+    releases.mkdir(parents=True)
+    names = [
+        '20260901-000001-aaaaaaaaaaaa',
+        '20260901-000002-bbbbbbbbbbbb',
+        '20260901-000003-cccccccccccc',
+        '20260901-000004-dddddddddddd',
+    ]
+    for name in names:
+        d = releases / name
+        d.mkdir()
+        (d / '.complete').touch()
+    # Invalid release containing a newline must never be deleted or affect Keep count.
+    evil = releases / '20990101-000000-eeeeeeeeeeee\n20260901-000004-dddddddddddd'
+    evil.mkdir()
+    (evil / '.complete').touch()
+    # Symlink matching release name pattern must never be followed/removed.
+    real_target = tmp_path / 'outside'
+    real_target.mkdir()
+    (real_target / '.complete').touch()
+    sym = releases / '20250101-000000-ffffffffffff'
+    sym.symlink_to(real_target, target_is_directory=True)
+    # Protect current/previous even if older than Keep.
+    (root / 'current').symlink_to(releases / names[3])
+    (root / 'previous').symlink_to(releases / names[0])
+    program = f'''
+Root={shlex.quote(str(root))}
+Release={shlex.quote(str(releases / names[3]))}
+Id={shlex.quote(names[3])}
+Prev={shlex.quote(names[2])}
+Keep=2
+step() {{ echo "$*"; }}
+release_id() {{
+    local p="$Root/$1"
+    [ -L "$p" ] || return 0
+    basename "$(readlink "$p")"
+}}
+docker() {{ return 0; }}
+sudo() {{ return 1; }}
+{gc_block}
+'''
+    result = subprocess.run(['bash', '-c', program], text=True, capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (releases / names[3]).exists()
+    assert (releases / names[2]).exists()
+    assert (releases / names[0]).exists()  # protected by previous symlink
+    assert not (releases / names[1]).exists()  # stale valid release removed
+    assert evil.exists()  # skipped invalid name
+    assert sym.is_symlink() and real_target.exists()  # skipped symlink

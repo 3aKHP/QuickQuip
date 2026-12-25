@@ -16,6 +16,7 @@ from quickquip.configuration.paths import StoragePaths
 from quickquip.configuration.validation import validate_asset_tree
 from quickquip.configuration.inventory import (
     body, read_files, safe_path, in_scope, GROUP_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES,
+    SECRET_FILES,
 )
 from quickquip.configuration import text
 from quickquip.configuration.images import read_only
@@ -83,6 +84,14 @@ def validate(snapshot):
             or type(item["mode"]) is not int or not 0 <= item["mode"] <= 0o777
         ):
             raise ConfigError("invalid_configuration", "Invalid configuration file entry", name)
+        if item["mode"] & 0o002:
+            raise ConfigError(
+                "invalid_configuration", "Configuration file must not be world-writable", name
+            )
+        if name in SECRET_FILES and item["mode"] & 0o133:
+            raise ConfigError(
+                "invalid_configuration", "Secret configuration file has unsafe permissions", name
+            )
         size = len(body(item))
         total += size
         if size > MAX_FILE_BYTES or total > MAX_TOTAL_BYTES:

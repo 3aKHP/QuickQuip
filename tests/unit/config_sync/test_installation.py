@@ -263,3 +263,70 @@ def test_install_and_restore_handle_legacy_snapshot_missing_runtime_defaults(rec
     with pytest.raises(ConfigError) as exc:
         install.install(op3)
     assert exc.value.code == "revision_conflict"
+
+
+def test_verify_and_recovered_release_write_lock_during_wait_loaded(receiver, monkeypatch):
+    from filelock import FileLock
+    from quickquip.llm import config_wait
+
+    install, service = receiver
+    before = read(install.layout, "published")
+    target = deepcopy(before["snapshot"])
+    target["document"]["settings"]["runtime"]["history_limit"] = 22
+    operation = uuid.uuid4().hex
+    install.prepare(operation, before, target, publish=True)
+    install.install(operation)
+    lock_path = install.root / "data/config-sync/write.lock"
+    observed = []
+
+    def check_unlocked(*args, **kwargs):
+        with FileLock(str(lock_path), timeout=0):
+            observed.append("unlocked")
+
+    monkeypatch.setattr(config_wait, "wait_loaded", check_unlocked)
+    install.verify(operation, running=True)
+    install.restore(operation)
+    install.recovered(operation, running=True)
+    assert observed == ["unlocked", "unlocked"]
+
+
+def test_verify_compares_sparse_document_and_draft_with_same_document(receiver):
+    install, service = receiver
+    before = read(install.layout, "published")
+    target = deepcopy(before["snapshot"])
+    target["document"]["settings"]["runtime"]["history_limit"] = 24
+    # Simulate a sparse document missing a default field that restore_runtime_defaults fills.
+    target["document"]["settings"]["runtime"].pop("group_max_concurrency", None)
+    operation = uuid.uuid4().hex
+    install.prepare(operation, before, target, publish=True)
+    # Also persist the sparse draft into record to verify verify() tolerates sparse drafts.
+    with install.owned(operation) as record:
+        record["draft"].get("settings", {}).get("runtime", {}).pop("group_max_concurrency", None)
+        install.save(record)
+    install.install(operation)
+    assert install.verify(operation)["phase"] == "installed"
+
+
+def test_verify_handles_sparse_recalled_visible_to_llm(receiver):
+    install, _ = receiver
+    before = read(install.layout, "published")
+    target = deepcopy(before["snapshot"])
+    target["document"].setdefault("settings", {}).setdefault("group_history", {})[
+        "recalled_visible_to_llm"
+    ] = True
+    operation = uuid.uuid4().hex
+    install.prepare(operation, before, target, publish=True)
+    install.install(operation)
+    # Omitted vs True compares equal under _same_document().
+    assert install.verify(operation)["phase"] == "installed"
+
+    # False vs True must fail verification with revision_conflict on document.
+    with install.owned(operation) as record:
+        record["target"]["document"].setdefault("settings", {}).setdefault(
+            "group_history", {}
+        )["recalled_visible_to_llm"] = False
+        install.save(record)
+    with pytest.raises(ConfigError) as exc:
+        install.verify(operation)
+    assert exc.value.code == "revision_conflict"
+    assert "document" in exc.value.details["fields"]

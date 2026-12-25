@@ -12,7 +12,7 @@ import uuid
 from filelock import FileLock
 
 from quickquip.common.env import PROJECT_ROOT
-from quickquip.config_sync.session import Session, public_preview
+from quickquip.config_sync.session import INDETERMINATE_ERRORS, Session, public_preview
 from quickquip.configuration.deployment import Deployment
 from quickquip.configuration.errors import ConfigError
 
@@ -52,10 +52,15 @@ def prepare(session, direction):
         if direction == "pull":
             record["original"] = local.controller.inspect()
         session.state.write("qqsync/client.json", record)
-        remote.call(
-            "prepare",
-            {"operation": record["id"], "expected": before, "target": target, "publish": True},
-        )
+        try:
+            remote.call(
+                "prepare",
+                {"operation": record["id"], "expected": before, "target": target, "publish": True},
+            )
+        except ConfigError as error:
+            if error.code not in INDETERMINATE_ERRORS:
+                session._save(record, "recovered")
+            raise
         if direction == "pull":
             local.call(
                 "prepare",
@@ -147,17 +152,13 @@ def finish(session, record=None, *, timeout=240):
         except ConfigError as error:
             if error.code != "operation_missing":
                 raise
-            # Preparation may not have reached the server before the client disconnected.
-            remote.call(
-                "prepare",
-                {
-                    **operation,
-                    "expected": record["remote_before"],
-                    "target": record["remote_target"],
-                    "publish": True,
-                },
-            )
-            status = _inspect(remote, operation, record["remote_original"])
+            # Preparation is absent on the receiver; recover locally without retrying
+            # prepare using a potentially stale remote_before snapshot.
+            _restore_local(session, local, record)
+            return {
+                "phase": "recovered",
+                "message": "Unstarted deployment preparation recovered",
+            }
         if status["phase"] == "confirmed":
             break
         release = status.get("deployment")
@@ -225,12 +226,14 @@ def main(argv=None):
         if args.action == "plan":
             result = public_preview(session.preview(args.mode))
         else:
-            pending = session.pending()
-            if pending and args.operation not in (None, pending["id"]):
-                raise ConfigError(
-                    "operation_conflict", "Another configuration deployment is pending"
-                )
-            result = finish(session)
+            session.state.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with FileLock(str(session.state.directory / "qqsync-client.lock"), timeout=1):
+                pending = session.pending()
+                if pending and args.operation not in (None, pending["id"]):
+                    raise ConfigError(
+                        "operation_conflict", "Another configuration deployment is pending"
+                    )
+                result = finish(session)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (ConfigError, OSError, ValueError) as exc:

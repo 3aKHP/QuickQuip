@@ -39,13 +39,13 @@ COMPOSE_FILES = {
     for name in ("compose", "compose.override", "docker-compose", "docker-compose.override")
     for suffix in (".yml", ".yaml")
 }
+SECRET_FILES = frozenset({".env", "prod/sendkey.env"})
 FIXED_FILES = (
     APP_FILES
     | GROUP_FILES
     | COMPOSE_FILES
+    | SECRET_FILES
     | {
-        ".env",
-        "prod/sendkey.env",
         "docker/searxng/settings.yml",
         "config/managed/scheduled_messages.json",
     }
