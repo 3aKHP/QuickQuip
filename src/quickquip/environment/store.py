@@ -4,16 +4,25 @@ from io import StringIO
 import hashlib
 import hmac
 import json
+import logging
+import math
 import os
 from pathlib import Path
 import re
 import secrets
+import threading
 import time
+
+from filelock import FileLock
 
 from quickquip.common.dotenv import DELETED, markers, read_environment
 from quickquip.common.config_writes import configuration_write, write_lock
+from quickquip.common.fs_durability import durable_write, sync_directory
+from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.text import parse
-from quickquip.llm.config_durability import durable_write
+
+logger = logging.getLogger(__name__)
+_READ_HANDSHAKE_ACTIONS = frozenset({'initialize', 'snapshot', 'ack'})
 
 NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
 ID = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
@@ -68,6 +77,7 @@ class Store:
         self.root = Path(root)
         self.directory = self.root / 'data/environment'
         self.path = self.root / '.env'
+        self._local_lock = threading.RLock()
 
     def _json(self, name, default):
         p = self.directory / name
@@ -99,7 +109,6 @@ class Store:
             self._write('state.json', journal['state'])
             self._write('operations.json', journal['operations'])
             (self.directory / 'active.json').unlink()
-            from quickquip.llm.config_durability import sync_directory
             sync_directory(self.directory)
             (self.directory / 'candidate.env').unlink(missing_ok=True)
 
@@ -107,11 +116,10 @@ class Store:
         if self.path.is_symlink():
             raise EnvironmentError('Root environment must be a regular file')
         before = self.path.stat() if self.path.exists() else None
-        durable_write(self.path, data)
-        if before:
-            os.chmod(self.path, before.st_mode & 0o777)
-            if hasattr(os, 'chown'):
-                os.chown(self.path, before.st_uid, before.st_gid)
+        target_mode = (before.st_mode & 0o777) if before else 0o600
+        durable_write(self.path, data, mode=target_mode)
+        if before and hasattr(os, 'chown'):
+            os.chown(self.path, before.st_uid, before.st_gid)
 
     def _state(self):
         state = self._json('state.json', {'salt': secrets.token_hex(32)})
@@ -125,27 +133,102 @@ class Store:
     def _values(self, raw, state):
         return read_environment(raw.decode('utf-8'))
 
+    def _check_maintenance_markers(self):
+        marker = self.root / 'data/config-sync/maintenance.json'
+        if marker.exists():
+            try:
+                data = json.loads(marker.read_text(encoding='utf-8'))
+                allow_start = isinstance(data, dict) and data.get('allow_start', False) is True
+            except (json.JSONDecodeError, OSError, TypeError):
+                allow_start = False
+            if not allow_start:
+                raise EnvironmentError('Configuration installation is in progress')
+        if (self.root / 'data/qqconf/active.json').exists():
+            raise EnvironmentError('Recover the interrupted configuration write first')
+
+    @contextmanager
+    def _agent_lock(self):
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._own(self.directory)
+        with self._local_lock, FileLock(str(self.directory / 'agent.lock'), timeout=10):
+            yield
+
     @contextmanager
     def _guard(self, action):
+        # Always acquire global write.lock (when needed) before agent.lock to keep
+        # lock ordering strictly acyclic. Handshake/read actions skip write.lock so
+        # startup and heartbeats never deadlock with qqsync waiting on consumers.
         if action in ('preview', 'changes'):
             from quickquip.common.config_writes import maintenance_owner
             with maintenance_owner('environment'), configuration_write(self.root / 'data'):
+                with self._agent_lock():
+                    yield
+            return
+        if action in _READ_HANDSHAKE_ACTIONS:
+            with self._agent_lock():
+                self._check_maintenance_markers()
                 yield
             return
         directory = self.root / 'data/config-sync'
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with write_lock(directory.resolve()):
-            marker = directory / 'maintenance.json'
-            if marker.exists() and not json.loads(
-                marker.read_text(encoding='utf-8')
-            ).get('allow_start', False):
-                raise EnvironmentError('Configuration installation is in progress')
-            if (self.root / 'data/qqconf/active.json').exists():
-                raise EnvironmentError('Recover the interrupted configuration write first')
-            yield
+            self._check_maintenance_markers()
+            with self._agent_lock():
+                yield
+
+    @staticmethod
+    def _validate_ack(body):
+        role = body.get('role')
+        if role not in ('bot', 'web'):
+            raise EnvironmentError('Invalid consumer')
+        version = body.get('version')
+        if not isinstance(version, str) or len(version) > 128:
+            raise EnvironmentError('Invalid ack version')
+        boot_id = body.get('boot_id')
+        if not isinstance(boot_id, str) or len(boot_id) > 128:
+            raise EnvironmentError('Invalid ack boot_id')
+        updated_at = body.get('updated_at')
+        if (
+            isinstance(updated_at, bool)
+            or not isinstance(updated_at, (int, float))
+            or not math.isfinite(updated_at)
+        ):
+            raise EnvironmentError('Invalid ack timestamp')
+        names = body.get('names')
+        if (
+            not isinstance(names, list)
+            or len(names) > 512
+            or any(not isinstance(item, str) or not NAME.fullmatch(item) for item in names)
+        ):
+            raise EnvironmentError('Invalid ack names')
+        startup_values = None
+        if 'startup_values' in body:
+            raw_startup = body['startup_values']
+            if not isinstance(raw_startup, dict) or len(raw_startup) > 512:
+                raise EnvironmentError('Invalid ack startup_values')
+            for key, value in raw_startup.items():
+                if (
+                    not isinstance(key, str)
+                    or not NAME.fullmatch(key)
+                    or not isinstance(value, str)
+                    or len(value) > 65536
+                ):
+                    raise EnvironmentError('Invalid ack startup_values entry')
+            startup_values = raw_startup
+        ack = {
+            'role': role,
+            'version': version,
+            'boot_id': boot_id,
+            'updated_at': updated_at,
+            'names': names,
+        }
+        return ack, startup_values
 
     def execute(self, action, body=None):
-        body = body or {}
+        if body is None:
+            body = {}
+        elif not isinstance(body, dict):
+            raise EnvironmentError('Invalid request payload')
         with self._guard(action):
             self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             self._own(self.directory)
@@ -162,15 +245,12 @@ class Store:
                 return self._listing(
                     state, raw, include_directory=body.get('include_directory') is True)
             if action == 'ack':
-                role = body['role']
-                if role not in ('bot', 'web'):
-                    raise EnvironmentError('Invalid consumer')
-                ack = {k: body[k] for k in
-                       ('role', 'version', 'boot_id', 'updated_at', 'names')}
+                ack, startup_values = self._validate_ack(body)
+                role = ack['role']
                 old = self._json(role + '.json', {})
-                if 'startup_values' in body:
+                if startup_values is not None:
                     ack['_startup'] = {name: self._fingerprint(state, True, value)
-                                       for name, value in body['startup_values'].items()}
+                                       for name, value in startup_values.items()}
                 elif old.get('boot_id') == ack['boot_id']:
                     ack['_startup'] = old.get('_startup', {})
                 self._write(role + '.json', ack)
@@ -253,13 +333,20 @@ class Store:
     def _adopt_deletions(self, state, raw):
         # Only confirmed last operations qualify. A definition restored manually
         # or by configuration sync takes precedence over historical operations.
+        try:
+            values = parse('.env', raw)
+            _, deleted = markers(raw.decode('utf-8'))
+        except (ConfigError, UnicodeDecodeError) as exc:
+            logger.warning(
+                'Skipping automatic deletion adoption due to invalid root environment (%s)',
+                type(exc).__name__,
+            )
+            return
         operations = self._json('operations.json', {})
         last = {}
         for operation in sorted(operations.values(), key=lambda item: item.get('saved_at', 0)):
             for change in operation.get('changes', []):
                 last[change['name']] = change['action']
-        values = parse('.env', raw)
-        _, deleted = markers(raw.decode('utf-8'))
         adopted = sorted(name for name, action in last.items()
                          if action == 'delete' and name not in values and name not in deleted)
         if adopted:
@@ -308,7 +395,8 @@ class Store:
     def _listing(self, state, raw, include_directory=False):
         values = self._values(raw, state)
         from quickquip.environment.policy import provider_references, read_llm_documents
-        documents = read_llm_documents(self.root)
+        document_errors = []
+        documents = read_llm_documents(self.root, errors=document_errors)
         references = provider_references(self.root, documents)
         rows = [
             {'name': name, 'assigned': bool(value), 'mode': mode(name, references),
@@ -327,12 +415,15 @@ class Store:
         if include_directory:
             from quickquip.environment.consumption import build_directory
             managed, deleted = markers(raw.decode('utf-8'))
-            result.update(build_directory(
+            directory = build_directory(
                 self.root, documents, result['variables'],
                 warning_for_name=warning, references=references,
                 mode_for=lambda name: mode(name, references),
                 values=values, deleted=deleted, managed=managed,
-                example_names=set(example_values)))
+                example_names=set(example_values))
+            if document_errors:
+                directory['directory_errors'] = [*directory['directory_errors'], *document_errors]
+            result.update(directory)
         return result
 
     def _candidate(self, raw, changes):

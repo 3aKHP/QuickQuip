@@ -290,10 +290,10 @@ api_key_env = "EXAMPLE_API_KEY"
 ''')
     calls = 0
     original = policy.read_llm_documents
-    def counted(root):
+    def counted(root, errors=None):
         nonlocal calls
         calls += 1
-        return original(root)
+        return original(root, errors=errors)
     monkeypatch.setattr(policy, 'read_llm_documents', counted)
 
     baseline = store.execute('list')
@@ -323,3 +323,182 @@ def test_missing_document_stores_are_not_created_by_readonly_projection(tmp_path
     assert read_llm_documents(tmp_path) == []
     assert not (tmp_path / 'config/managed/config.db').exists()
     assert not (tmp_path / 'data/config_runtime.db').exists()
+
+
+def test_handshake_actions_do_not_block_on_global_write_lock(store):
+    import time
+    from quickquip.common.config_writes import write_lock
+
+    sync_dir = store.root / 'data/config-sync'
+    sync_dir.mkdir(parents=True)
+    (sync_dir / 'maintenance.json').write_text(
+        json.dumps({'protocol': 2, 'token': 'deploy', 'allow_start': True}), encoding='utf-8'
+    )
+    with write_lock(sync_dir.resolve()):
+        assert store.execute('initialize') == {'initialized': True}
+        snap = store.execute('snapshot')
+        assert snap['values']['EXAMPLE_API_KEY'] == 'old-key'
+        assert store.execute('ack', {
+            'role': 'bot', 'version': snap['version'], 'boot_id': 'b1',
+            'updated_at': time.time(), 'names': sorted(snap['values']),
+            'startup_values': snap['values'],
+        }) == {'acknowledged': True}
+
+    (sync_dir / 'maintenance.json').write_text('{corrupt', encoding='utf-8')
+    with pytest.raises(EnvironmentError, match='installation is in progress'):
+        store.execute('snapshot')
+
+
+def test_corrupt_policy_db_and_malformed_providers_degrade_safely(store):
+    from quickquip.environment.policy import provider_references, read_llm_documents
+
+    bad_db = store.root / 'config/managed/config.db'
+    bad_db.parent.mkdir(parents=True)
+    bad_db.write_bytes(b'not-a-sqlite-database')
+    errors = []
+    assert read_llm_documents(store.root, errors=errors) == []
+    assert errors == [{'component': 'llm', 'code': 'directory_source_unavailable'}]
+    listing = store.execute('list', {'include_directory': True})
+    assert {'component': 'llm', 'code': 'directory_source_unavailable'} in listing[
+        'directory_errors'
+    ]
+    refs = provider_references(store.root, [
+        ('draft', 'not-a-dict'),
+        ('draft', {'providers': 'not-a-list'}),
+        ('draft', {'providers': [
+            'not-a-dict',
+            {'id': 123, 'api_key_env': 'BAD_ID'},
+            {'id': 'ok', 'api_key_env': 42, 'headers': 'not-a-dict'},
+            {'id': 'good', 'api_key_env': 'GOOD_KEY',
+             'headers': {'X-A': 'Bearer ${HEADER_KEY}', 'X-B': 99}},
+        ]}),
+    ])
+    assert refs == {'GOOD_KEY': ['good'], 'HEADER_KEY': ['good']}
+
+
+def test_adopt_deletions_skips_malformed_or_conflicting_dotenv(tmp_path, caplog):
+    env_file = tmp_path / '.env'
+    env_file.write_text('CONFLICT_KEY=secret-sentinel\n# quickquip:deleted CONFLICT_KEY\n')
+    store = Store(tmp_path)
+    with caplog.at_level('WARNING'):
+        assert store.execute('initialize') == {'initialized': True}
+    assert 'secret-sentinel' not in caplog.text
+    assert 'CONFLICT_KEY=secret-sentinel' in env_file.read_text()
+
+
+@pytest.mark.parametrize('bad_ack', [
+    {'role': 'admin', 'version': 'v', 'boot_id': 'b', 'updated_at': 1.0, 'names': []},
+    {'role': 'bot', 'version': 'v' * 129, 'boot_id': 'b', 'updated_at': 1.0, 'names': []},
+    {'role': 'bot', 'version': 'v', 'boot_id': 'b' * 129, 'updated_at': 1.0, 'names': []},
+    {'role': 'bot', 'version': 'v', 'boot_id': 'b', 'updated_at': float('nan'), 'names': []},
+    {'role': 'bot', 'version': 'v', 'boot_id': 'b', 'updated_at': True, 'names': []},
+    {'role': 'bot', 'version': 'v', 'boot_id': 'b', 'updated_at': 1.0, 'names': ['bad-name']},
+    {'role': 'bot', 'version': 'v', 'boot_id': 'b', 'updated_at': 1.0,
+     'names': [f'K{i}' for i in range(513)]},
+    {'role': 'bot', 'version': 'v', 'boot_id': 'b', 'updated_at': 1.0, 'names': [],
+     'startup_values': {'K': 'x' * 65537}},
+    {'role': 'bot', 'version': 'v', 'boot_id': 'b', 'updated_at': 1.0, 'names': [],
+     'startup_values': {'K': 123}},
+])
+def test_ack_validation_and_non_dict_body_rejected(store, bad_ack):
+    with pytest.raises(EnvironmentError):
+        store.execute('ack', bad_ack)
+    with pytest.raises(EnvironmentError):
+        store.execute('list', ['not-a-dict'])
+
+
+def test_store_replace_passes_mode_to_durable_write(store, monkeypatch):
+    import os
+    from quickquip.environment import store as store_mod
+
+    if os.name == 'nt':
+        pytest.skip('POSIX permissions')
+    os.chmod(store.path, 0o640)
+    calls = []
+    real_write = store_mod.durable_write
+
+    def spy(path, content, *, mode=None):
+        calls.append((path, mode))
+        return real_write(path, content, mode=mode)
+
+    monkeypatch.setattr(store_mod, 'durable_write', spy)
+    store._replace(b'PORT=8080\n')
+    assert calls == [(store.path, 0o640)]
+    assert (store.path.stat().st_mode & 0o777) == 0o640
+
+
+@pytest.mark.parametrize('payload', [b'', b'{"ok":true}', b'not-json\n', b'[]\n'])
+def test_transport_call_converts_bad_responses_to_oserror(tmp_path, monkeypatch, payload):
+    import os
+    import socket
+    import threading
+    from quickquip.environment import transport
+
+    if not hasattr(socket, 'AF_UNIX'):
+        pytest.skip('Unix sockets unavailable')
+    sock_path = tmp_path / 'ctl.sock'
+    monkeypatch.setenv('QUICKQUIP_ENV_MANAGEMENT_ENABLED', 'true')
+    monkeypatch.setenv('QUICKQUIP_ENV_SOCKET', str(sock_path))
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(sock_path))
+    os.chmod(sock_path, 0o600)
+    server.listen(1)
+
+    def serve():
+        conn, _ = server.accept()
+        with conn:
+            conn.recv(4096)
+            if payload:
+                conn.sendall(payload)
+        server.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(OSError):
+            transport.call('snapshot')
+    finally:
+        thread.join(timeout=2)
+
+
+def test_bounded_unix_server_caps_concurrent_connections(tmp_path):
+    import socket
+    import socketserver
+    import threading
+    from quickquip.environment.transport import BoundedThreadingUnixStreamServer
+
+    if not hasattr(socket, 'AF_UNIX'):
+        pytest.skip('Unix sockets unavailable')
+    sock_path = tmp_path / 'bounded.sock'
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowHandler(socketserver.StreamRequestHandler):
+        def handle(self):
+            entered.set()
+            release.wait(timeout=3)
+            try:
+                self.wfile.write(b'{"ok":true}\n')
+            except OSError:
+                pass
+
+    with BoundedThreadingUnixStreamServer(str(sock_path), SlowHandler, max_connections=1) as srv:
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as first:
+                first.settimeout(3)
+                first.connect(str(sock_path))
+                assert entered.wait(timeout=2)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as second:
+                    second.settimeout(2)
+                    second.connect(str(sock_path))
+                    # Excess connection must be closed immediately instead of spawning a thread.
+                    assert second.recv(16) == b''
+                release.set()
+                assert first.recv(64) == b'{"ok":true}\n'
+        finally:
+            release.set()
+            srv.shutdown()
+            t.join(timeout=2)
