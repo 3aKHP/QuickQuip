@@ -600,3 +600,19 @@ def test_initialize_deletion_adoption_respects_maintenance_and_write_lock(tmp_pa
     store_c, env_c = seed_pending_delete(root_c)
     assert store_c.execute('initialize') == {'initialized': True}
     assert '# quickquip:deleted REMOVED_KEY' in env_c.read_text(encoding='utf-8')
+
+
+def test_transport_imports_cleanly_without_unix_stream_server(monkeypatch):
+    import importlib
+    import socketserver
+    from quickquip.environment import transport
+
+    monkeypatch.delattr(socketserver, 'ThreadingUnixStreamServer', raising=False)
+    reloaded = importlib.reload(transport)
+    try:
+        assert reloaded.BoundedThreadingUnixStreamServer is None
+        with pytest.raises(OSError, match='Unix domain sockets'):
+            reloaded.main()
+    finally:
+        monkeypatch.undo()
+        importlib.reload(transport)

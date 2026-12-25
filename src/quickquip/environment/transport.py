@@ -15,28 +15,31 @@ MAX_CONNECTIONS = 16
 logger = logging.getLogger(__name__)
 
 
-class BoundedThreadingUnixStreamServer(socketserver.ThreadingUnixStreamServer):
-    daemon_threads = True
+if hasattr(socketserver, 'ThreadingUnixStreamServer'):
+    class BoundedThreadingUnixStreamServer(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
 
-    def __init__(self, *args, max_connections=MAX_CONNECTIONS, **kwargs):
-        self._slots = threading.BoundedSemaphore(max_connections)
-        super().__init__(*args, **kwargs)
+        def __init__(self, *args, max_connections=MAX_CONNECTIONS, **kwargs):
+            self._slots = threading.BoundedSemaphore(max_connections)
+            super().__init__(*args, **kwargs)
 
-    def process_request(self, request, client_address):
-        if not self._slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self._slots.release()
-            raise
+        def process_request(self, request, client_address):
+            if not self._slots.acquire(blocking=False):
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self._slots.release()
+                raise
 
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._slots.release()
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self._slots.release()
+else:
+    BoundedThreadingUnixStreamServer = None
 
 
 def call(action, body=None):
@@ -75,6 +78,8 @@ def call(action, body=None):
 
 
 def main():
+    if BoundedThreadingUnixStreamServer is None:
+        raise OSError('Unix domain sockets are not supported on this platform')
     enabled = environment_management_enabled()
     address = Path(os.environ['QUICKQUIP_ENV_SOCKET'])
     store = Store(Path(os.environ['QUICKQUIP_ENV_ROOT'])) if enabled else None
