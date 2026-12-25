@@ -220,7 +220,14 @@ def render_yaml(value, original):
                     rendered = yaml.safe_dump(
                         new, allow_unicode=True, default_style=current.style
                     ).rstrip("\n")
-            edits.append((current.start_mark.index, current.end_mark.index, rendered))
+            start = current.start_mark.index
+            end = current.end_mark.index
+            if isinstance(current, ScalarNode):
+                if start == end and start > 0 and text[start - 1] == ":":
+                    rendered = " " + rendered
+                elif current.style in ("|", ">"):
+                    end = _replace_end(start, end)
+            edits.append((start, end, rendered))
 
     if node is None:
         return yaml.safe_dump(value, allow_unicode=True, sort_keys=False).encode()

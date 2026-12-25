@@ -235,7 +235,7 @@ class Installation:
             changed += [
                 name
                 for name in actual_snap["files"].keys() | target_snap["files"].keys()
-                if actual_snap["files"].get(name) != target_snap["files"].get(name)
+                if not same(actual_snap["files"].get(name), target_snap["files"].get(name))
             ]
             if not draft_matches:
                 changed.append("draft")

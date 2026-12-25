@@ -502,3 +502,98 @@ def test_bounded_unix_server_caps_concurrent_connections(tmp_path):
             release.set()
             srv.shutdown()
             t.join(timeout=2)
+
+
+def test_runtime_environment_start_sanitizes_ack_payload_for_strict_agent(store, monkeypatch):
+    import os
+    import threading
+
+    monkeypatch.setattr(runtime, '_values', None)
+    monkeypatch.setattr(runtime, '_version', None)
+    monkeypatch.setitem(os.environ, 'EXAMPLE_API_KEY', 'old-key')
+    monkeypatch.setitem(os.environ, 'PORT', '8080')
+    monkeypatch.setitem(os.environ, 'PROGRAMFILES(X86)', 'C:\\Program Files (x86)')
+    monkeypatch.setitem(os.environ, 'BASH_FUNC_which%%', '() { :; }')
+    monkeypatch.setitem(os.environ, 'HUGE_UNRELATED_VAR', 'x' * (70 * 1024))
+    for i in range(600):
+        monkeypatch.setitem(os.environ, f'UNRELATED_ENV_{i:04d}', 'v')
+
+    class NoopThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(threading, 'Thread', NoopThread)
+    acked = []
+
+    def acknowledge(body):
+        acked.append(body)
+        return store.execute('ack', body)
+
+    runtime.start(lambda: store.execute('snapshot'), acknowledge, 'bot')
+    assert runtime.get('PROGRAMFILES(X86)') == 'C:\\Program Files (x86)'
+    assert runtime.get('BASH_FUNC_which%%') == '() { :; }'
+    assert len(acked) == 1
+    body = acked[0]
+    assert len(body['names']) == 512
+    assert len(body['startup_values']) == 512
+    assert 'EXAMPLE_API_KEY' in body['names']
+    assert 'PORT' in body['names']
+    assert 'EXAMPLE_API_KEY' in body['startup_values']
+    assert 'PORT' in body['startup_values']
+    assert 'PROGRAMFILES(X86)' not in body['names']
+    assert 'BASH_FUNC_which%%' not in body['names']
+    assert 'HUGE_UNRELATED_VAR' not in body['startup_values']
+
+
+def test_initialize_deletion_adoption_respects_maintenance_and_write_lock(tmp_path):
+    from quickquip.common.config_writes import write_lock
+
+    def seed_pending_delete(root):
+        env_path = root / '.env'
+        env_path.write_text('PORT=8080\nOLD_KEY=restored-manually\n', encoding='utf-8')
+        s = Store(root)
+        # Seed historical delete for REMOVED_KEY (absent from .env and markers).
+        s.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        s._write('operations.json', {
+            'del1': {
+                'id': 'del1',
+                'phase': 'saved',
+                'saved_at': 1.0,
+                'changes': [{'name': 'REMOVED_KEY', 'action': 'delete'}],
+            }
+        })
+        return s, env_path
+
+    # (a) Maintenance marker with allow_start=True skips adoption so .env stays intact.
+    root_a = tmp_path / 'maint'
+    root_a.mkdir()
+    store_a, env_a = seed_pending_delete(root_a)
+    sync_a = root_a / 'data/config-sync'
+    sync_a.mkdir(parents=True)
+    (sync_a / 'maintenance.json').write_text(
+        json.dumps({'protocol': 2, 'token': 'deploy', 'allow_start': True}), encoding='utf-8'
+    )
+    before_a = env_a.read_bytes()
+    assert store_a.execute('initialize') == {'initialized': True}
+    assert env_a.read_bytes() == before_a
+
+    # (b) External write.lock skips optional adoption without deadlocking or mutating .env.
+    root_b = tmp_path / 'locked'
+    root_b.mkdir()
+    store_b, env_b = seed_pending_delete(root_b)
+    sync_b = root_b / 'data/config-sync'
+    sync_b.mkdir(parents=True)
+    before_b = env_b.read_bytes()
+    with write_lock(sync_b.resolve()):
+        assert store_b.execute('initialize') == {'initialized': True}
+    assert env_b.read_bytes() == before_b
+
+    # (c) Normal initialize (no maintenance, lock free) still adopts pending deletion.
+    root_c = tmp_path / 'normal'
+    root_c.mkdir()
+    store_c, env_c = seed_pending_delete(root_c)
+    assert store_c.execute('initialize') == {'initialized': True}
+    assert '# quickquip:deleted REMOVED_KEY' in env_c.read_text(encoding='utf-8')

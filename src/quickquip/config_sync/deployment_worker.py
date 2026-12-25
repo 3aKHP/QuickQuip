@@ -30,10 +30,7 @@ def execute(root, application_release, action, operation, release=None):
             if environment is None:
                 raise ConfigError("missing_environment", "Deployment requires root .env")
             staged = installation.root / ".deploy/incoming" / release / "shared/.env"
-            staged_mode = environment["mode"] & 0o600
-            if staged_mode != 0o600:
-                staged_mode = 0o600
-            durable_write(staged, body(environment), mode=staged_mode)
+            durable_write(staged, body(environment), mode=0o600)
             return_ownership(staged)
             return installation.summary(record)
     if action == "stage":

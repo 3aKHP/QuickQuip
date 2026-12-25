@@ -224,37 +224,100 @@ class Store:
         }
         return ack, startup_values
 
+    def _record_ack(self, state, body):
+        ack, startup_values = self._validate_ack(body)
+        role = ack['role']
+        old = self._json(role + '.json', {})
+        if startup_values is not None:
+            ack['_startup'] = {name: self._fingerprint(state, True, value)
+                               for name, value in startup_values.items()}
+        elif old.get('boot_id') == ack['boot_id']:
+            ack['_startup'] = old.get('_startup', {})
+        self._write(role + '.json', ack)
+        return {'acknowledged': True}
+
     def execute(self, action, body=None):
         if body is None:
             body = {}
         elif not isinstance(body, dict):
             raise EnvironmentError('Invalid request payload')
+        if action in _READ_HANDSHAKE_ACTIONS:
+            need_recover = False
+            need_adopt = False
+            with self._agent_lock():
+                self._check_maintenance_markers()
+                if (self.directory / 'active.json').exists():
+                    need_recover = True
+                else:
+                    state, raw = self._state()
+                    if action == 'initialize':
+                        if not (self.root / 'data/config-sync/maintenance.json').exists():
+                            adopted, _ = self._pending_deletions(raw)
+                            need_adopt = bool(adopted)
+                        if not need_adopt:
+                            return {'initialized': True}
+                    elif action == 'snapshot':
+                        managed, deleted = markers(raw.decode('utf-8'))
+                        return {'version': state['version'], 'values': self._values(raw, state),
+                                'managed': sorted(managed), 'deleted': sorted(deleted)}
+                    else:
+                        return self._record_ack(state, body)
+            if need_recover:
+                # Release agent.lock before write.lock to keep ordering strictly
+                # write.lock -> agent.lock.
+                directory = self.root / 'data/config-sync'
+                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with write_lock(directory.resolve()):
+                    self._check_maintenance_markers()
+                    with self._agent_lock():
+                        self._recover()
+                        state, raw = self._state()
+                        if action == 'snapshot':
+                            managed, deleted = markers(raw.decode('utf-8'))
+                            return {'version': state['version'], 'values': self._values(raw, state),
+                                    'managed': sorted(managed), 'deleted': sorted(deleted)}
+                        if action == 'ack':
+                            return self._record_ack(state, body)
+                        if not (directory / 'maintenance.json').exists():
+                            adopted, _ = self._pending_deletions(raw)
+                            need_adopt = bool(adopted)
+                if not need_adopt:
+                    return {'initialized': True}
+            if need_adopt:
+                from filelock import Timeout
+                from quickquip.common.config_writes import (
+                    ConfigurationBusy,
+                    check_writable,
+                    maintenance_owner,
+                )
+                sync_dir = self.root / 'data/config-sync'
+                sync_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    with (
+                        maintenance_owner('environment'),
+                        FileLock(str(sync_dir.resolve() / 'write.lock'), timeout=0),
+                    ):
+                        check_writable(self.root / 'data')
+                        with self._agent_lock():
+                            if not (sync_dir / 'maintenance.json').exists():
+                                self._recover()
+                                state, raw = self._state()
+                                self._adopt_deletions(state, raw)
+                except (ConfigurationBusy, Timeout) as exc:
+                    logger.warning(
+                        'Skipping optional startup deletion adoption while configuration '
+                        'lock is busy (%s)',
+                        type(exc).__name__,
+                    )
+            return {'initialized': True}
         with self._guard(action):
             self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             self._own(self.directory)
             self._recover()
             state, raw = self._state()
-            if action == 'initialize':
-                self._adopt_deletions(state, raw)
-                return {'initialized': True}
-            if action == 'snapshot':
-                managed, deleted = markers(raw.decode('utf-8'))
-                return {'version': state['version'], 'values': self._values(raw, state),
-                        'managed': sorted(managed), 'deleted': sorted(deleted)}
             if action == 'list':
                 return self._listing(
                     state, raw, include_directory=body.get('include_directory') is True)
-            if action == 'ack':
-                ack, startup_values = self._validate_ack(body)
-                role = ack['role']
-                old = self._json(role + '.json', {})
-                if startup_values is not None:
-                    ack['_startup'] = {name: self._fingerprint(state, True, value)
-                                       for name, value in startup_values.items()}
-                elif old.get('boot_id') == ack['boot_id']:
-                    ack['_startup'] = old.get('_startup', {})
-                self._write(role + '.json', ack)
-                return {'acknowledged': True}
             if action in ('operation', 'retry'):
                 operations = self._json('operations.json', {})
                 result = operations.get(body.get('id'))
@@ -330,7 +393,7 @@ class Store:
                                     'before': hashlib.sha256(raw).hexdigest()})
         self._recover()
 
-    def _adopt_deletions(self, state, raw):
+    def _pending_deletions(self, raw):
         # Only confirmed last operations qualify. A definition restored manually
         # or by configuration sync takes precedence over historical operations.
         try:
@@ -341,7 +404,7 @@ class Store:
                 'Skipping automatic deletion adoption due to invalid root environment (%s)',
                 type(exc).__name__,
             )
-            return
+            return [], {}
         operations = self._json('operations.json', {})
         last = {}
         for operation in sorted(operations.values(), key=lambda item: item.get('saved_at', 0)):
@@ -349,6 +412,10 @@ class Store:
                 last[change['name']] = change['action']
         adopted = sorted(name for name, action in last.items()
                          if action == 'delete' and name not in values and name not in deleted)
+        return adopted, operations
+
+    def _adopt_deletions(self, state, raw):
+        adopted, operations = self._pending_deletions(raw)
         if adopted:
             prefix = b'\n' if raw and not raw.endswith(b'\n') else b''
             candidate = raw + prefix + ''.join(

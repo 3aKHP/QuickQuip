@@ -82,24 +82,60 @@ def test_world_writable_modes_rejected_in_bundle_and_snapshot(bad_mode):
 @pytest.mark.parametrize("bad_mode", [0o660, 0o700, 0o641, 0o666])
 def test_secret_files_reject_write_and_execute_bits(bad_mode):
     encoded = base64.b64encode(b"PORT=5000\n").decode("ascii")
-    with pytest.raises(ConfigError):
-        asset_bytes({"content": encoded, "mode": bad_mode}, name=".env")
-    with pytest.raises(ConfigError):
-        snapshot.validate(
-            {
-                "document": {},
-                "scopes": {},
-                "text_modes": {},
-                "files": {".env": {"content": encoded, "mode": bad_mode}},
-            }
-        )
+    for secret_name in (".env", "prod/sendkey.env"):
+        with pytest.raises(ConfigError):
+            asset_bytes({"content": encoded, "mode": bad_mode}, name=secret_name)
+        with pytest.raises(ConfigError):
+            snapshot.validate(
+                {
+                    "document": {},
+                    "scopes": {},
+                    "text_modes": {},
+                    "files": {secret_name: {"content": encoded, "mode": bad_mode}},
+                }
+            )
 
 
 @pytest.mark.parametrize("ok_mode", [0o600, 0o640, 0o644])
-def test_secret_files_allow_standard_read_modes(ok_mode):
+def test_secret_files_allow_standard_read_modes(tmp_path, ok_mode):
+    from quickquip.llm.config_service import ConfigService
+
+    service = ConfigService(tmp_path / "config/managed/config.db")
+    service.initialize()
+    document = service.read()["document"]
     encoded = base64.b64encode(b"PORT=5000\n").decode("ascii")
     assert asset_bytes({"content": encoded, "mode": ok_mode}, name=".env") == b"PORT=5000\n"
     assert (
         asset_bytes({"content": encoded, "mode": ok_mode}, name="prod/sendkey.env")
         == b"PORT=5000\n"
     )
+    validated = snapshot.validate(
+        {
+            "document": document,
+            "scopes": {},
+            "text_modes": {},
+            "files": {
+                ".env": {"content": encoded, "mode": ok_mode},
+                "prod/sendkey.env": {"content": encoded, "mode": ok_mode},
+            },
+        }
+    )
+    assert validated["files"][".env"]["mode"] == ok_mode
+    assert validated["files"]["prod/sendkey.env"]["mode"] == ok_mode
+
+
+@pytest.mark.parametrize("style", ["|", ">"])
+def test_render_yaml_replaces_block_scalar_without_eating_next_sibling(style):
+    original = f"outer:\n  a: {style}\n    line1\n  b: 2\n".encode("utf-8")
+    value = {"outer": {"a": "short", "b": 2}}
+    result = render_yaml(value, original)
+    assert yaml.safe_load(result) == value
+    assert b"b: 2" in result
+
+
+@pytest.mark.parametrize("replacement", ["short", {"k": 1}, [1, 2]])
+def test_render_yaml_replaces_empty_null_scalar_with_separator(replacement):
+    original = b"outer:\n  a:\n  b: 2\n"
+    value = {"outer": {"a": replacement, "b": 2}}
+    result = render_yaml(value, original)
+    assert yaml.safe_load(result) == value

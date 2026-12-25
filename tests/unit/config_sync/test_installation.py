@@ -305,3 +305,28 @@ def test_verify_compares_sparse_document_and_draft_with_same_document(receiver):
         install.save(record)
     install.install(operation)
     assert install.verify(operation)["phase"] == "installed"
+
+
+def test_verify_handles_sparse_recalled_visible_to_llm(receiver):
+    install, _ = receiver
+    before = read(install.layout, "published")
+    target = deepcopy(before["snapshot"])
+    target["document"].setdefault("settings", {}).setdefault("group_history", {})[
+        "recalled_visible_to_llm"
+    ] = True
+    operation = uuid.uuid4().hex
+    install.prepare(operation, before, target, publish=True)
+    install.install(operation)
+    # Omitted vs True compares equal under _same_document().
+    assert install.verify(operation)["phase"] == "installed"
+
+    # False vs True must fail verification with revision_conflict on document.
+    with install.owned(operation) as record:
+        record["target"]["document"].setdefault("settings", {}).setdefault(
+            "group_history", {}
+        )["recalled_visible_to_llm"] = False
+        install.save(record)
+    with pytest.raises(ConfigError) as exc:
+        install.verify(operation)
+    assert exc.value.code == "revision_conflict"
+    assert "document" in exc.value.details["fields"]

@@ -2,9 +2,39 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import os
+import re
 import threading
 import time
 import uuid
+
+_ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
+_ACK_MAX_ITEMS = 512
+_ACK_MAX_VALUE_LEN = 65536
+
+
+def _is_valid_ack_name(name):
+    return isinstance(name, str) and bool(_ENV_NAME.fullmatch(name))
+
+
+def _prioritize_ack_keys(keys, priority):
+    ordered = sorted(keys & priority) + sorted(keys - priority)
+    return ordered[:_ACK_MAX_ITEMS]
+
+
+def _sanitize_ack_names(values, priority):
+    valid = {name for name in values if _is_valid_ack_name(name)}
+    return sorted(_prioritize_ack_keys(valid, priority))
+
+
+def _sanitize_ack_startup(startup_values, priority):
+    valid = {
+        key: value
+        for key, value in startup_values.items()
+        if _is_valid_ack_name(key)
+        and isinstance(value, str)
+        and len(value) <= _ACK_MAX_VALUE_LEN
+    }
+    return {key: valid[key] for key in _prioritize_ack_keys(valid.keys(), priority)}
 
 _values = None
 _version = None
@@ -73,10 +103,16 @@ def start(loader, acknowledge, role):
                 os.environ[name] = values[name]
             else:
                 os.environ.pop(name, None)
+        priority = (
+            set(result.get('values') or ())
+            | set(result.get('managed') or ())
+            | set(result.get('deleted') or ())
+            | {'TIEBA_FORUM_KEYWORD', 'TIEBA_FORUM_KEYWORDS'}
+        )
         body = {'role': role, 'version': result['version'], 'boot_id': boot_id,
-                'updated_at': time.time(), 'names': sorted(values)}
+                'updated_at': time.time(), 'names': _sanitize_ack_names(values, priority)}
         if first_ack:
-            body['startup_values'] = startup_values
+            body['startup_values'] = _sanitize_ack_startup(startup_values, priority)
         acknowledge(body)
         first_ack = False
     update()  # Bootstrap must not fall back to stale Docker-injected credentials.
