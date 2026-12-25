@@ -146,15 +146,28 @@ class McpLifecycleMixin:
             return
         await self.ensure_mcp_ready(force=True)
 
-    async def shutdown(self) -> None:
+    async def shutdown(self, *, timeout: float | None = None) -> None:
         if hasattr(self, "_runtime_snapshot"):
-            await self.drain_configuration_resources()
+            await self.drain_configuration_resources(timeout=timeout)
             return
-        if self._mcp_startup_task is not None:
-            self._mcp_startup_task.cancel()
-            await asyncio.gather(self._mcp_startup_task, return_exceptions=True)
-            self._mcp_startup_task = None
-        await self.mcp_manager.aclose()
+
+        async def _shutdown_legacy() -> None:
+            if self._mcp_startup_task is not None:
+                self._mcp_startup_task.cancel()
+                await asyncio.gather(self._mcp_startup_task, return_exceptions=True)
+                self._mcp_startup_task = None
+            await self.mcp_manager.aclose()
+
+        if timeout is None:
+            await _shutdown_legacy()
+            return
+        try:
+            await asyncio.wait_for(_shutdown_legacy(), timeout=timeout)
+        except asyncio.TimeoutError:
+            if self._mcp_startup_task is not None and not self._mcp_startup_task.done():
+                self._mcp_startup_task.cancel()
+                await asyncio.gather(self._mcp_startup_task, return_exceptions=True)
+                self._mcp_startup_task = None
 
     async def reload_mcp(self, *, background: bool = False) -> None:
         """重连所有 MCP 服务器，对 docker transport 强制 pull 最新镜像。"""

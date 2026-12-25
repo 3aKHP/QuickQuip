@@ -304,6 +304,18 @@ class ConfigService:
                     raise ConfigError(
                         "operation_conflict", "A configuration apply is already pending"
                     )
+                if kind == "probe":
+                    from quickquip.llm.config_tasks import MAX_PENDING_PROBES
+
+                    pending_probes = conn.execute(
+                        "SELECT COUNT(*) FROM config_operations "
+                        "WHERE kind='probe' AND status IN ('queued','running')"
+                    ).fetchone()[0]
+                    if pending_probes >= MAX_PENDING_PROBES:
+                        raise ConfigError(
+                            "queue_full",
+                            f"Too many pending probe operations ({pending_probes})",
+                        )
                 conn.execute("INSERT OR IGNORE INTO execution_snapshots VALUES(?,?,?)",
                              (revision, dumps(document), now))
                 pinned = conn.execute(

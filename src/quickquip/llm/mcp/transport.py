@@ -834,7 +834,11 @@ class SseTransport(Transport):
             self._sse_task.cancel()
             try:
                 await self._sse_task
-            except (asyncio.CancelledError, Exception):
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    raise
+            except Exception:
                 pass
             self._sse_task = None
 

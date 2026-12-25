@@ -441,16 +441,35 @@ class RuntimeSnapshotMixin:
         self._configuration_fenced = True
         self._configuration_stopping = True
 
-    async def drain_configuration_resources(self):
+    async def drain_configuration_resources(self, *, timeout: float | None = None):
         self._configuration_stopping = True
         generations = {*self._retired_resources, self._runtime_snapshot.resources}
-        await asyncio.gather(*(resources.drained.wait() for resources in generations))
-        for resources in generations:
-            if not resources.closed:
-                resources.closed = True
-                await self._close_resources(resources)
-        if self._resource_cleanup_tasks:
-            await asyncio.gather(*self._resource_cleanup_tasks, return_exceptions=True)
+
+        async def _drain_all() -> None:
+            await asyncio.gather(*(resources.drained.wait() for resources in generations))
+            for resources in generations:
+                if not resources.closed:
+                    resources.closed = True
+                    await self._close_resources(resources)
+            if self._resource_cleanup_tasks:
+                await asyncio.gather(*self._resource_cleanup_tasks, return_exceptions=True)
+
+        if timeout is None:
+            await _drain_all()
+            return
+        try:
+            await asyncio.wait_for(_drain_all(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pending = list(self._resource_cleanup_tasks)
+            for resources in generations:
+                if resources.startup_task is not None and not resources.startup_task.done():
+                    resources.startup_task.cancel()
+                    pending.append(resources.startup_task)
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
 
 def _resource_property(name):
