@@ -275,10 +275,12 @@ class MCPClient:
         return _format_tool_result(result)
 
     async def aclose(self) -> None:
-        if self._modern_session is not None:
-            await self._modern_session.aclose()
+        try:
+            if self._modern_session is not None:
+                await self._modern_session.aclose()
+        finally:
             self._modern_session = None
-        await self._session.aclose()
+            await self._session.aclose()
 
 
 class MCPClientManager:
@@ -588,14 +590,18 @@ class MCPClientManager:
         )
 
     async def aclose(self) -> None:
+        current = asyncio.current_task()
+        cancelling_before = current.cancelling() if current is not None else 0
         clients = list(self._clients.values())
         self._clients = {}
         self._bindings = {}
         self._invalidated_servers.clear()
         self._listed_tools.clear()
         self.surface_status = {}
-        for client in clients:
-            await client.aclose()
+        if clients:
+            await asyncio.gather(*(client.aclose() for client in clients), return_exceptions=True)
+        if current is not None and current.cancelling() > cancelling_before:
+            raise asyncio.CancelledError
 
     def _build_bindings(
         self,

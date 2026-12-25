@@ -1040,3 +1040,180 @@ def test_economy_and_niuniu_connect_require_available(tmp_path: Path):
         nn.connect()
 
 
+@pytest.mark.asyncio
+async def test_mcp_manager_aclose_closes_all_clients_inside_cancelled_handler():
+    from quickquip.llm.mcp.client import MCPClientManager
+
+    closed: list[str] = []
+
+    class _FakeClient:
+        def __init__(self, label):
+            self.label = label
+
+        async def aclose(self):
+            await asyncio.sleep(0)
+            closed.append(self.label)
+
+    manager = MCPClientManager()
+    manager._clients = {"a": _FakeClient("a"), "b": _FakeClient("b")}
+
+    async def _task_body():
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            await manager.aclose()
+            raise
+
+    task = asyncio.create_task(_task_body())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert set(closed) == {"a", "b"}
+
+
+@pytest.mark.asyncio
+async def test_jsonrpc_aclose_fails_pending_even_if_transport_aclose_raises():
+    class _BrokenTransport:
+        async def aclose(self):
+            raise RuntimeError("transport close boom")
+
+    session = JsonRpcSession(_BrokenTransport(), server_id="s1", timeout_seconds=5.0)
+    fut = asyncio.get_running_loop().create_future()
+    session._pending[1] = fut
+    with pytest.raises(RuntimeError, match="transport close boom"):
+        await session.aclose()
+    assert fut.done()
+    assert not session._pending
+
+
+@pytest.mark.asyncio
+async def test_drain_configuration_resources_closes_manager_when_startup_hangs():
+    from types import SimpleNamespace
+    from quickquip.llm.runtime_snapshot import RuntimeResources, RuntimeSnapshotMixin
+
+    closed = {"called": False}
+
+    class _FakeManager:
+        async def aclose(self):
+            closed["called"] = True
+
+    class _Host(RuntimeSnapshotMixin):
+        pass
+
+    async def _shielded_startup():
+        while True:
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                await asyncio.sleep(10)
+
+    host = _Host()
+    res = RuntimeResources(_FakeManager(), SimpleNamespace())
+    res.startup_task = asyncio.create_task(_shielded_startup())
+    host._runtime_snapshot = SimpleNamespace(resources=res)
+    host._retired_resources = set()
+    host._resource_cleanup_tasks = set()
+    host._configuration_stopping = False
+    await asyncio.sleep(0)
+
+    started = time.monotonic()
+    await host.drain_configuration_resources(timeout=0.05)
+    elapsed = time.monotonic() - started
+    assert closed["called"] is True
+    assert res.closed is True
+    assert elapsed < 3.0
+
+
+@pytest.mark.asyncio
+async def test_stdio_transport_aclose_kills_process_on_cancel():
+    from quickquip.llm.mcp.transport import StdioTransport
+
+    killed = {"called": False}
+    waiting = asyncio.Event()
+
+    class _FakeStdin:
+        def close(self):
+            pass
+
+    class _FakeProc:
+        stdin = _FakeStdin()
+        returncode = None
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            killed["called"] = True
+            self.returncode = -9
+
+        async def wait(self):
+            waiting.set()
+            await asyncio.sleep(60)
+
+    transport = StdioTransport.__new__(StdioTransport)
+    transport._reader_task = None
+    transport._stderr_task = None
+    transport._close_inbox = lambda: None
+    transport._stdout_buffer = bytearray()
+    transport.process = _FakeProc()
+
+    task = asyncio.create_task(transport.aclose())
+    await waiting.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert killed["called"] is True
+
+
+@pytest.mark.asyncio
+async def test_sse_transport_start_cancel_closes_task_and_client(monkeypatch):
+    from quickquip.llm.mcp.transport import SseTransport
+
+    sse = SseTransport.__new__(SseTransport)
+    sse.config = type(
+        "_Cfg", (), {"id": "sse1", "url": "https://example.com/sse", "headers": {},
+                     "timeout_seconds": 30.0}
+    )()
+    sse._sse_task = None
+    sse._client = None
+    sse._endpoint_ready = asyncio.Event()
+    sse._endpoint_error = None
+    sse._post_url = None
+    sse._closed = False
+    closed = {"inbox": False, "client": False, "loop_cancelled": False}
+
+    class _FakeClient:
+        async def aclose(self):
+            closed["client"] = True
+
+    async def _noop_validate(_id, url):
+        return url
+
+    async def _fake_sse_loop():
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            closed["loop_cancelled"] = True
+            raise
+
+    monkeypatch.setattr("quickquip.llm.mcp.transport._validate_mcp_http_url", _noop_validate)
+    monkeypatch.setattr(
+        "quickquip.llm.mcp.transport.httpx.AsyncClient",
+        lambda **_kw: _FakeClient(),
+    )
+    sse._sse_loop = _fake_sse_loop
+    sse._close_inbox = lambda: closed.__setitem__("inbox", True)
+
+    task = asyncio.create_task(sse.start())
+    await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed["loop_cancelled"] is True
+    assert closed["client"] is True
+    assert closed["inbox"] is True
+    assert sse._sse_task is None
+    assert sse._client is None
+
+

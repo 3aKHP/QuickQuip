@@ -138,18 +138,19 @@ class JsonRpcSession:
         self._pending.clear()
 
     async def aclose(self) -> None:
+        current = asyncio.current_task()
+        cancelling_before = current.cancelling() if current is not None else 0
         try:
             if self._reader_task is not None:
                 self._reader_task.cancel()
                 try:
                     await self._reader_task
                 except asyncio.CancelledError:
-                    current = asyncio.current_task()
-                    if current is not None and current.cancelling() > 0:
+                    if current is not None and current.cancelling() > cancelling_before:
                         raise
                 except Exception:
                     pass
         finally:
             self._reader_task = None
-            await self._transport.aclose()
             self._fail_pending(f"MCP server {self._server_id} 已关闭")
+            await self._transport.aclose()

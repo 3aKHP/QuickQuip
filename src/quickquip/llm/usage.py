@@ -438,4 +438,10 @@ async def drain_usage_tasks(rounds: int = 3, *, timeout: float | None = None) ->
             if not task.done():
                 task.cancel()
         if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=0.2,
+                )
+            except asyncio.TimeoutError:
+                pass

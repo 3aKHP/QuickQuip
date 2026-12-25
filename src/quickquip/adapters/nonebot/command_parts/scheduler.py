@@ -85,7 +85,10 @@ def register_scheduler_commands(on_command, Message, MessageSegment) -> None:
         sub = tokens[0].lower() if tokens else ""
 
         if sub == "list":
-            jobs = [j for j in scheduled_message_store.list() if group_id in j.group_ids]
+            try:
+                jobs = [j for j in scheduled_message_store.list() if group_id in j.group_ids]
+            except ConfigurationBusy:
+                await schedule_cmd.finish("配置维护中，暂时无法读取定时消息，请稍后再试")
             if not jobs:
                 await schedule_cmd.finish("本群暂无定时消息")
             lines = ["本群定时消息："]

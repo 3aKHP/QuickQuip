@@ -109,6 +109,7 @@ class WebAdminActionQueue:
                     )
                     """
                 )
+                conn.execute("BEGIN IMMEDIATE")
                 existing_cols = {
                     row["name"]
                     for row in conn.execute("PRAGMA table_info(web_admin_actions)").fetchall()
