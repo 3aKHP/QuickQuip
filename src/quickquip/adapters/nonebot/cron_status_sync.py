@@ -5,10 +5,12 @@
 web 端 cron-dashboard 路由只读该文件。
 """
 
+import asyncio
 import json
 import logging
 from datetime import datetime
 
+from quickquip.common.fs_durability import durable_write
 from quickquip.common.paths import CRON_JOBS_JSON_PATH
 
 logger = logging.getLogger(__name__)
@@ -16,38 +18,51 @@ logger = logging.getLogger(__name__)
 CRON_STATUS_SYNC_JOB_ID = "cron_status_sync"
 
 
+def _build_cron_status_payload(scheduler, job_results: dict) -> dict:
+    jobs = []
+    for job in scheduler.get_jobs():
+        job_id = getattr(job, "id", None)
+        if not job_id or job_id == CRON_STATUS_SYNC_JOB_ID:
+            continue
+        next_run = getattr(job, "next_run_time", None)
+        result = dict(job_results.get(job_id, {}))
+        jobs.append({
+            "id": job_id,
+            "name": getattr(job, "name", None) or job_id,
+            "trigger": str(getattr(job, "trigger", "")),
+            "next_run": next_run.isoformat() if next_run else None,
+            "last_run": result.get("last_run"),
+            "last_status": result.get("last_status"),
+            "last_error": result.get("last_error"),
+        })
+    return {
+        "updated_at": datetime.now().astimezone().isoformat(),
+        "jobs": jobs,
+    }
+
+
+def _write_cron_status_payload(path, payload: dict) -> None:
+    content = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    durable_write(path, content)
+
+
 def sync_cron_status_file(scheduler, job_results: dict) -> None:
     """把调度器任务快照写入共享状态文件（供 web-admin 跨进程读取）。Best-effort。"""
     if not scheduler:
         return
     try:
-        jobs = []
-        for job in scheduler.get_jobs():
-            job_id = getattr(job, "id", None)
-            if not job_id or job_id == CRON_STATUS_SYNC_JOB_ID:
-                continue
-            next_run = getattr(job, "next_run_time", None)
-            result = job_results.get(job_id, {})
-            jobs.append({
-                "id": job_id,
-                "name": getattr(job, "name", None) or job_id,
-                "trigger": str(getattr(job, "trigger", "")),
-                "next_run": next_run.isoformat() if next_run else None,
-                "last_run": result.get("last_run"),
-                "last_status": result.get("last_status"),
-                "last_error": result.get("last_error"),
-            })
-        payload = {
-            "updated_at": datetime.now().astimezone().isoformat(),
-            "jobs": jobs,
-        }
-        path = CRON_JOBS_JSON_PATH
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        tmp.replace(path)
+        payload = _build_cron_status_payload(scheduler, job_results)
+        _write_cron_status_payload(CRON_JOBS_JSON_PATH, payload)
+    except Exception:
+        logger.warning("cron_status: failed to write status file", exc_info=True)
+
+
+async def _sync_cron_status_job(scheduler, job_results: dict) -> None:
+    if not scheduler:
+        return
+    try:
+        payload = _build_cron_status_payload(scheduler, job_results)
+        await asyncio.to_thread(_write_cron_status_payload, CRON_JOBS_JSON_PATH, payload)
     except Exception:
         logger.warning("cron_status: failed to write status file", exc_info=True)
 
@@ -100,8 +115,11 @@ def load_job_results(path=None) -> dict[str, dict]:
 
 def register_cron_status_sync(scheduler, job_results: dict) -> None:
     """注册定时落盘 job（每 30 秒），驱动 web-admin 定时任务页的数据源。"""
+    async def _job() -> None:
+        await _sync_cron_status_job(scheduler, job_results)
+
     scheduler.add_job(
-        lambda: sync_cron_status_file(scheduler, job_results),
+        _job,
         "interval",
         seconds=30,
         id=CRON_STATUS_SYNC_JOB_ID,

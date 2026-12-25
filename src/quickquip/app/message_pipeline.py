@@ -230,13 +230,17 @@ def record_group_recall(group_id: int | str, message_id: int | str) -> None:
 
 
 def save_all() -> None:
-    stats_tracker.save(STATS_PATH)
-    rule_switch.save(RULE_SWITCH_PATH)
+    from quickquip.common.config_writes import ConfigurationBusy
+
+    try:
+        stats_tracker.save(STATS_PATH)
+    except ConfigurationBusy:
+        logger.warning("save_all skipped stats_tracker.save because configuration is busy")
 
 
-async def close_persistent_stores() -> None:
-    """关停收尾：先排空在途 fire-and-forget 计量任务，再关闭各持久化 store。"""
-    await drain_usage_tasks()
+async def close_persistent_stores(*, drain_timeout: float = 2.0) -> None:
+    """关停收尾：先有界排空在途 fire-and-forget 计量任务，再关闭各持久化 store。"""
+    await drain_usage_tasks(timeout=drain_timeout)
     offline_message_store.close()
     group_quote_store.close()
     usage_store.close()

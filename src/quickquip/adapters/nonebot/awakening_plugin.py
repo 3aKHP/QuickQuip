@@ -196,9 +196,9 @@ def reload_boredom_groups() -> None:
     供 web-admin 写入触发的 mtime 轮询使用；进程内命令路径
     （/awakening boredom off）直接调用 clear_boredom_state 清除。
     """
-    before = set(boredom_enabled_groups.all_groups())
+    before = set(boredom_enabled_groups.all_groups(reload=False))
     boredom_enabled_groups.load()
-    removed = before - set(boredom_enabled_groups.all_groups())
+    removed = before - set(boredom_enabled_groups.all_groups(reload=False))
     state = get_state()
     for gid in removed:
         state.clear_boredom_state(gid)
@@ -256,9 +256,8 @@ def register_awakening_commands(on_command) -> None:
             rule_name = tokens[1]
             if rule_name not in AWAKENING_RULE_NAMES:
                 await cmd.finish(f"未知规则: {rule_name}")
-            rule_switch.enable(group_id, rule_name)
             from quickquip.app.message_pipeline import RULE_SWITCH_PATH
-            rule_switch.save(RULE_SWITCH_PATH)
+            rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, rule_name, True)
             await cmd.finish(f"已启用 {rule_name}")
 
         if action in {"off", "关闭", "禁用"}:
@@ -269,9 +268,8 @@ def register_awakening_commands(on_command) -> None:
             rule_name = tokens[1]
             if rule_name not in AWAKENING_RULE_NAMES:
                 await cmd.finish(f"未知规则: {rule_name}")
-            rule_switch.disable(group_id, rule_name)
             from quickquip.app.message_pipeline import RULE_SWITCH_PATH
-            rule_switch.save(RULE_SWITCH_PATH)
+            rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, rule_name, False)
             await cmd.finish(f"已禁用 {rule_name}")
 
         if action == "boredom":

@@ -68,10 +68,9 @@ async def test_shutdown_closes_stores_even_if_save_all_fails(monkeypatch):
 
     lifecycle.register_lifecycle(driver)
 
-    with pytest.raises(RuntimeError, match="boom"):
-        await driver.shutdown()
+    await driver.shutdown()
 
-    assert calls == ["tieba", "llm", "save", "close"]
+    assert calls == ["save", "tieba", "llm", "close"]
 
 
 def test_reload_if_changed_watches_awakening_config(monkeypatch, tmp_path):
@@ -193,8 +192,8 @@ async def test_lifecycle_jobs_record_results(monkeypatch):
         return None
 
     monkeypatch.setattr(lifecycle, "process_web_admin_actions", fake_process)
-    captured["persistence_auto_save"]()
-    captured["web_admin_state_sync"]()
+    await captured["persistence_auto_save"]()
+    await captured["web_admin_state_sync"]()
     await captured["web_admin_action_queue"]()
     results = scheduler_plugin.get_job_results()
     assert all(results[job]["last_status"] == "ok" for job in captured)
@@ -211,9 +210,9 @@ async def test_lifecycle_jobs_record_results(monkeypatch):
     monkeypatch.setattr(lifecycle, "_reload_if_changed", boom)
     monkeypatch.setattr(lifecycle, "process_web_admin_actions", async_boom)
     with pytest.raises(RuntimeError, match="boom-500"):
-        captured["persistence_auto_save"]()
+        await captured["persistence_auto_save"]()
     with pytest.raises(RuntimeError, match="boom-500"):
-        captured["web_admin_state_sync"]()
+        await captured["web_admin_state_sync"]()
     with pytest.raises(RuntimeError, match="async-boom"):
         await captured["web_admin_action_queue"]()
     results = scheduler_plugin.get_job_results()

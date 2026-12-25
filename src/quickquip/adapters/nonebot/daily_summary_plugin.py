@@ -109,6 +109,10 @@ async def send_daily_summary_now(
     group_id: int | str, bot=None, before_generate=None
 ) -> dict[str, object]:
     group_key = str(group_id)
+    if hasattr(daily_enabled_groups, "reload_if_changed"):
+        daily_enabled_groups.reload_if_changed()
+    if hasattr(rule_switch, "reload_if_changed"):
+        rule_switch.reload_if_changed(RULE_SWITCH_PATH)
     if not daily_enabled_groups.contains(group_key):
         raise DailySummaryNotEnabledError("daily summary is not enabled for this group")
     if _on_cooldown(group_key):
@@ -312,8 +316,7 @@ def register_daily_summary_commands(on_command) -> None:
             if not _is_admin(event):
                 await summary_cmd.finish("仅管理员可执行此操作")
             daily_enabled_groups.add(group_id)
-            rule_switch.enable(group_id, _RULE_NAME)
-            rule_switch.save(RULE_SWITCH_PATH)
+            rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, _RULE_NAME, True)
             cfg = svc.config.daily_summary
             gen_time = cron_to_hhmm(cfg.generate_cron)
             pub_time = cron_to_hhmm(cfg.publish_cron)
@@ -326,8 +329,7 @@ def register_daily_summary_commands(on_command) -> None:
             if not _is_admin(event):
                 await summary_cmd.finish("仅管理员可执行此操作")
             daily_enabled_groups.remove(group_id)
-            rule_switch.disable(group_id, _RULE_NAME)
-            rule_switch.save(RULE_SWITCH_PATH)
+            rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, _RULE_NAME, False)
             await summary_cmd.finish("本群每日总结已关闭。")
 
         # ── /summary status ──────────────────────────────────────────
@@ -524,6 +526,8 @@ async def send_period_report_now(
     """命令触发的立即生成 + 发送（不入库）。"""
     group_key = str(group_id)
     enabled = _period_enabled_groups(period_type)
+    if hasattr(enabled, "reload_if_changed"):
+        enabled.reload_if_changed()
     if not enabled.contains(group_key):
         raise PeriodReportNotEnabledError(f"{period_type} report is not enabled for this group")
     if _on_period_cooldown(group_key):

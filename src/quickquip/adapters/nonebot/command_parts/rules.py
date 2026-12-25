@@ -27,10 +27,11 @@ def register_rules_commands(on_command, Message, MessageSegment) -> None:
         rule_name = str(event.get_message()).strip().replace("/disable", "").strip()
         if not rule_name:
             await disable_cmd.finish("用法：/disable <rule_name>")
-        if rule_switch.disable(event.group_id, rule_name):
-            rule_switch.save(RULE_SWITCH_PATH)
-            await disable_cmd.finish(f"已禁用规则：{rule_name}")
-        await disable_cmd.finish(f"未知规则：{rule_name}")
+        try:
+            rule_switch.set_enabled_locked(RULE_SWITCH_PATH, event.group_id, rule_name, False)
+        except ValueError:
+            await disable_cmd.finish(f"未知规则：{rule_name}")
+        await disable_cmd.finish(f"已禁用规则：{rule_name}")
 
     enable_cmd = on_command("enable", priority=10, block=True)
 
@@ -43,10 +44,11 @@ def register_rules_commands(on_command, Message, MessageSegment) -> None:
         rule_name = str(event.get_message()).strip().replace("/enable", "").strip()
         if not rule_name:
             await enable_cmd.finish("用法：/enable <rule_name>")
-        if rule_switch.enable(event.group_id, rule_name):
-            rule_switch.save(RULE_SWITCH_PATH)
-            await enable_cmd.finish(f"已启用规则：{rule_name}")
-        await enable_cmd.finish(f"未知规则：{rule_name}")
+        try:
+            rule_switch.set_enabled_locked(RULE_SWITCH_PATH, event.group_id, rule_name, True)
+        except ValueError:
+            await enable_cmd.finish(f"未知规则：{rule_name}")
+        await enable_cmd.finish(f"已启用规则：{rule_name}")
 
     rules_cmd = on_command("rules", priority=10, block=True)
 

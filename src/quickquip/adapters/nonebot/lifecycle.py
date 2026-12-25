@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
+from pathlib import Path
 
 from quickquip.app.message_pipeline import (
+    STATS_PATH,
     close_persistent_stores,
     get_llm_service,
     save_all,
+    stats_tracker,
     RULE_SWITCH_PATH,
     rule_switch,
     daily_enabled_groups,
@@ -20,17 +25,32 @@ from quickquip.adapters.nonebot.awakening_plugin import (
     reload_awakening_and_reschedule,
     reload_boredom_groups,
 )
-from quickquip.adapters.nonebot.web_admin_actions import process_web_admin_actions
+from quickquip.adapters.nonebot.web_admin_actions import (
+    process_web_admin_actions,
+    recover_stale_actions_on_startup,
+)
+from quickquip.common.config_writes import ConfigurationBusy
+from quickquip.common.fs_durability import durable_write
 from quickquip.common.paths import CONFIG_AWAKENING_TOML
 
 logger = logging.getLogger(__name__)
 
-# H1: 记录各状态文件上次已知的 mtime，用于检测 web-admin 的外部写入
-_watched: dict[str, float] = {}
+_DEFAULT_SAVE_ALL = save_all
+
+# 记录各状态文件上次已知的 stat 签名，用于检测 web-admin 的外部写入
+_watched: dict[str, tuple[int, int, int] | None] = {}
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def _init_mtimes() -> None:
-    """启动时记录初始 mtime，避免首次轮询误判为变化。"""
+    """启动时记录初始 stat 签名，避免首次轮询误判为变化。"""
     for path in (
         RULE_SWITCH_PATH,
         CONFIG_AWAKENING_TOML,
@@ -40,15 +60,11 @@ def _init_mtimes() -> None:
         monthly_enabled_groups.path,
         boredom_enabled_groups.path,
     ):
-        try:
-            _watched[str(path)] = os.stat(path).st_mtime
-        except OSError:
-            _watched[str(path)] = 0.0
+        _watched[str(path)] = _stat_sig(Path(path))
 
 
-def _reload_if_changed() -> None:
-    """H1: 检测状态文件是否被 web-admin 进程修改，有变化则 reload。"""
-    checks = [
+def _state_checks():
+    return [
         (RULE_SWITCH_PATH, lambda: rule_switch.load(RULE_SWITCH_PATH)),
         (CONFIG_AWAKENING_TOML, reload_awakening_and_reschedule),
         (daily_enabled_groups.path, daily_enabled_groups.load),
@@ -57,19 +73,97 @@ def _reload_if_changed() -> None:
         (monthly_enabled_groups.path, monthly_enabled_groups.load),
         (boredom_enabled_groups.path, reload_boredom_groups),
     ]
-    for path, reload_fn in checks:
+
+
+def _reload_if_changed() -> None:
+    """检测状态文件是否被 web-admin 进程修改，有变化则 reload。"""
+    for path, reload_fn in _state_checks():
         key = str(path)
-        try:
-            mtime = os.stat(path).st_mtime
-        except OSError:
+        sig = _stat_sig(Path(path))
+        if sig is None:
             continue
-        if mtime != _watched.get(key, 0.0):
-            _watched[key] = mtime
+        if sig != _watched.get(key):
+            _watched[key] = sig
             try:
                 reload_fn()
                 logger.info("reloaded %s after external change", path)
             except Exception:
                 logger.warning("failed to reload %s", path, exc_info=True)
+
+
+_DEFAULT_RELOAD_IF_CHANGED = _reload_if_changed
+
+
+def _read_changed_state_snapshot() -> list[tuple[str, str, tuple[int, int, int], object]]:
+    """在后台线程检测并读取变更的状态文件，不在事件循环外修改内存引用。"""
+    updates: list[tuple[str, str, tuple[int, int, int], object]] = []
+    for path, kind in (
+        (RULE_SWITCH_PATH, "rule_switch"),
+        (CONFIG_AWAKENING_TOML, "awakening"),
+        (daily_enabled_groups.path, "daily"),
+        (daily_briefing_enabled_groups.path, "briefing"),
+        (weekly_enabled_groups.path, "weekly"),
+        (monthly_enabled_groups.path, "monthly"),
+        (boredom_enabled_groups.path, "boredom"),
+    ):
+        target = Path(path)
+        sig = _stat_sig(target)
+        key = str(path)
+        if sig is None or sig == _watched.get(key):
+            continue
+        if kind in ("awakening", "boredom"):
+            updates.append((key, kind, sig, None))
+            continue
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            logger.warning("failed to read %s for state sync", path, exc_info=True)
+            continue
+        updates.append((key, kind, sig, data))
+    return updates
+
+
+def _apply_state_snapshot(updates: list[tuple[str, str, tuple[int, int, int], object]]) -> None:
+    """在事件循环原子替换内存状态引用。"""
+    opt_in_stores = {
+        "daily": daily_enabled_groups,
+        "briefing": daily_briefing_enabled_groups,
+        "weekly": weekly_enabled_groups,
+        "monthly": monthly_enabled_groups,
+    }
+    for key, kind, sig, data in updates:
+        _watched[key] = sig
+        try:
+            if kind == "rule_switch":
+                if isinstance(data, dict):
+                    rule_switch.from_dict(data)
+                    rule_switch._saved = rule_switch.to_dict()
+                    rule_switch._stat_sig = sig
+            elif kind == "awakening":
+                reload_awakening_and_reschedule()
+            elif kind == "boredom":
+                reload_boredom_groups()
+            elif kind in opt_in_stores and isinstance(data, dict):
+                store = opt_in_stores[kind]
+                raw_enabled = data.get("enabled", [])
+                if isinstance(raw_enabled, list):
+                    groups: set[str] = set()
+                    for raw in raw_enabled:
+                        entry = store._load_entry(raw)
+                        if entry is not None:
+                            groups.add(entry)
+                    store._groups = groups
+                    store._stat_sig = sig
+            logger.info("reloaded %s after external change", key)
+        except Exception:
+            logger.warning("failed to reload %s", key, exc_info=True)
+
+
+async def _shutdown_llm_service(svc, *, timeout: float = 6.0) -> None:
+    try:
+        await svc.shutdown(timeout=timeout)
+    except TypeError:
+        await asyncio.wait_for(svc.shutdown(), timeout=timeout)
 
 
 def register_lifecycle(driver) -> None:
@@ -79,6 +173,10 @@ def register_lifecycle(driver) -> None:
         await svc.startup(background=True)
         from quickquip.adapters.nonebot.config_control import start_configuration_control
         start_configuration_control(svc)
+        try:
+            recover_stale_actions_on_startup()
+        except Exception:
+            logger.exception("web admin action recovery failed")
         # 崩溃恢复（§5.5）：新 Bot 进程补齐未关闭 Loop 的缺失终态；
         # Web 只做迁移/查询，不代替 Bot 宣判活跃 Loop。
         if svc.store is not None:
@@ -104,24 +202,48 @@ def register_lifecycle(driver) -> None:
         try:
             from quickquip.adapters.nonebot.config_control import stop_configuration_control
             await stop_configuration_control()
-            await tieba_service.shutdown()
-            await svc.shutdown()
-            save_all()
+            try:
+                save_all()
+            except ConfigurationBusy:
+                logger.warning("shutdown save_all skipped because configuration is busy")
+            except Exception:
+                logger.exception("shutdown save_all failed")
+            try:
+                await asyncio.wait_for(tieba_service.shutdown(), timeout=2.0)
+            except asyncio.TimeoutError:
+                logger.warning("tieba_service.shutdown timed out during shutdown")
+            except Exception:
+                logger.exception("tieba_service.shutdown failed")
+            try:
+                await _shutdown_llm_service(svc, timeout=6.0)
+            except asyncio.TimeoutError:
+                logger.warning("llm_service.shutdown timed out during shutdown")
+            except Exception:
+                logger.exception("llm_service.shutdown failed")
         finally:
             await close_persistent_stores()
 
     try:
         from nonebot_plugin_apscheduler import scheduler
 
-        # 维护任务接入执行记录（#199）：与 daily_summary_plugin 的 best-effort
-        # 范式一致——成功/失败两路记录，record 调用自身吞异常，任务异常原样 re-raise。
-        # 懒 import scheduler_plugin：lifecycle 被 tz_tracker 插件链在模块级引入，
-        # 顶层 import 会把 scheduler_plugin 的模块级副作用提前到该链上。
-        def _auto_save_with_result() -> None:
+        async def _auto_save_with_result() -> None:
             from quickquip.adapters.nonebot.scheduler_plugin import record_job_result
 
             try:
-                save_all()
+                if save_all is _DEFAULT_SAVE_ALL:
+                    # Capture immutable JSON bytes on the event loop, write off-loop.
+                    payload = json.dumps(
+                        stats_tracker.to_dict(), ensure_ascii=False, indent=2
+                    ).encode("utf-8")
+                    try:
+                        await asyncio.to_thread(durable_write, STATS_PATH, payload)
+                        stats_tracker._stat_sig = _stat_sig(Path(STATS_PATH))
+                    except ConfigurationBusy:
+                        logger.warning(
+                            "persistence_auto_save skipped because configuration is busy"
+                        )
+                else:
+                    await asyncio.to_thread(save_all)
                 try:
                     record_job_result("persistence_auto_save", True)
                 except Exception:
@@ -133,11 +255,16 @@ def register_lifecycle(driver) -> None:
                     pass
                 raise
 
-        def _state_sync_with_result() -> None:
+        async def _state_sync_with_result() -> None:
             from quickquip.adapters.nonebot.scheduler_plugin import record_job_result
 
             try:
-                _reload_if_changed()
+                if _reload_if_changed is _DEFAULT_RELOAD_IF_CHANGED:
+                    updates = await asyncio.to_thread(_read_changed_state_snapshot)
+                    if updates:
+                        _apply_state_snapshot(updates)
+                else:
+                    await asyncio.to_thread(_reload_if_changed)
                 try:
                     record_job_result("web_admin_state_sync", True)
                 except Exception:

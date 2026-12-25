@@ -2,13 +2,13 @@ import json
 from pathlib import Path
 from typing import Optional
 
+from quickquip.common.fs_durability import durable_write
+
 
 def save_json(path: str | Path, data: dict) -> None:
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(".tmp")
-    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_path.replace(path)
+    payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    durable_write(path, payload)
 
 
 def load_json(path: str | Path) -> Optional[dict]:
