@@ -1179,3 +1179,19 @@ async def test_claude_cache_control_handles_search_and_non_cacheable_tails():
         policy, payload, user_id=None, use_cache=False, cache_ttl="", stream=False
     )
     assert all("cache_control" not in b for b in projected_off["messages"][-1]["content"])
+
+
+def test_claude_fallback_tool_id_skips_explicit_collision():
+    from quickquip.llm.provider.claude import ClaudeProviderClient
+
+    data = {
+        "model": "claude-sonnet-4-5",
+        "content": [
+            {"type": "tool_use", "name": "a", "input": {}},
+            {"type": "tool_use", "id": "tool_1", "name": "b", "input": {}},
+            {"type": "server_tool_use", "id": "tool_2", "name": "web_search", "input": {}},
+            {"type": "tool_use", "name": "c", "input": {}},
+        ],
+    }
+    response = ClaudeProviderClient._parse_response(data, "claude-sonnet-4-5")
+    assert [call.id for call in response.tool_calls] == ["tool_3", "tool_1", "tool_4"]

@@ -942,21 +942,40 @@ class AgentRecordsStoreMixin:
         try:
             conn.execute("BEGIN IMMEDIATE")
             self._validate_loop_writable(conn, handle)
+            redacted = self._loop_redacted(conn, handle)
             text = response.text
-            parts_payload = self._validated_parts(
-                text, response.parts, tool_declarations, response.native_state,
-                response.native_omission_reason,
+            raw_parts = (
+                [p for p in response.parts if p.get("type") != "native_ref"]
+                if redacted
+                else response.parts
             )
-            native_json = self._bounded_native_json(response)
+            native_omission_reason = (
+                NativeOmissionReason.RECALL_CLEANUP
+                if redacted
+                else response.native_omission_reason
+            )
+            parts_payload = self._validated_parts(
+                text,
+                raw_parts,
+                tool_declarations,
+                None if redacted else response.native_state,
+                native_omission_reason,
+            )
+            native_json = None if redacted else self._bounded_native_json(response)
+            owner_json = (
+                None
+                if redacted or response.owner is None
+                else _dumps(response.owner)
+            )
             presentation_json = None
-            if response.presentation is not None:
+            if not redacted and response.presentation is not None:
                 from quickquip.llm.reply_presentation import validate_presentation
 
                 validate_presentation(response.presentation, text)
                 presentation_json = _dumps(response.presentation)
 
             search_summary_json = None
-            if response.search_summary is not None:
+            if not redacted and response.search_summary is not None:
                 from quickquip.llm.search_summary import validate_search_summary
 
                 validated_summary = validate_search_summary(response.search_summary)
@@ -991,16 +1010,16 @@ class AgentRecordsStoreMixin:
                     turn_id, handle.loop_id, turn_index, message_row_id,
                     parts_payload, native_json,
                     None
-                    if response.native_omission_reason is None
-                    else str(response.native_omission_reason),
-                    _dumps(response.owner) if response.owner is not None else None,
+                    if native_omission_reason is None
+                    else str(native_omission_reason),
+                    owner_json,
                     response.finish_reason, _utc_now(),
                     delivery_policy, response.text_policy, response.output_status,
                     presentation_json, search_summary_json,
                 ),
             )
             for declaration in tool_declarations:
-                self._insert_tool_declaration(conn, turn_id, declaration)
+                self._insert_tool_declaration(conn, turn_id, declaration, redacted=redacted)
 
             delivery_ids = self._insert_delivery_plan(
                 conn, handle, turn_id, delivery_plan, text,
@@ -1010,7 +1029,7 @@ class AgentRecordsStoreMixin:
                 _utf8_bytes(text) + _utf8_bytes(parts_payload) + _utf8_bytes(native_json)
                 + _utf8_bytes(presentation_json) + _utf8_bytes(search_summary_json)
                 + sum(
-                    _utf8_bytes(d.arguments_json) + _utf8_bytes(d.tool_name)
+                    (0 if redacted else _utf8_bytes(d.arguments_json)) + _utf8_bytes(d.tool_name)
                     for d in tool_declarations
                 )
                 + sum(_utf8_bytes(p.notice_text or "") for p in delivery_plan)
@@ -1106,10 +1125,15 @@ class AgentRecordsStoreMixin:
         conn: sqlite3.Connection,
         turn_id: str,
         declaration: ToolDeclarationRecord,
+        *,
+        redacted: bool = False,
     ) -> None:
         arguments_json = declaration.arguments_json
         omission = declaration.arguments_omission_reason
-        if (
+        if redacted:
+            arguments_json = None
+            omission = "recall_cleanup"
+        elif (
             arguments_json is not None
             and _utf8_bytes(arguments_json) > MAX_PERSISTED_TOOL_ARGUMENT_BYTES
         ):
@@ -1252,6 +1276,7 @@ class AgentRecordsStoreMixin:
         try:
             conn.execute("BEGIN IMMEDIATE")
             closed = self._loop_closed(conn, handle)
+            redacted = self._loop_redacted(conn, handle)
             if not closed:
                 self._validate_loop_writable(conn, handle)
             else:
@@ -1275,14 +1300,30 @@ class AgentRecordsStoreMixin:
                            ToolExecutionStatus.NOT_EXECUTED):
                 conn.rollback()
                 raise LoopNotWritable(f"execution={execution_id} 已是终态 {current}")
-            result_json = self._bounded_result_json(
-                result, result_retention, skip_reason,
-            )
-            media_json = (
-                _dumps({"version": AGENT_RECORD_VERSION, "items": list(outbound_media)})
-                if outbound_media else None
-            )
-            added_bytes = _utf8_bytes(result_json) + _utf8_bytes(media_json)
+            if closed or redacted:
+                # Loop 已关闭或已撤回清理时仅记录无正文终态，避免迟到结果复活
+                # 已撤回证据或绕过 MAX_LOOP_RECORD_BYTES（§4.2）。
+                result_json = None
+                media_json = None
+                omission_reason = (
+                    "recall_cleanup"
+                    if redacted
+                    else (
+                        self._result_omission(result, result_retention, skip_reason)
+                        or "late_completion"
+                    )
+                )
+                added_bytes = 0
+            else:
+                result_json = self._bounded_result_json(
+                    result, result_retention, skip_reason,
+                )
+                media_json = (
+                    _dumps({"version": AGENT_RECORD_VERSION, "items": list(outbound_media)})
+                    if outbound_media else None
+                )
+                omission_reason = self._result_omission(result, result_retention, skip_reason)
+                added_bytes = _utf8_bytes(result_json) + _utf8_bytes(media_json)
             conn.execute(
                 """
                 UPDATE agent_tool_executions
@@ -1294,7 +1335,7 @@ class AgentRecordsStoreMixin:
                 (
                     terminal_status, result_json, result_retention, media_json,
                     _utc_now(),
-                    self._result_omission(result, result_retention, skip_reason),
+                    omission_reason,
                     execution_id,
                 ),
             )
@@ -1630,6 +1671,19 @@ class AgentRecordsStoreMixin:
         ).fetchone()
         return row is not None and row["closed_at"] is not None
 
+    @staticmethod
+    def _loop_redacted(conn: sqlite3.Connection, handle: LoopHandle) -> bool:
+        row = conn.execute(
+            """
+            SELECT 1 FROM agent_turns
+            WHERE loop_id = ?
+              AND (native_omission_reason = 'recall_cleanup' OR text_policy = 'redacted')
+            LIMIT 1
+            """,
+            (handle.loop_id,),
+        ).fetchone()
+        return row is not None
+
     # ── 读取 ─────────────────────────────────────────────────────
 
     def load_closed_loops(
@@ -1678,6 +1732,11 @@ class AgentRecordsStoreMixin:
                 (loop_id,),
             ).fetchall()
         )
+        loop_redacted = any(
+            turn["native_omission_reason"] == "recall_cleanup"
+            or turn["text_policy"] == "redacted"
+            for turn in turns
+        )
         loaded_turns: list[LoadedTurn] = []
         for turn in turns:
             loaded_tools = tuple(
@@ -1686,15 +1745,31 @@ class AgentRecordsStoreMixin:
                     call_index=int(row["call_index"]),
                     provider_call_id=row["provider_call_id"],
                     tool_name=row["tool_name"],
-                    arguments_json=row["arguments_json"],
-                    arguments_omission_reason=row["arguments_omission_reason"],
+                    arguments_json=None if loop_redacted else row["arguments_json"],
+                    arguments_omission_reason=(
+                        (row["arguments_omission_reason"] or "recall_cleanup")
+                        if loop_redacted
+                        else row["arguments_omission_reason"]
+                    ),
                     status=row["status"],
-                    result=json.loads(row["result_json"]) if row["result_json"] else None,
+                    result=(
+                        None
+                        if loop_redacted
+                        else (json.loads(row["result_json"]) if row["result_json"] else None)
+                    ),
                     result_retention=row["result_retention"],
-                    result_omission_reason=row["result_omission_reason"],
+                    result_omission_reason=(
+                        (row["result_omission_reason"] or "recall_cleanup")
+                        if loop_redacted
+                        else row["result_omission_reason"]
+                    ),
                     outbound_media=(
-                        json.loads(row["outbound_media_json"])["items"]
-                        if row["outbound_media_json"] else []
+                        []
+                        if loop_redacted
+                        else (
+                            json.loads(row["outbound_media_json"])["items"]
+                            if row["outbound_media_json"] else []
+                        )
                     ),
                 )
                 for row in conn.execute(
@@ -1717,27 +1792,41 @@ class AgentRecordsStoreMixin:
                     text=message["content"] if message is not None else "",
                     parts=tuple(json.loads(turn["parts_json"])["parts"]),
                     native_state=(
-                        json.loads(turn["native_state_json"])
-                        if turn["native_state_json"] else None
+                        None
+                        if loop_redacted
+                        else (
+                            json.loads(turn["native_state_json"])
+                            if turn["native_state_json"] else None
+                        )
                     ),
-                    native_omission_reason=turn["native_omission_reason"],
-                    owner=json.loads(turn["owner_json"]) if turn["owner_json"] else None,
+                    native_omission_reason=(
+                        (turn["native_omission_reason"] or "recall_cleanup")
+                        if loop_redacted
+                        else turn["native_omission_reason"]
+                    ),
+                    owner=(
+                        None
+                        if loop_redacted
+                        else (json.loads(turn["owner_json"]) if turn["owner_json"] else None)
+                    ),
                     finish_reason=turn["finish_reason"],
                     text_policy=turn["text_policy"],
                     output_status=turn["output_status"],
                     delivery_policy=turn["delivery_policy"],
                     tools=loaded_tools,
                     deliveries=loaded_deliveries,
-                    presentation=(json.loads(turn["presentation_json"])
-                                  if turn["presentation_json"] else None),
-                    search_summary=(
-                        json.loads(turn["search_summary_json"])
-                        if (
-                            turn["search_summary_json"]
-                            and turn["native_omission_reason"] != "recall_cleanup"
-                            and turn["text_policy"] != "redacted"
+                    presentation=(
+                        None
+                        if loop_redacted
+                        else (
+                            json.loads(turn["presentation_json"])
+                            if turn["presentation_json"] else None
                         )
-                        else None
+                    ),
+                    search_summary=(
+                        None
+                        if loop_redacted or not turn["search_summary_json"]
+                        else json.loads(turn["search_summary_json"])
                     ),
                 )
             )
@@ -2113,16 +2202,23 @@ class AgentRecordsStoreMixin:
                 SET arguments_json = NULL, arguments_omission_reason = 'recall_cleanup',
                     result_json = NULL, result_omission_reason = 'recall_cleanup',
                     outbound_media_json = NULL
-                WHERE turn_id = ?
+                WHERE turn_id IN (SELECT turn_id FROM agent_turns WHERE loop_id = ?)
                 """,
-                (turn["turn_id"],),
+                (turn["loop_id"],),
             )
             conn.execute(
                 """
                 UPDATE agent_turns
                 SET native_state_json = NULL, native_omission_reason = 'recall_cleanup',
-                    owner_json = NULL, parts_json = ?, text_policy = 'redacted',
-                    presentation_json = NULL, search_summary_json = NULL
+                    owner_json = NULL, presentation_json = NULL, search_summary_json = NULL
+                WHERE loop_id = ?
+                """,
+                (turn["loop_id"],),
+            )
+            conn.execute(
+                """
+                UPDATE agent_turns
+                SET parts_json = ?, text_policy = 'redacted'
                 WHERE turn_id = ?
                 """,
                 (
@@ -2269,10 +2365,11 @@ class AgentRecordsStoreMixin:
             rows = conn.execute(
                 f"""
                 SELECT DISTINCT t.loop_id AS loop_id FROM agent_turns t
+                JOIN agent_loops l ON l.loop_id = t.loop_id
                 JOIN agent_tool_executions e ON e.turn_id = t.turn_id
-                WHERE t.loop_id IN ({placeholders})
+                WHERE l.scope_key = ? AND t.loop_id IN ({placeholders})
                 """,
-                tuple(loop_ids),
+                (scope_key, *loop_ids),
             ).fetchall()
         return {row["loop_id"] for row in rows}
 

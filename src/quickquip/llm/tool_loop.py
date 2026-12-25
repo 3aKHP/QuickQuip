@@ -13,6 +13,25 @@ from quickquip.llm.tool_result_pipeline import ToolResultPipeline
 from quickquip.llm.tools import LLMConversationMessage, LLMToolResult
 
 
+def _positional_execution_ids(
+    turn_recorder,
+    execution_ids,
+    declared_calls: list,
+) -> list[str | None]:
+    """Resolve execution IDs aligned 1:1 with declared_calls.
+
+    Prefers ``turn_recorder.last_execution_ids`` (immune to duplicate
+    ``provider_call_id`` overwrites in the returned dict) and falls back to
+    dict lookup for unit-test mocks that only return a mapping.
+    """
+    raw = getattr(turn_recorder, "last_execution_ids", None)
+    if isinstance(raw, (list, tuple)) and len(raw) == len(declared_calls):
+        return list(raw)
+    if isinstance(execution_ids, dict):
+        return [execution_ids.get(call.id) for call in declared_calls]
+    return [None] * len(declared_calls)
+
+
 @trace_agent_loop
 @measure_provider_request
 async def run_tool_call_loop(
@@ -225,8 +244,9 @@ async def run_tool_call_loop(
                     ),
                 )
                 turn_recorder.mark_interrupted("tool_round_limit")
-                for call in response.tool_calls:
-                    execution_id = execution_ids.get(call.id)
+                for execution_id in _positional_execution_ids(
+                    turn_recorder, execution_ids, response.tool_calls,
+                ):
                     if execution_id is not None:
                         turn_recorder.on_tool_skipped(execution_id, ToolSkipReason.ROUND_LIMIT)
                 await turn_recorder.deliver_turn()
@@ -265,8 +285,11 @@ async def run_tool_call_loop(
                     ),
                 )
                 await turn_recorder.deliver_turn()
-                for execution_id in execution_ids.values():
-                    turn_recorder.on_tool_skipped(execution_id, ToolSkipReason.BLOCKED)
+                for execution_id in _positional_execution_ids(
+                    turn_recorder, execution_ids, response.tool_calls,
+                ):
+                    if execution_id is not None:
+                        turn_recorder.on_tool_skipped(execution_id, ToolSkipReason.BLOCKED)
             response.tool_calls = []
             return response
 
@@ -332,8 +355,9 @@ async def run_tool_call_loop(
                         ),
                     )
                     await turn_recorder.deliver_turn()
-                    for call in response.tool_calls:
-                        execution_id = execution_ids.get(call.id)
+                    for execution_id in _positional_execution_ids(
+                        turn_recorder, execution_ids, response.tool_calls,
+                    ):
                         if execution_id is not None:
                             turn_recorder.on_tool_skipped(execution_id, ToolSkipReason.BATCH_LIMIT)
                 response.tool_calls = []
@@ -381,15 +405,16 @@ async def run_tool_call_loop(
                     ),
                 )
                 turn_recorder.mark_interrupted("search_failsafe_limit")
-                for call in response.tool_calls:
-                    execution_id = execution_ids.get(call.id)
+                for execution_id in _positional_execution_ids(
+                    turn_recorder, execution_ids, response.tool_calls,
+                ):
                     if execution_id is not None:
                         turn_recorder.on_tool_skipped(execution_id, ToolSkipReason.ROUND_LIMIT)
                 await turn_recorder.deliver_turn()
             return response
 
         # ── Turn 原子提交 + 文字交付（§5.3.5-6）：先于工具执行 ──────
-        execution_ids: dict[str, str] = {}
+        execution_ids_by_call_obj: dict[int, str | None] = {}
         if turn_recorder is not None:
             execution_ids = turn_recorder.on_turn(
                 response,
@@ -403,14 +428,19 @@ async def run_tool_call_loop(
                     NativeOmissionReason.EPHEMERAL_POLICY if context.ephemeral_touched else None
                 ),
             )
+            exec_id_list = _positional_execution_ids(
+                turn_recorder, execution_ids, response.tool_calls,
+            )
+            execution_ids_by_call_obj = {
+                id(call): execution_id
+                for call, execution_id in zip(response.tool_calls, exec_id_list, strict=True)
+            }
             await turn_recorder.deliver_turn()
             # 超出每轮执行预算的声明逐项 not_executed(limit)（§5.3）。
-            executable_ids = {call.id for call in selected_calls}
-            for call in response.tool_calls:
-                if call.id not in executable_ids:
-                    execution_id = execution_ids.get(call.id)
-                    if execution_id is not None:
-                        turn_recorder.on_tool_skipped(execution_id, ToolSkipReason.ROUND_LIMIT)
+            executable_ids = {id(call) for call in selected_calls}
+            for call, execution_id in zip(response.tool_calls, exec_id_list, strict=True):
+                if id(call) not in executable_ids and execution_id is not None:
+                    turn_recorder.on_tool_skipped(execution_id, ToolSkipReason.ROUND_LIMIT)
 
         assistant_message = LLMConversationMessage(
             role="assistant",
@@ -462,7 +492,7 @@ async def run_tool_call_loop(
                 budget.check_model_available()
             if request_guard is not None:
                 request_guard(current_request)
-            execution_id = execution_ids.get(call.id)
+            execution_id = execution_ids_by_call_obj.get(id(call))
             permitted = call.name in declared_names
             if not permitted:
                 result = LLMToolResult(

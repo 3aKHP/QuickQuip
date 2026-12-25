@@ -230,7 +230,7 @@ def test_environment_occurrences_honor_path_prefix_and_ignore_invalid_values():
 
 def test_environment_references_keep_legacy_complete_only_interpolation_semantics():
     doc = {
-        "api_key_env": "QQ_CONFIGURED",
+        "providers": [{"api_key_env": "QQ_CONFIGURED"}],
         "values": [
             "${QQ_COMPLETE}",
             "prefix ${QQ_SECOND} ${QQ_COMPLETE}",
@@ -240,6 +240,27 @@ def test_environment_references_keep_legacy_complete_only_interpolation_semantic
     }
 
     assert environment_references(doc) == ["QQ_COMPLETE", "QQ_CONFIGURED", "QQ_SECOND"]
+
+
+def test_environment_references_ignore_non_provider_and_non_string_api_key_env():
+    doc = {
+        "api_key_env": "QQ_ROOT_IGNORED",
+        "providers": [
+            {
+                "api_key_env": "  QQ_TRIMMED  ",
+                "parameters": {"extra_body": {"api_key_env": "QQ_EXTRA_BODY_IGNORED"}},
+            },
+            {"api_key_env": ["QQ_LIST_IGNORED"]},
+            {"api_key_env": {"nested": "QQ_DICT_IGNORED"}},
+            {"api_key_env": 123},
+            {"api_key_env": True},
+            {"api_key_env": "   "},
+            {"api_key_env": None},
+        ],
+        "nested": {"api_key_env": "QQ_NESTED_IGNORED"},
+    }
+
+    assert environment_references(doc) == ["QQ_TRIMMED"]
 
 
 def test_gemini_empty_response_recovery_defaults_and_model_overrides(tmp_path):

@@ -343,11 +343,25 @@ class GeminiProviderClient(BaseProviderClient):
         generated_images, kept_parts = _extract_inline_images(
             parts if isinstance(parts, list) else []
         )
-        normalized_parts: list[dict[str, Any]] = [
-            GeminiProviderClient._normalize_part(item, index)
-            for index, item in enumerate(kept_parts, 1)
-            if isinstance(item, dict)
-        ]
+        used_ids: set[str] = set()
+        for item in kept_parts:
+            if isinstance(item, dict):
+                fc = item.get("functionCall")
+                if isinstance(fc, dict):
+                    explicit_id = str(fc.get("id", "")).strip()
+                    if explicit_id:
+                        used_ids.add(explicit_id)
+        normalized_parts: list[dict[str, Any]] = []
+        for index, item in enumerate(kept_parts, 1):
+            if not isinstance(item, dict):
+                continue
+            normalized = GeminiProviderClient._normalize_part(item, index, used_ids=used_ids)
+            fc = normalized.get("functionCall")
+            if isinstance(fc, dict):
+                fc_id = str(fc.get("id", "")).strip()
+                if fc_id:
+                    used_ids.add(fc_id)
+            normalized_parts.append(normalized)
         text_parts: list[str] = []
         tool_calls: list[LLMToolCall] = []
         replay_required = any(
@@ -431,11 +445,21 @@ class GeminiProviderClient(BaseProviderClient):
                                   raw_metadata=deepcopy(grounding))
 
     @staticmethod
-    def _normalize_part(part: dict[str, Any], index: int) -> dict[str, Any]:
+    def _normalize_part(
+        part: dict[str, Any],
+        index: int,
+        *,
+        used_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
         normalized = deepcopy(part)
         function_call = normalized.get("functionCall")
         if isinstance(function_call, dict) and not str(function_call.get("id", "")).strip():
-            function_call["id"] = f"gemini_tool_{index}"
+            counter = index
+            candidate_id = f"gemini_tool_{counter}"
+            while used_ids is not None and candidate_id in used_ids:
+                counter += 1
+                candidate_id = f"gemini_tool_{counter}"
+            function_call["id"] = candidate_id
         return normalized
 
     @staticmethod

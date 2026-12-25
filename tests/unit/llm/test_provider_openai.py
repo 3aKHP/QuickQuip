@@ -192,3 +192,55 @@ async def test_openai_optional_temperature_omitted_when_none():
     )
     await client2.complete(req_zero)
     assert client2.last_payload["temperature"] == 0.0
+
+
+def test_openai_fallback_tool_id_skips_explicit_collision():
+    from quickquip.llm.provider.openai import OpenAIProviderClient
+
+    data = {
+        "model": "gpt-test",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"function": {"name": "a", "arguments": "{}"}},
+                        {"id": "tool_1", "function": {"name": "b", "arguments": "{}"}},
+                        {"function": {"name": "c", "arguments": "{}"}},
+                    ],
+                },
+            }
+        ],
+    }
+    response = OpenAIProviderClient._parse_response(data, "gpt-test")
+    assert [call.id for call in response.tool_calls] == ["tool_2", "tool_1", "tool_3"]
+
+    chunks = [
+        {
+            "model": "gpt-test",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "function": {"name": "a", "arguments": "{}"}},
+                            {
+                                "index": 1,
+                                "id": "tool_1",
+                                "function": {"name": "b", "arguments": "{}"},
+                            },
+                            {"index": 2, "function": {"name": "c", "arguments": "{}"}},
+                        ]
+                    },
+                }
+            ],
+        }
+    ]
+    streamed = OpenAIProviderClient._assemble_stream_response(chunks, "gpt-test")
+    assert [call.id for call in streamed.tool_calls] == ["tool_2", "tool_1", "tool_3"]
+    combined = OpenAIProviderClient._combine_stream_trace(chunks, "gpt-test")
+    assert [
+        item["id"] for item in combined["choices"][0]["message"]["tool_calls"]
+    ] == ["tool_2", "tool_1", "tool_3"]

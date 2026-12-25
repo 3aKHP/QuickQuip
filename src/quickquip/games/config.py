@@ -50,6 +50,11 @@ class BlackjackConfig:
     timeout_seconds: int = 90
     dealer_stand_threshold: int = 17
 
+    def __post_init__(self) -> None:
+        if isinstance(self.max_players, bool) or not isinstance(self.max_players, int):
+            raise ValueError("max_players must be an integer")
+        self.max_players = max(1, min(self.max_players, 20))
+
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> BlackjackConfig:
         if not data:

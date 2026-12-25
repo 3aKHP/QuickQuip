@@ -1018,3 +1018,48 @@ def test_search_disabled_demotes_whole_loop_and_preserves_function_pairing():
     answered = [i["call_id"] for i in wire if i.get("type") == "function_call_output"]
     assert declared and declared == answered
     assert loop.turns[0].native_state["blocks"] == items
+
+
+def test_recall_cleanup_disallows_native_replay_across_protocols():
+    # Simulate a pre-upgrade DB where turn 0 still retains native_state while
+    # turn 1 is marked recall_cleanup / redacted.
+    t0_claude = _turn(
+        "turn_0",
+        text="old native",
+        tools=(_tool_exec("exec_0", status="succeeded", result=None),),
+        native_state=_native_state(
+            OWNER, [{"type": "thinking", "thinking": "secret", "signature": "sig-1"}],
+        ),
+        owner=_owner_dict(OWNER),
+    )
+    t0_claude = replace(
+        t0_claude,
+        tools=(replace(t0_claude.tools[0], result_omission_reason="recall_cleanup"),),
+    )
+    t1_redacted = replace(
+        _turn("turn_1", text=""),
+        native_omission_reason="recall_cleanup",
+        text_policy="redacted",
+    )
+    claude_loop = _loop("loop_recall_claude", (t0_claude, t1_redacted))
+    claude_res = project_loops([claude_loop], target=OWNER, protocol="claude")
+    assert claude_res.decisions[0].path == PATH_ARCHIVE
+    assert claude_res.decisions[0].reason == "recall_cleanup"
+
+    # Non-Claude with recall_cleanup falls back to PATH_STRUCTURED without
+    # replaying native_content or thinking_blocks from sibling turns.
+    gemini_owner = replace(OWNER, protocol="gemini")
+    t0_gemini = _turn(
+        "turn_0",
+        text="old gemini",
+        native_state=_native_state(
+            gemini_owner, [{"text": "old gemini", "thought": True}],
+        ),
+        owner=_owner_dict(gemini_owner),
+    )
+    gemini_loop = _loop("loop_recall_gemini", (t0_gemini, t1_redacted))
+    gemini_res = project_loops([gemini_loop], target=gemini_owner, protocol="gemini")
+    assert gemini_res.decisions[0].path == PATH_STRUCTURED
+    assert gemini_res.decisions[0].reason == "recall_cleanup"
+    assert all(msg.native_content is None for msg in gemini_res.messages)
+    assert all(not msg.thinking_blocks for msg in gemini_res.messages)

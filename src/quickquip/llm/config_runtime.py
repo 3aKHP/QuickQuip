@@ -141,7 +141,14 @@ class ConfigRuntimeWorker:
     def _build_components_from_snapshot(self, snapshot: dict) -> dict:
         """Pure SQLite/env component assembly safe to run on a worker thread."""
         required = set(environment_references(self.service.read("published")["document"]))
-        required.update(environment_references(self.service.read("draft")["document"]))
+        try:
+            draft_doc = self.service.read("draft")["document"]
+            required.update(environment_references(draft_doc))
+        except Exception as exc:
+            logger.warning(
+                "Skipping draft environment references during component report: %s",
+                type(exc).__name__,
+            )
         statuses = snapshot["statuses"]
         is_preparing = snapshot["is_preparing"]
         return {
