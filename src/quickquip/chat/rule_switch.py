@@ -24,6 +24,7 @@ _BUILTIN_SWITCHABLE_RULES: set[str] = {
     "llm_at_mention",
     "scheduled_message_llm",
     "tieba_random_post",
+    "emoji_pin",
     "awakening_extend",
     "awakening_interest",
     "awakening_fallback",

@@ -14,6 +14,7 @@ from quickquip.adapters.nonebot.command_parts.llm import register_llm_commands
 from quickquip.adapters.nonebot.command_parts.media import register_media_commands
 from quickquip.adapters.nonebot.command_parts.memory import register_memory_commands
 from quickquip.adapters.nonebot.command_parts.niuniu import register_niuniu_commands
+from quickquip.adapters.nonebot.command_parts.pin import register_pin_commands
 from quickquip.adapters.nonebot.command_parts.rules import register_rules_commands
 from quickquip.adapters.nonebot.command_parts.scheduler import register_scheduler_commands
 from quickquip.adapters.nonebot.command_parts.session import register_session_commands
@@ -34,6 +35,7 @@ def register_commands(on_command, Message, MessageSegment) -> None:
     register_memory_commands(on_command, Message, MessageSegment)
     register_utility_commands(on_command, Message, MessageSegment)
     register_history_commands(on_command, Message, MessageSegment)
+    register_pin_commands(on_command, Message, MessageSegment)
     register_games_commands(on_command, Message, MessageSegment)
     register_niuniu_commands(on_command, Message, MessageSegment)
     register_scheduler_commands(on_command, Message, MessageSegment)
