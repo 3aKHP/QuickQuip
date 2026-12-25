@@ -46,6 +46,14 @@ class RecordResult(str, Enum):
     FAILED = "failed"
 
 
+def format_archive_message_text(message: dict) -> str:
+    """消费侧统一文本渲染：已撤回消息显式前置 ``[已撤回] `` 标记。"""
+    text = str(message.get("text") or "")
+    if message.get("recalled"):
+        return f"[已撤回] {text}"
+    return text
+
+
 def _safe_group_id(group_id: int | str) -> str:
     """Filesystem-safe, digit-only group ID（对齐既有采集器防御）。"""
     s = str(group_id).strip()
@@ -332,6 +340,7 @@ class ChatArchive:
     @staticmethod
     def _row_to_message(row: sqlite3.Row) -> dict:
         """消费侧兼容形态：与被替换的 JSONL 采集器同键，另附归档扩展字段。"""
+        recalled_at = row["recalled_at"] if "recalled_at" in row.keys() else None
         return {
             "sender": row["sender_name"],
             "text": row["text"],
@@ -339,6 +348,7 @@ class ChatArchive:
             "user_id": row["user_id"],
             "message_id": row["message_id"],
             "image_count": row["image_count"],
+            "recalled": recalled_at is not None,
         }
 
     def read_window(
@@ -348,21 +358,27 @@ class ChatArchive:
         end_ts: float,
         *,
         exclude_user_ids: Iterable[str] | None = None,
+        include_recalled: bool = True,
     ) -> list[dict]:
         """Return all messages in [start_ts, end_ts) sorted by timestamp.
 
         exclude_user_ids 供统计口径的消费侧剔除 bot 自身发言
-        （播报/词云）；归档本体始终保全量。
+        （播报/词云）；归档本体始终保全量。``include_recalled=True`` 时
+        保留已撤回行并标记 ``recalled=True``，``False`` 时在 SQL 侧剔除。
         """
         if self._unavailable:
             return []
+        recall_filter = "" if include_recalled else " AND r.message_id IS NULL"
         conn = self._connect()
         try:
             rows = conn.execute(
-                """
-                SELECT * FROM archive_messages
-                WHERE group_id = ? AND ts >= ? AND ts < ?
-                ORDER BY ts ASC, id ASC
+                f"""
+                SELECT m.*, r.recalled_at
+                FROM archive_messages m
+                LEFT JOIN recalled_messages r
+                  ON r.group_id = m.group_id AND r.message_id = m.message_id
+                WHERE m.group_id = ? AND m.ts >= ? AND m.ts < ?{recall_filter}
+                ORDER BY m.ts ASC, m.id ASC
                 """,
                 (_safe_group_id(group_id), start_ts, end_ts),
             ).fetchall()
@@ -380,14 +396,23 @@ class ChatArchive:
         group_id: int | str,
         *,
         exclude_user_ids: Iterable[str] | None = None,
+        include_recalled: bool = True,
     ) -> list[dict]:
         """Return all archived messages for a group sorted by timestamp."""
         if self._unavailable:
             return []
+        recall_filter = "" if include_recalled else " AND r.message_id IS NULL"
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT * FROM archive_messages WHERE group_id = ? ORDER BY ts ASC, id ASC",
+                f"""
+                SELECT m.*, r.recalled_at
+                FROM archive_messages m
+                LEFT JOIN recalled_messages r
+                  ON r.group_id = m.group_id AND r.message_id = m.message_id
+                WHERE m.group_id = ?{recall_filter}
+                ORDER BY m.ts ASC, m.id ASC
+                """,
                 (_safe_group_id(group_id),),
             ).fetchall()
             return self._filter_excluded(

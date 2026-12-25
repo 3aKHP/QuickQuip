@@ -43,6 +43,10 @@ class MemoryStoreMixin:
         source_user_id: str | None = None,
         source_message_id: str | None = None,
         writer: str = "command",
+        owner_user_id: str = "",
+        origin_role: str | None = None,
+        origin_group_id: str = "",
+        max_items_per_owner: int | None = None,
     ) -> int:
         if self._unavailable:
             raise RuntimeError("LLM存储 数据库不可用")
@@ -52,12 +56,25 @@ class MemoryStoreMixin:
         if scope != "group":
             raise ValueError("记忆按群或私聊保存，不支持成员限定范围")
         title, description = metadata(content, title, description)
+        effective_owner = str(owner_user_id or "")
+        effective_origin_role = str(source_role if origin_role is None else origin_role)
+        effective_origin_group = str(origin_group_id or group_id)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             count = conn.execute("SELECT count(*) FROM memories WHERE group_id=?",
                                  (str(group_id),)).fetchone()[0]
             if count >= max_items:
                 raise ValueError(f"记忆容量已满：{count}/{max_items}，请覆写或删除已有条目")
+            if max_items_per_owner is not None and effective_owner:
+                owner_count = conn.execute(
+                    "SELECT count(*) FROM memories WHERE group_id=? AND owner_user_id=?",
+                    (str(group_id), effective_owner),
+                ).fetchone()[0]
+                if owner_count >= max_items_per_owner:
+                    raise ValueError(
+                        f"你在当前群写入的记忆已达上限：{owner_count}/{max_items_per_owner}，"
+                        "请覆写或删除已有条目"
+                    )
             cursor = conn.execute(
                 "\n"
                 "                INSERT INTO memories (group_id, user_id, scope, content, "
@@ -76,11 +93,23 @@ class MemoryStoreMixin:
                     _utc_now(),
                 ),
             )
-            conn.execute("UPDATE memories SET title=?, description=?, source_role=?, "
-                         "source_user_id=?, "
-                         "source_message_id=?, writer=? WHERE id=?",
-                         (title, description, source_role, source_user_id, source_message_id,
-                          writer, cursor.lastrowid))
+            conn.execute(
+                "UPDATE memories SET title=?, description=?, source_role=?, "
+                "source_user_id=?, source_message_id=?, writer=?, "
+                "owner_user_id=?, origin_role=?, origin_group_id=? WHERE id=?",
+                (
+                    title,
+                    description,
+                    source_role,
+                    source_user_id,
+                    source_message_id,
+                    writer,
+                    effective_owner,
+                    effective_origin_role,
+                    effective_origin_group,
+                    cursor.lastrowid,
+                ),
+            )
             save_parts(conn, "memories", int(cursor.lastrowid), group_id, body)
             return int(cursor.lastrowid)
 
@@ -159,12 +188,37 @@ class MemoryStoreMixin:
                           row['confidence'] if confidence is None else confidence,
                           _utc_now(), memory_id, str(group_id)))
             if provenance is not None:
-                conn.execute("UPDATE memories SET source_role=?, "
-                         "source_user_id=?, "
-                             "source_message_id=?, writer=? WHERE id=?",
-                             (provenance.get('source_role', 'unknown'),
-                              provenance.get('source_user_id'), provenance.get('source_message_id'),
-                              provenance['writer'], memory_id))
+                new_source_role = provenance.get("source_role", "unknown")
+                new_owner = (
+                    str(provenance["owner_user_id"])
+                    if "owner_user_id" in provenance and provenance["owner_user_id"] is not None
+                    else row["owner_user_id"]
+                )
+                new_origin_role = (
+                    str(provenance["origin_role"])
+                    if "origin_role" in provenance and provenance["origin_role"] is not None
+                    else row["origin_role"]
+                )
+                new_origin_group = (
+                    str(provenance["origin_group_id"])
+                    if "origin_group_id" in provenance and provenance["origin_group_id"] is not None
+                    else row["origin_group_id"]
+                )
+                conn.execute(
+                    "UPDATE memories SET source_role=?, source_user_id=?, "
+                    "source_message_id=?, writer=?, owner_user_id=?, origin_role=?, "
+                    "origin_group_id=? WHERE id=?",
+                    (
+                        new_source_role,
+                        provenance.get("source_user_id"),
+                        provenance.get("source_message_id"),
+                        provenance["writer"],
+                        new_owner,
+                        new_origin_role,
+                        new_origin_group,
+                        memory_id,
+                    ),
+                )
             if changed:
                 save_parts(conn, "memories", memory_id, group_id, body or plain(content))
             result = conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()

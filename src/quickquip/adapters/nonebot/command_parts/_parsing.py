@@ -24,8 +24,10 @@ def _select_profile_samples(
     limit: int | None,
     max_chars: int | None,
 ) -> list[str]:
+    from quickquip.chat.archive import format_archive_message_text
+
     target_messages = [
-        m["text"].strip()
+        format_archive_message_text(m).strip()
         for m in messages
         if m.get("user_id") == target_user_id and m.get("text", "").strip()
     ]

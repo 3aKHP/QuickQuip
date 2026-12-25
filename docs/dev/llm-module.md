@@ -415,6 +415,7 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 
 - `/llm memory status` / `/llm memory on` / `/llm memory off`：查看或切换当前会话的长期记忆注入开关。
 - `/llm history status` / `/llm history on|off|reset`：查看或设置本群归档历史只读查询开关（仅群聊；`on`／`off` 显式覆盖全局 `settings.group_history.enabled`，`reset` 恢复跟随全局默认）。
+- `/llm recalled status` / `/llm recalled on|off|reset`：查看或设置本群归档消费侧已撤回消息可见性（仅群聊；`on`／`off` 显式覆盖全局 `settings.group_history.recalled_visible_to_llm`，默认开启并标注 `[已撤回]`，`reset` 恢复跟随全局默认）。
 - `/llm context_limit <n>` / `/llm context_limit reset`：将当前会话改为保留最新 `n` 行（`1–1024`）的固定滚动窗口，或恢复会话纪元自动管理。
 - `/llm clear_context` / `/llm delete_msg [消息ID]`：清空当前会话全部短期上下文，或通过引用／指定消息 ID 从短期上下文中移除单条消息。
 - `/remember [--id <编号>] <内容>`：新增一条长期记忆，或指定 `--id` 覆写已有条目正文（正文以 `--` 开头时可用 `/remember -- <正文>` 转义）。

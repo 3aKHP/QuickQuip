@@ -110,6 +110,7 @@ class ToolExecutionContext:
     trigger_kind: object | None = None
     parent_cancel_check: Callable[[], None] | None = None
     persona_id: str | None = None
+    message_id: str | None = None
 
 
 # 单次回复允许携带的工具外发图片上限，防 prompt injection 驱动的刷图

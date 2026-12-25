@@ -4,8 +4,15 @@ import logging
 
 from quickquip.adapters.nonebot.command_parts._chat_utils import _is_private_chat
 from quickquip.chat.scheduled_messages import ScheduledMessageStore
+from quickquip.common.admins import (
+    ActorRole,
+    actor_role,
+    can_mutate_sticky_item,
+    message_actor_role,
+)
 from quickquip.common.event_utils import is_admin as _is_admin
 from quickquip.common.event_utils import strip_command_name as _strip_command_name
+from quickquip.common.sensitive_filter import scan_and_log
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +109,10 @@ def register_scheduler_commands(on_command, Message, MessageSegment) -> None:
                 )
             cron = " ".join(parts[:5])
             message = parts[5]
+            if scan_and_log(
+                message, channel="scheduled_message_create", scope=group_id
+            ).blocked:
+                await schedule_cmd.finish("消息内容被敏感词规则拦截，未添加")
             try:
                 job = scheduled_message_store.add(
                     cron=cron,
@@ -110,6 +121,8 @@ def register_scheduler_commands(on_command, Message, MessageSegment) -> None:
                     origin="command",
                     kind=kind,
                     recurring=recurring,
+                    owner_user_id=str(event.user_id),
+                    origin_role=message_actor_role(event).name,
                 )
             except ValueError as exc:
                 await schedule_cmd.finish(str(exc))
@@ -123,6 +136,18 @@ def register_scheduler_commands(on_command, Message, MessageSegment) -> None:
             job = scheduled_message_store.get(job_id)
             if job is None or group_id not in job.group_ids:
                 await schedule_cmd.finish(f"未找到属于本群的任务：{job_id}")
+            role = actor_role(event)
+            if len(job.group_ids) > 1 and role != ActorRole.GLOBAL_ADMIN:
+                await schedule_cmd.finish("该任务涉及多个群，仅全局管理员可修改或删除")
+            if not can_mutate_sticky_item(
+                actor_user_id=str(event.user_id),
+                actor_role=role,
+                owner_user_id=job.owner_user_id,
+                origin_role=job.origin_role,
+                legacy_min_role=ActorRole.GROUP_ADMIN,
+                origin=job.origin,
+            ):
+                await schedule_cmd.finish("无权修改或删除该高权限定时任务")
 
             if sub == "del":
                 scheduled_message_store.remove(job_id)

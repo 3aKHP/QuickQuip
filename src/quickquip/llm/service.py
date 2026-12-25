@@ -963,6 +963,16 @@ class LLMService(
                 and (cutoff is None or not isinstance(item.get("created_at"), (int, float))
                      or item["created_at"] > cutoff)
             ]
+            if sensitive.is_loaded and recent_messages:
+                scrubbed_recent: list[dict[str, str]] = []
+                for item in recent_messages:
+                    copied = dict(item)
+                    for field_name in ("text", "sender_name", "canonical_name"):
+                        original = copied.get(field_name)
+                        if original:
+                            copied[field_name] = sensitive.scrub(str(original), SCRUB_PLACEHOLDER)
+                    scrubbed_recent.append(copied)
+                recent_messages = scrubbed_recent
         participants = self._collect_known_participants(
             user_id=user_id,
             sender_name=sender_name,
@@ -972,6 +982,18 @@ class LLMService(
             quoted_user_id=quoted_user_id,
             group_id=str(chat_id),
         )
+        if sensitive.is_loaded and participants:
+            participants = [
+                {
+                    **p,
+                    **{
+                        k: sensitive.scrub(str(v), SCRUB_PLACEHOLDER)
+                        for k, v in p.items()
+                        if k in ("sender_name", "canonical_name", "display_name", "name") and v
+                    },
+                }
+                for p in participants
+            ]
         return history, participants, recent_messages, projected_segments
 
     def _projected_history_segments(
@@ -1110,6 +1132,12 @@ class LLMService(
             )
         elif request.trigger_kind == TriggerKind.SCHEDULED_LLM:
             priority = CallPriority.BACKGROUND
+            budget = LoopBudget(
+                max_tool_rounds=4,
+                max_model_calls=6,
+                max_physical_attempts=10,
+                deadline_monotonic=monotonic() + 75.0,
+            )
         scope_key = self.build_chat_scope_key(request.chat_id, request.chat_type)
         try:
             with (
@@ -1124,7 +1152,11 @@ class LLMService(
                         chat_type=request.chat_type,
                         user_id=request.user_id,
                         trigger_kind=request.trigger_kind,
-                        patience_s=PASSIVE_TRIGGER_QUEUE_PATIENCE_S if budget else None,
+                        patience_s=(
+                            PASSIVE_TRIGGER_QUEUE_PATIENCE_S
+                            if request.trigger_kind in PASSIVE_TRIGGER_KINDS
+                            else None
+                        ),
                     ) as hold:
                         metrics.scope_wait_ms = hold.waited_s * 1000
                         if budget is not None:
@@ -1425,7 +1457,7 @@ class LLMService(
             else ()
         )
         passive_capability_forbidden = (
-            request.trigger_kind in PASSIVE_TRIGGER_KINDS
+            request.trigger_kind in (PASSIVE_TRIGGER_KINDS | {TriggerKind.SCHEDULED_LLM})
             and not self.config.capability_packs.allow_passive
             and surface_plan.allow_tool_calls
             and any(
@@ -1582,6 +1614,7 @@ class LLMService(
             trigger_kind=request.trigger_kind,
             parent_cancel_check=check_session,
             persona_id=settings.persona_id or None,
+            message_id=request.message_id,
         )
 
         recorder: TurnRecorder | None = None

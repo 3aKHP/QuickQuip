@@ -341,8 +341,17 @@ async def check_relevance(
         )
 
     # Stage 2: LLM judge（仅业务 true/false 写入判定缓存；技术失败 fail-closed 不缓存）
-    context_lines = [f"[bot 回复 {i+1}] {msg}" for i, msg in enumerate(bot_msgs)]
-    user_prompt = "\n".join(context_lines) + f"\n[用户消息] {message_text.strip()}"
+    from quickquip.common.sensitive_filter import get_filter as get_sensitive_filter
+
+    sensitive = get_sensitive_filter()
+    safe_bot_msgs = (
+        [sensitive.scrub(msg) for msg in bot_msgs] if sensitive.is_loaded else bot_msgs
+    )
+    safe_message = (
+        sensitive.scrub(message_text.strip()) if sensitive.is_loaded else message_text.strip()
+    )
+    context_lines = [f"[bot 回复 {i+1}] {msg}" for i, msg in enumerate(safe_bot_msgs)]
+    user_prompt = "\n".join(context_lines) + f"\n[用户消息] {safe_message}"
     outcome = await llm_judge(
         svc, RELEVANCE_SYSTEM, user_prompt, settings.relevance_threshold, timeout, max_tokens
     )
@@ -410,9 +419,14 @@ async def check_qa(
         )
 
     # Stage 2: LLM judge（仅业务 true/false 写入判定缓存；技术失败 fail-closed 不缓存）
+    from quickquip.common.sensitive_filter import get_filter as get_sensitive_filter
+
+    sensitive = get_sensitive_filter()
     user_prompt = message_text.strip()
     if context:
         user_prompt = f"{context}\n[当前消息] {user_prompt}"
+    if sensitive.is_loaded:
+        user_prompt = sensitive.scrub(user_prompt)
     outcome = await llm_judge(
         svc, QA_SYSTEM, user_prompt, settings.qa_threshold, timeout, max_tokens
     )

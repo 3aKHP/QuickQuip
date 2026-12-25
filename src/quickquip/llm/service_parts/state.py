@@ -161,6 +161,39 @@ class StateMixin:
         """#72 群历史开关（llm.db group_history_flags）；None = 清除本群覆盖。"""
         self.store.set_group_history_flag(group_id, enabled)
 
+    def set_group_recalled_visible(self, group_id: int | str, enabled: bool | None) -> None:
+        """群级已撤回消息归档可见性开关；None = 清除本群覆盖，继承全局。"""
+        self.store.set_group_recalled_visibility_flag(group_id, enabled)
+
+    def is_recalled_visible(self, group_id: int | str, chat_type: str = "group") -> bool:
+        """仲裁已撤回消息在归档消费侧是否可见（默认 True）。"""
+        if chat_type != "group":
+            return True
+        store = getattr(self, "store", None)
+        override = store.get_group_recalled_visibility_flag(group_id) if store else None
+        global_default = bool(
+            getattr(self.config.group_history, "recalled_visible_to_llm", True)
+        )
+        return global_default if override is None else bool(override)
+
+    def format_recalled_status(self, group_id: int | str, chat_type: str = "group") -> str:
+        if chat_type != "group":
+            return "已撤回消息可见性仅支持群聊设置。"
+        override = self.store.get_group_recalled_visibility_flag(group_id)
+        effective = self.is_recalled_visible(group_id, chat_type)
+        global_on = bool(
+            getattr(self.config.group_history, "recalled_visible_to_llm", True)
+        )
+        if override is None:
+            return (
+                f"已撤回消息归档可见性：{'可见（标注 [已撤回]）' if effective else '隐藏'}"
+                f"（继承全局默认{'可见' if global_on else '隐藏'}）"
+            )
+        return (
+            f"已撤回消息归档可见性：{'可见（标注 [已撤回]）' if effective else '隐藏'}"
+            "（本群显式设置）"
+        )
+
     def format_history_status(self, group_id: int | str, chat_type: str = "group") -> str:
         if chat_type != "group":
             return "群聊历史查询仅支持群聊使用。"

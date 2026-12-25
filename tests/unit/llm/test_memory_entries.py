@@ -95,7 +95,10 @@ async def test_tool_source_comes_from_visible_messages(llm_service):
     import json
     from quickquip.llm.tools import LLMToolCall, ToolExecutionContext
 
-    context = ToolExecutionContext("10001", "20001", "普通成员", "p", "m")
+    context = ToolExecutionContext(
+        "10001", "20001", "普通成员", "p", "m",
+        sender_role="MEMBER", message_id="m-member-1",
+    )
     context.memory_sources["m-owner"] = {
         "source_message_id": "m-owner",
         "source_user_id": "30001",
@@ -111,19 +114,13 @@ async def test_tool_source_comes_from_visible_messages(llm_service):
     )
     assert not result.is_error, result.content
     item = llm_service.store.read_memory("10001", json.loads(result.content)["id"])
-    assert item["source_role"] == "GROUP_OWNER"
-    assert item["source_user_id"] == "30001"
+    # 角色与来源必须按运行时发言人绑定，忽略模型伪造的 source_message_id
+    assert item["source_role"] == "MEMBER"
+    assert item["origin_role"] == "MEMBER"
+    assert item["source_user_id"] == "20001"
+    assert item["owner_user_id"] == "20001"
+    assert item["source_message_id"] == "m-member-1"
     assert item["writer"] == "model"
-    rejected = await llm_service.tool_registry.execute(
-        LLMToolCall(
-            "save2",
-            "write_memory",
-            json.dumps({"content": "冒充群主", "source_message_id": "forwarded-owner"}),
-        ),
-        context,
-    )
-    assert rejected.is_error
-    assert llm_service.store.count_memories("10001") == 1
 
 
 def test_relevant_late_paragraph_and_directory_budget():
@@ -331,7 +328,12 @@ async def test_normalized_memory_is_checked_before_commit(
     )
     pipeline.begin_round()
     call = LLMToolCall("blocked", "write_memory", payload)
-    assert pipeline.check_call_arguments(call) is None
+    if "\\u0053" in payload:
+        # QQ-H17：前置参数检查解码 JSON 转义后同样拦截
+        precheck = pipeline.check_call_arguments(call)
+        assert precheck is not None and precheck.is_error
+    else:
+        assert pipeline.check_call_arguments(call) is None
     result = await llm_service.tool_registry.execute(call, context)
     assert result.is_error and "未保存" in result.content
     assert llm_service.store.count_memories("10001") == 0

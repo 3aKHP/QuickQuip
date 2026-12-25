@@ -153,7 +153,7 @@ def test_llm_task_generates_and_sends(monkeypatch, tmp_path):
     assert call["store_user_message"] is True
     assert call["trigger_auto_memory"] is False
     assert call["raw_user_text"] == "【定时消息】按 0 19 * * * 发送：提醒大家看KPL"
-    assert "【任务指令】提醒大家看KPL" in call["prompt"]
+    assert "【任务数据】\n提醒大家看KPL\n【任务数据结束】" in call["prompt"]
     assert [item["group_id"] for item in sent] == [123]
     _assert_single_text_segment(sent[0]["message"], "七点了，该看KPL了")
 

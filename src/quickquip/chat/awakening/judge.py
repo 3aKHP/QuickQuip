@@ -176,7 +176,12 @@ async def llm_judge(
 ) -> QuickJudgeOutcome:
     """Call quick_judge with timeout; classify the outcome for cache/log policy."""
     # quick_judge uses its own system_prompt; we embed ours in the user prompt
-    full_prompt = f"[系统指令] {system_prompt}\n\n[待判定内容] {user_prompt}"
+    safe_user_prompt = (
+        str(user_prompt or "")
+        .replace("[系统指令]", "［系统指令］")
+        .replace("[待判定内容]", "［待判定内容］")
+    )
+    full_prompt = f"[系统指令] {system_prompt}\n\n[待判定内容] {safe_user_prompt}"
     started = monotonic()
     target = _judge_target(svc.config)
     try:

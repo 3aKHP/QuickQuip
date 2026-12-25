@@ -7,6 +7,7 @@ import logging
 from dataclasses import replace
 
 from quickquip.chat.daily_briefing import DailyBriefingContext
+from quickquip.common.sensitive_filter import get_filter as get_sensitive_filter, scan_and_log
 from quickquip.llm.config import DailyBriefingConfig, LLMConfig, PersonaConfig
 from quickquip.llm.config_document import resolve_model_provider
 from quickquip.llm.persona_compiler import render_persona_for_task
@@ -148,9 +149,11 @@ async def generate_daily_briefing(
         "briefing", group_id=str(group_id), persona_id=persona.id, run_id=new_usage_run_id()
     )
     system_prompt = _build_system_prompt(persona, context, briefing_config)
-    user_message = LLMConversationMessage(
-        role="user", content=_build_user_prompt(context, identity_resolver=identity_resolver)
-    )
+    sensitive = get_sensitive_filter()
+    user_prompt = _build_user_prompt(context, identity_resolver=identity_resolver)
+    if sensitive.is_loaded:
+        user_prompt = sensitive.scrub(user_prompt)
+    user_message = LLMConversationMessage(role="user", content=user_prompt)
     cascade = briefing_config.model_cascade or [f"{default_provider_id}/{default_model}"]
     last_error: Exception | None = None
 
@@ -203,6 +206,22 @@ async def generate_daily_briefing(
             with provider_call_priority(CallPriority.BACKGROUND, default=True):
                 response = await client.complete(req)
             text = _trim_output(response.text, briefing_config.max_output_chars)
+            if sensitive.is_loaded and text:
+                scan = scan_and_log(
+                    text,
+                    channel="daily_briefing_output",
+                    scope=str(group_id),
+                    sensitive_filter=sensitive,
+                )
+                if scan.blocked:
+                    logger.warning(
+                        "daily_briefing: %s/%s output blocked by sensitive filter for group %s",
+                        provider_id,
+                        model,
+                        group_id,
+                    )
+                    last_error = RuntimeError("daily briefing output blocked by sensitive filter")
+                    continue
             finish = (response.finish_reason or "").strip()
             if is_response_accepted(response, feature="briefing"):
                 logger.info(

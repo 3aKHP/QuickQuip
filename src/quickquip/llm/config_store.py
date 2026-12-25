@@ -26,6 +26,7 @@ DOCUMENT_ONLY_SETTINGS = {
     # 既有库不新增 group_history_settings 表（空投影段跳过建表）。
     "group_history": frozenset({
         "enabled",
+        "recalled_visible_to_llm",
         "investigation_provider_id",
         "investigation_model",
         "investigation_timeout_seconds",

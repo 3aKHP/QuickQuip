@@ -64,14 +64,17 @@ class TestSanitizeSvg:
         sanitize_svg(svg)  # 不应抛错
 
     def test_drops_external_href_keeps_fragment(self):
-        cleaned = sanitize_svg(
-            _wrap(
-                '<use href="#shape"/>'
-                '<image href="http://evil.test/x.png" width="1" height="1"/>'
-                "<image xlink:href='file:///etc/passwd' width='1' height='1'/>"
-            )
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" '
+            'xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100">'
+            '<use href="#shape"/>'
+            '<image href="http://evil.test/x.png" width="1" height="1"/>'
+            "<image xlink:href='file:///etc/passwd' width='1' height='1'/>"
+            "</svg>"
         )
+        cleaned = sanitize_svg(svg)
         assert 'href="#shape"' in cleaned
+        assert "<image" not in cleaned
         assert "http://evil.test" not in cleaned
         assert "file:///etc/passwd" not in cleaned
 
@@ -148,17 +151,20 @@ class TestStripRootSizeAttrs:
         cleaned = strip_root_size_attrs(svg)
         assert 'width="99999"' not in cleaned
         assert 'viewBox="0 0 120 60"' in cleaned
-        assert '<rect width="10" height="10"/>' in cleaned
+        assert '<rect width="10" height="10"' in cleaned
 
-    def test_keeps_unquoted_and_single_quoted(self):
+    def test_keeps_single_quoted_and_rejects_unquoted_malformed_xml(self):
         cleaned = strip_root_size_attrs(
-            "<svg width=99999 height='88888' viewBox='0 0 1 1'><rect width='2' height='2'/></svg>"
+            "<svg width='99999' height='88888' viewBox='0 0 1 1'><rect width='2' height='2'/></svg>"
         )
         assert "99999" not in cleaned.split("<rect")[0]
-        assert "<rect width='2' height='2'/>" in cleaned
+        assert 'width="2"' in cleaned
+        with pytest.raises(SvgSanitizeError):
+            strip_root_size_attrs("<svg width=99999 viewBox='0 0 1 1'/>")
 
-    def test_no_svg_tag_returns_unchanged(self):
-        assert strip_root_size_attrs("<div width='10'></div>") == "<div width='10'></div>"
+    def test_non_svg_root_rejected(self):
+        with pytest.raises(SvgSanitizeError, match="svg"):
+            strip_root_size_attrs("<div width='10'></div>")
 
 
 class TestExtractVisibleText:

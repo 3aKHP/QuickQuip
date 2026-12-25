@@ -234,6 +234,7 @@ async def build_briefing_context(
     archive: ChatArchive,
     briefing_config: DailyBriefingConfig,
     news_provider: BriefingNewsProvider | None = None,
+    include_recalled: bool = True,
 ) -> DailyBriefingContext:
     start_dt, end_dt, window_label = get_briefing_window(period, now)
     # 播报统计口径（活跃榜/热词/消息数/采样）剔除 bot 自身发言，
@@ -243,6 +244,7 @@ async def build_briefing_context(
         start_dt.timestamp(),
         end_dt.timestamp(),
         exclude_user_ids=bot_user_ids_from_env(),
+        include_recalled=include_recalled,
     )
     active_users = _build_active_users(messages, briefing_config.active_users_limit)
     sampled_messages = _sample_messages(messages, briefing_config.sample_messages_limit)

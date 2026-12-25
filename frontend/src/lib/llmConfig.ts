@@ -241,6 +241,10 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
       label: '启用群历史查询',
       hint: '总默认开关（出厂关）。群可在群设置或 /llm history 单独开关；开启后模型可按需只读检索本群归档历史。',
     },
+    recalled_visible_to_llm: {
+      label: '归档已撤回消息可见',
+      hint: '默认开启（显式标注 [已撤回]）。群可在群设置或 /llm recalled 单独开关；关闭后历史查询、摘要、词云等消费侧隐藏已撤回行。',
+    },
     investigation_provider_id: {
       label: '调查执行器渠道',
       hint: '留空＝跟随当前对话渠道；专用历史调查子任务使用的 provider。',

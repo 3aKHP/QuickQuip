@@ -92,6 +92,8 @@ def create_memory(group_id: str, body: MemoryCreate, request: Request):
             body.content,
             max_items=_capacity(),
             writer="web",
+            source_role="GLOBAL_ADMIN",
+            origin_role="GLOBAL_ADMIN",
             title=body.title,
             description=body.description,
             scope=body.scope,
@@ -126,7 +128,11 @@ def update_memory(group_id: str, mem_id: int, body: MemoryUpdate, request: Reque
             group_id, mem_id, version=body.version, content=body.content,
             content_parts=_validated_parts(body.content_parts), title=body.title,
             description=body.description, tags=body.tags, confidence=body.confidence,
-            provenance={"writer": "web"})
+            provenance={
+                "writer": "web",
+                "source_role": "GLOBAL_ADMIN",
+                "origin_role": "GLOBAL_ADMIN",
+            })
     except MemoryConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:

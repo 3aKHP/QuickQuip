@@ -186,6 +186,18 @@
                     <option :value="false">关</option>
                   </select>
                 </div>
+                <div v-if="!selectedIsPrivate" class="field" :class="{ 'field--overridden': draftTriState.recalled_visible_to_llm !== null }">
+                  <label>
+                    归档已撤回消息可见
+                    <span v-if="draftTriState.recalled_visible_to_llm !== null" class="override-badge">已覆盖</span>
+                    <UiInfoTip text="控制已撤回消息在归档消费侧（历史查询、摘要、播报、词云、人物志、/find）是否可见，等效群内 /llm recalled on|off|reset。开启时消息会显式标注 [已撤回]；实时对话上下文在撤回时仍立即移除。全局默认在 LLM 配置 [group_history] 的 recalled_visible_to_llm。" />
+                  </label>
+                  <select v-model="draftTriState.recalled_visible_to_llm">
+                    <option :value="null">跟随默认（{{ defaultHint('recalled_visible_to_llm') }}）</option>
+                    <option :value="true">开</option>
+                    <option :value="false">关</option>
+                  </select>
+                </div>
                 <div class="field" :class="{ 'field--overridden': draftTriState.agent_delivery_intermediate_enabled !== null }">
                   <label>
                     中间轮发送
@@ -545,6 +557,7 @@ async function onSave() {
   if (gid.startsWith('private:')) {
     delete diff.enabled
     delete diff.history_enabled
+    delete diff.recalled_visible_to_llm
   }
   if (!Object.keys(diff).length) return
   saving.value = true

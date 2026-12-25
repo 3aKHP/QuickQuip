@@ -356,11 +356,36 @@ class TurnRequestAssembler:
             envelope_kwargs["persona_lore"] = matched_lore
         if self.passive_capability_forbidden:
             envelope_kwargs["passive_capability_forbidden"] = True
+        if self.sensitive.is_loaded and mention_profiles:
+            mention_profiles = [
+                {
+                    k: (
+                        self.sensitive.scrub(str(v))
+                        if isinstance(v, str) and k not in ("user_id", "qq")
+                        else v
+                    )
+                    for k, v in profile.items()
+                }
+                for profile in mention_profiles
+            ]
+        memories_for_envelope = self.memories
+        if self.sensitive.is_loaded and self.memories:
+            memories_for_envelope = [
+                {
+                    **m,
+                    **{
+                        k: self.sensitive.scrub(str(m[k]))
+                        for k in ("content", "content_display", "title", "description")
+                        if m.get(k)
+                    },
+                }
+                for m in self.memories
+            ]
         self.envelope_parts = self.build_turn_envelope(
             self.chat_id,
             self.chat_type,
             self.analysis_prompt or self.trimmed_prompt,
-            self.memories,
+            memories_for_envelope,
             **envelope_kwargs,
         )
         self.envelope_parts['participants'] = (

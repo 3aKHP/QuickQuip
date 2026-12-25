@@ -119,7 +119,19 @@ def build_outbound_mention_resolver(group_id, self_id, svc):
     )
 
 
-def _trim_last_content_unit(message):
+_REPEAT_ALLOWED_SEGMENTS = frozenset({"text", "face", "at", "image"})
+
+
+def _is_repeat_safe_message(message) -> bool:
+    """仅允许复读安全基础消息段，拦截富媒体/转发/卡片等不透明载荷。"""
+    for segment in message:
+        seg_type = getattr(segment, "type", "")
+        if seg_type not in _REPEAT_ALLOWED_SEGMENTS:
+            return False
+    return True
+
+
+def _trim_last_content_unit(message, MessageSegment):
     trimmed = message.copy()
     while trimmed:
         last_segment = trimmed[-1]
@@ -132,7 +144,7 @@ def _trim_last_content_unit(message):
             continue
         remaining = text[:-1]
         if remaining:
-            last_segment.data["text"] = remaining
+            trimmed[-1] = MessageSegment.text(remaining)
         else:
             trimmed.pop()
         break
@@ -141,10 +153,12 @@ def _trim_last_content_unit(message):
 
 def _build_rule_reply_message(result: dict, incoming_message, Message, MessageSegment):
     repeat_action = result.get("repeat_action")
-    if repeat_action == RepeatAction.COPY_ORIGINAL:
-        return incoming_message.copy()
-    if repeat_action == RepeatAction.TRIM_LAST:
-        return _trim_last_content_unit(incoming_message)
+    if repeat_action in (RepeatAction.COPY_ORIGINAL, RepeatAction.TRIM_LAST):
+        if not _is_repeat_safe_message(incoming_message):
+            return None
+        if repeat_action == RepeatAction.COPY_ORIGINAL:
+            return incoming_message.copy()
+        return _trim_last_content_unit(incoming_message, MessageSegment)
     if "at_user_id" in result:
         return Message([
             MessageSegment.at(result["at_user_id"]),
@@ -566,9 +580,17 @@ def register_message_matcher(on_message, Message, MessageSegment):
         if result.get("repeat_action") in (RepeatAction.COPY_ORIGINAL, RepeatAction.TRIM_LAST):
             parts = _extract_text_parts(reply_message)
             if parts:
-                outbound_scan = _sensitive_filter.get_filter().scan("\n".join(parts))
-                if outbound_scan.blocked:
-                    _sensitive_filter.log_hits("repeat_output", str(group_id), outbound_scan)
+                sf = _sensitive_filter.get_filter()
+                joined_nl = "\n".join(parts)
+                joined_flat = "".join(parts)
+                scan_nl = sf.scan(joined_nl)
+                scan_flat = sf.scan(joined_flat) if joined_flat != joined_nl else scan_nl
+                if scan_nl.blocked or scan_flat.blocked:
+                    _sensitive_filter.log_hits(
+                        "repeat_output",
+                        str(group_id),
+                        scan_nl if scan_nl.blocked else scan_flat,
+                    )
                     remember_current_message()
                     return
         if not rate_limiter.allow(result["rate_limit_key"], user_id, group_id=group_id):

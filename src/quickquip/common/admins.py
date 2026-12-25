@@ -61,6 +61,64 @@ class ActorRole(IntEnum):
     GLOBAL_ADMIN = 3
 
 
+def parse_actor_role(
+    value: str | ActorRole | None,
+    *,
+    default: ActorRole = ActorRole.MEMBER,
+) -> ActorRole:
+    """将角色字符串或枚举解析为 :class:`ActorRole`，无法识别时回退 ``default``。"""
+    if isinstance(value, ActorRole):
+        return value
+    if not value:
+        return default
+    raw = str(value).strip().upper()
+    aliases = {
+        "MEMBER": ActorRole.MEMBER,
+        "GROUP_ADMIN": ActorRole.GROUP_ADMIN,
+        "ADMIN": ActorRole.GROUP_ADMIN,
+        "GROUP_OWNER": ActorRole.GROUP_OWNER,
+        "OWNER": ActorRole.GROUP_OWNER,
+        "GLOBAL_ADMIN": ActorRole.GLOBAL_ADMIN,
+    }
+    return aliases.get(raw, default)
+
+
+def can_mutate_sticky_item(
+    *,
+    actor_user_id: str,
+    actor_role: ActorRole,
+    owner_user_id: str,
+    origin_role: str,
+    legacy_min_role: ActorRole = ActorRole.GROUP_ADMIN,
+    origin: str = "",
+) -> bool:
+    """共享粘滞位授权判定：防止低权限角色覆写或删除高权限/他人的持久化对象。
+
+    规则：
+    - ``origin == "web"`` 或 ``origin_role == GLOBAL_ADMIN``：仅 ``GLOBAL_ADMIN`` 可改删；
+    - 无归属且来源角色未知的历史条目：按 ``legacy_min_role``（默认 ``GROUP_ADMIN``）保护；
+    - ``GROUP_ADMIN+`` 可改删不高于自身角色档位的条目；
+    - ``MEMBER`` 仅可改删自己创建且来源角色为 ``MEMBER``、非 Web 来源的条目。
+    """
+    parsed_origin = parse_actor_role(origin_role, default=ActorRole.MEMBER)
+    if origin == "web" or parsed_origin == ActorRole.GLOBAL_ADMIN:
+        target_role = ActorRole.GLOBAL_ADMIN
+    elif not owner_user_id and origin_role in ("", "unknown"):
+        target_role = legacy_min_role
+    else:
+        target_role = parsed_origin
+    if actor_role >= max(ActorRole.GROUP_ADMIN, target_role):
+        return True
+    if actor_role == ActorRole.MEMBER:
+        return (
+            bool(owner_user_id)
+            and str(actor_user_id) == str(owner_user_id)
+            and target_role == ActorRole.MEMBER
+            and origin != "web"
+        )
+    return False
+
+
 class AdminRegistry:
     """``config/admins.toml`` 的进程内缓存。
 

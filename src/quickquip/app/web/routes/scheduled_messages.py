@@ -82,6 +82,8 @@ def create_scheduled_message(body: ScheduledMessageCreate, request: Request):
             recurring=body.recurring,
             origin="web",
             run_at=body.run_at or "",
+            owner_user_id="",
+            origin_role="GLOBAL_ADMIN",
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
