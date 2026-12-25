@@ -100,7 +100,10 @@ class DrawSvgToolMixin:
                 is_error=True,
             )
 
-        visible_text = extract_visible_text(svg)
+        try:
+            visible_text = extract_visible_text(svg)
+        except SvgSanitizeError as exc:
+            return LLMToolOutput(content=f"SVG 未通过预检：{exc}", is_error=True)
         sensitive = _get_sensitive_filter()
         if sensitive.is_loaded:
             scan = sensitive.scan("\n".join(part for part in (visible_text, caption) if part))

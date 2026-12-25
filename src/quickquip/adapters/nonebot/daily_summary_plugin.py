@@ -135,7 +135,12 @@ async def send_daily_summary_now(
     )
     if before_generate is not None:
         await before_generate()
-    messages = chat_archive.read_window(group_key, start_dt.timestamp(), now.timestamp())
+    include_recalled = (
+        svc.is_recalled_visible(group_key) if hasattr(svc, "is_recalled_visible") else True
+    )
+    messages = chat_archive.read_window(
+        group_key, start_dt.timestamp(), now.timestamp(), include_recalled=include_recalled
+    )
     min_messages = svc.config.daily_summary.min_messages
     if len(messages) < min_messages:
         raise DailySummaryInsufficientMessagesError(len(messages), min_messages)

@@ -75,9 +75,19 @@ def setup(on_command) -> None:
         now = datetime.now(tz=_LOCAL_TZ)
         start_ts, end_ts, label = _time_window(subcommand, now)
 
+        from quickquip.app.message_pipeline import get_llm_service
+
+        svc = get_llm_service()
+        include_recalled = (
+            svc.is_recalled_visible(group_id) if hasattr(svc, "is_recalled_visible") else True
+        )
         # 词云口径剔除 bot 自身发言（bot 生成文本会污染热词）
         messages = chat_archive.read_window(
-            group_id, start_ts, end_ts, exclude_user_ids=bot_user_ids_from_env()
+            group_id,
+            start_ts,
+            end_ts,
+            exclude_user_ids=bot_user_ids_from_env(),
+            include_recalled=include_recalled,
         )
         if not messages:
             await cmd.finish(f"{label}暂无消息记录，无法生成词云。")

@@ -161,7 +161,12 @@ async def test_delete_other_group_job_rejected(tool_env):
 
 async def test_set_enabled_and_delete_own_group(tool_env):
     own = tool_env.store.add(
-        cron="0 9 * * *", group_ids=["100"], message="本群任务", origin="llm"
+        cron="0 9 * * *",
+        group_ids=["100"],
+        message="本群任务",
+        origin="llm",
+        owner_user_id="42",
+        origin_role="MEMBER",
     )
     svc = _FakeService()
     await svc._tool_manage_scheduled_messages(
@@ -179,7 +184,13 @@ async def test_set_enabled_and_delete_own_group(tool_env):
 async def test_set_enabled_requires_explicit_enabled(tool_env):
     """LLM 漏传 enabled 时必须报错，不得把停用任务静默翻回启用。"""
     own = tool_env.store.add(
-        cron="0 9 * * *", group_ids=["100"], message="本群任务", enabled=False, origin="llm"
+        cron="0 9 * * *",
+        group_ids=["100"],
+        message="本群任务",
+        enabled=False,
+        origin="llm",
+        owner_user_id="42",
+        origin_role="MEMBER",
     )
     svc = _FakeService()
     out = await svc._tool_manage_scheduled_messages(

@@ -162,6 +162,7 @@ class GroupHistoryConfig:
     """
 
     enabled: bool = False
+    recalled_visible_to_llm: bool = True
     investigation_provider_id: str = ""
     investigation_model: str = ""
     investigation_timeout_seconds: int = 240

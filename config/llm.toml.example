@@ -148,6 +148,9 @@ model = ""
 # 全局默认关闭；群内 /llm history on|off|reset 或 Web Admin“群 LLM”页设置的群级开关优先覆盖全局默认。
 [group_history]
 enabled = false
+# 已撤回消息在归档消费侧（历史查询、摘要、播报、词云、人物志、/find）是否可见；
+# 默认开启并显式标注 [已撤回]，群级可用 /llm recalled on|off|reset 或 Web Admin 覆盖。
+recalled_visible_to_llm = true
 # 专用历史调查子任务配置：investigation_provider_id 留空时跟随当前对话渠道；
 # investigation_model 留空时，未切换渠道则跟随当前对话模型，切换渠道则取目标渠道的 default_model。
 # 下方时限、模型调用次数与子任务内历史工具（搜索/阅读/计数）调用总次数均为单次调查的硬上限。

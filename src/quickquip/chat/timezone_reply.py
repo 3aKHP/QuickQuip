@@ -113,7 +113,7 @@ def _render_template(
     }
     try:
         return template.format(**context)
-    except (KeyError, ValueError, IndexError) as exc:
+    except (KeyError, ValueError, IndexError, AttributeError) as exc:
         logger.warning("timezone template format failed (%s): %r", exc, template)
         return (
             f"现在是北京时间{context['current_time']}，"

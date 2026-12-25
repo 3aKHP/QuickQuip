@@ -14,7 +14,7 @@ import logging
 import re
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +84,31 @@ def normalize_run_at(raw: str | None) -> str:
     if not text:
         return ""
     return parse_run_at(text).isoformat(timespec="seconds")
+
+
+def validate_min_cron_interval(cron_expr: str, min_seconds: int = 600) -> None:
+    """校验周期 cron 任务的最小触发间隔（默认 10 分钟 / 600 秒）。"""
+    validate_cron(cron_expr)
+    try:
+        from apscheduler.triggers.cron import CronTrigger
+    except ImportError:
+        return
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo(BEIJING_TIMEZONE)
+    trigger = CronTrigger.from_crontab(cron_expr.strip(), timezone=tz)
+    cursor = datetime.now(tz)
+    prev = trigger.get_next_fire_time(None, cursor)
+    if prev is None:
+        return
+    for _ in range(24):
+        nxt = trigger.get_next_fire_time(prev, prev + timedelta(seconds=1))
+        if nxt is None:
+            return
+        if (nxt - prev).total_seconds() < min_seconds:
+            minutes = max(1, min_seconds // 60)
+            raise ValueError(f"周期定时任务触发间隔不得小于 {minutes} 分钟")
+        prev = nxt
 
 
 def validate_one_off_schedule(cron_expr: str, run_at: str = "") -> None:
@@ -166,6 +191,9 @@ class ScheduledMessage:
     updated_at: str = ""
     # 可选的带年份定点触发时间（ISO 8601 北京时间）；仅 recurring=False 时有效（跨年一次性任务）。
     run_at: str = ""
+    # 粘滞位归属元数据：创建者 QQ 与创建时有效角色名（空值表示历史条目）。
+    owner_user_id: str = ""
+    origin_role: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -206,6 +234,8 @@ class ScheduledMessage:
             created_at=str(data.get("created_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
             run_at=run_at,
+            owner_user_id=str(data.get("owner_user_id") or ""),
+            origin_role=str(data.get("origin_role") or ""),
         )
 
 
@@ -311,6 +341,8 @@ class ScheduledMessageStore:
         recurring: bool = True,
         origin: str = "web",
         run_at: str = "",
+        owner_user_id: str = "",
+        origin_role: str = "",
     ) -> ScheduledMessage:
         validate_cron(cron)
         normalized_run_at = "" if recurring else normalize_run_at(run_at)
@@ -337,6 +369,8 @@ class ScheduledMessageStore:
                 created_at=now,
                 updated_at=now,
                 run_at=normalized_run_at,
+                owner_user_id=str(owner_user_id or ""),
+                origin_role=str(origin_role or ""),
             )
             jobs.append(job)
             self._save_unlocked(jobs)
@@ -350,6 +384,8 @@ class ScheduledMessageStore:
         "kind",
         "recurring",
         "run_at",
+        "origin_role",
+        "origin",
     }
 
     def _update_locked(
@@ -359,6 +395,8 @@ class ScheduledMessageStore:
         data.update(effective)
         data["updated_at"] = datetime.now().isoformat(timespec="seconds")
         updated = ScheduledMessage.from_dict(data)
+        if not updated.recurring and ({"cron", "recurring", "run_at"} & effective.keys()):
+            validate_one_off_schedule(updated.cron, updated.run_at)
         jobs[index] = updated
         self._save_unlocked(jobs)
         return updated

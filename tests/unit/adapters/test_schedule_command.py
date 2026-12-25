@@ -176,7 +176,14 @@ async def test_del_other_group_task_rejected(cmd_setup):
 @pytest.mark.asyncio
 async def test_del_own_group_task_success(cmd_setup):
     store, cmd = cmd_setup
-    job = store.add(cron="0 9 * * *", group_ids=["10001"], message="本群消息")
+    job = store.add(
+        cron="0 9 * * *",
+        group_ids=["10001"],
+        message="本群消息",
+        origin="command",
+        owner_user_id="42",
+        origin_role="GROUP_ADMIN",
+    )
 
     await _run(cmd, _FakeEvent(f"/schedule del {job.id}"))
 
@@ -186,7 +193,14 @@ async def test_del_own_group_task_success(cmd_setup):
 @pytest.mark.asyncio
 async def test_on_off_toggle_and_idempotent(cmd_setup):
     store, cmd = cmd_setup
-    job = store.add(cron="0 9 * * *", group_ids=["10001"], message="本群消息")
+    job = store.add(
+        cron="0 9 * * *",
+        group_ids=["10001"],
+        message="本群消息",
+        origin="command",
+        owner_user_id="42",
+        origin_role="GROUP_ADMIN",
+    )
 
     await _run(cmd, _FakeEvent(f"/schedule off {job.id}"))
     assert store.get(job.id).enabled is False

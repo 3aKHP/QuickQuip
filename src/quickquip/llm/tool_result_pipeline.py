@@ -81,7 +81,7 @@ def _scrub_result_strings(value: Any, sensitive: SensitiveFilter) -> Any:
 
 
 def _decode_result_content(content: str) -> tuple[str | dict | list, list[Any]]:
-    if not content.lstrip().startswith(("{", "[")):
+    if not content.lstrip().startswith(("{", "[", '"')):
         return content, []
 
     overwritten: list[Any] = []
@@ -156,7 +156,18 @@ class ToolResultPipeline:
         sensitive = self._sensitive
         if sensitive is None or not sensitive.is_loaded:
             return None
-        args_scan = sensitive.scan(call.arguments_json or "")
+        raw_args = call.arguments_json or ""
+        decoded, overwritten = _decode_result_content(raw_args)
+        hits = list(sensitive.scan(raw_args).hits)
+        if isinstance(decoded, (dict, list)) or (isinstance(decoded, str) and decoded != raw_args):
+            seen = {(h.word_hash, h.severity, h.category) for h in hits}
+            for value in _result_strings((decoded, overwritten)):
+                for hit in sensitive.scan(value).hits:
+                    key = (hit.word_hash, hit.severity, hit.category)
+                    if key not in seen:
+                        hits.append(hit)
+                        seen.add(key)
+        args_scan = ScanResult(hits)
         if args_scan.hits:
             _log_sensitive_hits(
                 f"tool_args:{call.name}", self._scope_key, args_scan,

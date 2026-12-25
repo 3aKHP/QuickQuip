@@ -137,9 +137,11 @@ def _clean_entries(
     stats: dict,
     identity_resolver: Callable[[str], str] | None = None,
 ) -> list[_Entry]:
+    from quickquip.chat.archive import format_archive_message_text
+
     entries: list[_Entry] = []
     for entry in sorted(messages, key=lambda e: float(e.get("ts") or 0)):
-        text = _fold_ws(entry.get("text", ""))
+        text = _fold_ws(format_archive_message_text(entry))
         if not text:
             stats["messages_skipped"] += 1
             continue

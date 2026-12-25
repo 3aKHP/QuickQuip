@@ -204,12 +204,12 @@ def _segment_snapshot(message):
     return [(segment.type, dict(segment.data)) for segment in message]
 
 
-def test_repeat_original_preserves_all_message_segment_types():
+def test_repeat_original_preserves_allowlisted_segments_and_blocks_rich():
     incoming = Message([
         MessageSegment.at(10001),
         MessageSegment.face(264),
         MessageSegment.image("same.jpg"),
-        MessageSegment("marketface", {"id": "custom-1"}),
+        MessageSegment.text("hi"),
     ])
     before = _segment_snapshot(incoming)
 
@@ -225,6 +225,18 @@ def test_repeat_original_preserves_all_message_segment_types():
     assert _segment_snapshot(incoming) == before
     assert reply is not incoming
     assert all(left is not right for left, right in zip(reply, incoming))
+
+    for unsafe_type in ("marketface", "json", "xml", "markdown", "forward", "node", "record"):
+        unsafe = Message([MessageSegment(unsafe_type, {"data": "x"})])
+        assert (
+            gm._build_rule_reply_message(
+                {"repeat_action": RepeatAction.COPY_ORIGINAL, "reply": "safe preview"},
+                unsafe,
+                Message,
+                MessageSegment,
+            )
+            is None
+        )
 
 
 @pytest.mark.parametrize(

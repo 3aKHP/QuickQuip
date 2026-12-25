@@ -20,7 +20,7 @@ def _patch_period_deps(monkeypatch, *, msg_count: int = 50, stats=None):
 
     counts = _Counts()
 
-    def fake_read_window(gid, start_ts, end_ts):
+    def fake_read_window(gid, start_ts, end_ts, **_kw):
         counts.read += 1
         return [
             {"ts": float(start_ts) + i, "user_id": str(i % 5), "raw": f"msg{i}"}

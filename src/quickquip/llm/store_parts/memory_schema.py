@@ -11,26 +11,48 @@ def migrate_memory_entries(conn) -> None:
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     columns = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
-    # writer 与本次数据转换在同一事务提交，存在即表示此代迁移已完成。
-    if "writer" in columns:
-        return
-    definitions = {
-        "title": "TEXT NOT NULL DEFAULT ''",
-        "description": "TEXT NOT NULL DEFAULT ''",
-        "version": "INTEGER NOT NULL DEFAULT 1",
-        "source_role": "TEXT NOT NULL DEFAULT 'unknown'",
-        "source_user_id": "TEXT",
-        "source_message_id": "TEXT",
-        "writer": "TEXT NOT NULL DEFAULT 'legacy'",
+    if "writer" not in columns:
+        definitions = {
+            "title": "TEXT NOT NULL DEFAULT ''",
+            "description": "TEXT NOT NULL DEFAULT ''",
+            "version": "INTEGER NOT NULL DEFAULT 1",
+            "source_role": "TEXT NOT NULL DEFAULT 'unknown'",
+            "source_user_id": "TEXT",
+            "source_message_id": "TEXT",
+            "writer": "TEXT NOT NULL DEFAULT 'legacy'",
+        }
+        for name, definition in definitions.items():
+            if name not in columns:
+                conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {definition}")
+        for row in conn.execute("SELECT id, content FROM memories WHERE title=''").fetchall():
+            title, description = derive_metadata(row["content"])
+            conn.execute(
+                "UPDATE memories SET title=?, description=? WHERE id=?",
+                (title, description, row["id"]),
+            )
+        migrated = conn.execute("UPDATE memories SET scope='group' WHERE scope='user'").rowcount
+        if migrated:
+            logger.info("迁移 %d 条成员记忆为会话共享", migrated)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+
+    sticky_definitions = {
+        "owner_user_id": "TEXT NOT NULL DEFAULT ''",
+        "origin_role": "TEXT NOT NULL DEFAULT 'unknown'",
+        "origin_group_id": "TEXT NOT NULL DEFAULT ''",
     }
-    for name, definition in definitions.items():
+    added_sticky = False
+    for name, definition in sticky_definitions.items():
         if name not in columns:
             conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {definition}")
-    for row in conn.execute("SELECT id, content FROM memories WHERE title=''").fetchall():
-        title, description = derive_metadata(row["content"])
+            added_sticky = True
+    if added_sticky:
         conn.execute(
-            "UPDATE memories SET title=?, description=? WHERE id=?", (title, description, row["id"])
+            "UPDATE memories SET "
+            "owner_user_id = COALESCE(source_user_id, ''), "
+            "origin_group_id = group_id, "
+            "origin_role = CASE "
+            "  WHEN writer = 'web' THEN 'GLOBAL_ADMIN' "
+            "  WHEN writer = 'command' AND source_role = 'unknown' THEN 'GROUP_ADMIN' "
+            "  ELSE source_role "
+            "END"
         )
-    migrated = conn.execute("UPDATE memories SET scope='group' WHERE scope='user'").rowcount
-    if migrated:
-        logger.info("迁移 %d 条成员记忆为会话共享", migrated)

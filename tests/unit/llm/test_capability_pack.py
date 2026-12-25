@@ -240,7 +240,7 @@ def test_hide_from_main_keeps_other_mcp(service):
     ),
     ({"pack": "missing", "task": "look"}, TriggerKind.PRIVATE_DIRECT, "unknown_pack"),
     ({"pack": "off", "task": "look"}, TriggerKind.GROUP_DIRECT, "pack_disabled"),
-    ({"pack": "offline", "task": "look"}, TriggerKind.SCHEDULED_LLM, "pack_unavailable"),
+    ({"pack": "offline", "task": "look"}, TriggerKind.SCHEDULED_LLM, "passive_forbidden"),
     ({"pack": "wiki", "task": "look"}, TriggerKind.GROUP_PASSIVE, "passive_forbidden"),
     ({"pack": "wiki", "task": "look"}, TriggerKind.BOREDOM, "passive_forbidden"),
 ])

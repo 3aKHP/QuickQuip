@@ -274,6 +274,9 @@ _BUILTIN_RATE_LIMIT_RULES: dict[str, dict] = {
     "awakening_boredom": {"global_limit": 3, "user_limit": 1, "scope": "global"},
     "awakening_relevance": {"global_limit": 6, "user_limit": 3, "scope": "global"},
     "awakening_qa": {"global_limit": 6, "user_limit": 3, "scope": "global"},
+    "scheduled_llm": {"global_limit": 6, "user_limit": 6, "window": 60},
+    "profile": {"global_limit": 4, "user_limit": 1, "window": 120},
+    "find": {"global_limit": 12, "user_limit": 4, "window": 60},
 }
 
 RATE_LIMIT_RULES: dict[str, dict] = dict(_BUILTIN_RATE_LIMIT_RULES)

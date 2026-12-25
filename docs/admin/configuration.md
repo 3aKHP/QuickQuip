@@ -266,6 +266,7 @@
 | 键名 | 说明 | 默认值 |
 |----|------|--------|
 | `enabled` | 全局默认开关；群级显式开关优先覆盖本值 | `false` |
+| `recalled_visible_to_llm` | 归档消费侧（历史查询、摘要、播报、词云、人物志、`/find`）是否展示已撤回消息；开启时显式标注 `[已撤回]`，群级 `/llm recalled on|off|reset` 或 Web Admin“群 LLM”页优先覆盖 | `true` |
 | `investigation_provider_id` | 调查执行器专用渠道；留空时跟随当前对话渠道 | `""` |
 | `investigation_model` | 调查执行器专用模型；留空时，未切换渠道则跟随当前对话模型，指定其他渠道则使用该渠道的默认模型 | `""` |
 | `investigation_timeout_seconds` | 调查子任务总时限（1–3600 秒，含排队与报告） | `240` |

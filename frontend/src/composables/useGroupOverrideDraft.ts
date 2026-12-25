@@ -9,7 +9,7 @@ import type {
 /** 可编辑字段表：草稿/原始快照/diff 的键集合唯一来源 */
 export const GROUP_OVERRIDE_FIELDS: readonly GroupOverrideField[] = [
   'enabled', 'memory_enabled', 'auto_memory_enabled', 'agent_delivery_intermediate_enabled', 'agent_delivery_final_enabled', 'provider_id', 'model', 'persona_id',
-  'trigger_prefix', 'allow_prefix', 'allow_at', 'history_limit', 'history_enabled', 'reasoning_effort',
+  'trigger_prefix', 'allow_prefix', 'allow_at', 'history_limit', 'history_enabled', 'recalled_visible_to_llm', 'reasoning_effort',
 ]
 
 const FIELDS = GROUP_OVERRIDE_FIELDS
@@ -21,7 +21,7 @@ function emptyDraft(): GroupOverrideDraft {
     agent_delivery_intermediate_enabled: null, agent_delivery_final_enabled: null,
     provider_id: null, model: null, persona_id: null, trigger_prefix: null,
     allow_prefix: null, allow_at: null, history_limit: null,
-    history_enabled: null, reasoning_effort: null,
+    history_enabled: null, recalled_visible_to_llm: null, reasoning_effort: null,
   }
 }
 

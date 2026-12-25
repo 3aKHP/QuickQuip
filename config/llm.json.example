@@ -379,6 +379,7 @@
     },
     "group_history": {
       "enabled": false,
+      "recalled_visible_to_llm": true,
       "investigation_provider_id": "",
       "investigation_model": "",
       "investigation_timeout_seconds": 240,

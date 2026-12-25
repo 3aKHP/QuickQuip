@@ -206,6 +206,12 @@ class _StoreBase:
                     enabled    INTEGER NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS group_recalled_visibility_flags (
+                    group_id   TEXT PRIMARY KEY,
+                    enabled    INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             # Serialize column discovery and ALTER for concurrent Bot/Web upgrades.
@@ -277,6 +283,56 @@ class _StoreBase:
             with self._connect() as conn:
                 rows = conn.execute(
                     "SELECT group_id, enabled FROM group_history_flags"
+                ).fetchall()
+            return {row["group_id"]: bool(row["enabled"]) for row in rows}
+        except sqlite3.Error:
+            return {}
+
+    # ── 已撤回消息归档可见性开关：None 继承 [group_history].recalled_visible_to_llm ──
+
+    def get_group_recalled_visibility_flag(self, group_id: int | str) -> bool | None:
+        if self._unavailable:
+            return None
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT enabled FROM group_recalled_visibility_flags WHERE group_id = ?",
+                    (str(group_id),),
+                ).fetchone()
+            return None if row is None else bool(row["enabled"])
+        except sqlite3.Error:
+            return None
+
+    def set_group_recalled_visibility_flag(
+        self, group_id: int | str, enabled: bool | None
+    ) -> None:
+        if self._unavailable:
+            raise RuntimeError("LLMStore 数据库不可用")
+        key = str(group_id)
+        with self._connect() as conn:
+            if enabled is None:
+                conn.execute(
+                    "DELETE FROM group_recalled_visibility_flags WHERE group_id = ?",
+                    (key,),
+                )
+                return
+            conn.execute(
+                """
+                INSERT INTO group_recalled_visibility_flags (group_id, enabled, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    enabled = excluded.enabled, updated_at = excluded.updated_at
+                """,
+                (key, 1 if enabled else 0, _utc_now()),
+            )
+
+    def list_group_recalled_visibility_flags(self) -> dict[str, bool]:
+        if self._unavailable:
+            return {}
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT group_id, enabled FROM group_recalled_visibility_flags"
                 ).fetchall()
             return {row["group_id"]: bool(row["enabled"]) for row in rows}
         except sqlite3.Error:

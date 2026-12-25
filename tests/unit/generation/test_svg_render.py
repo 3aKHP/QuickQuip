@@ -4,7 +4,7 @@ import io
 
 import pytest
 
-from quickquip.generation.svg import SvgRenderError, SvgSanitizeError, render_svg_to_png
+from quickquip.generation.svg import SvgSanitizeError, render_svg_to_png
 
 _GOOD_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60">
 <rect width="120" height="60" fill="#4e79a7"/>
@@ -47,7 +47,9 @@ async def test_render_lenient_mode_clamps():
 
 
 async def test_render_propagates_worker_error():
-    with pytest.raises(SvgRenderError):
+    from quickquip.generation.svg import SvgSanitizeError
+
+    with pytest.raises(SvgSanitizeError):
         await render_svg_to_png("这不是一段 SVG 文档")
 
 

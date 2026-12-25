@@ -23,8 +23,10 @@ from quickquip.app.message_pipeline import (
     get_llm_service,
     get_sender_identity_sources,
     group_quote_store,
+    rate_limiter,
     stats_tracker,
 )
+from quickquip.chat.archive import format_archive_message_text
 from quickquip.chat.group_quotes import resolve_quote_display_name
 from quickquip.llm.persona_compiler import render_persona_for_task
 from quickquip.llm.profile import generate_profile
@@ -105,6 +107,8 @@ def register_history_commands(on_command, Message, MessageSegment) -> None:
             )
 
         group_id = event.group_id
+        if not rate_limiter.allow("profile", event.user_id, group_id=group_id):
+            await profile_cmd.finish(MessageSegment.text("人物志生成过于频繁，请稍后再试"))
         profile_mode = _parse_profile_mode(str(event.get_message()))
         group_stats = stats_tracker.get_stats(group_id)
         target_name = identities.snapshot(group_id).name(target_user_id)
@@ -133,6 +137,9 @@ def register_history_commands(on_command, Message, MessageSegment) -> None:
         system_prompt = "\n\n".join(system_parts)
 
         now = time()
+        include_recalled = (
+            svc.is_recalled_visible(group_id) if hasattr(svc, "is_recalled_visible") else True
+        )
         try:
             memories_raw, all_msgs = await asyncio.gather(
                 asyncio.to_thread(
@@ -141,13 +148,16 @@ def register_history_commands(on_command, Message, MessageSegment) -> None:
                     str(target_user_id),
                     limit=profile_mode.memory_limit,
                 ),
-                asyncio.to_thread(chat_archive.read_all, group_id)
+                asyncio.to_thread(
+                    chat_archive.read_all, group_id, include_recalled=include_recalled
+                )
                 if profile_mode.full_records
                 else asyncio.to_thread(
                     chat_archive.read_window,
                     group_id,
                     now - (profile_mode.read_days or 7) * 86400,
                     now,
+                    include_recalled=include_recalled,
                 ),
             )
         except Exception:
@@ -204,9 +214,20 @@ def register_history_commands(on_command, Message, MessageSegment) -> None:
         if not keyword:
             await find_cmd.finish(MessageSegment.text("用法：/find <关键词>"))
         group_id = event.group_id
+        if not rate_limiter.allow("find", event.user_id, group_id=group_id):
+            await find_cmd.finish(MessageSegment.text("搜索过于频繁，请稍后再试"))
+        _ensure_llm_bindings()
+        svc = get_llm_service()
+        include_recalled = (
+            svc.is_recalled_visible(group_id) if hasattr(svc, "is_recalled_visible") else True
+        )
         now = time()
         messages = await asyncio.to_thread(
-            chat_archive.read_window, group_id, now - 30 * 86400, now
+            chat_archive.read_window,
+            group_id,
+            now - 30 * 86400,
+            now,
+            include_recalled=include_recalled,
         )
         snapshot = identities.snapshot(group_id)
         hits = await asyncio.to_thread(_find_hits, messages, keyword, snapshot)
@@ -223,7 +244,8 @@ def register_history_commands(on_command, Message, MessageSegment) -> None:
         lines = [header]
         for m in shown:
             ts = datetime.fromtimestamp(m["ts"]).strftime("%m-%d %H:%M")
-            text = render(legacy(m.get("text", "")), snapshot)
+            rendered = render(legacy(m.get("text", "")), snapshot)
+            text = format_archive_message_text({**m, "text": rendered})
             if len(text) > 50:
                 text = text[:50] + "…"
             lines.append(f"[{ts}] {snapshot.name(m.get('user_id'), m.get('sender', ''))}: {text}")

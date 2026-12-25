@@ -218,6 +218,9 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
         if tokens[:2] == ["history", "status"]:
             await llm_cmd.finish(svc.format_history_status(chat_id, chat_type=chat_type))
 
+        if tokens == ["recalled"] or tokens[:2] == ["recalled", "status"]:
+            await llm_cmd.finish(svc.format_recalled_status(chat_id, chat_type=chat_type))
+
         if tokens[:1] == ["effort"]:
             # 查询无门槛；变更走内联管理门（probe 先例），早于下方的总闸门。
             action = tokens[1].lower() if len(tokens) >= 2 else "status"
@@ -385,6 +388,20 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
                 await llm_cmd.finish("群聊历史查询仅支持群聊使用")
             svc.set_group_history_enabled(chat_id, None)
             await llm_cmd.finish(svc.format_history_status(chat_id, chat_type=chat_type))
+
+        if tokens[:1] == ["recalled"] and len(tokens) >= 2:
+            if chat_type != "group":
+                await llm_cmd.finish("已撤回消息可见性仅支持群聊设置")
+            action = tokens[1].lower()
+            if action == "on":
+                svc.set_group_recalled_visible(chat_id, True)
+            elif action == "off":
+                svc.set_group_recalled_visible(chat_id, False)
+            elif action == "reset":
+                svc.set_group_recalled_visible(chat_id, None)
+            else:
+                await llm_cmd.finish("用法：/llm recalled status|on|off|reset")
+            await llm_cmd.finish(svc.format_recalled_status(chat_id, chat_type=chat_type))
 
         if tokens[:2] == ["memory", "on"]:
             svc.set_chat_memory_enabled(chat_id, True, chat_type=chat_type)

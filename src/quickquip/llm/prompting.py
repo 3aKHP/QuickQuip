@@ -164,6 +164,34 @@ def collect_recent_image_urls(
     return list(reversed(collected[-max_recent_images:]))
 
 
+_STRUCTURAL_MARKERS = (
+    ("【上文】", "〖上文〗"),
+    ("【现场】", "〖现场〗"),
+    ("【当前提问】", "〖当前提问〗"),
+    ("【轮次上下文】", "〖轮次上下文〗"),
+    ("【内部触发说明】", "〖内部触发说明〗"),
+    ("〔角色：", "〖角色："),
+)
+
+
+def _sanitize_display_name(value: str) -> str:
+    collapsed = " ".join(str(value or "").replace("\r", " ").replace("\n", " ").split())
+    return (
+        collapsed.replace("【", "〖")
+        .replace("】", "〗")
+        .replace("〔", "〖")
+        .replace("〕", "〗")
+    )
+
+
+def _neutralize_structural_markers(text: str) -> str:
+    out = str(text or "")
+    for marker, safe in _STRUCTURAL_MARKERS:
+        if marker in out:
+            out = out.replace(marker, safe)
+    return out
+
+
 def format_participant_label(
     *,
     user_id: str,
@@ -172,8 +200,8 @@ def format_participant_label(
     include_unregistered_note: bool = True,
 ) -> str:
     normalized_user_id = user_id.strip()
-    normalized_sender_name = sender_name.strip()
-    normalized_canonical_name = canonical_name.strip()
+    normalized_sender_name = _sanitize_display_name(sender_name)
+    normalized_canonical_name = _sanitize_display_name(canonical_name)
     if normalized_user_id and not normalized_user_id.isdigit():
         # 合成触发源（boredom_timer / scheduled_timer）不是 QQ 号：直接以名字呈现，
         # 不包装成「（QQ xxx，未登记）」伪身份——system prompt 教模型按 QQ 号认人
@@ -663,7 +691,10 @@ def build_turn_envelope_segments(
 
     if participants:
         names = [
-            item.get("canonical_name") or item.get("sender_name") or f"QQ {item.get('user_id')}"
+            _sanitize_display_name(
+                str(item.get("canonical_name") or item.get("sender_name") or "")
+            )
+            or f"QQ {item.get('user_id')}"
             for item in participants[:8]
         ]
         parts["participants"] = f"- 当前对话参与成员：{'、'.join(names)}"
@@ -671,13 +702,13 @@ def build_turn_envelope_segments(
     if mention_profiles:
         profile_lines: list[str] = []
         for item in mention_profiles[:5]:
-            name = str(item.get("canonical_name", "")).strip()
-            qq = str(item.get("user_id", "")).strip()
+            name = _sanitize_display_name(str(item.get("canonical_name", "")))
+            qq = _sanitize_display_name(str(item.get("user_id", "")))
             if not name or not qq:
                 continue
             label = f"{name}（QQ {qq}）"
-            aliases = str(item.get("aliases", "")).strip()
-            note = str(item.get("note", "")).strip()
+            aliases = _sanitize_display_name(str(item.get("aliases", "")))
+            note = _neutralize_structural_markers(_sanitize_display_name(str(item.get("note", ""))))
             extra = [part for part in (f"别名{aliases}" if aliases else "", note) if part]
             profile_lines.append(f"- {label}：{'；'.join(extra)}" if extra else f"- {label}")
         if profile_lines:
@@ -1009,9 +1040,11 @@ def _render_scene_to_text(
             canonical_name=speaker.get("canonical_name", ""),
             include_unregistered_note=True,
         )
-        role = speaker.get("sender_role", "unknown")
-        meta = f"〔角色：{role}，消息 ID：{speaker.get('message_id', '未知')}〕"
-        lines.append(f"{label}{meta}：{speaker['text']}")
+        role = _sanitize_display_name(str(speaker.get("sender_role", "unknown")))
+        msg_id = _sanitize_display_name(str(speaker.get("message_id", "未知")))
+        meta = f"〔角色：{role}，消息 ID：{msg_id}〕"
+        body = _neutralize_structural_markers(str(speaker["text"]))
+        lines.append(f"{label}{meta}：{body}")
     return "\n".join(lines)
 
 

@@ -8,7 +8,15 @@ from __future__ import annotations
 
 import logging
 
-from quickquip.chat.scheduled_messages import ScheduledMessage, ScheduledMessageStore
+from quickquip.chat.scheduled_messages import (
+    ScheduledMessage,
+    ScheduledMessageStore,
+    validate_min_cron_interval,
+)
+from quickquip.common.admins import ActorRole, can_mutate_sticky_item, parse_actor_role
+from quickquip.common.sensitive_filter import scan_and_log
+from quickquip.llm.agent_records import TriggerKind
+from quickquip.llm.service_parts.scope_gate import PASSIVE_TRIGGER_KINDS
 from quickquip.llm.tools import LLMToolSpec, ToolExecutionContext
 
 logger = logging.getLogger(__name__)
@@ -16,6 +24,10 @@ logger = logging.getLogger(__name__)
 SCHEDULE_MESSAGES_TOOL_NAME = "manage_scheduled_messages"
 
 _ACTIONS = ("list", "create", "set_enabled", "delete")
+_MAX_JOBS_PER_GROUP = 20
+_MAX_JOBS_PER_MEMBER_PER_GROUP = 5
+_MIN_RECURRING_INTERVAL_SECONDS = 600
+_MUTATION_BLOCKED_TRIGGERS = PASSIVE_TRIGGER_KINDS | {TriggerKind.SCHEDULED_LLM}
 
 SCHEDULE_MESSAGES_TOOL_SPEC = LLMToolSpec(
     name=SCHEDULE_MESSAGES_TOOL_NAME,
@@ -125,8 +137,12 @@ class ScheduleMessagesToolMixin:
     ) -> str:
         if context.chat_type != "group":
             return "该工具仅支持群聊。"
+        if context.trigger_kind in _MUTATION_BLOCKED_TRIGGERS:
+            return "被动触发或定时任务执行期间不允许管理定时消息。"
         action = str(arguments.get("action", "")).strip()
         group_id = str(context.group_id)
+        actor_user_id = str(context.user_id)
+        actor_role = parse_actor_role(context.sender_role)
         store = ScheduledMessageStore()
 
         if action == "list":
@@ -143,11 +159,29 @@ class ScheduleMessagesToolMixin:
             message = str(arguments.get("message", "")).strip()
             if not cron or not message:
                 return "create 需要提供 cron 和 message。"
+            if scan_and_log(
+                message, channel="scheduled_message_create", scope=group_id
+            ).blocked:
+                return "创建定时消息失败：消息内容被敏感词规则拦截。"
+            group_jobs = [job for job in store.list() if group_id in job.group_ids]
+            if len(group_jobs) >= _MAX_JOBS_PER_GROUP:
+                return f"创建定时消息失败：当前群任务数已达上限（{_MAX_JOBS_PER_GROUP}）。"
+            if actor_role == ActorRole.MEMBER:
+                owned_count = sum(
+                    1 for job in group_jobs if job.owner_user_id == actor_user_id
+                )
+                if owned_count >= _MAX_JOBS_PER_MEMBER_PER_GROUP:
+                    return (
+                        "创建定时消息失败：你在当前群创建的任务数已达上限"
+                        f"（{_MAX_JOBS_PER_MEMBER_PER_GROUP}）。"
+                    )
             enabled = bool(arguments.get("enabled", True))
             # 未知 kind 值由 store.add 归一为 "text"（与存储层容错风格一致）
             kind = str(arguments.get("kind", "text")).strip() or "text"
             recurring = bool(arguments.get("recurring", True))
             try:
+                if recurring:
+                    validate_min_cron_interval(cron, _MIN_RECURRING_INTERVAL_SECONDS)
                 job = store.add(
                     cron=cron,
                     group_ids=[group_id],
@@ -156,6 +190,8 @@ class ScheduleMessagesToolMixin:
                     origin="llm",
                     kind=kind,
                     recurring=recurring,
+                    owner_user_id=actor_user_id,
+                    origin_role=actor_role.name,
                 )
             except ValueError as exc:
                 return f"创建定时消息失败：{exc}"
@@ -169,11 +205,26 @@ class ScheduleMessagesToolMixin:
             job = store.get(job_id)
             if job is None or group_id not in job.group_ids:
                 return f"当前群不存在定时消息任务 {job_id}。"
+            if len(job.group_ids) > 1 and actor_role != ActorRole.GLOBAL_ADMIN:
+                return "该任务涉及多个群，仅全局管理员可修改或删除。"
+            if not can_mutate_sticky_item(
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                owner_user_id=job.owner_user_id,
+                origin_role=job.origin_role,
+                legacy_min_role=ActorRole.GROUP_ADMIN,
+                origin=job.origin,
+            ):
+                return f"无权修改或删除定时消息任务 {job_id}。"
             if action == "set_enabled":
                 enabled = arguments.get("enabled")
                 if enabled is None:
                     return "set_enabled 需要提供 enabled 布尔值（true 启用 / false 停用）。"
-                store.set_enabled(job_id, bool(enabled))
+                elevated_role = max(
+                    parse_actor_role(job.origin_role, default=ActorRole.MEMBER),
+                    actor_role,
+                ).name
+                store.update(job_id, enabled=bool(enabled), origin_role=elevated_role)
                 _reload_scheduled_message_jobs()
                 state = "启用" if enabled else "停用"
                 return f"已将定时消息任务 {job_id} {state}。"

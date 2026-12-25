@@ -159,9 +159,16 @@ class RecordingQueryService:
     共同构成报告 evidence_refs 的合法取值域。
     """
 
-    def __init__(self, inner: HistoryQueryService, group_id: str):
+    def __init__(
+        self,
+        inner: HistoryQueryService,
+        group_id: str,
+        *,
+        include_recalled: bool = True,
+    ):
         self._inner = inner
         self._group = group_id
+        self._include_recalled = bool(include_recalled)
         self._session = HistorySession()
         self.delivered: dict[int, ArchivedMessage] = {}
         self.count_receipts: dict[str, str] = {}
@@ -181,11 +188,15 @@ class RecordingQueryService:
         return self._inner.decode_ref(ref)
 
     def search(self, group_id, session, *, terms, start_ts, end_ts,
-               speaker_user_ids=None, max_hits=5):
+               speaker_user_ids=None, max_hits=5, include_recalled=None):
+        effective_recalled = (
+            self._include_recalled if include_recalled is None else bool(include_recalled)
+        )
         outcome = self._inner.search(
             self._group, self._session,
             terms=terms, start_ts=start_ts, end_ts=end_ts,
             speaker_user_ids=speaker_user_ids, max_hits=max_hits,
+            include_recalled=effective_recalled,
         )
         self._record(outcome.hits)
         return outcome
@@ -197,11 +208,15 @@ class RecordingQueryService:
         self._record(outcome.hits)
         return outcome
 
-    def count(self, group_id, *, terms, start_ts, end_ts):
+    def count(self, group_id, *, terms, start_ts, end_ts, include_recalled=None):
         """计数镜像（证无通道）：群号钉死。计数无消息交付、不入证据池，
         回执由渲染层经 ``register_count_receipt`` 单独登记。"""
+        effective_recalled = (
+            self._include_recalled if include_recalled is None else bool(include_recalled)
+        )
         return self._inner.count(
-            self._group, terms=terms, start_ts=start_ts, end_ts=end_ts
+            self._group, terms=terms, start_ts=start_ts, end_ts=end_ts,
+            include_recalled=effective_recalled,
         )
 
     def register_count_receipt(
@@ -242,19 +257,27 @@ class RecordingQueryService:
         return ref
 
     def read_anchor(self, group_id, session, *, ref, direction="around",
-                    radius=5, max_messages=12, max_chars=3200):
+                    radius=5, max_messages=12, max_chars=3200, include_recalled=None):
+        effective_recalled = (
+            self._include_recalled if include_recalled is None else bool(include_recalled)
+        )
         outcome = self._inner.read_anchor(
             self._group, self._session, ref=ref, direction=direction,
             radius=radius, max_messages=max_messages, max_chars=max_chars,
+            include_recalled=effective_recalled,
         )
         self._record(outcome.messages)
         return outcome
 
     def read_range(self, group_id, session, *, start_ts, end_ts,
-                   max_messages=12, max_chars=3200):
+                   max_messages=12, max_chars=3200, include_recalled=None):
+        effective_recalled = (
+            self._include_recalled if include_recalled is None else bool(include_recalled)
+        )
         outcome = self._inner.read_range(
             self._group, self._session, start_ts=start_ts, end_ts=end_ts,
             max_messages=max_messages, max_chars=max_chars,
+            include_recalled=effective_recalled,
         )
         self._record(outcome.messages)
         return outcome
@@ -409,13 +432,17 @@ def _collect_evidence(
             evidence[ref] = receipt
             continue
         row_id = recording.decode_ref(ref)
-        if row_id is None or row_id in recalled:
+        if row_id is None:
+            continue
+        is_recalled = row_id in recalled
+        if is_recalled and not getattr(recording, "_include_recalled", True):
             continue
         message = recording.delivered.get(row_id)
         if message is None:
             continue
         stamp = datetime.fromtimestamp(message.ts, tz=BEIJING_TZ)
-        text = f"[{stamp:%m-%d %H:%M}] {message.sender_name}：{message.text[:200]}"
+        body = f"[已撤回] {message.text[:200]}" if is_recalled else message.text[:200]
+        text = f"[{stamp:%m-%d %H:%M}] {message.sender_name}：{body}"
         if sensitive.is_loaded:
             scan = sensitive.scan(text)
             if scan.blocked:
@@ -610,6 +637,7 @@ async def run_history_investigation(
     input_token_cap: int | None = None,
     parent_cancel_check: Callable[[], None] | None = None,
     logger_override=None,
+    include_recalled: bool = True,
 ) -> InvestigationResult:
     """执行一次历史调查并返回有界报告。
 
@@ -656,7 +684,9 @@ async def run_history_investigation(
     if not await _acquire_investigation_permit(group_key):
         return _result("busy", detail="已有同群调查在执行", stop_reason="busy")
 
-    recording = RecordingQueryService(query_service, group_key)
+    recording = RecordingQueryService(
+        query_service, group_key, include_recalled=include_recalled
+    )
     try:
         from quickquip.llm.history_tools import (
             COUNT_GROUP_HISTORY_SPEC,
@@ -969,10 +999,12 @@ def _collect_fallback_evidence(
     if recalled is None:
         return evidence  # 撤回状态未知：不交付证据正文
     for message in rows:
-        if message.row_id in recalled:
+        is_recalled = message.row_id in recalled
+        if is_recalled and not getattr(recording, "_include_recalled", True):
             continue
         stamp = datetime.fromtimestamp(message.ts, tz=BEIJING_TZ)
-        text = f"[{stamp:%m-%d %H:%M}] {message.sender_name}：{message.text[:200]}"
+        body = f"[已撤回] {message.text[:200]}" if is_recalled else message.text[:200]
+        text = f"[{stamp:%m-%d %H:%M}] {message.sender_name}：{body}"
         if sensitive.is_loaded:
             scan = sensitive.scan(text)
             if scan.blocked:

@@ -49,7 +49,9 @@ def register_memory_commands(on_command, Message, MessageSegment) -> None:
                 chat_id, render(body), chat_type=chat_type, content_parts=body,
                 memory_id=memory_id, source_role=message_actor_role(event).name,
                 source_user_id=str(event.user_id),
-                source_message_id=str(getattr(event, 'message_id', '') or '') or None)
+                source_message_id=str(getattr(event, 'message_id', '') or '') or None,
+                actor_user_id=str(event.user_id),
+                actor_role=message_actor_role(event))
 
         except ValueError as exc:
             await remember_cmd.finish(MessageSegment.text(str(exc)))
@@ -92,14 +94,18 @@ def register_memory_commands(on_command, Message, MessageSegment) -> None:
         _ensure_llm_bindings()
         svc = get_llm_service()
         try:
-            deleted = svc.forget_memories(
+            deleted, skipped = svc.forget_memories(
                 _chat_id(event), keyword.removeprefix("-- "), chat_type=_chat_type(event),
-                literal=keyword.startswith("-- "))
+                literal=keyword.startswith("-- "),
+                actor_user_id=str(event.user_id),
+                actor_role=message_actor_role(event),
+                return_skipped=True)
         except ValueError as exc:
             await forget_cmd.finish(MessageSegment.text(str(exc)))
-        await forget_cmd.finish(
-            MessageSegment.text(f"已删除{_chat_label(event)}中的 {deleted} 条记忆")
-        )
+        msg = f"已删除{_chat_label(event)}中的 {deleted} 条记忆"
+        if skipped:
+            msg += f"（已跳过 {skipped} 条受保护的高权限记忆）"
+        await forget_cmd.finish(MessageSegment.text(msg))
 
     forget_all_cmd = on_command("forget_all", priority=10, block=True)
 
@@ -109,10 +115,19 @@ def register_memory_commands(on_command, Message, MessageSegment) -> None:
             await forget_all_cmd.finish(MessageSegment.text("仅管理员可执行此操作"))
         _ensure_llm_bindings()
         svc = get_llm_service()
-        deleted = svc.clear_memories(_chat_id(event), chat_type=_chat_type(event))
-        await forget_all_cmd.finish(
-            MessageSegment.text(f"已清空{_chat_label(event)}全部长期记忆（共 {deleted} 条）")
-        )
+        deleted, skipped = svc.clear_memories(
+            _chat_id(event), chat_type=_chat_type(event),
+            actor_user_id=str(event.user_id),
+            actor_role=message_actor_role(event),
+            return_skipped=True)
+        if skipped:
+            reply = (
+                f"已删除{_chat_label(event)}中的 {deleted} 条记忆"
+                f"（保留 {skipped} 条受保护的高权限记忆）"
+            )
+        else:
+            reply = f"已清空{_chat_label(event)}全部长期记忆（共 {deleted} 条）"
+        await forget_all_cmd.finish(MessageSegment.text(reply))
 
     tell_cmd = on_command("tell", priority=10, block=True)
 

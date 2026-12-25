@@ -310,6 +310,7 @@ class ToolMixin(McpLifecycleMixin):
             query_service=service,
             is_enabled=_is_enabled,
             resolve_speaker=_resolve_speaker,
+            include_recalled=lambda gid: self.is_recalled_visible(gid, chat_type="group"),
         )
 
     async def _tool_search_group_history(
@@ -351,7 +352,12 @@ class ToolMixin(McpLifecycleMixin):
         if (not pack_id or not isinstance(task, str) or not task.strip()
                 or not isinstance(note, str) or arguments.keys() - {"pack", "task", "context"}):
             return failure("invalid_arguments")
-        if context.trigger_kind in PASSIVE_TRIGGER_KINDS and not settings.allow_passive:
+        from quickquip.llm.agent_records import TriggerKind
+
+        if (
+            context.trigger_kind in (PASSIVE_TRIGGER_KINDS | {TriggerKind.SCHEDULED_LLM})
+            and not settings.allow_passive
+        ):
             return failure("passive_forbidden")
         pack = next((item for item in settings.packs if item.id == pack_id), None)
         if pack is None:
@@ -508,6 +514,11 @@ class ToolMixin(McpLifecycleMixin):
             limits=limits,
             input_token_cap=input_token_cap,
             parent_cancel_check=state.parent_cancel_check,
+            include_recalled=(
+                self.is_recalled_visible(context.group_id, context.chat_type)
+                if hasattr(self, "is_recalled_visible")
+                else True
+            ),
         )
         # R02：报告按当时实际剩余额度渲染，而不是固定 2000
         text = render_investigation_result(

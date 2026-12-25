@@ -694,9 +694,10 @@ class _RecordingStub:
         self.receipts.append((terms_text, window_text, count, coverage_note))
         return "hr1c.deadbeef"
 
-    def count(self, group_id, *, terms, start_ts, end_ts):
+    def count(self, group_id, *, terms, start_ts, end_ts, include_recalled=True):
         return self.inner.count(
-            group_id, terms=terms, start_ts=start_ts, end_ts=end_ts
+            group_id, terms=terms, start_ts=start_ts, end_ts=end_ts,
+            include_recalled=include_recalled,
         )
 
 
@@ -787,6 +788,7 @@ async def test_count_no_data_windows_never_issue_receipt(tmp_path: Path):
 async def test_count_recall_excluded_but_scoped(tmp_path: Path):
     """仅有的命中全被撤回：可读记录计数为 0，措辞自带「已排除撤回」限定。"""
     deps = _count_deps(tmp_path, recording=True)
+    deps.include_recalled = lambda _gid: False
     _seed_count_archive(deps, count=1)
     archive = deps.query_service.inner.archive
     archive.record_recall(G1, "c0")
@@ -863,7 +865,7 @@ async def test_count_deadline_advises_narrowing_no_receipt(tmp_path: Path, monke
     stub = deps.query_service
     assert isinstance(stub, _RecordingStub)
 
-    def _deadline(group_id, *, terms, start_ts, end_ts):
+    def _deadline(group_id, *, terms, start_ts, end_ts, include_recalled=True):
         return CountOutcome(status=QueryStatus.PARTIAL, stop_reason="deadline")
 
     monkeypatch.setattr(stub.inner, "count", _deadline)
