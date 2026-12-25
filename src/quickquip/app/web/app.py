@@ -94,6 +94,7 @@ async def _send_json_error(send, status_code: int, detail: str) -> None:
     headers = [
         (b"content-type", b"application/json; charset=utf-8"),
         (b"content-length", str(len(body)).encode("ascii")),
+        (b"connection", b"close"),
         *(
             (name.lower().encode("ascii"), value.encode("ascii"))
             for name, value in _SECURITY_HEADERS.items()
@@ -134,6 +135,12 @@ class RequestBodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        if content_length_values and has_transfer_encoding:
+            await _send_json_error(
+                send, 400, "Conflicting Content-Length and Transfer-Encoding headers"
+            )
+            return
+
         if content_length_values:
             if len(content_length_values) > 1:
                 await _send_json_error(send, 400, "Invalid Content-Length header")
@@ -143,7 +150,7 @@ class RequestBodyLimitMiddleware:
                 await _send_json_error(send, 400, "Invalid Content-Length header")
                 return
             if int(raw_length) > limit:
-                await _send_json_error(send, 413, "请求体过大")
+                await _send_json_error(send, 413, "Request body too large")
                 return
 
         received = 0
@@ -170,7 +177,7 @@ class RequestBodyLimitMiddleware:
             if not _contains_body_too_large(exc):
                 raise
             if not response_started:
-                await _send_json_error(send, 413, "请求体过大")
+                await _send_json_error(send, 413, "Request body too large")
 
 
 def _contains_body_too_large(exc: BaseException) -> bool:

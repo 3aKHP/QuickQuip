@@ -79,10 +79,11 @@ def changes(body: Submission, request: Request):
     auth._check_login_rate_limit(ip)
     expected = get_web_admin_password()
     if not expected:
-        raise HTTPException(500, detail='WEB_ADMIN_PASSWORD 未配置')
+        raise HTTPException(500, detail='WEB_ADMIN_PASSWORD not configured')
     if not auth.compare_password(body.password.get_secret_value(), expected):
         auth._record_login_failure(ip)
         raise HTTPException(403, 'Administrator password incorrect')
+    auth._clear_login_failures(ip)
     result = invoke('changes', {**payload(body), 'request_id': body.request_id})
     audit_logger.log(request, 'environment_change', 'environment', result['id'],
                      summary_after={'names': [c.name for c in body.changes]})

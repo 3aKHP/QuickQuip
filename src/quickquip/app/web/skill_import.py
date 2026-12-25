@@ -19,6 +19,7 @@ import binascii
 import hmac
 import io
 import logging
+import lzma
 import os
 import re
 import shutil
@@ -113,8 +114,9 @@ def _record_entry_path(
     seen_dirs: set[str],
     what: str,
 ) -> None:
-    """登记路径并拒绝重复文件条目与文件/目录前缀冲突。"""
-    parts = path.split("/")
+    """登记路径（按 casefold 归一）并拒绝重复文件条目与文件/目录前缀冲突。"""
+    folded = path.casefold()
+    parts = folded.split("/")
     parents = ["/".join(parts[:idx]) for idx in range(1, len(parts))]
     for parent in parents:
         if parent in seen_files:
@@ -122,21 +124,21 @@ def _record_entry_path(
                 f"{what} path collides with an existing file: {path}"
             )
     if is_dir:
-        if path in seen_files:
+        if folded in seen_files:
             raise _unprocessable(
                 f"{what} directory collides with an existing file: {path}"
             )
-        seen_dirs.add(path)
+        seen_dirs.add(folded)
         seen_dirs.update(parents)
         return
-    if path in seen_files:
+    if folded in seen_files:
         raise _unprocessable(f"duplicate {what} entry: {path}")
-    if path in seen_dirs:
+    if folded in seen_dirs:
         raise _unprocessable(
             f"{what} file collides with an existing directory: {path}"
         )
     seen_dirs.update(parents)
-    seen_files.add(path)
+    seen_files.add(folded)
 
 
 # ── 摄取：zip / 文件夹清单归一 ────────────────────────────────────
@@ -161,7 +163,15 @@ def ingest_zip_bytes(data: bytes, *, scope: str = "") -> list[IngestEntry]:
     scope_parts = scope.split("/") if scope else []
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
-    except (zipfile.BadZipFile, RuntimeError, zlib.error):
+    except (
+        zipfile.BadZipFile,
+        RuntimeError,
+        zlib.error,
+        lzma.LZMAError,
+        EOFError,
+        OSError,
+        ValueError,
+    ):
         raise _unprocessable("payload is not a valid zip archive") from None
     entries: list[IngestEntry] = []
     seen_files: set[str] = set()
@@ -240,8 +250,18 @@ def ingest_zip_bytes(data: bytes, *, scope: str = "") -> list[IngestEntry]:
                                 ),
                             )
                         chunks.append(chunk)
-            except (zipfile.BadZipFile, RuntimeError, zlib.error) as exc:
-                # CRC 校验失败、加密条目或损坏压缩流：统一按无法解出的载荷拒绝。
+            except HTTPException:
+                raise
+            except (
+                zipfile.BadZipFile,
+                RuntimeError,
+                zlib.error,
+                lzma.LZMAError,
+                EOFError,
+                OSError,
+                ValueError,
+            ) as exc:
+                # CRC 校验失败、加密条目或损坏压缩流（deflate/bzip2/lzma）：统一拒绝。
                 raise _unprocessable(f"archive entry cannot be extracted: {name}") from exc
             content = b"".join(chunks)
             total_bytes += entry_size

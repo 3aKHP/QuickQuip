@@ -40,7 +40,7 @@ def _sse_slot_key(session_id: str) -> str:
     return hashlib.sha256(session_id.encode("utf-8")).hexdigest()
 
 
-def _acquire_sse_slot(slot_key: str) -> None:
+def _acquire_sse_slot(slot_key: str) -> _SseSlotLease:
     """占用一个 SSE 流并发槽位；超过每会话或全局上限时返回 429。"""
     global _sse_active_global
     with _sse_slots_lock:
@@ -55,6 +55,7 @@ def _acquire_sse_slot(slot_key: str) -> None:
                 )
             _sse_active_by_session[slot_key] = current + 1
         _sse_active_global += 1
+    return _SseSlotLease(slot_key)
 
 
 def _release_sse_slot(slot_key: str) -> None:
@@ -69,6 +70,53 @@ def _release_sse_slot(slot_key: str) -> None:
                 _sse_active_by_session.pop(slot_key, None)
             else:
                 _sse_active_by_session[slot_key] = current - 1
+
+
+class _SseSlotLease:
+    """幂等的 SSE 并发槽位租约，防止响应头发送前取消导致永久泄漏。"""
+
+    def __init__(self, slot_key: str) -> None:
+        self._slot_key = slot_key
+        self._released = False
+
+    def release(self) -> None:
+        with _sse_slots_lock:
+            if self._released:
+                return
+            self._released = True
+            global _sse_active_global
+            if _sse_active_global > 0:
+                _sse_active_global -= 1
+            if self._slot_key:
+                current = _sse_active_by_session.get(self._slot_key, 0)
+                if current <= 1:
+                    _sse_active_by_session.pop(self._slot_key, None)
+                else:
+                    _sse_active_by_session[self._slot_key] = current - 1
+
+    def __del__(self) -> None:
+        if not getattr(self, "_released", True):
+            self.release()
+
+
+class _TrackedStreamingResponse(StreamingResponse):
+    """在 ASGI 发送全周期内托管 SSE 槽位租约并在退出时关闭迭代器。"""
+
+    def __init__(self, content, *, lease: _SseSlotLease, **kwargs) -> None:
+        super().__init__(content, **kwargs)
+        self._lease = lease
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    pass
+            self._lease.release()
 
 
 async def _should_close_for_session(session_id: str, last_check: float) -> tuple[bool, float]:
@@ -150,7 +198,7 @@ def _stream_log_lines(request: Request, tail: int) -> StreamingResponse:
     resume_cursor = _parse_log_cursor(request.headers.get("last-event-id", "").strip())
     session_id = str(getattr(request.state, "admin_session_id", "") or "")
     slot_key = _sse_slot_key(session_id)
-    _acquire_sse_slot(slot_key)
+    lease = _acquire_sse_slot(slot_key)
 
     async def event_stream():
         nonlocal resume_cursor
@@ -244,16 +292,17 @@ def _stream_log_lines(request: Request, tail: int) -> StreamingResponse:
                     last_heartbeat = time.monotonic()
                 await asyncio.sleep(_STREAM_POLL_SECONDS)
         finally:
-            _release_sse_slot(slot_key)
+            lease.release()
 
     try:
-        return StreamingResponse(
+        return _TrackedStreamingResponse(
             event_stream(),
+            lease=lease,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
     except Exception:
-        _release_sse_slot(slot_key)
+        lease.release()
         raise
 
 
@@ -266,7 +315,7 @@ def _encode_trace_sse(entry: dict[str, object]) -> str:
 def _stream_trace_calls(request: Request, after_event_id: int | None) -> StreamingResponse:
     session_id = str(getattr(request.state, "admin_session_id", "") or "")
     slot_key = _sse_slot_key(session_id)
-    _acquire_sse_slot(slot_key)
+    lease = _acquire_sse_slot(slot_key)
 
     async def event_stream():
         cursor = after_event_id
@@ -308,16 +357,17 @@ def _stream_trace_calls(request: Request, after_event_id: int | None) -> Streami
                     last_heartbeat = time.monotonic()
                 await asyncio.sleep(_STREAM_POLL_SECONDS)
         finally:
-            _release_sse_slot(slot_key)
+            lease.release()
 
     try:
-        return StreamingResponse(
+        return _TrackedStreamingResponse(
             event_stream(),
+            lease=lease,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
     except Exception:
-        _release_sse_slot(slot_key)
+        lease.release()
         raise
 
 

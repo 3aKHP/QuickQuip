@@ -75,6 +75,7 @@ import UiTag from '../components/ui/UiTag.vue'
 import UiIcon from '../components/ui/UiIcon.vue'
 import UiEmpty from '../components/ui/UiEmpty.vue'
 import UiInfoTip from '../components/ui/UiInfoTip.vue'
+import { notifyUnauthorized } from '../api'
 import { buildLogDownloadUrl, buildLogStreamUrl, fetchLogIndex } from '../api/logs'
 
 type LevelKey = 'all' | 'error' | 'warning' | 'success' | 'info'
@@ -269,6 +270,12 @@ function connect() {
   source.onerror = () => {
     connected.value = false
   }
+  source.addEventListener('session_expired', () => {
+    connected.value = false
+    source?.close()
+    source = null
+    notifyUnauthorized()
+  })
   source.addEventListener('file', (event: MessageEvent) => {
     if (event.data) currentFile.value = String(event.data)
   })

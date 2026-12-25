@@ -238,7 +238,7 @@ def test_install_from_stash_rejects_tampered_payload_and_manifest(tmp_path):
     (stash_base / token / "tree" / "vendor" / "SKILL.md").write_bytes(_skill_md("evil-skill"))
     with pytest.raises(skill_import.HTTPException) as exc:
         skill_import.install_from_stash(stash_base, token, "vendor", catalog)
-    assert exc.value.status_code in {409, 422}
+    assert exc.value.status_code == 409
     assert not (catalog / "evil-skill").exists()
     assert not (stash_base / token).exists()
 
@@ -686,28 +686,199 @@ def test_sse_stream_closes_on_session_revocation_without_touch(
     assert logs_routes._sse_active_global == 0
 
 
+@pytest.mark.parametrize("compression", [zipfile.ZIP_LZMA, zipfile.ZIP_BZIP2])
+def test_ingest_zip_corrupt_lzma_and_bzip2_return_422(compression):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=compression) as zf:
+        zf.writestr("s/SKILL.md", _skill_md("s") * 4)
+    raw = bytearray(buf.getvalue())
+    # Corrupt compressed payload bytes right after local file header + filename
+    nlen = int.from_bytes(raw[26:28], "little")
+    elen = int.from_bytes(raw[28:30], "little")
+    payload_start = 30 + nlen + elen
+    for i in range(payload_start, min(payload_start + 12, len(raw))):
+        raw[i] ^= 0xFF
+    with pytest.raises(skill_import.HTTPException) as exc:
+        skill_import.ingest_zip_bytes(bytes(raw))
+    assert exc.value.status_code == 422
+    assert "cannot be extracted" in exc.value.detail
+
+
+def test_ingest_case_insensitive_path_collisions_rejected():
+    # ZIP: "a" vs "A/b" and "s/SKILL.md" vs "s/skill.md"
+    raw_dir = _make_zip_with_duplicates([("a", b"file"), ("A/b", b"nested")])
+    with pytest.raises(skill_import.HTTPException) as exc:
+        skill_import.ingest_zip_bytes(raw_dir)
+    assert exc.value.status_code == 422
+
+    raw_dup = _make_zip_with_duplicates([("s/SKILL.md", _skill_md("s")), ("s/skill.md", b"x")])
+    with pytest.raises(skill_import.HTTPException) as exc2:
+        skill_import.ingest_zip_bytes(raw_dup)
+    assert exc2.value.status_code == 422
+
+    # Folder manifest: case-insensitive collision
+    with pytest.raises(skill_import.HTTPException) as exc3:
+        skill_import.ingest_folder({"a": _b64(b"file"), "A/b": _b64(b"nested")})
+    assert exc3.value.status_code == 422
+
+
+def test_environment_changes_non_ascii_password_and_clears_failures(auth_env):
+    client, _sessions, state = auth_env
+    state["password"] = "环境密码🔑"
+    login = client.post("/ops/api/auth/login", json={"password": state["password"]})
+    assert login.status_code == 200
+
+    # Record a wrong attempt first, then verify valid non-ASCII re-auth succeeds and clears fails
+    bad = client.post(
+        "/ops/api/environment/changes",
+        json={
+            "expected_version": "",
+            "request_id": "req-bad",
+            "password": "错误的密码",
+            "changes": [{"name": "NEW_VAR", "action": "create", "value": "v"}],
+        },
+    )
+    assert bad.status_code == 403
+    assert "testclient" in auth._login_fails
+
+    listing = client.get("/ops/api/environment")
+    ok = client.post(
+        "/ops/api/environment/changes",
+        json={
+            "expected_version": listing.json()["version"],
+            "request_id": "req-ok",
+            "password": state["password"],
+            "changes": [{"name": "NEW_VAR", "action": "create", "value": "v"}],
+        },
+    )
+    assert ok.status_code == 200
+    assert "testclient" not in auth._login_fails
+
+
+def test_sse_early_cancel_before_start_releases_slot(monkeypatch, reset_sse_slots):
+    monkeypatch.setattr(
+        logs_routes,
+        "trace_store",
+        types.SimpleNamespace(list_events=lambda **kwargs: []),
+    )
+
+    class _FakeRequest:
+        headers = {}
+        state = types.SimpleNamespace(admin_session_id="early-abort-sid")
+
+        async def is_disconnected(self):
+            return False
+
+    # Case 1: CancelledError raised during http.response.start (before first __anext__())
+    resp = logs_routes._stream_trace_calls(_FakeRequest(), after_event_id=None)
+    assert logs_routes._sse_active_global == 1
+    assert len(logs_routes._sse_active_by_session) == 1
+
+    async def _run_abort(target_resp, exc_factory):
+        aborted = False
+        disconnected = asyncio.Event()
+
+        async def _recv():
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def _abort_send(message):
+            nonlocal aborted
+            if message.get("type") == "http.response.start":
+                aborted = True
+                raise exc_factory()
+
+        try:
+            await target_resp({"type": "http"}, _recv, _abort_send)
+        except BaseException:
+            pass
+        assert aborted is True
+
+    asyncio.run(_run_abort(resp, lambda: asyncio.CancelledError("disconnected")))
+    assert logs_routes._sse_active_global == 0
+    assert logs_routes._sse_active_by_session == {}
+
+    # Case 2: OSError raised during http.response.start (broken pipe)
+    resp2 = logs_routes._stream_trace_calls(_FakeRequest(), after_event_id=None)
+    assert logs_routes._sse_active_global == 1
+    asyncio.run(_run_abort(resp2, lambda: OSError("broken pipe")))
+    assert logs_routes._sse_active_global == 0
+    assert logs_routes._sse_active_by_session == {}
+
+
+def test_trace_stream_closes_on_revocation_and_max_duration(monkeypatch, reset_sse_slots):
+    monkeypatch.setattr(
+        logs_routes,
+        "trace_store",
+        types.SimpleNamespace(list_events=lambda **kwargs: []),
+    )
+    monkeypatch.setattr(logs_routes, "_STREAM_SESSION_RECHECK_SECONDS", 0.0)
+    monkeypatch.setattr(logs_routes, "_STREAM_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(logs_routes.auth, "is_session_active", lambda sid: False)
+
+    class _FakeRequest:
+        headers = {}
+        state = types.SimpleNamespace(admin_session_id="revoked-trace-sid")
+
+        async def is_disconnected(self):
+            return False
+
+    async def _collect(resp):
+        chunks = []
+        async for item in resp.body_iterator:
+            chunks.append(item.decode("utf-8") if isinstance(item, bytes) else item)
+        return "".join(chunks)
+
+    out = asyncio.run(_collect(logs_routes._stream_trace_calls(_FakeRequest(), None)))
+    assert "event: session_expired" in out
+    assert logs_routes._sse_active_global == 0
+    assert logs_routes._sse_active_by_session == {}
+
+    # Max duration closes cleanly without error and releases slot
+    monkeypatch.setattr(logs_routes, "_STREAM_MAX_DURATION_SECONDS", 0.0)
+    out2 = asyncio.run(_collect(logs_routes._stream_trace_calls(_FakeRequest(), None)))
+    assert out2 == ""
+    assert logs_routes._sse_active_global == 0
+
+
+def test_parse_log_cursor_rejects_non_ascii_and_overlong_offset():
+    assert logs_routes._parse_log_cursor("quickquip_2026-05-10.log:123") == (
+        "quickquip_2026-05-10.log",
+        123,
+    )
+    assert logs_routes._parse_log_cursor("quickquip_2026-05-10.log:²") is None
+    assert logs_routes._parse_log_cursor(f"quickquip_2026-05-10.log:{'9' * 19}") is None
+
+
 def test_sse_concurrency_caps_per_session_and_global(monkeypatch, reset_sse_slots):
     monkeypatch.setattr(logs_routes, "_MAX_SSE_STREAMS_PER_SESSION", 4)
     monkeypatch.setattr(logs_routes, "_MAX_SSE_STREAMS_GLOBAL", 16)
 
     # Per-session cap of 4
     keys = [logs_routes._sse_slot_key("sess-a") for _ in range(4)]
-    for k in keys:
-        logs_routes._acquire_sse_slot(k)
+    leases = [logs_routes._acquire_sse_slot(k) for k in keys]
     with pytest.raises(logs_routes.HTTPException) as exc:
         logs_routes._acquire_sse_slot(logs_routes._sse_slot_key("sess-a"))
     assert exc.value.status_code == 429
 
     # Global cap of 16 across sessions
-    for i in range(12):
-        logs_routes._acquire_sse_slot(logs_routes._sse_slot_key(f"sess-{i}"))
+    global_leases = [
+        logs_routes._acquire_sse_slot(logs_routes._sse_slot_key(f"sess-{i}")) for i in range(12)
+    ]
     with pytest.raises(logs_routes.HTTPException) as exc:
         logs_routes._acquire_sse_slot(logs_routes._sse_slot_key("sess-overflow"))
     assert exc.value.status_code == 429
 
-    # Release restores slot availability
-    logs_routes._release_sse_slot(logs_routes._sse_slot_key("sess-a"))
-    logs_routes._acquire_sse_slot(logs_routes._sse_slot_key("sess-a"))
+    # Idempotent release restores slot availability exactly once
+    leases[0].release()
+    leases[0].release()
+    replacement = logs_routes._acquire_sse_slot(logs_routes._sse_slot_key("sess-a"))
+    assert logs_routes._sse_active_global == 16
+
+    for lease in [*leases[1:], *global_leases, replacement]:
+        lease.release()
+    assert logs_routes._sse_active_global == 0
+    assert logs_routes._sse_active_by_session == {}
 
 
 def test_trace_stream_non_ascii_last_event_id_does_not_crash(monkeypatch, reset_sse_slots):
@@ -780,10 +951,11 @@ def test_body_limit_login_and_default_api_content_length(full_app):
             headers={"content-type": "application/json"},
         )
         assert res.status_code == 413
-        assert res.json() == {"detail": "请求体过大"}
+        assert res.json() == {"detail": "Request body too large"}
         assert res.headers.get("x-content-type-options") == "nosniff"
+        assert res.headers.get("connection") == "close"
 
-        # Invalid Content-Length -> 400
+        # Invalid Content-Length -> 400 with Connection: close
         for bad_len in ("abc", "-5", "+10"):
             res_bad = client.post(
                 "/ops/api/auth/login",
@@ -791,6 +963,7 @@ def test_body_limit_login_and_default_api_content_length(full_app):
                 headers={"content-type": "application/json", "content-length": bad_len},
             )
             assert res_bad.status_code == 400
+            assert res_bad.headers.get("connection") == "close"
 
         # Default /ops/api/* > 4 MiB -> 413
         big_api = b"x" * (4 * 1024 * 1024 + 1)
@@ -800,16 +973,18 @@ def test_body_limit_login_and_default_api_content_length(full_app):
             headers={"content-type": "application/json"},
         )
         assert res_api.status_code == 413
+        assert res_api.headers.get("connection") == "close"
 
-        # /ops/api/skills/import/inspect allows > 4 MiB (not rejected with 413)
-        medium_inspect = b"x" * (5 * 1024 * 1024)
+        # /ops/api/skills/import/inspect allows > 4 MiB (reaches auth 401/403, not 413)
+        medium_inspect = (
+            b'{"kind":"zip","archive_b64":"' + (b"A" * (5 * 1024 * 1024)) + b'"}'
+        )
         res_med = client.post(
             "/ops/api/skills/import/inspect",
             content=medium_inspect,
-            headers={"content-type": "application/json"},
+            headers={"content-type": "application/json", "origin": "http://testserver"},
         )
-        assert res_med.status_code != 413
-        assert res_med.status_code in {401, 403, 422}
+        assert res_med.status_code == 401
 
         # /ops/api/skills/import/inspect > 48 MiB -> 413 (via header without allocating 48 MiB)
         res_huge = client.post(
@@ -867,13 +1042,15 @@ def test_body_limit_chunked_stream_without_content_length(full_app):
     starts = [m for m in sent_messages if m["type"] == "http.response.start"]
     assert len(starts) == 1
     assert starts[0]["status"] == 413
+    assert (b"connection", b"close") in starts[0]["headers"]
     body = b"".join(m.get("body", b"") for m in sent_messages if m["type"] == "http.response.body")
-    assert json.loads(body.decode("utf-8")) == {"detail": "请求体过大"}
+    assert json.loads(body.decode("utf-8")) == {"detail": "Request body too large"}
 
-    # Non-ASCII latin-1 Content-Length (e.g. b"\xb2" superscript 2) & duplicate headers -> 400
+    # Non-ASCII latin-1 Content-Length, duplicate CL, and CL+TE conflict -> 400 + Connection: close
     for bad_headers in (
         [(b"content-length", b"\xb2")],
         [(b"content-length", b"2"), (b"content-length", b"2")],
+        [(b"content-length", b"2"), (b"transfer-encoding", b"chunked")],
     ):
         err_msgs = []
 
@@ -888,3 +1065,4 @@ def test_body_limit_chunked_stream_without_content_length(full_app):
         err_starts = [m for m in err_msgs if m["type"] == "http.response.start"]
         assert len(err_starts) == 1
         assert err_starts[0]["status"] == 400
+        assert (b"connection", b"close") in err_starts[0]["headers"]
