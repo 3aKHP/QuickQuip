@@ -1,5 +1,7 @@
 
 
+from contextlib import closing
+
 from quickquip.common.record_content import legacy
 from quickquip.chat.group_quotes import GroupQuoteStore
 from quickquip.chat.offline_messages import OfflineMessageStore
@@ -15,8 +17,8 @@ def test_quote_pagination_mentions_and_author_separate(tmp_path, snapshot):
             content_parts=legacy(f"[CQ:at,qq=12345,name=旧名] {i}"),
         )
     store.add("10001", "12345", "旧作者", "没有提及", "99999")
-    with store._db:
-        store._db.execute(
+    with closing(store._connect()) as conn, conn:
+        conn.execute(
             "UPDATE quotes SET content_parts_json=NULL, "
             "content='[CQ:at,qq=12345,name=旧名] 0' WHERE id=1"
         )
@@ -26,7 +28,8 @@ def test_quote_pagination_mentions_and_author_separate(tmp_path, snapshot):
     authors, total = store.search_by_sender("10001", user_ids=["12345"])
     assert total == 1 and authors[0]["content"] == "没有提及"
     store.delete(5)
-    assert not store._db.execute("SELECT * FROM quotes_member_refs WHERE record_id=5").fetchall()
+    with closing(store._connect()) as conn:
+        assert not conn.execute("SELECT * FROM quotes_member_refs WHERE record_id=5").fetchall()
     store.close()
 
 

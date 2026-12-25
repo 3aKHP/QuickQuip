@@ -11,21 +11,29 @@ from __future__ import annotations
 from quickquip.common.identity_sources import IdentityRepository, identities
 from quickquip.llm.scope_types import GroupSettingsOverride as GroupSettingsOverride
 
+from contextlib import closing
 import json
 import logging
+import os
 import re
-from threading import RLock
+from threading import Lock, RLock
 import sqlite3
-import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+from quickquip.common.sqlite_utils import (
+    SqliteInitRetry,
+    configure_connection,
+    enable_wal,
+)
 
 logger = logging.getLogger(__name__)
 
 _SQLITE_BUSY_TIMEOUT_MS = 10_000
 _SQLITE_BUSY_RETRY_DELAY_SECONDS = 0.1
 _SQLITE_BUSY_RETRY_ATTEMPTS = 100
-_SQLITE_RETRYABLE_LOCK_CODES = {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+_SCHEMA_INIT_LOCK = Lock()
+_INITIALIZED_SCHEMA_VERSIONS: dict[tuple[str, int, int], int] = {}
 
 
 def _utc_now() -> str:
@@ -71,26 +79,84 @@ class _StoreBase:
     访问这些能力，MRO 中 _StoreBase 必须排在域 mixin 之前。
     """
 
+    @staticmethod
+    def _schema_key(path: Path) -> tuple[str, int, int] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (str(path.resolve()), st.st_dev, st.st_ino)
+
+    def _schema_fingerprint(self) -> tuple[tuple[str, int, int], int] | None:
+        key = self._schema_key(self.path)
+        if key is None:
+            return None
+        try:
+            with closing(self._raw_connect()) as conn:
+                row = conn.execute("PRAGMA schema_version").fetchone()
+            return (key, int(row[0])) if row is not None else None
+        except sqlite3.Error:
+            return None
+
+    def _init_all_schemas(self) -> None:
+        fingerprint = self._schema_fingerprint()
+        if (
+            fingerprint is not None
+            and _INITIALIZED_SCHEMA_VERSIONS.get(fingerprint[0]) == fingerprint[1]
+        ):
+            return
+        with _SCHEMA_INIT_LOCK:
+            fingerprint = self._schema_fingerprint()
+            if (
+                fingerprint is not None
+                and _INITIALIZED_SCHEMA_VERSIONS.get(fingerprint[0]) == fingerprint[1]
+            ):
+                return
+            with closing(self._raw_connect()) as conn:
+                enable_wal(
+                    conn,
+                    busy_timeout_ms=_SQLITE_BUSY_TIMEOUT_MS,
+                    retry_attempts=_SQLITE_BUSY_RETRY_ATTEMPTS,
+                    retry_delay=_SQLITE_BUSY_RETRY_DELAY_SECONDS,
+                )
+            self._ensure_schema()
+            self._ensure_agent_schema()
+            from quickquip.common.record_storage import migrate
+            with closing(self._connect()) as conn, conn:
+                migrate(conn, "memories")
+                from quickquip.llm.store_parts.memory_schema import migrate_memory_entries
+                migrate_memory_entries(conn)
+            new_fingerprint = self._schema_fingerprint()
+            if new_fingerprint is not None:
+                _INITIALIZED_SCHEMA_VERSIONS[new_fingerprint[0]] = new_fingerprint[1]
+
     def __init__(self, path: str | Path, *, identity_repository: IdentityRepository = identities):
         self.identity_repository = identity_repository
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._unavailable = False
+        self._init_retry = SqliteInitRetry(cooldown_seconds=60.0)
         self._publication_readers_lock = RLock()
         self._publication_readers: dict[str, dict[object, tuple[int, int]]] = {}
         # epoch_events 过期清理的按日节流标记（EpochEventsStoreMixin 使用）
         self._epoch_events_cleanup_date: str | None = None
         try:
-            self._ensure_schema()
-            self._ensure_agent_schema()
-            from quickquip.common.record_storage import migrate
-            with self._connect() as conn:
-                migrate(conn, "memories")
-                from quickquip.llm.store_parts.memory_schema import migrate_memory_entries
-                migrate_memory_entries(conn)
+            self._init_all_schemas()
         except sqlite3.Error as exc:
             logger.error("LLMStore 数据库初始化失败 (%s)：%s", self.path, exc)
-            self._unavailable = True
+            self._init_retry.mark_unavailable()
+
+    @property
+    def _unavailable(self) -> bool:
+        if self._init_retry.unavailable:
+            self._init_retry.maybe_retry(self._init_all_schemas, label="LLMStore")
+        return self._init_retry.unavailable
+
+    @_unavailable.setter
+    def _unavailable(self, value: bool) -> None:
+        if value:
+            self._init_retry.mark_unavailable()
+        else:
+            self._init_retry.mark_available()
 
     @staticmethod
     def _safe_load_tags(tags_json: str | None) -> list[str]:
@@ -105,39 +171,23 @@ class _StoreBase:
             logger.warning("记忆库中存在损坏的 tags_json，已回退为空列表")
             return []
 
-    def _connect(self) -> sqlite3.Connection:
+    def _raw_connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=_SQLITE_BUSY_TIMEOUT_MS / 1000)
         conn.row_factory = sqlite3.Row
-        # WAL：bot 高频写与 web 只读并发下，回滚日志会让读侧在写事务期间整段
-        # locked（纪元看板窗口读取即受害者）；WAL 读写互不阻塞。journal_mode
-        # 切换本身可能撞锁，busy_timeout=0 + 有限重试与 usage_store/trace 同款。
+        return conn
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = self._raw_connect()
         try:
-            conn.execute("PRAGMA busy_timeout=0")
-            for attempt in range(_SQLITE_BUSY_RETRY_ATTEMPTS):
-                try:
-                    conn.execute("PRAGMA journal_mode=WAL")
-                    break
-                except sqlite3.OperationalError as error:
-                    error_code = getattr(error, "sqlite_errorcode", None)
-                    if (
-                        error_code is None
-                        or error_code & 0xFF not in _SQLITE_RETRYABLE_LOCK_CODES
-                        or attempt == _SQLITE_BUSY_RETRY_ATTEMPTS - 1
-                    ):
-                        raise
-                    time.sleep(_SQLITE_BUSY_RETRY_DELAY_SECONDS)
-            conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
-            conn.execute("PRAGMA synchronous=NORMAL")
+            configure_connection(conn, busy_timeout_ms=_SQLITE_BUSY_TIMEOUT_MS)
+            conn.execute("PRAGMA foreign_keys=ON")
         except Exception:
             conn.close()
             raise
-        # agent 领域侧表使用 FK 级联（§4.2）；所有领域连接统一开启，
-        # 不依赖某个连接碰巧启用。
-        conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
     def _ensure_schema(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS conversation_messages (
@@ -247,7 +297,7 @@ class _StoreBase:
         if self._unavailable:
             return None
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 row = conn.execute(
                     "SELECT enabled FROM group_history_flags WHERE group_id = ?",
                     (str(group_id),),
@@ -261,7 +311,8 @@ class _StoreBase:
         if self._unavailable:
             raise RuntimeError("LLMStore 数据库不可用")
         key = str(group_id)
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             if enabled is None:
                 conn.execute("DELETE FROM group_history_flags WHERE group_id = ?", (key,))
                 return
@@ -280,7 +331,7 @@ class _StoreBase:
         if self._unavailable:
             return {}
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 rows = conn.execute(
                     "SELECT group_id, enabled FROM group_history_flags"
                 ).fetchall()
@@ -294,7 +345,7 @@ class _StoreBase:
         if self._unavailable:
             return None
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 row = conn.execute(
                     "SELECT enabled FROM group_recalled_visibility_flags WHERE group_id = ?",
                     (str(group_id),),
@@ -309,7 +360,8 @@ class _StoreBase:
         if self._unavailable:
             raise RuntimeError("LLMStore 数据库不可用")
         key = str(group_id)
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             if enabled is None:
                 conn.execute(
                     "DELETE FROM group_recalled_visibility_flags WHERE group_id = ?",
@@ -330,7 +382,7 @@ class _StoreBase:
         if self._unavailable:
             return {}
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 rows = conn.execute(
                     "SELECT group_id, enabled FROM group_recalled_visibility_flags"
                 ).fetchall()

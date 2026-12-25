@@ -264,7 +264,8 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
         raise HTTPException(status_code=401, detail="admin login required")
 
     store = _session_store()
-    session = store.get_session(session_id)
+    store.maybe_purge_expired(interval_seconds=300.0)
+    session = store.get_session_readonly(session_id)
     if session is None:
         raise HTTPException(status_code=401, detail="admin login required")
 
@@ -275,17 +276,26 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
     now = _utc_now()
     try:
         created_at = datetime.fromisoformat(session["created_at"])
+        stored_expires_at = datetime.fromisoformat(session["expires_at"])
     except (KeyError, ValueError):
         # 存储行损坏时按失效处理，不为来源不明的会话重置绝对寿命
         store.delete_session(session_id)
         raise HTTPException(status_code=401, detail="session invalid, please login again") from None
+    if stored_expires_at <= now:
+        store.delete_session(session_id)
+        raise HTTPException(status_code=401, detail="session expired, please login again")
     absolute_deadline = created_at + _session_max_age()
     if absolute_deadline <= now:
         store.delete_session(session_id)
         raise HTTPException(status_code=401, detail="session expired, please login again")
 
     expires_at = min(now + _session_ttl(), absolute_deadline)
-    store.touch_session(session_id, expires_at=_format_dt(expires_at))
+    store.touch_session(
+        session_id,
+        expires_at=_format_dt(expires_at),
+        min_interval_seconds=60.0,
+        last_seen_at=session.get("last_seen_at"),
+    )
     _set_session_cookie(
         response, request, session_id,
         max_age=max(1, int((expires_at - now).total_seconds())),

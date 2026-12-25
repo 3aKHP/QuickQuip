@@ -1,3 +1,4 @@
+from contextlib import closing
 import logging
 import re
 
@@ -25,7 +26,7 @@ async def list_groups(request: Request):
     from quickquip.app.message_pipeline import game_economy
 
     store: GameEconomyStore = game_economy
-    with store.connect() as conn:
+    with closing(store.connect()) as conn:
         rows = conn.execute(
             """
             SELECT group_id, COUNT(*) AS user_count, SUM(gold) AS total_gold
@@ -74,7 +75,7 @@ async def list_accounts(
     from quickquip.app.message_pipeline import game_economy
 
     store: GameEconomyStore = game_economy
-    with store.connect() as conn:
+    with closing(store.connect()) as conn:
         if keyword and _UID_RE.match(keyword):
             rows = conn.execute(
                 """
@@ -126,7 +127,7 @@ async def get_account(group_id: str, user_id: str, request: Request):
     from quickquip.app.message_pipeline import game_economy
 
     store: GameEconomyStore = game_economy
-    with store.connect() as conn:
+    with closing(store.connect()) as conn:
         row = conn.execute(
             "SELECT user_id, gold, affection, sign_streak, last_sign_date "
             "FROM gold_accounts WHERE user_id = ? AND group_id = ?",
@@ -148,14 +149,10 @@ async def adjust_gold(group_id: str, user_id: str, body: AdjustBody, request: Re
     from quickquip.app.message_pipeline import game_economy
 
     store: GameEconomyStore = game_economy
-    old_balance = store.get_balance(user_id, group_id)["gold"]
-    if body.amount >= 0:
-        new_balance = store.add_gold(user_id, group_id, body.amount)
-    else:
-        ok = store.deduct_gold(user_id, group_id, abs(body.amount))
-        if not ok:
-            raise HTTPException(400, "insufficient gold")
-        new_balance = store.get_balance(user_id, group_id)["gold"]
+    adjusted = store.adjust_gold(user_id, group_id, body.amount)
+    if adjusted is None:
+        raise HTTPException(400, "insufficient gold")
+    old_balance, new_balance = adjusted
 
     audit_logger.log(
         request,
