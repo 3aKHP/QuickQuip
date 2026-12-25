@@ -12,6 +12,13 @@ from typing import Any, Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit, parse_qsl
 
 from quickquip.common.config_utils import expand_env_value
+from quickquip.common.http_client import (
+    DEFAULT_PROXY_SCHEMES,
+    UnsafeUrlError,
+    is_cloud_metadata_hostname,
+    is_cloud_metadata_ip,
+    validate_http_url,
+)
 from quickquip.common.paths import CONFIG_DIR
 from quickquip.llm import config as c
 from quickquip.llm.config_errors import ConfigError
@@ -86,6 +93,7 @@ def empty_document() -> dict:
     settings = {name: asdict(cls()) for name, cls in SETTINGS.items()}
     for name in ROUTES:
         settings[name].pop("model_cascade")
+    settings["group_history"].pop("recalled_visible_to_llm", None)
     return {
         "format_version": FORMAT_VERSION,
         "providers": [],
@@ -107,6 +115,9 @@ def restore_runtime_defaults(document: dict) -> None:
     runtime = settings.get("runtime")
     if isinstance(runtime, dict):
         runtime.setdefault("group_max_concurrency", c.RuntimeConfig().group_max_concurrency)
+    group_history = settings.get("group_history")
+    if isinstance(group_history, dict) and group_history.get("recalled_visible_to_llm") is True:
+        group_history.pop("recalled_visible_to_llm", None)
     settings.setdefault("capability_packs", asdict(c.CapabilityPacksConfig()))
 
 
@@ -378,6 +389,42 @@ def environment_references(doc: dict) -> list[str]:
     return sorted(found)
 
 
+def _validate_configured_url(
+    raw_url: str,
+    path: str,
+    *,
+    allowed_schemes: tuple[str, ...] = ("http", "https"),
+    allow_userinfo: bool = False,
+    reject_query_fragment: bool = False,
+) -> None:
+    if not raw_url:
+        return
+    if any(ch in raw_url for ch in "\r\n\t\x00") or "\\" in raw_url:
+        reject(path, "地址包含非法字符")
+    candidate = raw_url.strip()
+    if "${" in candidate:
+        templated = _OCCURRENCE_REFERENCE.sub("envref", candidate)
+        if reject_query_fragment and ("?" in templated or "#" in templated):
+            reject(path, "渠道地址禁止包含查询参数或片段")
+        if "://" in templated:
+            scheme = templated.split("://", 1)[0].lower()
+            if scheme not in {item.lower() for item in allowed_schemes}:
+                reject(path, f"地址无效：URL scheme not allowed: {scheme}")
+        return
+    try:
+        normalized = validate_http_url(
+            candidate,
+            allowed_schemes=allowed_schemes,
+            allow_userinfo=allow_userinfo,
+        )
+    except UnsafeUrlError as exc:
+        reject(path, f"地址无效：{exc}")
+    if is_cloud_metadata_hostname(normalized.host) or is_cloud_metadata_ip(normalized.host):
+        reject(path, "禁止指向云元数据地址")
+    if reject_query_fragment and (normalized.query or normalized.fragment):
+        reject(path, "渠道地址禁止包含查询参数或片段")
+
+
 def _validate_mcp(raw: dict) -> dict:
     _object(raw, "settings.mcp", {"enabled", "servers"})
     check_value(raw.get("enabled", False), bool, "settings.mcp.enabled", "enabled")
@@ -393,6 +440,8 @@ def _validate_mcp(raw: dict) -> dict:
         item = asdict(c.MCPServerConfig(**server))
         for key in ("transport", "negotiation", "pull_policy"):
             check_value(item[key], str, path + "." + key, "mcp." + key)
+        if item["url"]:
+            _validate_configured_url(item["url"], path + ".url")
         if item["negotiation"] != "legacy":
             if item["transport"] != "http" or not item["supported_protocol_versions"]:
                 reject(path, "auto/modern 协商需要 HTTP 与支持的协议版本")
@@ -588,8 +637,22 @@ def validate_document(
         validate_provider_headers(base["headers"], path + ".headers", profile=profile,
                                   protocol=base["protocol"])
         check_value(base["fallback_urls"], list[str], path + ".fallback_urls", "fallback_urls")
+        _validate_configured_url(
+            base["base_url"], path + ".base_url", reject_query_fragment=True
+        )
+        for fb_idx, fb_url in enumerate(base["fallback_urls"]):
+            _validate_configured_url(
+                fb_url, f"{path}.fallback_urls[{fb_idx}]", reject_query_fragment=True
+            )
         check_provider_concurrency(base["max_concurrency"], path + ".max_concurrency")
         _text(base["proxy"], path + ".proxy")
+        if base["proxy"]:
+            _validate_configured_url(
+                base["proxy"],
+                path + ".proxy",
+                allowed_schemes=DEFAULT_PROXY_SCHEMES,
+                allow_userinfo=True,
+            )
         parameters(base["parameters"], path + ".parameters")
         validate_body_binding_overrides(
             profile.for_protocol(base["protocol"]).body_bindings,
@@ -678,6 +741,11 @@ def validate_document(
                 check_skills_filesystem=check_skills_filesystem,
             )
             output["settings"][name].update(raw)
+            if (
+                name == "group_history"
+                and output["settings"]["group_history"].get("recalled_visible_to_llm", True) is True
+            ):
+                output["settings"]["group_history"].pop("recalled_visible_to_llm", None)
     rt = output["settings"]["runtime"]
     header_value(rt["client_cluster"], "settings.runtime.client_cluster")
     rt["claude_code_device_id"] = normalize_device_id(rt["claude_code_device_id"])

@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 
+from quickquip.common.admins import ActorRole, can_mutate_sticky_item, parse_actor_role
+from quickquip.llm.agent_records import TriggerKind
+from quickquip.llm.service_parts.scope_gate import PASSIVE_TRIGGER_KINDS
 from quickquip.llm.tools import LLMToolSpec, ToolExecutionContext
 from quickquip.common.record_content import references, validate, render, display
 from quickquip.common.sensitive_filter import scan_and_log
@@ -13,10 +16,11 @@ from quickquip.llm.memory_envelope import excerpt
 
 MEMORY_TOOL_NAMES = frozenset({"list_memories", "read_memory", "write_memory", "delete_memory"})
 _SEARCH_EXCERPT_TOKENS = 128
+_MAX_MEMBER_MEMORIES_PER_GROUP = 50
+_MUTATION_BLOCKED_TRIGGERS = PASSIVE_TRIGGER_KINDS | {TriggerKind.SCHEDULED_LLM}
 _RULES = (
     "自主维护当前会话记忆，修改前先读原条目；约定冲突按全局管理员＞群主＞群管理员＞成员；"
-    "个人事实按可靠来源与明确更正；source_message_id=依据消息 ID，角色由程序核实；"
-    "未提供时来源未知。"
+    "个人事实按可靠来源与明确更正；写入来源与角色由程序按当前发言人实时绑定。"
 )
 
 
@@ -31,6 +35,8 @@ def entry_payload(item: dict, *, full: bool = True) -> dict:
         "source_role",
         "source_user_id",
         "source_message_id",
+        "owner_user_id",
+        "origin_role",
         "updated_at",
     ]
     if full:
@@ -97,12 +103,43 @@ class MemoryTools:
             ensure_ascii=False,
         )
 
+    @staticmethod
+    def _check_group_mutation_allowed(current: dict, context: ToolExecutionContext) -> ActorRole:
+        actor_role = parse_actor_role(context.sender_role)
+        if context.chat_type != "group":
+            return actor_role
+        writer = str(current.get("writer") or "")
+        origin = "web" if writer == "web" else ""
+        origin_role = str(current.get("origin_role") or "")
+        owner_user_id = str(current.get("owner_user_id") or "")
+        if not can_mutate_sticky_item(
+            actor_user_id=str(context.user_id),
+            actor_role=actor_role,
+            owner_user_id=owner_user_id,
+            origin_role=origin_role,
+            legacy_min_role=ActorRole.GROUP_ADMIN,
+            origin=origin,
+        ):
+            raise ValueError("无权修改或删除该记忆条目")
+        if actor_role == ActorRole.MEMBER and writer != "model":
+            raise ValueError("普通成员仅可修改或删除自己经对话写入的记忆条目")
+        return actor_role
+
     async def write(self, args, context):
+        if context.trigger_kind in _MUTATION_BLOCKED_TRIGGERS:
+            raise ValueError("被动触发或定时任务执行期间不允许写入记忆")
         scope = self.scope(context, "write_memory")
-        source_id = args.get("source_message_id")
-        if source_id is not None and source_id not in context.memory_sources:
-            raise ValueError("来源消息不在当前上下文中，请使用已提供的消息 ID")
-        provenance = dict(context.memory_sources.get(source_id, {}), writer="model")
+        actor_user_id = str(context.user_id)
+        actor_role = parse_actor_role(context.sender_role)
+        provenance = {
+            "source_user_id": actor_user_id,
+            "source_role": actor_role.name,
+            "source_message_id": str(context.message_id or ""),
+            "writer": "model",
+            "owner_user_id": actor_user_id,
+            "origin_role": actor_role.name,
+            "origin_group_id": str(context.group_id),
+        }
         values = {
             key: args[key]
             for key in ("content", "title", "description", "content_parts")
@@ -121,19 +158,37 @@ class MemoryTools:
                 raise ValueError("记忆内容被敏感词规则拦截，未保存")
         values.update(content=content, title=title, description=description)
         if "id" not in args:
+            per_owner_cap = (
+                _MAX_MEMBER_MEMORIES_PER_GROUP
+                if context.chat_type == "group" and actor_role == ActorRole.MEMBER
+                else None
+            )
             memory_id = self.store.add_memory(
-                scope, **values, **provenance, source="model", max_items=self.capacity()
+                scope,
+                **values,
+                **provenance,
+                source="model",
+                max_items=self.capacity(),
+                max_items_per_owner=per_owner_cap,
             )
             item = {"id": memory_id, "version": 1}
         else:
             if "version" not in args:
                 raise ValueError("覆写前请读取条目并提供 version")
             current = self.store.read_memory(scope, args["id"])
+            self._check_group_mutation_allowed(current, context)
             if references(current["content_parts"]) and "content_parts" not in values:
                 raise ValueError(
                     "原条目包含明确艾特，请基于 read_memory 返回的 content_parts 编辑；"
                     "需要移除引用时，将对应片段明确改为 text"
                 )
+            old_role = parse_actor_role(
+                current.get("origin_role") or current.get("source_role"),
+                default=ActorRole.MEMBER,
+            )
+            provenance["origin_role"] = max(old_role, actor_role).name
+            provenance["owner_user_id"] = str(current.get("owner_user_id") or actor_user_id)
+            provenance["origin_group_id"] = str(current.get("origin_group_id") or context.group_id)
             item = self.store.update_memory(
                 scope, args["id"], version=args["version"], provenance=provenance, **values
             )
@@ -141,9 +196,12 @@ class MemoryTools:
         return json.dumps({"saved": True, "id": item["id"], "version": item["version"]})
 
     async def delete(self, args, context):
-        count = self.store.delete_memory(
-            self.scope(context, "delete_memory"), args["id"], version=args["version"]
-        )
+        if context.trigger_kind in _MUTATION_BLOCKED_TRIGGERS:
+            raise ValueError("被动触发或定时任务执行期间不允许删除记忆")
+        scope = self.scope(context, "delete_memory")
+        current = self.store.read_memory(scope, args["id"])
+        self._check_group_mutation_allowed(current, context)
+        count = self.store.delete_memory(scope, args["id"], version=args["version"])
         return json.dumps({"deleted": count})
 
 
@@ -175,7 +233,6 @@ def register_memory_tools(registry, store, settings, capacity, enabled) -> None:
                 "content": {"type": "string", "minLength": 1, "maxLength": 4096},
                 "title": {"type": "string", "minLength": 1, "maxLength": 64},
                 "description": {"type": "string", "maxLength": 160},
-                "source_message_id": {"type": "string"},
                 "content_parts": {
                     "type": "object",
                     "description": (

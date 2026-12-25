@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+import hashlib
 import hmac
 import logging
 import threading
@@ -209,8 +210,55 @@ def _enforce_same_origin(request: Request) -> None:
     raise HTTPException(status_code=403, detail="missing origin header")
 
 
+_SESSION_FINGERPRINT_CONTEXT = b"quickquip-web-session-v1"
+
+
+def compare_password(candidate: str, expected: str) -> bool:
+    """UTF-8 字节级常时间口令比较（兼容非 ASCII 口令，避免 TypeError）。"""
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+def password_fingerprint(password: str) -> str:
+    """计算用于会话绑定的域分离 HMAC-SHA256 口令指纹；空口令返回空串。"""
+    if not password:
+        return ""
+    return hmac.new(
+        password.encode("utf-8"),
+        _SESSION_FINGERPRINT_CONTEXT,
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _session_fingerprint_matches(session: dict[str, str]) -> bool:
+    expected_fp = password_fingerprint(get_web_admin_password())
+    stored_fp = str(session.get("password_fingerprint") or "")
+    if not expected_fp or not stored_fp or not stored_fp.isascii():
+        return False
+    return hmac.compare_digest(stored_fp.encode("ascii"), expected_fp.encode("ascii"))
+
+
+def is_session_active(session_id: str) -> bool:
+    """只读检查会话是否仍有效（含口令指纹绑定、滑动与绝对期限），失败一律返回 False。"""
+    if not session_id:
+        return False
+    try:
+        session = _session_store().get_session_readonly(session_id)
+        if session is None:
+            return False
+        if not _session_fingerprint_matches(session):
+            return False
+        now = _utc_now()
+        created_at = datetime.fromisoformat(session["created_at"])
+        expires_at = datetime.fromisoformat(session["expires_at"])
+        if expires_at <= now or created_at + _session_max_age() <= now:
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str, str], datetime]:
-    """读取会话并滑动续期；续期以 created_at + 绝对寿命为上界，超过即删除并要求重新登录。"""
+    """读取会话并滑动续期；校验口令指纹绑定，续期以 created_at + 绝对寿命为上界。"""
     session_id = request.cookies.get(COOKIE_NAME, "").strip()
     if not session_id:
         raise HTTPException(status_code=401, detail="admin login required")
@@ -219,6 +267,10 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
     session = store.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=401, detail="admin login required")
+
+    if not _session_fingerprint_matches(session):
+        store.delete_session(session_id)
+        raise HTTPException(status_code=401, detail="session invalid, please login again")
 
     now = _utc_now()
     try:
@@ -239,6 +291,7 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
         max_age=max(1, int((expires_at - now).total_seconds())),
     )
     request.state.admin_session = session
+    request.state.admin_session_id = session_id
     return session, expires_at
 
 
@@ -269,7 +322,7 @@ def login(body: LoginBody, request: Request, response: Response):
     password = get_web_admin_password()
     if not password:
         raise HTTPException(status_code=500, detail="WEB_ADMIN_PASSWORD not configured")
-    if not hmac.compare_digest(body.password, password):
+    if not compare_password(body.password, password):
         _record_login_failure(client_ip)  # H2: 记录失败
         logger.warning("web admin login failed: ip=%s", client_ip)
         raise HTTPException(status_code=401, detail="invalid password")
@@ -286,6 +339,7 @@ def login(body: LoginBody, request: Request, response: Response):
         expires_at=_format_dt(expires_at),
         client_ip=client_ip,
         user_agent=request.headers.get("user-agent", ""),
+        password_fingerprint=password_fingerprint(password),
     )
     _set_session_cookie(
         response, request, session["session_id"],

@@ -17,7 +17,7 @@
 
 ## Root 文档
 
-- `CHANGELOG.md` → `references/root-changelog.md` — Changelog ｜ 关键词：web.run、1.17.1、1.17.2、settings.skills.catalog_dir、"skills"、"skills/<子目录>"、skills/、catalog_dir、/llm reload、/llm probe
+- `CHANGELOG.md` → `references/root-changelog.md` — Changelog ｜ 关键词：1.17.2、1.17.3、settings.group_history.recalled_visible_to_llm、true、data/llm.db、data/web_admin_sessions.db、WEB_ADMIN_PASSWORD、providers[].base_url、fallback_urls、）或片段（
 - `CLAUDE.md` → `references/root-claude.md` — CLAUDE.md — AI 协作者说明 ｜ 关键词：docs/dev/documenting.md、docs/dev/、docs/admin/、docs/user/、prod.example/、scripts/deploy/、scripts/ops/、prod/、.venv、uv venv
 - `CODE_OF_CONDUCT.md` → `references/root-code_of_conduct.md` — RFC 325799 — QuickQuip Code of Conduct ｜ 关键词：∀t: Reading(t) → Reading(t)、submit(x) → (User(x) ↔ User(x))、|P| ∈ {0, 1} → ∀p ∈ P: Civil(p, air)、Comply(x) → ¬Violate(x)、Disagree(x) → (C ≡ C)、P(reply) + P(¬reply) = 1
 - `CONTRIBUTING.md` → `references/root-contributing.md` — Contributing to QuickQuip ｜ 关键词：docs/dev/README.md、docs/dev/branching.md、docs/dev/workflow.md、style.md、testing.md、documenting.md、src/、python、pre-push、.node-version
@@ -38,7 +38,7 @@
 - `docs/user/group-commands.md` → `references/docs-user-group-commands.md` — QuickQuip 群内指令速查 ｜ 关键词：/ai 你的问题、/search 关键词、/roll 2d6、/ai、/ai 你觉得今天适合熬夜吗、@机器人 这句话是什么意思、/search news 关键词、/search finance 关键词、/search news OpenAI 最新模型、/defectify
 - `docs/user/group-games.md` → `references/docs-user-group-games.md` — QuickQuip 群内游戏指南 ｜ 关键词：config/games.toml、/game start 数字炸弹、/game start 21点 200、/game start 俄罗斯轮盘 200、/注册牛牛、/签到、/金币、/金币排行、/game list、/game stop
 - `docs/user/llm-skills.md` → `references/docs-user-llm-skills.md` — AI Skill 扩展能力说明 ｜ 关键词：/ai、/skill list、/ai 你的 /quote 命令怎么用？、/ai 你支持什么配置？、/ai 这个报错是什么意思？、/ai 服务器现在负载高吗？、/ai 内存还剩多少？磁盘快满了吗？、/ai 机器人怎么有点卡，是不是内存不足？
-- `docs/user/llm-tool-discovery.md` → `references/docs-user-llm-tool-discovery.md` — 会话工具与群聊历史 ｜ 关键词：/ai 搜一下 Python 3.13 的官方发布公告、/ai 查查群里有没有关于阿桃喜欢什么的记忆、/llm mcp、draw_svg、/ai 用 GitHub 工具列出 3aKHP/QuickQuip 当前仍开放的 issue、/ai 用 draw_svg 画一张架构草图、/skill list、/llm history on、/llm history status、/llm history off
+- `docs/user/llm-tool-discovery.md` → `references/docs-user-llm-tool-discovery.md` — 会话工具与群聊历史 ｜ 关键词：/ai 搜一下 Python 3.13 的官方发布公告、/ai 查查群里有没有关于阿桃喜欢什么的记忆、/llm mcp、draw_svg、/ai 用 GitHub 工具列出 3aKHP/QuickQuip 当前仍开放的 issue、/ai 用 draw_svg 画一张架构草图、/skill list、/llm history on、[已撤回]、/llm recalled off
 - `docs/user/private-commands.md` → `references/docs-user-private-commands.md` — QuickQuip 私聊指令速查 ｜ 关键词：/ai、config/admins.toml、/start_session、/end_session、/resume_session、<尖括号>、[方括号]、/resume_session [N]、/sessions、/delete_session N
 - `docs/user/three-kingdoms-memes.md` → `references/docs-user-three-kingdoms-memes.md` — 新三国梗触发指南 ｜ 关键词：config/presets/three_kingdoms.toml、config/chat_rules.toml
 

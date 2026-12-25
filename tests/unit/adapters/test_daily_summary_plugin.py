@@ -130,7 +130,7 @@ def _make_run_generation_deps(monkeypatch, *, messages, min_messages=5, personas
             persona_id=persona_id, provider_id="prov-1", model="model-1",
         ),
     )
-    collector = types.SimpleNamespace(read_window=lambda gid, s, e: list(messages))
+    collector = types.SimpleNamespace(read_window=lambda gid, s, e, **_kw: list(messages))
     stats_tracker = types.SimpleNamespace(get_stats=lambda gid: stats)
 
     async def fake_generate(**kw):
@@ -590,7 +590,7 @@ async def test_send_daily_summary_now_window_starts_yesterday_0600(monkeypatch):
     """钉住：手动触发窗口为 [昨日06:00, 当前时刻)，date_label 按此刻渲染。"""
     read_calls: list[tuple] = []
 
-    def fake_read_window(group_id, start_ts, end_ts):
+    def fake_read_window(group_id, start_ts, end_ts, **_kw):
         read_calls.append((group_id, start_ts, end_ts))
         return ["m1"]
 
@@ -979,7 +979,7 @@ async def test_concurrent_daily_reports_isolate_budget_and_persist_only_clean_re
     await asyncio.gather(*(
         summary_jobs.generate_summary_one(
             gid, 0, 1, gid, key, svc=svc, store=store,
-            collector=types.SimpleNamespace(read_window=lambda *args: messages),
+            collector=types.SimpleNamespace(read_window=lambda *args, **_kw: messages),
             stats_tracker=types.SimpleNamespace(get_stats=lambda gid: None),
         )
         for gid in counts

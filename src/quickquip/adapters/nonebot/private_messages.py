@@ -87,7 +87,11 @@ def register_private_message_matcher(on_message):
         if not llm_settings.enabled:
             return
 
-        voice_transcripts = await transcribe_message_records(bot, message)
+        voice_transcripts = await transcribe_message_records(
+            bot,
+            message,
+            allow_asr=lambda: rate_limiter.allow("asr_voice", user_id, group_id=scope_key),
+        )
         voice_text = append_voice_transcripts("", voice_transcripts)
         rendered_text = append_voice_transcripts(rendered_message.text, voice_transcripts)
 

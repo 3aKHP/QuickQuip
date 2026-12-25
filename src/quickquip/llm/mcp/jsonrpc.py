@@ -38,7 +38,16 @@ class JsonRpcSession:
             self._reader_loop(), name=f"mcp-session-{self._server_id}"
         )
 
+    def _ensure_connected(self) -> None:
+        if (
+            self._transport._closed
+            or self._reader_task is None
+            or self._reader_task.done()
+        ):
+            raise MCPError(f"MCP server {self._server_id} 连接已断开")
+
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        self._ensure_connected()
         request_id = self._next_id
         self._next_id += 1
         loop = asyncio.get_running_loop()
@@ -65,25 +74,29 @@ class JsonRpcSession:
             self._pending.pop(request_id, None)
 
     async def notify(self, method: str, params: dict[str, Any]) -> None:
+        self._ensure_connected()
         await self._transport.send({"jsonrpc": "2.0", "method": method, "params": params})
 
     async def _reader_loop(self) -> None:
         disconnect_reason = "已断开"
+        cancelled = False
         try:
             async for message in self._transport.receive():
                 await self._handle_message(message)
         except asyncio.CancelledError:
+            cancelled = True
             raise
         except Exception as exc:
             safe_error = _sanitize_error_message(exc)
             logger.warning("MCP session %s reader stopped: %s", self._server_id, safe_error)
             disconnect_reason = f"连接中断：{safe_error}"
         finally:
-            # Single cleanup point: fail all pending futures on any exit.
-            # Includes the specific exception cause when available (previously
-            # the except-block call used '连接中断：{exc}' but was overwritten
-            # by the finally-block call's generic '已断开').
             self._fail_pending(f"MCP server {self._server_id} {disconnect_reason}")
+            if not cancelled:
+                try:
+                    await self._transport.aclose()
+                except Exception:
+                    pass
 
     async def _handle_message(self, message: dict[str, Any]) -> None:
         if "id" in message and ("result" in message or "error" in message):

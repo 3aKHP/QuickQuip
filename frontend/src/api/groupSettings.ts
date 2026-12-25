@@ -15,6 +15,7 @@ export type GroupOverrideField =
   | 'allow_at'
   | 'history_limit'
   | 'history_enabled'
+  | 'recalled_visible_to_llm'
   | 'reasoning_effort'
 
 /** 单字段取值：布尔开关 / 字符串 id 或前缀 / 数值上限；null 见下方三态约定 */
@@ -43,6 +44,8 @@ export interface GroupOverrideDraft {
   history_limit: number | null
   /** #72 群历史查询开关（llm.db；null = 继承全局 [group_history].enabled） */
   history_enabled: boolean | null
+  /** 已撤回消息归档可见性开关（llm.db；null = 继承全局，默认 true） */
+  recalled_visible_to_llm: boolean | null
   /** 思考档位覆盖：六档词表之一；null = 跟随 provider 配置档 */
   reasoning_effort: string | null
 }
@@ -92,6 +95,7 @@ export interface GroupSettingsDefaults {
   allow_at?: boolean
   history_limit?: number
   history_enabled?: boolean
+  recalled_visible_to_llm?: boolean
 }
 
 export interface GroupSettingsOptions {

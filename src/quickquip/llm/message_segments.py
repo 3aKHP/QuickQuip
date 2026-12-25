@@ -2,7 +2,17 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 
+from quickquip.common.http_client import UnsafeUrlError, validate_http_url
 from quickquip.llm.identity import IdentityIndex
+
+
+def _safe_http_image_url(candidate: str) -> str | None:
+    if not candidate:
+        return None
+    try:
+        return validate_http_url(candidate).url
+    except UnsafeUrlError:
+        return None
 
 
 def normalize_bot_self_ids(
@@ -79,10 +89,9 @@ def render_segment_leaf(
         url = str(data.get("url", "")).strip()
         file_value = str(data.get("file", "")).strip()
         image_urls: list[str] = []
-        if url:
-            image_urls.append(url)
-        elif file_value.startswith("http://") or file_value.startswith("https://"):
-            image_urls.append(file_value)
+        validated = _safe_http_image_url(url) or _safe_http_image_url(file_value)
+        if validated is not None:
+            image_urls.append(validated)
         text = "[图片]" if include_image_placeholder else ""
         return text, image_urls, False
 

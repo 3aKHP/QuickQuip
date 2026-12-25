@@ -56,7 +56,9 @@ class TraceCapture:
     """Collect provider call IDs for one explicitly observed operation."""
 
     force: bool = False
+    in_memory: bool = False
     call_ids: list[str] = field(default_factory=list)
+    records: dict[str, dict[str, object]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -93,15 +95,25 @@ def trace_request_session(identity: SessionIdentity | None) -> Iterator[None]:
 
 
 @contextmanager
-def collect_trace_calls(*, force: bool = False) -> Iterator[list[str]]:
+def collect_trace_calls(
+    *, force: bool = False, in_memory: bool = False
+) -> Iterator[list[str]]:
     """Collect call IDs in the current task so diagnostics can load their traces."""
 
-    capture = TraceCapture(force=force)
+    capture = TraceCapture(force=force, in_memory=in_memory)
     token = _TRACE_CAPTURE.set(capture)
     try:
         yield capture.call_ids
     finally:
         _TRACE_CAPTURE.reset(token)
+
+
+def get_captured_trace_call(call_id: str) -> dict[str, object] | None:
+    """Look up a trace call in the active in-memory capture before falling back to SQLite."""
+    capture = _TRACE_CAPTURE.get()
+    if capture is not None and call_id in capture.records:
+        return dict(capture.records[call_id])
+    return trace_store.get_call(call_id)
 
 
 def trace_agent_loop(func):
@@ -851,12 +863,37 @@ async def begin_http_trace(**values: object) -> str | None:
         loop.sequence += 1
         values["agent_loop_id"] = loop.loop_id
         values["loop_sequence"] = loop.sequence
+    capture = _TRACE_CAPTURE.get()
+    if capture is not None and capture.in_memory:
+        call_id = f"mem-{uuid4().hex}"
+        agent_loop_id = values.get("agent_loop_id") or call_id
+        loop_sequence = max(1, int(values.get("loop_sequence", 1) or 1))
+        capture.records[call_id] = {
+            "id": 0,
+            "call_id": call_id,
+            "state": "pending",
+            "started_at": _utc_now(),
+            "completed_at": None,
+            "duration_ms": None,
+            "response_status": None,
+            "response_headers": "",
+            "response_text": "",
+            "response_bytes": 0,
+            "response_raw_text": "",
+            "response_raw_bytes": 0,
+            "error_type": "",
+            "error_message": "",
+            **values,
+            "agent_loop_id": agent_loop_id,
+            "loop_sequence": loop_sequence,
+        }
+        capture.call_ids.append(call_id)
+        return call_id
     try:
         call_id = await asyncio.to_thread(trace_store.begin_call, **values)
     except (OSError, sqlite3.Error):
         logger.exception("LLM HTTP trace start failed")
         return None
-    capture = _TRACE_CAPTURE.get()
     if capture is not None:
         capture.call_ids.append(call_id)
     return call_id
@@ -866,6 +903,11 @@ async def finish_http_trace(call_id: str | None, **values: object) -> None:
     """Finish an active trace while keeping storage I/O off the event loop."""
 
     if call_id is None:
+        return
+    capture = _TRACE_CAPTURE.get()
+    if capture is not None and capture.in_memory and call_id in capture.records:
+        capture.records[call_id].update(values)
+        capture.records[call_id]["completed_at"] = _utc_now()
         return
     try:
         await asyncio.to_thread(trace_store.finish_call, call_id, **values)

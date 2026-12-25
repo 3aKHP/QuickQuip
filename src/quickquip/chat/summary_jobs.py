@@ -119,7 +119,12 @@ async def run_summary_generation(
     Returns (content, model_used) on success, None if skipped or failed.
     Does NOT persist to the store — callers decide what to do with the result.
     """
-    messages = collector.read_window(group_id, start_ts, end_ts)
+    include_recalled = (
+        svc.is_recalled_visible(group_id) if hasattr(svc, "is_recalled_visible") else True
+    )
+    messages = collector.read_window(
+        group_id, start_ts, end_ts, include_recalled=include_recalled
+    )
     llm_config = svc.config
     load_error = getattr(llm_config, "load_error", None)
     if load_error:
@@ -365,7 +370,12 @@ async def run_period_generation(
     else:
         cfg = llm_config.monthly_report
 
-    messages = collector.read_window(group_id, start_ts, end_ts)
+    include_recalled = (
+        svc.is_recalled_visible(group_id) if hasattr(svc, "is_recalled_visible") else True
+    )
+    messages = collector.read_window(
+        group_id, start_ts, end_ts, include_recalled=include_recalled
+    )
     if len(messages) < cfg.min_messages:
         logger.info(
             "period_report[%s]: group %s has %d messages (< %d), skipping",

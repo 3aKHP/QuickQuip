@@ -5,7 +5,7 @@ import json
 import re
 
 QQ = re.compile(r"[1-9][0-9]{0,19}\Z")
-CQ = re.compile(r"\[CQ:([a-zA-Z_]+)((?:,[^,\[\]]+=[^,\[\]]*)*)\]")
+CQ = re.compile(r"\[CQ:([a-zA-Z_]+)((?:,[^,\[\]=]+=[^,\[\]]*)*)\]")
 LEGACY_AT = re.compile(r"(?<![\w@])@QQ([1-9][0-9]{0,19})(?![\w])")
 MEDIA = {
     "image": "图片",

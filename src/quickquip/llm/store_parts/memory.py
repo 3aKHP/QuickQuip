@@ -43,6 +43,10 @@ class MemoryStoreMixin:
         source_user_id: str | None = None,
         source_message_id: str | None = None,
         writer: str = "command",
+        owner_user_id: str = "",
+        origin_role: str | None = None,
+        origin_group_id: str = "",
+        max_items_per_owner: int | None = None,
     ) -> int:
         if self._unavailable:
             raise RuntimeError("LLM存储 数据库不可用")
@@ -52,12 +56,25 @@ class MemoryStoreMixin:
         if scope != "group":
             raise ValueError("记忆按群或私聊保存，不支持成员限定范围")
         title, description = metadata(content, title, description)
+        effective_owner = str(owner_user_id or "")
+        effective_origin_role = str(source_role if origin_role is None else origin_role)
+        effective_origin_group = str(origin_group_id or group_id)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             count = conn.execute("SELECT count(*) FROM memories WHERE group_id=?",
                                  (str(group_id),)).fetchone()[0]
             if count >= max_items:
                 raise ValueError(f"记忆容量已满：{count}/{max_items}，请覆写或删除已有条目")
+            if max_items_per_owner is not None and effective_owner:
+                owner_count = conn.execute(
+                    "SELECT count(*) FROM memories WHERE group_id=? AND owner_user_id=?",
+                    (str(group_id), effective_owner),
+                ).fetchone()[0]
+                if owner_count >= max_items_per_owner:
+                    raise ValueError(
+                        f"你在当前群写入的记忆已达上限：{owner_count}/{max_items_per_owner}，"
+                        "请覆写或删除已有条目"
+                    )
             cursor = conn.execute(
                 "\n"
                 "                INSERT INTO memories (group_id, user_id, scope, content, "
@@ -76,11 +93,23 @@ class MemoryStoreMixin:
                     _utc_now(),
                 ),
             )
-            conn.execute("UPDATE memories SET title=?, description=?, source_role=?, "
-                         "source_user_id=?, "
-                         "source_message_id=?, writer=? WHERE id=?",
-                         (title, description, source_role, source_user_id, source_message_id,
-                          writer, cursor.lastrowid))
+            conn.execute(
+                "UPDATE memories SET title=?, description=?, source_role=?, "
+                "source_user_id=?, source_message_id=?, writer=?, "
+                "owner_user_id=?, origin_role=?, origin_group_id=? WHERE id=?",
+                (
+                    title,
+                    description,
+                    source_role,
+                    source_user_id,
+                    source_message_id,
+                    writer,
+                    effective_owner,
+                    effective_origin_role,
+                    effective_origin_group,
+                    cursor.lastrowid,
+                ),
+            )
             save_parts(conn, "memories", int(cursor.lastrowid), group_id, body)
             return int(cursor.lastrowid)
 
@@ -159,12 +188,37 @@ class MemoryStoreMixin:
                           row['confidence'] if confidence is None else confidence,
                           _utc_now(), memory_id, str(group_id)))
             if provenance is not None:
-                conn.execute("UPDATE memories SET source_role=?, "
-                         "source_user_id=?, "
-                             "source_message_id=?, writer=? WHERE id=?",
-                             (provenance.get('source_role', 'unknown'),
-                              provenance.get('source_user_id'), provenance.get('source_message_id'),
-                              provenance['writer'], memory_id))
+                new_source_role = provenance.get("source_role", "unknown")
+                new_owner = (
+                    str(provenance["owner_user_id"])
+                    if "owner_user_id" in provenance and provenance["owner_user_id"] is not None
+                    else row["owner_user_id"]
+                )
+                new_origin_role = (
+                    str(provenance["origin_role"])
+                    if "origin_role" in provenance and provenance["origin_role"] is not None
+                    else row["origin_role"]
+                )
+                new_origin_group = (
+                    str(provenance["origin_group_id"])
+                    if "origin_group_id" in provenance and provenance["origin_group_id"] is not None
+                    else row["origin_group_id"]
+                )
+                conn.execute(
+                    "UPDATE memories SET source_role=?, source_user_id=?, "
+                    "source_message_id=?, writer=?, owner_user_id=?, origin_role=?, "
+                    "origin_group_id=? WHERE id=?",
+                    (
+                        new_source_role,
+                        provenance.get("source_user_id"),
+                        provenance.get("source_message_id"),
+                        provenance["writer"],
+                        new_owner,
+                        new_origin_role,
+                        new_origin_group,
+                        memory_id,
+                    ),
+                )
             if changed:
                 save_parts(conn, "memories", memory_id, group_id, body or plain(content))
             result = conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
@@ -206,7 +260,18 @@ class MemoryStoreMixin:
                     break
         return selected
 
-    def delete_memories(self, group_id, keyword, *, literal=False):
+    def delete_memories(
+        self,
+        group_id,
+        keyword,
+        *,
+        literal=False,
+        actor_user_id: str | None = None,
+        actor_role=None,
+        return_skipped: bool = False,
+    ):
+        from quickquip.common.admins import ActorRole, can_mutate_sticky_item
+
         if self._unavailable:
             raise RuntimeError("LLM存储 数据库不可用")
         snapshot = self.identity_repository.snapshot(group_id)
@@ -216,33 +281,95 @@ class MemoryStoreMixin:
         if snapshot.ambiguous(candidates):
             choices = "、".join(f"{snapshot.name(qq)}（{qq}）" for qq in sorted(candidates))
             raise ValueError(f"成员存在歧义：{choices}。请使用 QQ 或 #编号")
+
+        def _can_delete(row) -> bool:
+            if actor_role is None:
+                return True
+            return can_mutate_sticky_item(
+                actor_user_id=str(actor_user_id or ""),
+                actor_role=actor_role,
+                owner_user_id=str(row["owner_user_id"] or ""),
+                origin_role=str(row["origin_role"] or ""),
+                legacy_min_role=ActorRole.GROUP_ADMIN,
+                origin="web" if row["writer"] == "web" else "",
+            )
+
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if not literal and keyword.startswith("#") and keyword[1:].isdigit():
-                return conn.execute(
+                target_id = int(keyword[1:])
+                row = conn.execute(
+                    "SELECT * FROM memories WHERE group_id=? AND id=?",
+                    (str(group_id), target_id),
+                ).fetchone()
+                if row is None:
+                    return (0, 0) if return_skipped else 0
+                if not _can_delete(row):
+                    raise ValueError("无权修改或删除该记忆条目")
+                deleted = conn.execute(
                     "DELETE FROM memories WHERE group_id=? AND id=?",
-                    (str(group_id), int(keyword[1:])),
+                    (str(group_id), target_id),
                 ).rowcount
+                return (deleted, 0) if return_skipped else deleted
             matcher = RecordQuery(keyword, snapshot)
-            rows = conn.execute("SELECT * FROM memories WHERE group_id=?", (str(group_id),))
-            ids = [row["id"] for row in rows if (
-                keyword.casefold() in row['content'].casefold() if literal
-                else _matches_entry(row, matcher, keyword))]
-            conn.executemany("DELETE FROM memories WHERE id=?", [(i,) for i in ids])
-            return len(ids)
+            rows = conn.execute(
+                "SELECT * FROM memories WHERE group_id=?", (str(group_id),)
+            ).fetchall()
+            matched = [
+                row for row in rows
+                if (
+                    keyword.casefold() in row['content'].casefold()
+                    if literal
+                    else _matches_entry(row, matcher, keyword)
+                )
+            ]
+            allowed_ids = [row["id"] for row in matched if _can_delete(row)]
+            skipped = len(matched) - len(allowed_ids)
+            if allowed_ids:
+                conn.executemany("DELETE FROM memories WHERE id=?", [(i,) for i in allowed_ids])
+            return (len(allowed_ids), skipped) if return_skipped else len(allowed_ids)
 
-    def clear_memories(self, group_id: int | str) -> int:
+    def clear_memories(
+        self,
+        group_id: int | str,
+        *,
+        actor_user_id: str | None = None,
+        actor_role=None,
+        return_skipped: bool = False,
+    ):
+        from quickquip.common.admins import ActorRole, can_mutate_sticky_item
+
         if self._unavailable:
             raise RuntimeError("LLM存储 数据库不可用")
         with self._connect() as conn:
-            cursor = conn.execute(
-                """
-                DELETE FROM memories
-                WHERE group_id = ?
-                """,
+            if actor_role is None:
+                cursor = conn.execute(
+                    "DELETE FROM memories WHERE group_id = ?",
+                    (str(group_id),),
+                )
+                deleted = int(cursor.rowcount)
+                return (deleted, 0) if return_skipped else deleted
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT * FROM memories WHERE group_id = ?",
                 (str(group_id),),
-            )
-            return int(cursor.rowcount)
+            ).fetchall()
+            allowed_ids = [
+                row["id"]
+                for row in rows
+                if can_mutate_sticky_item(
+                    actor_user_id=str(actor_user_id or ""),
+                    actor_role=actor_role,
+                    owner_user_id=str(row["owner_user_id"] or ""),
+                    origin_role=str(row["origin_role"] or ""),
+                    legacy_min_role=ActorRole.GROUP_ADMIN,
+                    origin="web" if row["writer"] == "web" else "",
+                )
+            ]
+            skipped = len(rows) - len(allowed_ids)
+            if allowed_ids:
+                conn.executemany("DELETE FROM memories WHERE id=?", [(i,) for i in allowed_ids])
+            return (len(allowed_ids), skipped) if return_skipped else len(allowed_ids)
 
     def count_memories(self, group_id: int | str) -> int:
         if self._unavailable:

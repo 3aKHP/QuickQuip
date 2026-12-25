@@ -76,13 +76,30 @@ def preview_reply_template(rule: dict) -> str:
     return templates[0]["template"]
 
 
+_TEMPLATE_TOKEN_RE = re.compile(r"\{\{|\}\}|\{([a-zA-Z_][a-zA-Z0-9_]*)\}|\$(\d+)")
+
+
 def render_rule_reply(template: str, context: dict, match: re.Match) -> str:
-    rendered = replace_regex_groups(template, match)
-    try:
-        return rendered.format(**context)
-    except (KeyError, ValueError, IndexError) as exc:
-        logger.warning("text rule template format failed (%s): %r", exc, template)
-        return rendered
+    """单遍占位符替换：捕获组与上下文变量互不二次解析，防止格式化注入。"""
+
+    def repl(token: re.Match) -> str:
+        raw = token.group(0)
+        if raw == "{{":
+            return "{"
+        if raw == "}}":
+            return "}"
+        var_name = token.group(1)
+        if var_name is not None:
+            if var_name in context:
+                return str(context[var_name])
+            return raw
+        group_index = int(token.group(2))
+        try:
+            return match.group(group_index) or ""
+        except IndexError:
+            return ""
+
+    return _TEMPLATE_TOKEN_RE.sub(repl, template)
 
 
 def is_rule_match_allowed(rule: dict, match: re.Match) -> bool:

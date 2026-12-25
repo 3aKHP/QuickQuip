@@ -62,7 +62,7 @@ networks:
 | 消息撤回同步 | 需要上报 `notice.group_recall` 与 `notice.friend_recall` 事件，用于从近期缓冲与会话上下文中清理已撤回消息。 |
 | 合并转发 | 长消息与报告发送依赖 `send_group_forward_msg` 支持自定义节点字段 `name`、`uin`；解析群友发来的合并转发卡片依赖 `get_forward_msg` 支持读取嵌套节点。 |
 | 图片收发 | 出站 `image` 消息段使用 `base64://` 或 HTTP(S) URL；入站图片消息段的 `data.url` 需能从 Bot 运行环境直接下载。 |
-| 语音收发与转写 | 出站 `record` 消息段支持 `base64://`。入站语音若已由协议端附带转写文本则直接复用，否则需提供可读的音频 URL 或本地文件路径：QuickQuip 会按字节魔数自动将原始 SILK（含腾讯前缀）解码为 16 kHz WAV；原始 AMR／AMR-WB 在运行环境装有系统 `ffmpeg` 时自动转为 WAV，未安装时按段跳过；常规 WAV、MP3 等标准音频直接透传。当消息段未提供可用 URL 或可读本地文件时，QuickQuip 会调用 `get_record(out_format="wav")` 回退获取音频，要求协议端返回 Bot 所在环境可直接读取的 `file` 路径。 |
+| 语音收发与转写 | 出站 `record` 消息段支持 `base64://`。入站语音若已由协议端附带转写文本则直接复用，否则优先下载消息段中的 HTTP(S) 音频 URL；若无 URL，QuickQuip 会调用 `get_record(out_format="wav")` 获取音频。仅当协议端返回 HTTP(S) 地址，或在环境变量 `QUICKQUIP_ONEBOT_RECORD_DIR` 中显式指定了允许读取的本地目录且返回路径解析后位于该目录内时，才会读取音频数据（默认关闭本地文件读取）。QuickQuip 会按字节魔数自动将原始 SILK（含腾讯前缀）解码为 16 kHz WAV；原始 AMR／AMR-WB 在运行环境装有系统 `ffmpeg` 时自动转为 WAV，未安装时按段跳过；常规 WAV、MP3 等标准音频直接透传。单条消息最多处理 2 段语音。 |
 
 选型或升级协议端时，请对照上表核对拟启用功能的支持情况。首次开启语音识别（ASR）前，建议在测试群发送一条真实语音，检验转写链路与音频大小上限配置（详见[多模态配置](configuration.md#3-asr--语音消息识别语音转文字)）。如需配置定时在线巡检，可按[运维巡检说明](../../scripts/ops/README.md)开启协议端的 HTTP API，由巡检脚本调用 `get_status` 和 `get_login_info` 核对正向连接后的账号在线状态。
 

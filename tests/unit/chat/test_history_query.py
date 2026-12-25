@@ -219,6 +219,7 @@ def test_speaker_only_pages_keep_original_snapshot_and_coverage(tmp_path, monkey
     session = HistorySession()
     first = service.search(
         G1, session, terms=[], speaker_user_ids=["1"], start_ts=_ts(0), end_ts=_ts(3), max_hits=2,
+        include_recalled=False,
     )
     assert [hit.text for hit in first.hits] == ["newer", "older"]
     assert first.coverage is not None and first.coverage.total_messages == 6
@@ -382,26 +383,41 @@ def test_recall_sidecar_excludes_from_all_paths(tmp_path: Path):
     # 撤回先于任何查询：屏蔽
     assert archive.record_recall(G1, "rec1") is True
     assert archive.record_recall(G1, "rec1") is False  # 幂等
-    search_out = service.search(G1, session, terms=["撤回"], start_ts=_ts(-5), end_ts=_ts(10))
+    search_out = service.search(
+        G1, session, terms=["撤回"], start_ts=_ts(-5), end_ts=_ts(10), include_recalled=False
+    )
     assert [h.text for h in search_out.hits] == []
-    search_keep = service.search(G1, session, terms=["保留"], start_ts=_ts(-5), end_ts=_ts(10))
+    search_visible = service.search(
+        G1, session, terms=["撤回"], start_ts=_ts(-5), end_ts=_ts(10), include_recalled=True
+    )
+    assert [h.text for h in search_visible.hits] == ["撤回我"]
+    assert search_visible.hits[0].recalled is True
+    search_keep = service.search(
+        G1, session, terms=["保留"], start_ts=_ts(-5), end_ts=_ts(10), include_recalled=False
+    )
     assert [h.text for h in search_keep.hits] == ["保留我"]
-    other_group = service.search(G2, session, terms=["撤回"], start_ts=_ts(-5), end_ts=_ts(10))
+    other_group = service.search(
+        G2, session, terms=["撤回"], start_ts=_ts(-5), end_ts=_ts(10), include_recalled=False
+    )
     assert [h.text for h in other_group.hits] == ["撤回我"]
 
-    # 撤回先于消息入库：后到的消息同样被屏蔽
+    # 撤回先于消息入库：隐藏撤回模式下同样被屏蔽
     archive.record_recall(G1, "late1")
     archive.record(G1, "赵六", "迟到但已撤回", ts=_ts(5), user_id="6", message_id="late1")
-    late = service.search(G1, session, terms=["迟到"], start_ts=_ts(-5), end_ts=_ts(10))
+    late = service.search(
+        G1, session, terms=["迟到"], start_ts=_ts(-5), end_ts=_ts(10), include_recalled=False
+    )
     assert late.hits == []
 
     # 锚点/区间/交付前重查同样生效
     keep_ref_row = search_keep.hits[0].row_id
-    # 既有消费者（read_window）不受旁表影响：归档本体保全量
+    # 既有消费者（read_window）不受旁表影响：归档本体保全量并标注 recalled
     legacy_window = archive.read_window(G1, _ts(-5), _ts(10))
     assert "撤回我" in [m["text"] for m in legacy_window]
+    assert any(m["text"] == "撤回我" and m["recalled"] for m in legacy_window)
     anchor = service.read_anchor(
-        G1, session, ref=service.encode_ref(keep_ref_row), radius=5, max_chars=10_000
+        G1, session, ref=service.encode_ref(keep_ref_row), radius=5, max_chars=10_000,
+        include_recalled=False,
     )
     assert "撤回我" not in [m.text for m in anchor.messages]
     # recalled_row_ids：按行 ID 复查（报告交付前用）

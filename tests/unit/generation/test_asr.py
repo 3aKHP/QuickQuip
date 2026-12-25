@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
-from urllib import request
 
 import pytest
 
+from quickquip.common.http_client import HttpResponse
 from quickquip.generation.asr import transcribe_audio
 from quickquip.generation.config import AsrModelConfig, AsrProviderConfig
 
@@ -13,28 +13,24 @@ from quickquip.generation.config import AsrModelConfig, AsrProviderConfig
 async def test_openai_transcriptions_builds_multipart_request(monkeypatch):
     captured = {}
 
-    class DummyResponse:
-        headers = {}
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        def read(self):
-            return json.dumps({"text": "你好，世界", "language": "zh"}).encode("utf-8")
-
-    def fake_urlopen(req, timeout, context=None):
-        captured["url"] = req.full_url
-        captured["headers"] = dict(req.header_items())
-        captured["body"] = req.data
+    async def fake_request(method, url, *, headers, content, trust_env, timeout, verify, **kwargs):
+        captured["method"] = method
+        captured["url"] = url
+        captured["headers"] = dict(headers)
+        captured["body"] = content
+        captured["trust_env"] = trust_env
         captured["timeout"] = timeout
-        captured["context"] = context
-        return DummyResponse()
+        captured["verify"] = verify
+        return HttpResponse(
+            url=url,
+            status_code=200,
+            headers={"content-type": "application/json"},
+            media_type="application/json",
+            body=json.dumps({"text": "你好，世界", "language": "zh"}).encode("utf-8"),
+        )
 
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setattr(request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("quickquip.generation.asr.arequest_upstream_bytes", fake_request)
 
     result = await transcribe_audio(
         AsrModelConfig(
@@ -57,11 +53,13 @@ async def test_openai_transcriptions_builds_multipart_request(monkeypatch):
 
     assert result.text == "你好，世界"
     assert result.language == "zh"
+    assert captured["method"] == "POST"
     assert captured["url"] == "https://example.test/v1/audio/transcriptions"
     assert captured["timeout"] == 12
-    assert captured["context"] is not None
+    assert captured["trust_env"] is True
+    assert captured["verify"] is not None
     assert captured["headers"]["Authorization"] == "Bearer test-key"
-    assert "multipart/form-data" in captured["headers"]["Content-type"]
+    assert "multipart/form-data" in captured["headers"]["Content-Type"]
     assert b'name="model"' in captured["body"]
     assert b"whisper-1" in captured["body"]
     assert b'name="file"; filename="voice.wav"' in captured["body"]

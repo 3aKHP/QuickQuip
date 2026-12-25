@@ -55,6 +55,9 @@ class GroupSettingsBody(BaseModel):
     # #72 群历史查询开关（存 llm.db group_history_flags；null = 清除本群覆盖
     # 继承全局）。仅群聊 scope 可写；私有 scope 发送该字段返回 422。
     history_enabled: bool | None = None
+    # 已撤回消息在归档消费侧是否可见（存 llm.db group_recalled_visibility_flags；
+    # null = 清除本群覆盖继承全局，默认 true）。仅群聊 scope 可写。
+    recalled_visible_to_llm: bool | None = None
     # 思考档位覆盖（六档词表单源 REASONING_EFFORT_CHOICES；null = 跟随 provider 配置档）
     reasoning_effort: str | None = None
 
@@ -110,6 +113,7 @@ def get_options():
         "allow_at": cfg.triggers.allow_at,
         "history_limit": cfg.runtime.history_limit,
         "history_enabled": cfg.group_history.enabled,
+        "recalled_visible_to_llm": getattr(cfg.group_history, "recalled_visible_to_llm", True),
     }
     return {
         "providers": providers,
@@ -175,11 +179,16 @@ def _format_group_entry(group_id: str, row) -> dict:
 
 
 def _merge_history_flags(entries: list[dict]) -> None:
-    """把 llm.db 群历史开关并入列表条目（group 专属，private 恒 None）。"""
-    flags = LLMStore(_DB).list_group_history_flags() if _DB.exists() else {}
+    """把 llm.db 群历史开关与已撤回可见性并入列表条目（group 专属，private 恒 None）。"""
+    store = LLMStore(_DB) if _DB.exists() else None
+    flags = store.list_group_history_flags() if store is not None else {}
+    recalled_flags = (
+        store.list_group_recalled_visibility_flags() if store is not None else {}
+    )
     for entry in entries:
         if entry["type"] == "group":
             entry["history_enabled"] = flags.get(entry["group_id"])
+            entry["recalled_visible_to_llm"] = recalled_flags.get(entry["group_id"])
 
 
 @router.get("/group-settings")
@@ -225,6 +234,11 @@ def get_group_settings(group_id: str):
         if not group_id.startswith("private:") and _DB.exists()
         else None
     )
+    result["recalled_visible_to_llm"] = (
+        LLMStore(_DB).get_group_recalled_visibility_flag(group_id)
+        if not group_id.startswith("private:") and _DB.exists()
+        else None
+    )
     if group_id.startswith("private:"):
         result["session_active"] = LLMStore(_DB).private_chat_active(group_id.split(":", 1)[1])
     return result
@@ -236,12 +250,19 @@ def put_group_settings(group_id: str, body: GroupSettingsBody, request: Request)
     payload = body.model_dump(exclude_unset=True)
     updated_fields = sorted(payload.keys())
     history_enabled = payload.pop("history_enabled", None)
-    if "history_enabled" in body.model_fields_set and group_id.startswith("private:"):
+    recalled_visible = payload.pop("recalled_visible_to_llm", None)
+    has_history = "history_enabled" in body.model_fields_set
+    has_recalled = "recalled_visible_to_llm" in body.model_fields_set
+    if has_history and group_id.startswith("private:"):
         raise HTTPException(status_code=422, detail="history_enabled is group-only")
-    if not payload and "history_enabled" not in body.model_fields_set:
+    if has_recalled and group_id.startswith("private:"):
+        raise HTTPException(status_code=422, detail="recalled_visible_to_llm is group-only")
+    if not payload and not has_history and not has_recalled:
         raise HTTPException(status_code=400, detail="no fields to update")
-    if "history_enabled" in body.model_fields_set:
+    if has_history:
         LLMStore(_DB).set_group_history_flag(group_id, history_enabled)
+    if has_recalled:
+        LLMStore(_DB).set_group_recalled_visibility_flag(group_id, recalled_visible)
     if payload:
         get_config_service().update_group_override(group_id, **payload)
     logger.info("group_settings updated: group=%s fields=%s", group_id, updated_fields)
@@ -262,7 +283,9 @@ def delete_group_settings(group_id: str, request: Request):
     # R07：历史开关独立存 llm.db，"清空全部覆盖"必须一并清理，否则
     # 用户收到成功但历史权限仍保持开启
     if not group_id.startswith("private:") and _DB.exists():
-        LLMStore(_DB).set_group_history_flag(group_id, None)
+        store_db = LLMStore(_DB)
+        store_db.set_group_history_flag(group_id, None)
+        store_db.set_group_recalled_visibility_flag(group_id, None)
     logger.warning("group_settings cleared: group=%s deleted=%d", group_id, deleted)
     audit_logger.log(
         request,

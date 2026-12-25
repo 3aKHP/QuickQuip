@@ -18,6 +18,10 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler
 }
 
+export function notifyUnauthorized(): void {
+  if (unauthorizedHandler) unauthorizedHandler()
+}
+
 function formatErrorDetail(detail: unknown): string {
   if (typeof detail === 'string') return detail
   if (Array.isArray(detail)) {
@@ -38,7 +42,7 @@ function formatErrorDetail(detail: unknown): string {
 
 async function parseResponse(res: Response) {
   if (res.status === 401) {
-    if (unauthorizedHandler) unauthorizedHandler()
+    notifyUnauthorized()
     const err = new ApiError('401 admin login required', 401)
     err._isUnauthorized = true
     throw err

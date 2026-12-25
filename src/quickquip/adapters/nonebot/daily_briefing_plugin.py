@@ -80,6 +80,9 @@ async def _render_briefing(group_id: str, period: BriefingPeriod) -> tuple[str, 
         archive=chat_archive,
         briefing_config=briefing_cfg,
         news_provider=_NEWS_PROVIDER,
+        include_recalled=(
+            svc.is_recalled_visible(group_id) if hasattr(svc, "is_recalled_visible") else True
+        ),
     )
     fallback_text = build_fallback_briefing(context)
 

@@ -203,28 +203,27 @@ class SensitiveFilter:
         instance.load_toml(path)
         return instance
 
-    def load_toml(self, path: str | Path) -> None:
+    def load_toml(self, path: str | Path) -> bool:
         """Replace the in-memory matching tracks with words from ``path``.
 
-        Missing file is treated as "no filtering configured" — the bot still
-        runs, only without a sensitive-word tripwire. We log a warning so
-        deployers notice if the file disappears unexpectedly.
+        Returns ``True`` when the file is applied (including missing file,
+        treated as empty word list), and ``False`` on IO/TOML errors while
+        preserving the previous in-memory state.
         """
         config_path = Path(path)
-        if not config_path.exists():
+        try:
+            with config_path.open("rb") as fh:
+                data = tomllib.load(fh)
+        except FileNotFoundError:
             logger.warning(
                 "sensitive_filter: %s not found; running without word list",
                 config_path,
             )
             self._state = _FilterState()
-            return
-
-        try:
-            with config_path.open("rb") as fh:
-                data = tomllib.load(fh)
+            return True
         except (OSError, tomllib.TOMLDecodeError) as exc:
             logger.error("sensitive_filter: failed to load %s: %s", config_path, exc)
-            return
+            return False
 
         tracks: dict[bool, _AhoCorasick] = {}
         counts = {"block": 0, "soft": 0}
@@ -265,6 +264,7 @@ class SensitiveFilter:
             "sensitive_filter: loaded %d block, %d soft from %s",
             counts["block"], counts["soft"], config_path,
         )
+        return True
 
     @property
     def is_loaded(self) -> bool:
@@ -349,9 +349,18 @@ def get_filter() -> SensitiveFilter:
 
 
 def reload_filter() -> SensitiveFilter:
-    """Force reload from disk; useful after editing the word list."""
+    """Force reload from disk; preserve previous instance on IO/TOML error."""
     global _INSTANCE
-    _INSTANCE = SensitiveFilter.from_toml(SENSITIVE_WORDS_TOML)
+    candidate = SensitiveFilter()
+    if candidate.load_toml(SENSITIVE_WORDS_TOML):
+        _INSTANCE = candidate
+        return candidate
+    if _INSTANCE is None:
+        _INSTANCE = candidate
+    logger.warning(
+        "sensitive_filter: reload failed for %s; retaining previous filter instance",
+        SENSITIVE_WORDS_TOML,
+    )
     return _INSTANCE
 
 

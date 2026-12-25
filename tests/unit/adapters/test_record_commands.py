@@ -154,7 +154,7 @@ async def test_find_filters_in_worker_and_resolves_author(monkeypatch, snapshot)
         worker_threads.append(threading.get_ident())
         return original(*args)
     monkeypatch.setattr(history, "_find_hits", filter_in_thread)
-    monkeypatch.setattr(history, "chat_archive", SimpleNamespace(read_window=lambda *args: [
+    monkeypatch.setattr(history, "chat_archive", SimpleNamespace(read_window=lambda *args, **_kw: [
         {"user_id": "12345", "sender": "旧名", "text": "普通发言", "ts": 1},
         {"user_id": "23456", "sender": "某人", "text": "[CQ:at,qq=12345]", "ts": 2},
     ]))
@@ -178,7 +178,9 @@ async def test_profile_uses_related_shared_memories(llm_service, monkeypatch, sn
     monkeypatch.setattr(history, 'get_llm_service', lambda: llm_service)
     monkeypatch.setattr(history, 'stats_tracker', SimpleNamespace(
         get_stats=lambda *args: SimpleNamespace(user_messages={'12345': 3})))
-    monkeypatch.setattr(history, 'chat_archive', SimpleNamespace(read_window=lambda *args: []))
+    monkeypatch.setattr(
+        history, 'chat_archive', SimpleNamespace(read_window=lambda *args, **_kw: [])
+    )
     captured = []
 
     async def generate(**kwargs):

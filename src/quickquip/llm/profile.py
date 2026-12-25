@@ -5,6 +5,7 @@ from quickquip.llm.session import create_session_identity
 
 from dataclasses import dataclass, replace
 
+from quickquip.common.sensitive_filter import get_filter as get_sensitive_filter, scan_and_log
 from quickquip.llm.config import LLMConfig
 from quickquip.llm.provider import LLMProviderError, LLMRequest, build_provider_client
 from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
@@ -165,7 +166,11 @@ async def generate_profile(
         "\n请输出完整人物志正文，可自然分段。不要输出标题之外的解释，不要提到你在遵循提示词。"
     )
 
-    user_message = LLMConversationMessage(role="user", content="\n".join(sections))
+    sensitive = get_sensitive_filter()
+    user_prompt = "\n".join(sections)
+    if sensitive.is_loaded:
+        user_prompt = sensitive.scrub(user_prompt)
+    user_message = LLMConversationMessage(role="user", content=user_prompt)
     provider_config = llm_config.providers.get(provider_id)
     if provider_config is None:
         raise LLMProviderError(f"Provider 未配置：{provider_id}")
@@ -186,6 +191,16 @@ async def generate_profile(
     )
     with provider_call_priority(CallPriority.EXPLICIT):
         response = await client.complete(request)
-    if not response.text.strip():
+    result_text = response.text.strip()
+    if not result_text:
         raise LLMProviderError("LLM 返回空文本")
-    return response.text.strip(), f"{provider_id}/{model}"
+    if sensitive.is_loaded:
+        scan = scan_and_log(
+            result_text,
+            channel="profile_output",
+            scope="profile",
+            sensitive_filter=sensitive,
+        )
+        if scan.blocked:
+            raise LLMProviderError("人物志输出被安全过滤拦截，请稍后重试")
+    return result_text, f"{provider_id}/{model}"

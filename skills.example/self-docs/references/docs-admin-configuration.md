@@ -268,6 +268,7 @@
 | 键名 | 说明 | 默认值 |
 |----|------|--------|
 | `enabled` | 全局默认开关；群级显式开关优先覆盖本值 | `false` |
+| `recalled_visible_to_llm` | 归档消费侧（历史查询、摘要、播报、词云、人物志、`/find`）是否展示已撤回消息；开启时显式标注 `[已撤回]`，群级 `/llm recalled on|off|reset` 或 Web Admin“群 LLM”页优先覆盖 | `true` |
 | `investigation_provider_id` | 调查执行器专用渠道；留空时跟随当前对话渠道 | `""` |
 | `investigation_model` | 调查执行器专用模型；留空时，未切换渠道则跟随当前对话模型，指定其他渠道则使用该渠道的默认模型 | `""` |
 | `investigation_timeout_seconds` | 调查子任务总时限（1–3600 秒，含排队与报告） | `240` |
@@ -866,6 +867,12 @@ my_global_rule = { global_limit = 3, user_limit = 1, scope = "global" }
 | `probability` | 桶级基础触发概率（范围 `[0, 1]`）：命中规则后先掷骰子，掷中才进入限流桶计数（详见下方[自动回复概率](#自动回复概率)） | `1` |
 | `suppress_after_hit` | **防连发压制次数**：同一规则在同一群命中发出后，接下来的 `N` 次命中强制保持沉默（设为 `0` 关闭） | `0` |
 | `pity_step` | **保底概率步进系数**：连续未掷中（连哑）次数越多，下一次实际触发概率越高，计算公式为 `p_eff = p × (1 + 连哑次数 × pity_step)`（设为 `0` 关闭） | `0` |
+
+内置功能限流桶默认值（均可在 `[rate_limit_rules]` 中显式覆写）：
+- `asr_voice`：`global_limit = 10`、`user_limit = 3`、`window = 60`（群聊按群分桶，私聊按用户分桶；群聊关闭 `llm_chat` 规则时跳过被动 ASR 转写）。
+- `scheduled_llm`：`global_limit = 6`、`user_limit = 6`、`window = 60`（按群分桶，约束定时 LLM 任务触发频率）。
+- `profile`：`global_limit = 4`、`user_limit = 1`、`window = 120`（按群分桶，约束 `/profile` 人物志生成）。
+- `find`：`global_limit = 12`、`user_limit = 4`、`window = 60`（按群分桶，约束 `/find` 归档检索）。
 
 ---
 

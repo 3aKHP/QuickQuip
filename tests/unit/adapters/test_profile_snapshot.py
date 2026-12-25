@@ -49,7 +49,7 @@ async def test_profile_keeps_model_style_and_revision_during_config_application(
     entered = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
-    def archive_read(*args):
+    def archive_read(*args, **_kw):
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(timeout=10)
         return [{"user_id": "2002", "text": "sample"}]
@@ -61,7 +61,7 @@ async def test_profile_keeps_model_style_and_revision_during_config_application(
     monkeypatch.setattr(history, "generate_profile", generate)
     monkeypatch.setattr(history, "send_long_group_message", AsyncMock())
     event = SimpleNamespace(
-        group_id=1001, message_type="group",
+        group_id=1001, user_id=10001, message_type="group",
         get_message=lambda: "/profile [CQ:at,qq=2002]",
     )
     task = asyncio.create_task(matchers["profile"].handler(SimpleNamespace(), event))

@@ -259,6 +259,7 @@ _BUILTIN_RATE_LIMIT_RULES: dict[str, dict] = {
     "sts_card_le": {"global_limit": 3, "user_limit": 1},
     "audio_gen": {"global_limit": 10, "user_limit": 2, "scope": "global"},
     "music_gen": {"global_limit": 4, "user_limit": 1, "scope": "global"},
+    "asr_voice": {"global_limit": 10, "user_limit": 3, "window": 60},
     "tieba_random_post": {"global_limit": 6, "user_limit": 3, "scope": "global"},
     "web_search": {"global_limit": 6, "user_limit": 3, "scope": "global"},
     "repeat_follow_read": {"global_limit": 8, "user_limit": 3},
@@ -266,12 +267,16 @@ _BUILTIN_RATE_LIMIT_RULES: dict[str, dict] = {
     "repeat_same_user_warning": {"global_limit": 4, "user_limit": 2},
     "good_girl_chain_entry": {"global_limit": 20, "user_limit": 10},
     "game_interaction": {"global_limit": 30, "user_limit": 15},
+    "emoji_pin": {"global_limit": 30, "user_limit": 15, "scope": "group"},
     "awakening_extend": {"global_limit": 6, "user_limit": 3, "scope": "global"},
     "awakening_interest": {"global_limit": 6, "user_limit": 3, "scope": "global"},
     "awakening_fallback": {"global_limit": 3, "user_limit": 1, "scope": "global"},
     "awakening_boredom": {"global_limit": 3, "user_limit": 1, "scope": "global"},
     "awakening_relevance": {"global_limit": 6, "user_limit": 3, "scope": "global"},
     "awakening_qa": {"global_limit": 6, "user_limit": 3, "scope": "global"},
+    "scheduled_llm": {"global_limit": 6, "user_limit": 6, "window": 60},
+    "profile": {"global_limit": 4, "user_limit": 1, "window": 120},
+    "find": {"global_limit": 12, "user_limit": 4, "window": 60},
 }
 
 RATE_LIMIT_RULES: dict[str, dict] = dict(_BUILTIN_RATE_LIMIT_RULES)

@@ -90,15 +90,28 @@ def _render_sync(svg: str, harden: bool) -> bytes:
     return png
 
 
-def _worker_env() -> dict[str, str]:
-    """子进程环境：把 quickquip 包目录兜底加入 PYTHONPATH。
+_WORKER_ENV_ALLOWLIST = (
+    "PATH",
+    "PYTHONPATH",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+)
 
-    正常部署（pip 安装）不需要；覆盖未安装的裸源码运行场景，避免
-    ``python -m`` 找不到包。
-    """
+
+def _worker_env() -> dict[str, str]:
+    """子进程最小环境白名单，避免把宿主 API Key / 凭据暴露给渲染 worker。"""
     import os
 
-    env = dict(os.environ)
+    env = {
+        key: os.environ[key]
+        for key in _WORKER_ENV_ALLOWLIST
+        if key in os.environ
+    }
     package_parent = str(Path(__file__).resolve().parents[2])
     existing = env.get("PYTHONPATH", "")
     parts = [part for part in existing.split(os.pathsep) if part]

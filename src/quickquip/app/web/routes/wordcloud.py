@@ -74,10 +74,39 @@ async def render_wordcloud(
 
     from quickquip.app.message_pipeline import chat_archive
     from quickquip.chat.period_serializer import bot_user_ids_from_env
+    from quickquip.common.paths import LLM_DB_PATH
+    from quickquip.llm.config_document import compile_published_document
+    from quickquip.llm.config_service import get_config_service
+    from quickquip.llm.store import LLMStore
+
+    include_recalled = True
+    try:
+        override = (
+            LLMStore(LLM_DB_PATH).get_group_recalled_visibility_flag(group)
+            if LLM_DB_PATH.exists()
+            else None
+        )
+        if override is not None:
+            include_recalled = override
+        else:
+            service = get_config_service()
+            published = service.read("published")
+            cfg = compile_published_document(
+                published["document"],
+                config_dir=service.config_dir,
+                revision=published["revision"],
+            )
+            include_recalled = bool(cfg.group_history.recalled_visible_to_llm)
+    except Exception:
+        include_recalled = True
 
     # 词云口径剔除 bot 自身发言（bot 生成文本会污染热词）
     messages = chat_archive.read_window(
-        group, start_ts, end_ts, exclude_user_ids=bot_user_ids_from_env()
+        group,
+        start_ts,
+        end_ts,
+        exclude_user_ids=bot_user_ids_from_env(),
+        include_recalled=include_recalled,
     )
     if not messages:
         raise HTTPException(status_code=404, detail="窗口内无消息记录")

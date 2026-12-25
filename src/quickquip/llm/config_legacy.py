@@ -687,6 +687,9 @@ def _load_llm_config(path: str | Path) -> LLMConfig:
         ),
         group_history=GroupHistoryConfig(
             enabled=as_bool(group_history_raw.get("enabled", False), default=False),
+            recalled_visible_to_llm=as_bool(
+                group_history_raw.get("recalled_visible_to_llm", True), default=True
+            ),
             investigation_provider_id=str(
                 group_history_raw.get("investigation_provider_id", "")
             ).strip(),

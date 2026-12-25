@@ -15,7 +15,7 @@ from quickquip.app.message_pipeline import (
     stats_tracker,
     tieba_service,
 )
-from quickquip.tieba.config import TIEBA_RULE_NAME
+from quickquip.tieba.config import TIEBA_RULE_NAME, is_allowed_tieba_image_url
 from quickquip.tieba.errors import TiebaLoginRequiredError, TiebaServiceError
 from quickquip.tieba.formatting import build_thread_preview, format_sources, format_status
 from quickquip.tieba.store import TiebaForumState
@@ -72,7 +72,7 @@ def register_tieba_commands(on_command, Message, MessageSegment) -> None:
             image_url = thread.cover_image_url or (
                 thread.image_urls[0] if thread.image_urls else ""
             )
-            if image_url:
+            if image_url and is_allowed_tieba_image_url(image_url):
                 message.append(MessageSegment.image(image_url))
             await tieba_cmd.finish(message)
 
@@ -153,6 +153,6 @@ def register_tieba_commands(on_command, Message, MessageSegment) -> None:
             await tieba_peek_cmd.finish(f"{forum_keyword}吧未找到有效帖子")
         message = Message([MessageSegment.text(build_thread_preview(thread))])
         image_url = thread.cover_image_url or (thread.image_urls[0] if thread.image_urls else "")
-        if image_url:
+        if image_url and is_allowed_tieba_image_url(image_url):
             message.append(MessageSegment.image(image_url))
         await tieba_peek_cmd.finish(message)

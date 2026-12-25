@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import re
 from pathlib import Path
 from dataclasses import asdict
-from quickquip.llm.config import RuntimeConfig
+from quickquip.llm.config import GroupHistoryConfig, RuntimeConfig
 from quickquip.llm.config import PricingRates
 
 from quickquip.configuration.errors import ConfigError
@@ -230,6 +230,13 @@ def render_tree(snapshot, original=None):
             and "group_max_concurrency" not in decode(parse(original[path], path))
         ):
             fields.pop("group_max_concurrency")
+        if (
+            name == "group_history" and path in original
+            and fields.get("recalled_visible_to_llm")
+            == GroupHistoryConfig().recalled_visible_to_llm
+            and "recalled_visible_to_llm" not in decode(parse(original[path], path))
+        ):
+            fields.pop("recalled_visible_to_llm")
         add(path, fields)
     add("db/llm/routes.toml", doc["routes"])
     add("db/llm/pricing.toml", {"rules": _omit_nulls(doc["pricing"])})

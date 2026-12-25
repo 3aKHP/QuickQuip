@@ -392,13 +392,18 @@ def test_parsed_authentication_urls_cannot_enter_database(tmp_path, location, ur
 
 def test_parsed_url_references_remain_exportable_and_invalid_urls_have_flat_errors():
     doc = document()
-    doc["providers"][0]["base_url"] = " HTTPS://example.test/v1?api_key=${QQ_TEST_KEY}"
+    doc["providers"][0]["base_url"] = "https://example.test/v1"
     assert validate_document(doc)["providers"][0]["base_url"] == doc["providers"][0]["base_url"]
-    doc["providers"][0]["base_url"] = "HTTPS://[invalid]/private-url-sentinel"
-    with pytest.raises(ConfigError) as caught:
-        validate_document(doc)
-    assert caught.value.field_path == "providers[0].base_url"
-    assert "private-url-sentinel" not in json.dumps(caught.value.as_dict())
+    for bad in (
+        "HTTPS://[invalid]/private-url-sentinel",
+        "https://example.test/v1?x=1",
+        "https://example.test/v1#frag",
+    ):
+        doc["providers"][0]["base_url"] = bad
+        with pytest.raises(ConfigError) as caught:
+            validate_document(doc)
+        assert caught.value.field_path == "providers[0].base_url"
+        assert "private-url-sentinel" not in json.dumps(caught.value.as_dict())
 
 
 def test_json_roundtrip_preserves_slash_models_and_order():
@@ -914,3 +919,31 @@ def test_responses_instructions_placeholder_validation_and_env_literal(tmp_path,
     migrated, report = migrate_legacy(source)
     assert migrated["providers"][0][field] == "Use ${DO_NOT_EXPAND} literally."
     assert not any(w.get("field_path", "").endswith(f".{field}") for w in report["warnings"])
+
+
+def test_configured_url_templates_allow_env_refs_and_reject_unsafe_schemes_or_queries():
+    doc = document()
+    doc["providers"][0]["base_url"] = "${OPENAI_BASE_URL}"
+    assert validate_document(doc)["providers"][0]["base_url"] == "${OPENAI_BASE_URL}"
+
+    doc["providers"][0]["base_url"] = "https://api.example.com:${PORT}/v1"
+    assert (
+        validate_document(doc)["providers"][0]["base_url"]
+        == "https://api.example.com:${PORT}/v1"
+    )
+
+    doc["providers"][0]["base_url"] = "https://api.example.com/v1?${K}"
+    with pytest.raises(ConfigError):
+        validate_document(doc)
+
+    doc["providers"][0]["base_url"] = "file:///etc/passwd?${X}"
+    with pytest.raises(ConfigError):
+        validate_document(doc)
+
+    doc["providers"][0]["base_url"] = "https://api.example.com/v1"
+    doc["settings"]["mcp"] = {
+        "enabled": True,
+        "servers": [{"id": "s1", "transport": "http", "url": "file:///etc/passwd?${X}"}],
+    }
+    with pytest.raises(ConfigError):
+        validate_document(doc)

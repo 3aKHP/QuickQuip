@@ -107,9 +107,28 @@ def get_config(key: str):
 def put_config(key: str, body: ConfigBody, request: Request):
     path = _resolve(key)
     try:
-        tomllib.loads(body.content)
+        parsed_toml = tomllib.loads(body.content)
     except tomllib.TOMLDecodeError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    if key == "generation":
+        from quickquip.generation.config import (
+            _validate_base_url,
+            generation_environment_sections,
+        )
+
+        for section in generation_environment_sections(parsed_toml):
+            providers = section["section"].get("providers", [])
+            if not isinstance(providers, list):
+                continue
+            for entry in providers:
+                if not isinstance(entry, dict):
+                    continue
+                base_url = str(entry.get("base_url", "")).strip()
+                if not base_url:
+                    continue
+                label = f"{section['path']}.{entry.get('id', '?')}"
+                if err := _validate_base_url(label, base_url):
+                    raise HTTPException(status_code=400, detail=err)
     if key == "chat_rules":
         from quickquip.chat.config import ChatRulesValidationError, validate_chat_rules_toml
 

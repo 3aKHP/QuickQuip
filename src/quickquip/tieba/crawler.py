@@ -11,7 +11,12 @@ from filelock import FileLock, Timeout
 
 from quickquip.chat.config import BEIJING_TIMEZONE
 from quickquip.tieba.store import TiebaThread
-from quickquip.tieba.config import TiebaConfig, clean_text, clean_thread_title
+from quickquip.tieba.config import (
+    TiebaConfig,
+    clean_text,
+    clean_thread_title,
+    is_allowed_tieba_image_url,
+)
 from quickquip.tieba.errors import TiebaLoginRequiredError, TiebaServiceError
 
 try:
@@ -126,14 +131,16 @@ class TiebaCrawler:
                 continue
 
             seen.add(tid)
+            raw_cover = str(
+                info.get("media_pic_url") or info.get("media_thumbnail_url") or ""
+            ).strip()
+            cover_image_url = raw_cover if is_allowed_tieba_image_url(raw_cover) else ""
             normalized.append(
                 {
                     "tid": tid,
                     "title": title,
                     "url": f"https://tieba.baidu.com/p/{tid}",
-                    "cover_image_url": str(
-                        info.get("media_pic_url", "") or info.get("media_thumbnail_url", "")
-                    ).strip(),
+                    "cover_image_url": cover_image_url,
                 }
             )
         return normalized
@@ -175,18 +182,22 @@ class TiebaCrawler:
         for item in content_items:
             if not isinstance(item, dict):
                 continue
-            item_type = int(item.get("type", -1) or -1)
-            text_value = str(item.get("text", "")).strip()
+            try:
+                item_type = int(item.get("type", -1) if item.get("type") is not None else -1)
+            except (TypeError, ValueError):
+                item_type = -1
+            text_value = str(item.get("text") or "").strip()
             if item_type in {0, 1, 4} and text_value:
                 text_parts.append(text_value)
 
+            if item_type not in {3, 5}:
+                continue
             candidates = [
-                str(item.get("origin_src", "")).strip(),
-                str(item.get("src", "")).strip(),
-                str(item.get("link", "")).strip(),
+                str(item.get("origin_src") or "").strip(),
+                str(item.get("src") or "").strip(),
             ]
             for candidate in candidates:
-                if not candidate or not candidate.startswith(("http://", "https://")):
+                if not candidate or not is_allowed_tieba_image_url(candidate):
                     continue
                 lowered = candidate.lower()
                 if any(
@@ -196,11 +207,8 @@ class TiebaCrawler:
                     continue
                 if candidate in seen_images:
                     continue
-                if item_type in {3, 5} or any(
-                    ext in lowered for ext in [".jpg", ".jpeg", ".png", ".webp", ".gif"]
-                ):
-                    seen_images.add(candidate)
-                    image_urls.append(candidate)
+                seen_images.add(candidate)
+                image_urls.append(candidate)
 
         return clean_text(" ".join(text_parts), limit=1200), image_urls
 
@@ -210,20 +218,33 @@ class TiebaCrawler:
         fallback_title: str,
         forum_keyword: str,
     ) -> TiebaThread | None:
-        thread = data.get("thread", {})
-        first_floor = data.get("first_floor", {})
+        thread = data.get("thread")
+        first_floor = data.get("first_floor")
         if not isinstance(thread, dict) or not isinstance(first_floor, dict):
             return None
 
-        tid = str(thread.get("id", "")).strip() or str(
-            thread.get("origin_thread_info", {}).get("tid", "")
+        origin_thread_info = thread.get("origin_thread_info")
+        if not isinstance(origin_thread_info, dict):
+            origin_thread_info = {}
+        author = thread.get("author")
+        if not isinstance(author, dict):
+            author = {}
+        origin_author = origin_thread_info.get("author")
+        if not isinstance(origin_author, dict):
+            origin_author = {}
+
+        tid = str(thread.get("id") or "").strip() or str(
+            origin_thread_info.get("tid") or ""
         ).strip()
         if not tid:
             return None
 
-        title = clean_thread_title(str(thread.get("title", "")) or fallback_title) or fallback_title
+        title = (
+            clean_thread_title(str(thread.get("title") or "") or fallback_title)
+            or fallback_title
+        )
         # 上游 thread_share_link 只接受 http(s) scheme，其余（含 javascript: 形态）丢弃
-        raw_url = str(thread.get("thread_share_link", "")).strip()
+        raw_url = str(thread.get("thread_share_link") or "").strip()
         thread_url = (
             raw_url
             if raw_url.lower().startswith(("http://", "https://"))
@@ -231,42 +252,54 @@ class TiebaCrawler:
         )
 
         author_name = clean_text(
-            str(thread.get("author", {}).get("name_show", ""))
-            or str(thread.get("author", {}).get("name", ""))
-            or str(thread.get("origin_thread_info", {}).get("author", {}).get("name_show", ""))
-            or str(thread.get("origin_thread_info", {}).get("author", {}).get("name", "")),
+            str(author.get("name_show") or "")
+            or str(author.get("name") or "")
+            or str(origin_author.get("name_show") or "")
+            or str(origin_author.get("name") or ""),
             limit=80,
         )
 
-        content_items = first_floor.get("content", [])
+        content_items = first_floor.get("content")
         if not isinstance(content_items, list):
             content_items = []
         main_post_text, image_urls = self.extract_urls_from_content(content_items)
 
         if not main_post_text:
-            origin_content = thread.get("origin_thread_info", {}).get("content", [])
+            origin_content = origin_thread_info.get("content")
             if isinstance(origin_content, list):
                 main_post_text, fallback_images = self.extract_urls_from_content(origin_content)
                 if fallback_images:
                     image_urls = fallback_images + image_urls
 
-        video_info = thread.get("video_info", {})
+        video_info = thread.get("video_info")
         if isinstance(video_info, dict):
             for key in ["thumbnail_url", "small_thumbnail_url", "first_frame_thumbnail"]:
-                candidate = str(video_info.get(key, "")).strip()
-                if candidate and candidate not in image_urls:
+                candidate = str(video_info.get(key) or "").strip()
+                if (
+                    candidate
+                    and is_allowed_tieba_image_url(candidate)
+                    and candidate not in image_urls
+                ):
                     image_urls.insert(0, candidate)
                     break
 
-        share_image = str(thread.get("t_share_img", "")).strip()
-        if share_image and share_image not in image_urls:
+        share_image = str(thread.get("t_share_img") or "").strip()
+        if (
+            share_image
+            and is_allowed_tieba_image_url(share_image)
+            and share_image not in image_urls
+        ):
             image_urls.append(share_image)
 
         deduped_images: list[str] = []
         seen_images: set[str] = set()
         for url in image_urls:
             normalized = url.strip()
-            if not normalized or normalized in seen_images:
+            if (
+                not normalized
+                or not is_allowed_tieba_image_url(normalized)
+                or normalized in seen_images
+            ):
                 continue
             seen_images.add(normalized)
             deduped_images.append(normalized)

@@ -375,7 +375,8 @@ async def test_screenshot_success_is_finalized_after_media_processing(
     raw = await WebRun(
         AsyncMock(
             return_value={
-                "output": "PDF screenshot\nImage URL: https://images.example/page.png",
+                "output": "PDF screenshot",
+                "results": [{"image_url": "https://images.example/page.png"}],
             }
         ),
         "session",

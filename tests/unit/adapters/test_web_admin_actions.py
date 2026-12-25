@@ -234,7 +234,7 @@ async def test_manual_report_block_fails_queued_action(tmp_path, monkeypatch, ki
     monkeypatch.setattr(plugin, "_ensure_llm_bindings", lambda: None)
     config = SimpleNamespace(daily_summary=SimpleNamespace(min_messages=1))
     monkeypatch.setattr(plugin, "get_llm_service", lambda: SimpleNamespace(config=config))
-    monkeypatch.setattr(plugin.chat_archive, "read_window", lambda *args: [{}])
+    monkeypatch.setattr(plugin.chat_archive, "read_window", lambda *args, **_kw: [{}])
     generate = AsyncMock(return_value=("正文", "model"))
     if stage == "generation":
         generate.side_effect = ReportBlocked()

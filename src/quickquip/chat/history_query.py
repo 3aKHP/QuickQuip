@@ -117,6 +117,7 @@ class ArchivedMessage:
     text: str
     image_count: int
     message_id: str | None
+    recalled: bool = False
 
 
 @dataclass(frozen=True)
@@ -326,6 +327,7 @@ class HistoryQueryService:
         end_ts: float,
         speaker_user_ids: list[str] | None = None,
         max_hits: int = 5,
+        include_recalled: bool = True,
     ) -> SearchOutcome:
         """按词项或成员搜索当前群归档窗口（新→旧）。续页走 ``search_continue``。"""
         gid = self._try_group(group_id)
@@ -354,6 +356,7 @@ class HistoryQueryService:
             "snapshot_max_id": snapshot,
             "last_key": None,
             "max_hits": int(max_hits),
+            "include_recalled": bool(include_recalled),
         }
         return self._run_search(session, state)
 
@@ -376,6 +379,7 @@ class HistoryQueryService:
         terms: list[str],
         start_ts: float,
         end_ts: float,
+        include_recalled: bool = True,
     ) -> CountOutcome:
         """全窗口计数：单条 ``COUNT(*)``，谓词/快照口径与 ``search`` 完全
         一致（LIKE 变体 + 撤回排除 + 快照上界），**不受扫描帽**——这是
@@ -418,6 +422,16 @@ class HistoryQueryService:
                 return 1
             return 0
 
+        recall_clause = (
+            ""
+            if include_recalled
+            else """
+                  AND NOT EXISTS (
+                      SELECT 1 FROM recalled_messages r
+                      WHERE r.group_id = m.group_id
+                        AND r.message_id = m.message_id
+                  )"""
+        )
         try:
             conn.set_progress_handler(_guard, 2000)
             row = conn.execute(
@@ -426,12 +440,7 @@ class HistoryQueryService:
                 FROM archive_messages m
                 WHERE m.group_id = ?
                   AND m.ts >= ? AND m.ts < ?
-                  AND m.id <= ?
-                  AND NOT EXISTS (
-                      SELECT 1 FROM recalled_messages r
-                      WHERE r.group_id = m.group_id
-                        AND r.message_id = m.message_id
-                  )
+                  AND m.id <= ?{recall_clause}
                   AND ({like_clauses})
                 """,
                 (gid, float(start_ts), float(end_ts), snapshot, *like_params),
@@ -518,19 +527,27 @@ class HistoryQueryService:
                 if last_key is not None:
                     keyset_clause = " AND (m.ts < ? OR (m.ts = ? AND m.id < ?))"
                     keyset_params = [last_key[0], last_key[0], last_key[1]]
-                rows = conn.execute(
-                    f"""
-                    SELECT m.id, m.ts, m.user_id, m.sender_name, m.text,
-                           m.image_count, m.message_id
-                    FROM archive_messages m
-                    WHERE m.group_id = ?
-                      AND m.ts >= ? AND m.ts < ?
-                      AND m.id <= ?
+                include_recalled = bool(state.get("include_recalled", True))
+                recall_clause = (
+                    ""
+                    if include_recalled
+                    else """
                       AND NOT EXISTS (
                           SELECT 1 FROM recalled_messages r
                           WHERE r.group_id = m.group_id
                             AND r.message_id = m.message_id
-                      ){speaker_clause}{keyset_clause}{term_clause}
+                      )"""
+                )
+                rows = conn.execute(
+                    f"""
+                    SELECT m.id, m.ts, m.user_id, m.sender_name, m.text,
+                           m.image_count, m.message_id, rj.recalled_at
+                    FROM archive_messages m
+                    LEFT JOIN recalled_messages rj
+                      ON rj.group_id = m.group_id AND rj.message_id = m.message_id
+                    WHERE m.group_id = ?
+                      AND m.ts >= ? AND m.ts < ?
+                      AND m.id <= ?{recall_clause}{speaker_clause}{keyset_clause}{term_clause}
                     ORDER BY m.ts DESC, m.id DESC
                     LIMIT ?
                     """,
@@ -657,6 +674,7 @@ class HistoryQueryService:
         radius: int = 5,
         max_messages: int = 12,
         max_chars: int = 1600,
+        include_recalled: bool = True,
     ) -> ReadOutcome:
         """按来源引用展开命中附近消息。direction ∈ around|before|after。
 
@@ -676,11 +694,11 @@ class HistoryQueryService:
         if snapshot is None:
             return ReadOutcome(status=QueryStatus.UNAVAILABLE, detail="archive_unavailable")
         try:
-            anchor = self._fetch_row(gid, row_id, snapshot)
+            anchor = self._fetch_row(gid, row_id, snapshot, include_recalled=include_recalled)
         except _QueryUnavailable:
             return ReadOutcome(status=QueryStatus.UNAVAILABLE, detail="database_error")
         if anchor is None:
-            # 不存在、跨群、已撤回统一拒绝，不区分原因（不泄露他群记录）
+            # 不存在、跨群、已撤回（在隐藏撤回策略下）统一拒绝，不区分原因
             return ReadOutcome(
                 status=QueryStatus.INVALID_REQUEST, detail="anchor_unavailable"
             )
@@ -691,13 +709,15 @@ class HistoryQueryService:
         try:
             if want_before > 0:
                 older, older_more = self._fetch_side(
-                    gid, snapshot, key, "older", want_before + 1
+                    gid, snapshot, key, "older", want_before + 1,
+                    include_recalled=include_recalled,
                 )
             else:
                 older, older_more = [], True
             if want_after > 0:
                 newer, newer_more = self._fetch_side(
-                    gid, snapshot, key, "newer", want_after + 1
+                    gid, snapshot, key, "newer", want_after + 1,
+                    include_recalled=include_recalled,
                 )
             else:
                 newer, newer_more = [], True
@@ -714,6 +734,7 @@ class HistoryQueryService:
             newer_exhausted=not newer_more,
             max_messages=max_messages,
             max_chars=max_chars,
+            include_recalled=include_recalled,
         )
 
     def read_range(
@@ -725,6 +746,7 @@ class HistoryQueryService:
         end_ts: float,
         max_messages: int = 12,
         max_chars: int = 1600,
+        include_recalled: bool = True,
     ) -> ReadOutcome:
         """按时间区间升序阅读（从区间起点开始）。
 
@@ -742,7 +764,10 @@ class HistoryQueryService:
         if snapshot is None:
             return ReadOutcome(status=QueryStatus.UNAVAILABLE, detail="archive_unavailable")
         try:
-            rows = self._fetch_range(gid, snapshot, start_ts, end_ts, max_messages + 1)
+            rows = self._fetch_range(
+                gid, snapshot, start_ts, end_ts, max_messages + 1,
+                include_recalled=include_recalled,
+            )
         except _QueryUnavailable:
             return ReadOutcome(status=QueryStatus.UNAVAILABLE, detail="database_error")
         has_more = len(rows) > max_messages
@@ -754,6 +779,7 @@ class HistoryQueryService:
             max_messages=max_messages,
             max_chars=max_chars,
             window=(start_ts, end_ts),
+            include_recalled=include_recalled,
         )
 
     def read_continue(
@@ -783,9 +809,12 @@ class HistoryQueryService:
         # 片段续读：先把该行剩余正文作为首条输出
         prefix: list[ArchivedMessage] = []
         prefix_total = 0
+        include_recalled = bool(state.get("include_recalled", True))
         try:
             row = (
-                self._fetch_row(gid, int(resume_row_id), snapshot)
+                self._fetch_row(
+                    gid, int(resume_row_id), snapshot, include_recalled=include_recalled
+                )
                 if resume_row_id is not None else None
             )
         except _QueryUnavailable:
@@ -801,6 +830,7 @@ class HistoryQueryService:
                     text=row.text[char_offset:],
                     image_count=row.image_count,
                     message_id=row.message_id,
+                    recalled=row.recalled,
                 )
             ]
         # keyset 锚点：优先取游标记录的 (ts, id)，取不到行也能继续翻页
@@ -823,6 +853,7 @@ class HistoryQueryService:
                 rows, more = self._fetch_side(
                     gid, snapshot, key, "newer", max_messages + 1,
                     bound_ts=window[1] if window else None,
+                    include_recalled=include_recalled,
                 )
                 if more:
                     rows = rows[:-1]
@@ -831,6 +862,7 @@ class HistoryQueryService:
                 rows, more = self._fetch_side(
                     gid, snapshot, key, "older", max_messages + 1,
                     bound_ts=window[0] if window else None,
+                    include_recalled=include_recalled,
                 )
                 if more:
                     rows = rows[:-1]
@@ -852,6 +884,7 @@ class HistoryQueryService:
                 else None
             ),
             window=window,
+            include_recalled=include_recalled,
         )
 
     # ------------------------------------------------------------------
@@ -878,22 +911,31 @@ class HistoryQueryService:
         finally:
             conn.close()
 
-    def _fetch_row(self, gid: str, row_id: int, snapshot: int) -> ArchivedMessage | None:
+    def _fetch_row(
+        self, gid: str, row_id: int, snapshot: int, *, include_recalled: bool = True
+    ) -> ArchivedMessage | None:
         conn = self.archive.query_connection()
         if conn is None:
             return None
-        try:
-            row = conn.execute(
-                """
-                SELECT m.id, m.ts, m.user_id, m.sender_name, m.text,
-                       m.image_count, m.message_id
-                FROM archive_messages m
-                WHERE m.id = ? AND m.group_id = ? AND m.id <= ?
+        recall_clause = (
+            ""
+            if include_recalled
+            else """
                   AND NOT EXISTS (
                       SELECT 1 FROM recalled_messages r
                       WHERE r.group_id = m.group_id
                         AND r.message_id = m.message_id
-                  )
+                  )"""
+        )
+        try:
+            row = conn.execute(
+                f"""
+                SELECT m.id, m.ts, m.user_id, m.sender_name, m.text,
+                       m.image_count, m.message_id, rj.recalled_at
+                FROM archive_messages m
+                LEFT JOIN recalled_messages rj
+                  ON rj.group_id = m.group_id AND rj.message_id = m.message_id
+                WHERE m.id = ? AND m.group_id = ? AND m.id <= ?{recall_clause}
                 """,
                 (row_id, gid, snapshot),
             ).fetchone()
@@ -905,7 +947,7 @@ class HistoryQueryService:
 
     def _fetch_side(
         self, gid: str, snapshot: int, key: _KEY, side: str, limit: int,
-        *, bound_ts: float | None = None,
+        *, bound_ts: float | None = None, include_recalled: bool = True,
     ) -> tuple[list[ArchivedMessage], bool]:
         """keyset 单侧取数（严格大于/小于 key，不含 key 行本身）。
         older 返回新→旧序（调用方自行反转）；newer 返回升序。
@@ -924,6 +966,16 @@ class HistoryQueryService:
             clause = "(m.ts > ? OR (m.ts = ? AND m.id > ?))"
             order = "m.ts ASC, m.id ASC"
             bound_clause = " AND m.ts < ?" if bound_ts is not None else ""
+        recall_clause = (
+            ""
+            if include_recalled
+            else """
+                  AND NOT EXISTS (
+                      SELECT 1 FROM recalled_messages r
+                      WHERE r.group_id = m.group_id
+                        AND r.message_id = m.message_id
+                  )"""
+        )
         params: list[Any] = [gid, snapshot, key[0], key[0], key[1]]
         if bound_ts is not None:
             params.append(bound_ts)
@@ -931,16 +983,13 @@ class HistoryQueryService:
             rows = conn.execute(
                 f"""
                 SELECT m.id, m.ts, m.user_id, m.sender_name, m.text,
-                       m.image_count, m.message_id
+                       m.image_count, m.message_id, rj.recalled_at
                 FROM archive_messages m
+                LEFT JOIN recalled_messages rj
+                  ON rj.group_id = m.group_id AND rj.message_id = m.message_id
                 WHERE m.group_id = ?
                   AND m.id <= ?
-                  AND {clause}{bound_clause}
-                  AND NOT EXISTS (
-                      SELECT 1 FROM recalled_messages r
-                      WHERE r.group_id = m.group_id
-                        AND r.message_id = m.message_id
-                  )
+                  AND {clause}{bound_clause}{recall_clause}
                 ORDER BY {order}
                 LIMIT ?
                 """,
@@ -954,23 +1003,31 @@ class HistoryQueryService:
             conn.close()
 
     def _fetch_range(
-        self, gid: str, snapshot: int, start_ts: float, end_ts: float, limit: int
+        self, gid: str, snapshot: int, start_ts: float, end_ts: float, limit: int,
+        *, include_recalled: bool = True,
     ) -> list[ArchivedMessage]:
         conn = self.archive.query_connection()
         if conn is None:
             return []
-        try:
-            rows = conn.execute(
-                """
-                SELECT m.id, m.ts, m.user_id, m.sender_name, m.text,
-                       m.image_count, m.message_id
-                FROM archive_messages m
-                WHERE m.group_id = ? AND m.ts >= ? AND m.ts < ? AND m.id <= ?
+        recall_clause = (
+            ""
+            if include_recalled
+            else """
                   AND NOT EXISTS (
                       SELECT 1 FROM recalled_messages r
                       WHERE r.group_id = m.group_id
                         AND r.message_id = m.message_id
-                  )
+                  )"""
+        )
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT m.id, m.ts, m.user_id, m.sender_name, m.text,
+                       m.image_count, m.message_id, rj.recalled_at
+                FROM archive_messages m
+                LEFT JOIN recalled_messages rj
+                  ON rj.group_id = m.group_id AND rj.message_id = m.message_id
+                WHERE m.group_id = ? AND m.ts >= ? AND m.ts < ? AND m.id <= ?{recall_clause}
                 ORDER BY m.ts ASC, m.id ASC
                 LIMIT ?
                 """,
@@ -995,6 +1052,7 @@ class HistoryQueryService:
         max_chars: int,
         fragment_start: tuple[int, int, int] | None = None,
         window: tuple[float, float] | None = None,
+        include_recalled: bool = True,
     ) -> ReadOutcome:
         """消息帽 + 字符帽装配（升序遍历）。
 
@@ -1063,6 +1121,7 @@ class HistoryQueryService:
                 "max_messages": cap,
                 "max_chars": int(max_chars),
                 "window": list(window) if window else None,
+                "include_recalled": bool(include_recalled),
             }
             older_cursor = session.issue(dict(older_state_copy))
         newer_cursor = None
@@ -1092,6 +1151,7 @@ class HistoryQueryService:
                 "max_messages": cap,
                 "max_chars": int(max_chars),
                 "window": list(window) if window else None,
+                "include_recalled": bool(include_recalled),
             }
             if needs_newer:
                 newer_cursor = session.issue(dict(newer_state_copy))
@@ -1115,6 +1175,7 @@ class HistoryQueryService:
 
     @staticmethod
     def _row_to_message(row: sqlite3.Row) -> ArchivedMessage:
+        recalled_at = row["recalled_at"] if "recalled_at" in row.keys() else None
         return ArchivedMessage(
             row_id=int(row["id"]),
             ts=float(row["ts"]),
@@ -1123,4 +1184,5 @@ class HistoryQueryService:
             text=row["text"],
             image_count=int(row["image_count"] or 0),
             message_id=row["message_id"],
+            recalled=recalled_at is not None,
         )

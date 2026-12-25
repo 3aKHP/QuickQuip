@@ -229,6 +229,13 @@ class HistoryToolDeps:
     query_service: HistoryQueryService
     is_enabled: Callable[[int | str], bool]
     resolve_speaker: Callable[[int | str, str], list[str]]
+    include_recalled: Callable[[int | str], bool] | None = None
+
+
+def _allow_recalled(deps: HistoryToolDeps, group_id: int | str) -> bool:
+    if deps.include_recalled is None:
+        return True
+    return bool(deps.include_recalled(group_id))
 
 
 def _speaker_line(user_id: str | None, sender_name: str) -> str:
@@ -526,6 +533,7 @@ async def run_group_history_search(deps: HistoryToolDeps, arguments, context) ->
         end_ts=end_dt.timestamp(),
         speaker_user_ids=speaker_user_ids,
         max_hits=5,
+        include_recalled=_allow_recalled(deps, group_id),
     )
     return _render_search_outcome(deps, outcome, state)
 
@@ -557,7 +565,8 @@ def _render_search_outcome(deps: HistoryToolDeps, outcome, state: HistoryToolSta
 
     lines = []
     for hit in outcome.hits:
-        preview = hit.text[:PREVIEW_CHARS] + ("…" if len(hit.text) > PREVIEW_CHARS else "")
+        raw_preview = hit.text[:PREVIEW_CHARS] + ("…" if len(hit.text) > PREVIEW_CHARS else "")
+        preview = f"[已撤回] {raw_preview}" if hit.recalled else raw_preview
         ref = deps.query_service.encode_ref(hit.row_id)
         lines.append(
             f"[{_format_ts(hit.ts)}] {_speaker_line(hit.user_id, hit.sender_name)}："
@@ -635,6 +644,7 @@ async def run_group_history_count(deps: HistoryToolDeps, arguments, context) -> 
         terms=terms,
         start_ts=start_dt.timestamp(),
         end_ts=end_dt.timestamp(),
+        include_recalled=_allow_recalled(deps, group_id),
     )
     return _render_count_outcome(deps, outcome, state, terms, start_dt, end_dt, clamped)
 
@@ -789,6 +799,7 @@ async def run_group_history_read(deps: HistoryToolDeps, arguments, context) -> s
             radius=READ_RADIUS_DEFAULT,
             max_messages=READ_MAX_MESSAGES,
             max_chars=READ_RESULT_TOKEN_CAP * 2,
+            include_recalled=_allow_recalled(deps, group_id),
         )
         return _render_read_outcome(deps, outcome, state)
 
@@ -808,6 +819,7 @@ async def run_group_history_read(deps: HistoryToolDeps, arguments, context) -> s
         start_ts=start.timestamp(), end_ts=end.timestamp(),
         max_messages=READ_MAX_MESSAGES,
         max_chars=READ_RESULT_TOKEN_CAP * 2,
+        include_recalled=_allow_recalled(deps, group_id),
     )
     return _render_read_outcome(deps, outcome, state)
 
@@ -843,6 +855,8 @@ def _render_read_outcome(deps: HistoryToolDeps, outcome, state: HistoryToolState
             f"[{_format_ts(message.ts)}] "
             f"{_speaker_line(message.user_id, message.sender_name)}："
         )
+        if message.recalled:
+            prefix += "[已撤回] "
         lines.append(f"{prefix}{text}（ref {ref}）")
         line_meta.append((message, len(prefix)))
     header = "归档消息（时间升序）："

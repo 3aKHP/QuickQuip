@@ -140,6 +140,11 @@ CATALOG = {
                          [_code('chat.period_serializer', path=_P_PERIOD),
                           _code('operations.onebot', path='scripts/ops/check_bot.sh')],
                          suggest=True),
+    'QUICKQUIP_ONEBOT_RECORD_DIR': _entry(
+        '可选的 OneBot 本地语音文件白名单目录；未设置时仅允许公网 HTTP(S) 语音下载，Bot 启动时读取',
+        'string', ['runtime.bot'],
+        [_code('adapters.voice', path='src/quickquip/adapters/nonebot/voice.py')],
+    ),
     # 运行与内置功能 — 管理与会话
     'WEB_ADMIN_HOST': _entry('Web 管理后台监听地址；Web 进程启动时读取', 'string',
                              ['runtime.admin'],

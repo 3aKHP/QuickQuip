@@ -15,6 +15,15 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any
 
+from quickquip.common.http_client import (
+    UnsafeUrlError,
+    is_cloud_metadata_hostname,
+    is_cloud_metadata_ip,
+    validate_http_url,
+    validate_proxy_url,
+    validate_upstream_and_proxy_async,
+)
+from quickquip.common.sanitize import sanitize_error_message
 from quickquip.llm.config import LLMConfig, ProviderConfig
 from quickquip.llm.config_document import resolve_model_provider
 from quickquip.llm.usage import set_usage_scope
@@ -22,6 +31,25 @@ from quickquip.llm.usage import set_usage_scope
 PROBE_TIMEOUT_SECONDS = 15.0
 _PROBE_MAX_TOKENS = 16
 _PROBE_MODEL_FALLBACK = "gpt-4o-mini"
+
+
+def validate_probe_target_syntax(provider: ProviderConfig) -> None:
+    """Validate provider base_url and proxy syntactically without issuing DNS lookups."""
+    target = validate_http_url(provider.base_url)
+    if is_cloud_metadata_hostname(target.host):
+        raise UnsafeUrlError("target host is a cloud metadata hostname")
+    if is_cloud_metadata_ip(target.host):
+        raise UnsafeUrlError("target host targets cloud metadata IP address")
+    if provider.proxy:
+        validate_proxy_url(provider.proxy)
+
+
+async def validate_probe_target(provider: ProviderConfig) -> None:
+    """Validate provider base_url and proxy against syntax and cloud metadata DNS policies."""
+    validate_probe_target_syntax(provider)
+    await validate_upstream_and_proxy_async(
+        provider.base_url, provider.proxy or None, trust_env=True
+    )
 
 
 @dataclass(slots=True)
@@ -75,6 +103,17 @@ async def probe_provider(
 
     if not _api_key_set(provider):
         return ProviderHealth(provider.id, probe_model, "skipped", error="api_key_missing")
+
+    try:
+        validate_probe_target_syntax(provider)
+    except UnsafeUrlError as exc:
+        return ProviderHealth(
+            provider.id,
+            probe_model,
+            "error",
+            latency_ms=0.0,
+            error=sanitize_error_message(str(exc), limit=120),
+        )
 
     probe_system_prompt = (
         "Reply briefly."

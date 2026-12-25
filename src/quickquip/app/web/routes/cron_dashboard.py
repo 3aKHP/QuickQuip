@@ -57,11 +57,12 @@ def get_cron_dashboard():
         aps_jobs = []
 
     for job in aps_jobs:
+        next_run_time = getattr(job, "next_run_time", None)
         job_data: dict[str, Any] = {
             "id": job.id,
             "name": job.name or job.id,
             "trigger": str(job.trigger),
-            "next_run": job.next_run_time.isoformat() if job.next_run_time else None,
+            "next_run": next_run_time.isoformat() if next_run_time else None,
         }
 
         result = job_results.get(job.id, {})
