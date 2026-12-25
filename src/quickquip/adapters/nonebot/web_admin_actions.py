@@ -222,21 +222,16 @@ async def process_web_admin_actions(limit: int = 5) -> None:
                 _heartbeat_loop(action.id, token),
                 name=f"web-admin-action-hb-{action.id[:8]}",
             )
-        started = False
         try:
-            started = True
             result = await execute_web_admin_action(action)
         except BaseException as exc:
             if isinstance(exc, asyncio.CancelledError) or not isinstance(exc, Exception):
                 if token is not None:
-                    if not started:
-                        action_queue.requeue_claimed(action.id, token)
-                    else:
-                        action_queue.fail(
-                            action.id,
-                            "action cancelled during bot worker interruption",
-                            claim_token=token,
-                        )
+                    action_queue.fail(
+                        action.id,
+                        "action cancelled during bot worker interruption",
+                        claim_token=token,
+                    )
                 raise
             action_queue.fail(
                 action.id,

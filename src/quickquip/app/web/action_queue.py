@@ -233,7 +233,8 @@ class WebAdminActionQueue:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._expire_queued_locked(conn, now)
-            if _is_coalesced_action(action_type):
+            is_coalesced = _is_coalesced_action(action_type)
+            if is_coalesced:
                 existing = conn.execute(
                     """
                     SELECT id FROM web_admin_actions
@@ -253,14 +254,15 @@ class WebAdminActionQueue:
                         "status": "queued",
                         "deduplicated": True,
                     }
-            queued_count = conn.execute(
-                "SELECT COUNT(*) FROM web_admin_actions WHERE status = 'queued'"
-            ).fetchone()[0]
-            if queued_count >= self.max_queued:
-                conn.rollback()
-                raise ActionQueueFullError(
-                    f"Web admin action queue is full ({queued_count}/{self.max_queued})"
-                )
+            else:
+                queued_count = conn.execute(
+                    "SELECT COUNT(*) FROM web_admin_actions WHERE status = 'queued'"
+                ).fetchone()[0]
+                if queued_count >= self.max_queued:
+                    conn.rollback()
+                    raise ActionQueueFullError(
+                        f"Web admin action queue is full ({queued_count}/{self.max_queued})"
+                    )
             conn.execute(
                 """
                 INSERT INTO web_admin_actions
@@ -473,23 +475,22 @@ class WebAdminActionQueue:
         results: list[dict[str, Any]] = []
         for row in rows:
             try:
-                results.append(asdict(self._row_to_action(row)))
+                item = asdict(self._row_to_action(row))
             except (json.JSONDecodeError, TypeError, ValueError):
-                results.append(
-                    {
-                        "id": row["id"],
-                        "action_type": row["action_type"],
-                        "payload": {},
-                        "status": row["status"],
-                        "created_at": row["created_at"],
-                        "updated_at": row["updated_at"],
-                        "result": None,
-                        "error": row["error"] or "malformed payload_json",
-                        "claim_token": row["claim_token"],
-                        "expires_at": row["expires_at"],
-                        "boot_id": row["boot_id"],
-                    }
-                )
+                item = {
+                    "id": row["id"],
+                    "action_type": row["action_type"],
+                    "payload": {},
+                    "status": row["status"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    "result": None,
+                    "error": row["error"] or "malformed payload_json",
+                    "expires_at": row["expires_at"],
+                    "boot_id": row["boot_id"],
+                }
+            item.pop("claim_token", None)
+            results.append(item)
         return results
 
     def clear_finished(self) -> int:
@@ -514,9 +515,9 @@ class WebAdminActionQueue:
         if row is None:
             return None
         try:
-            return asdict(self._row_to_action(row))
+            item = asdict(self._row_to_action(row))
         except (json.JSONDecodeError, TypeError, ValueError):
-            return {
+            item = {
                 "id": row["id"],
                 "action_type": row["action_type"],
                 "payload": {},
@@ -525,10 +526,11 @@ class WebAdminActionQueue:
                 "updated_at": row["updated_at"],
                 "result": None,
                 "error": row["error"] or "malformed payload_json",
-                "claim_token": row["claim_token"],
                 "expires_at": row["expires_at"],
                 "boot_id": row["boot_id"],
             }
+        item.pop("claim_token", None)
+        return item
 
 
 action_queue = WebAdminActionQueue()

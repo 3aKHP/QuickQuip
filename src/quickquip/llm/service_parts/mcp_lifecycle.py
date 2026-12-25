@@ -151,23 +151,32 @@ class McpLifecycleMixin:
             await self.drain_configuration_resources(timeout=timeout)
             return
 
-        async def _shutdown_legacy() -> None:
-            if self._mcp_startup_task is not None:
-                self._mcp_startup_task.cancel()
-                await asyncio.gather(self._mcp_startup_task, return_exceptions=True)
+        # Phase 1: cancel and await any background startup task.
+        startup_task = self._mcp_startup_task
+        if startup_task is not None:
+            startup_task.cancel()
+            try:
+                if timeout is None:
+                    await asyncio.gather(startup_task, return_exceptions=True)
+                else:
+                    await asyncio.wait_for(
+                        asyncio.gather(startup_task, return_exceptions=True),
+                        timeout=timeout,
+                    )
+            except asyncio.TimeoutError:
+                logger.warning("MCP startup task cancellation timed out during shutdown")
+            finally:
                 self._mcp_startup_task = None
-            await self.mcp_manager.aclose()
 
+        # Phase 2: unconditionally close the MCP manager under its own bounded budget.
         if timeout is None:
-            await _shutdown_legacy()
+            await self.mcp_manager.aclose()
             return
+        teardown_budget = max(2.0, min(timeout, 3.0))
         try:
-            await asyncio.wait_for(_shutdown_legacy(), timeout=timeout)
+            await asyncio.wait_for(self.mcp_manager.aclose(), timeout=teardown_budget)
         except asyncio.TimeoutError:
-            if self._mcp_startup_task is not None and not self._mcp_startup_task.done():
-                self._mcp_startup_task.cancel()
-                await asyncio.gather(self._mcp_startup_task, return_exceptions=True)
-                self._mcp_startup_task = None
+            logger.warning("MCP manager aclose timed out during shutdown")
 
     async def reload_mcp(self, *, background: bool = False) -> None:
         """重连所有 MCP 服务器，对 docker transport 强制 pull 最新镜像。"""

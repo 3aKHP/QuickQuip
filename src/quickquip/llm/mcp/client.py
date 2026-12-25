@@ -326,7 +326,8 @@ class MCPClientManager:
         return binding
 
     def get_statuses(self) -> list[MCPServerStatus]:
-        return [self._statuses[key] for key in sorted(self._statuses)]
+        statuses = dict(self._statuses)
+        return [statuses[key] for key in sorted(statuses)]
 
     async def _pull_image(self, server: MCPServerConfig) -> None:
         logger.info("Pulling Docker image for MCP server %s: %s", server.id, server.image)

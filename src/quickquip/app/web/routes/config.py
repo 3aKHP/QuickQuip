@@ -152,8 +152,13 @@ def put_config(key: str, body: ConfigBody, request: Request):
         target_type="config",
         target_id=key,
     )
+    from quickquip.app.web.action_queue import ActionQueueFullError
+
     if key == "awakening":
-        action_queue.enqueue("awakening_reload")
+        try:
+            action_queue.enqueue("awakening_reload")
+        except ActionQueueFullError:
+            logger.warning("awakening_reload enqueue skipped because action queue is full")
         effect = "auto_reloading"
     elif key == "chat_rules":
         # 同步刷新 Web 进程内的规则缓存，使「规则开关」与「规则试跑」立即可见最新配置
@@ -163,7 +168,10 @@ def put_config(key: str, body: ConfigBody, request: Request):
             reload_chat_rules_pipeline()
         except Exception:
             logger.warning("web process chat_rules cache refresh failed", exc_info=True)
-        action_queue.enqueue("rules_reload")
+        try:
+            action_queue.enqueue("rules_reload")
+        except ActionQueueFullError:
+            logger.warning("rules_reload enqueue skipped because action queue is full")
         effect = "auto_reloading"
     else:
         # generation / games / niuniu_text* 无 reload 机制，需重启生效。

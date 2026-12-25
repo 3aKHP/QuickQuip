@@ -692,8 +692,11 @@ class SseTransport(Transport):
                     failure_kind=MCP_FAILURE_TRANSPORT,
                 ) from err
             if not self._endpoint_ready.is_set() or self._post_url is None:
-                await self._cancel_sse_task()
-                await self._close_client()
+                try:
+                    await self._cancel_sse_task()
+                finally:
+                    self._close_inbox()
+                    await self._close_client()
                 raise MCPError(
                     f"MCP server {self.config.id} SSE 流在返回 endpoint 前已结束",
                     failure_kind=MCP_FAILURE_TRANSPORT,
@@ -840,7 +843,8 @@ class SseTransport(Transport):
                     raise
             except Exception:
                 pass
-            self._sse_task = None
+            finally:
+                self._sse_task = None
 
     async def _close_client(self) -> None:
         if self._client is not None:
@@ -848,9 +852,11 @@ class SseTransport(Transport):
             self._client = None
 
     async def aclose(self) -> None:
-        await self._cancel_sse_task()
-        self._close_inbox()
-        await self._close_client()
+        try:
+            await self._cancel_sse_task()
+        finally:
+            self._close_inbox()
+            await self._close_client()
 
 
 def _parse_sse_block(body: str) -> list[dict[str, Any]]:

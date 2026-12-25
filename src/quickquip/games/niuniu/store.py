@@ -150,8 +150,7 @@ class NiuNiuStore:
         conn.row_factory = sqlite3.Row
         return conn
 
-    def connect(self) -> sqlite3.Connection:
-        """Return a new SQLite connection with row_factory and per-connection PRAGMAs set."""
+    def _connect(self) -> sqlite3.Connection:
         conn = self._raw_connect()
         try:
             configure_connection(conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
@@ -160,7 +159,10 @@ class NiuNiuStore:
             raise
         return conn
 
-    _connect = connect
+    def connect(self) -> sqlite3.Connection:
+        """Return a new SQLite connection with row_factory and per-connection PRAGMAs set."""
+        self._require_available()
+        return self._connect()
 
     def _ensure_schema(self) -> None:
         with closing(self._raw_connect()) as conn:

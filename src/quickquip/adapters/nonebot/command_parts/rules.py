@@ -12,6 +12,7 @@ from quickquip.app.message_pipeline import (
     reload_chat_rules_pipeline,
     rule_switch,
 )
+from quickquip.common.config_writes import ConfigurationBusy
 from quickquip.common.event_utils import is_admin as _is_admin
 
 
@@ -29,6 +30,8 @@ def register_rules_commands(on_command, Message, MessageSegment) -> None:
             await disable_cmd.finish("用法：/disable <rule_name>")
         try:
             rule_switch.set_enabled_locked(RULE_SWITCH_PATH, event.group_id, rule_name, False)
+        except ConfigurationBusy:
+            await disable_cmd.finish("配置维护中，暂时无法修改规则开关，请稍后再试")
         except ValueError:
             await disable_cmd.finish(f"未知规则：{rule_name}")
         await disable_cmd.finish(f"已禁用规则：{rule_name}")
@@ -46,6 +49,8 @@ def register_rules_commands(on_command, Message, MessageSegment) -> None:
             await enable_cmd.finish("用法：/enable <rule_name>")
         try:
             rule_switch.set_enabled_locked(RULE_SWITCH_PATH, event.group_id, rule_name, True)
+        except ConfigurationBusy:
+            await enable_cmd.finish("配置维护中，暂时无法修改规则开关，请稍后再试")
         except ValueError:
             await enable_cmd.finish(f"未知规则：{rule_name}")
         await enable_cmd.finish(f"已启用规则：{rule_name}")

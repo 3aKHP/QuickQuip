@@ -94,20 +94,27 @@ class _LazyStoreProxy:
     """Delay SQLite-backed store creation until the first real use."""
 
     def __init__(self, factory):
+        import threading
+
         self._factory = factory
         self._store = None
+        self._lock = threading.Lock()
 
     def _get_store(self):
         if self._store is None:
-            self._store = self._factory()
+            with self._lock:
+                if self._store is None:
+                    self._store = self._factory()
         return self._store
 
     def __getattr__(self, name):
         return getattr(self._get_store(), name)
 
     def close(self) -> None:
-        if self._store is not None:
-            self._store.close()
+        with self._lock:
+            store = self._store
+        if store is not None:
+            store.close()
 
 
 STATS_PATH = STATS_JSON_PATH
@@ -230,12 +237,7 @@ def record_group_recall(group_id: int | str, message_id: int | str) -> None:
 
 
 def save_all() -> None:
-    from quickquip.common.config_writes import ConfigurationBusy
-
-    try:
-        stats_tracker.save(STATS_PATH)
-    except ConfigurationBusy:
-        logger.warning("save_all skipped stats_tracker.save because configuration is busy")
+    stats_tracker.save(STATS_PATH)
 
 
 async def close_persistent_stores(*, drain_timeout: float = 2.0) -> None:

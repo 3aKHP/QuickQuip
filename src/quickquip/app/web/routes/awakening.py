@@ -337,7 +337,17 @@ def set_awakening_settings(group_id: str, body: AwakeningSettingsBody, request: 
         raise HTTPException(status_code=400, detail="no fields to update")
     _validate_settings_payload(payload)
     before, after = _apply_group_settings(group_id, payload)
-    action = action_queue.enqueue("awakening_reload")
+    from quickquip.app.web.action_queue import ActionQueueFullError
+
+    action = None
+    try:
+        action = action_queue.enqueue("awakening_reload")
+    except ActionQueueFullError:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "awakening_reload enqueue skipped because action queue is full"
+        )
     audit_logger.log(
         request,
         action="update",
@@ -347,7 +357,12 @@ def set_awakening_settings(group_id: str, body: AwakeningSettingsBody, request: 
         summary_after={
             "fields": list(payload.keys()),
             "override": after,
-            "action_id": action["id"],
+            "action_id": action["id"] if action is not None else None,
         },
     )
-    return {"ok": True, "queued": True, "action": action, "group": _format_group(group_id)}
+    return {
+        "ok": True,
+        "queued": action is not None,
+        "action": action,
+        "group": _format_group(group_id),
+    }

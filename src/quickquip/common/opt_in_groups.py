@@ -174,8 +174,9 @@ class OptInGroupSet:
             self._save_unlocked()
         return old
 
-    def contains(self, group_id: int | str) -> bool:
-        self.reload_if_changed()
+    def contains(self, group_id: int | str, *, reload: bool = True) -> bool:
+        if reload:
+            self.reload_if_changed()
         return self._normalize_group_id(group_id) in self._groups
 
     def all_groups(self, *, reload: bool = True) -> list[str]:

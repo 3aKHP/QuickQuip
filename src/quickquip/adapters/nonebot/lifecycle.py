@@ -22,6 +22,8 @@ from quickquip.app.message_pipeline import (
 )
 from quickquip.adapters.nonebot.awakening_plugin import (
     boredom_enabled_groups,
+    get_state as get_awakening_state,
+    register_boredom_scan_job,
     reload_awakening_and_reschedule,
     reload_boredom_groups,
 )
@@ -29,7 +31,10 @@ from quickquip.adapters.nonebot.web_admin_actions import (
     process_web_admin_actions,
     recover_stale_actions_on_startup,
 )
-from quickquip.common.config_writes import ConfigurationBusy
+from quickquip.chat.awakening.config import (
+    load_awakening_config,
+    set_config as set_awakening_config,
+)
 from quickquip.common.fs_durability import durable_write
 from quickquip.common.paths import CONFIG_AWAKENING_TOML
 
@@ -83,12 +88,13 @@ def _reload_if_changed() -> None:
         if sig is None:
             continue
         if sig != _watched.get(key):
-            _watched[key] = sig
             try:
                 reload_fn()
-                logger.info("reloaded %s after external change", path)
             except Exception:
                 logger.warning("failed to reload %s", path, exc_info=True)
+            else:
+                _watched[key] = sig
+                logger.info("reloaded %s after external change", path)
 
 
 _DEFAULT_RELOAD_IF_CHANGED = _reload_if_changed
@@ -111,8 +117,13 @@ def _read_changed_state_snapshot() -> list[tuple[str, str, tuple[int, int, int],
         key = str(path)
         if sig is None or sig == _watched.get(key):
             continue
-        if kind in ("awakening", "boredom"):
-            updates.append((key, kind, sig, None))
+        if kind == "awakening":
+            try:
+                cfg = load_awakening_config(target)
+            except Exception:
+                logger.warning("failed to read %s for state sync", path, exc_info=True)
+                continue
+            updates.append((key, kind, sig, cfg))
             continue
         try:
             data = json.loads(target.read_text(encoding="utf-8"))
@@ -124,7 +135,7 @@ def _read_changed_state_snapshot() -> list[tuple[str, str, tuple[int, int, int],
 
 
 def _apply_state_snapshot(updates: list[tuple[str, str, tuple[int, int, int], object]]) -> None:
-    """在事件循环原子替换内存状态引用。"""
+    """在事件循环原子替换内存状态引用；仅在成功应用后推进 _watched 签名。"""
     opt_in_stores = {
         "daily": daily_enabled_groups,
         "briefing": daily_briefing_enabled_groups,
@@ -132,28 +143,60 @@ def _apply_state_snapshot(updates: list[tuple[str, str, tuple[int, int, int], ob
         "monthly": monthly_enabled_groups,
     }
     for key, kind, sig, data in updates:
-        _watched[key] = sig
         try:
             if kind == "rule_switch":
-                if isinstance(data, dict):
-                    rule_switch.from_dict(data)
-                    rule_switch._saved = rule_switch.to_dict()
-                    rule_switch._stat_sig = sig
+                if not isinstance(data, dict):
+                    logger.warning("skipping non-dict rule_switch payload from %s", key)
+                    continue
+                rule_switch.from_dict(data)
+                rule_switch._saved = rule_switch.to_dict()
+                rule_switch._stat_sig = sig
             elif kind == "awakening":
-                reload_awakening_and_reschedule()
+                if data is None:
+                    reload_awakening_and_reschedule()
+                else:
+                    set_awakening_config(data)
+                    register_boredom_scan_job()
             elif kind == "boredom":
-                reload_boredom_groups()
-            elif kind in opt_in_stores and isinstance(data, dict):
-                store = opt_in_stores[kind]
-                raw_enabled = data.get("enabled", [])
-                if isinstance(raw_enabled, list):
+                if data is None:
+                    reload_boredom_groups()
+                else:
+                    if not isinstance(data, dict):
+                        logger.warning("skipping non-dict boredom payload from %s", key)
+                        continue
+                    raw_enabled = data.get("enabled", [])
+                    if not isinstance(raw_enabled, list):
+                        logger.warning("skipping malformed boredom payload from %s", key)
+                        continue
+                    before = set(boredom_enabled_groups.all_groups(reload=False))
                     groups: set[str] = set()
                     for raw in raw_enabled:
-                        entry = store._load_entry(raw)
+                        entry = boredom_enabled_groups._load_entry(raw)
                         if entry is not None:
                             groups.add(entry)
-                    store._groups = groups
-                    store._stat_sig = sig
+                    boredom_enabled_groups._groups = groups
+                    boredom_enabled_groups._stat_sig = sig
+                    removed = before - groups
+                    state = get_awakening_state()
+                    for gid in removed:
+                        state.clear_boredom_state(gid)
+            elif kind in opt_in_stores:
+                if not isinstance(data, dict):
+                    logger.warning("skipping non-dict opt-in payload from %s", key)
+                    continue
+                store = opt_in_stores[kind]
+                raw_enabled = data.get("enabled", [])
+                if not isinstance(raw_enabled, list):
+                    logger.warning("skipping malformed opt-in payload from %s", key)
+                    continue
+                groups = set()
+                for raw in raw_enabled:
+                    entry = store._load_entry(raw)
+                    if entry is not None:
+                        groups.add(entry)
+                store._groups = groups
+                store._stat_sig = sig
+            _watched[key] = sig
             logger.info("reloaded %s after external change", key)
         except Exception:
             logger.warning("failed to reload %s", key, exc_info=True)
@@ -204,8 +247,6 @@ def register_lifecycle(driver) -> None:
             await stop_configuration_control()
             try:
                 save_all()
-            except ConfigurationBusy:
-                logger.warning("shutdown save_all skipped because configuration is busy")
             except Exception:
                 logger.exception("shutdown save_all failed")
             try:
@@ -235,13 +276,8 @@ def register_lifecycle(driver) -> None:
                     payload = json.dumps(
                         stats_tracker.to_dict(), ensure_ascii=False, indent=2
                     ).encode("utf-8")
-                    try:
-                        await asyncio.to_thread(durable_write, STATS_PATH, payload)
-                        stats_tracker._stat_sig = _stat_sig(Path(STATS_PATH))
-                    except ConfigurationBusy:
-                        logger.warning(
-                            "persistence_auto_save skipped because configuration is busy"
-                        )
+                    await asyncio.to_thread(durable_write, STATS_PATH, payload)
+                    stats_tracker._stat_sig = _stat_sig(Path(STATS_PATH))
                 else:
                     await asyncio.to_thread(save_all)
                 try:

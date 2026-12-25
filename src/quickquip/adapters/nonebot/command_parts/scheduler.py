@@ -4,6 +4,7 @@ import logging
 
 from quickquip.adapters.nonebot.command_parts._chat_utils import _is_private_chat
 from quickquip.chat.scheduled_messages import ScheduledMessageStore
+from quickquip.common.config_writes import ConfigurationBusy
 from quickquip.common.admins import (
     ActorRole,
     actor_role,
@@ -125,6 +126,8 @@ def register_scheduler_commands(on_command, Message, MessageSegment) -> None:
                     owner_user_id=str(event.user_id),
                     origin_role=message_actor_role(event).name,
                 )
+            except ConfigurationBusy:
+                await schedule_cmd.finish("配置维护中，暂时无法修改定时消息，请稍后再试")
             except ValueError as exc:
                 await schedule_cmd.finish(str(exc))
             _reload_jobs()
@@ -134,7 +137,10 @@ def register_scheduler_commands(on_command, Message, MessageSegment) -> None:
             job_id = tokens[1] if len(tokens) > 1 else ""
             if not job_id:
                 await schedule_cmd.finish(f"用法：/schedule {sub} <id>")
-            job = scheduled_message_store.get(job_id)
+            try:
+                job = scheduled_message_store.get(job_id)
+            except ConfigurationBusy:
+                await schedule_cmd.finish("配置维护中，暂时无法读取定时消息，请稍后再试")
             if job is None or group_id not in job.group_ids:
                 await schedule_cmd.finish(f"未找到属于本群的任务：{job_id}")
             role = actor_role(event)
@@ -151,7 +157,10 @@ def register_scheduler_commands(on_command, Message, MessageSegment) -> None:
                 await schedule_cmd.finish("无权修改或删除该高权限定时任务")
 
             if sub == "del":
-                scheduled_message_store.remove(job_id)
+                try:
+                    scheduled_message_store.remove(job_id)
+                except ConfigurationBusy:
+                    await schedule_cmd.finish("配置维护中，暂时无法删除定时消息，请稍后再试")
                 _reload_jobs()
                 await schedule_cmd.finish(f"已删除定时消息：{job_id}")
 
@@ -163,7 +172,10 @@ def register_scheduler_commands(on_command, Message, MessageSegment) -> None:
                 parse_actor_role(job.origin_role, default=ActorRole.MEMBER),
                 role,
             ).name
-            scheduled_message_store.update(job_id, enabled=enabled, origin_role=elevated_role)
+            try:
+                scheduled_message_store.update(job_id, enabled=enabled, origin_role=elevated_role)
+            except ConfigurationBusy:
+                await schedule_cmd.finish("配置维护中，暂时无法修改定时消息，请稍后再试")
             _reload_jobs()
             action = "启用" if enabled else "停用"
             await schedule_cmd.finish(f"已{action}定时消息：{job_id}")

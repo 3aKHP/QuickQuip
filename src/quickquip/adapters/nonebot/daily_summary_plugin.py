@@ -30,6 +30,7 @@ from quickquip.app.message_pipeline import is_admin as _is_admin
 from quickquip.app.message_pipeline import strip_command_name as _strip_command_name
 from quickquip.chat import summary_jobs
 from quickquip.chat.config import BEIJING_TIMEZONE
+from quickquip.common.config_writes import ConfigurationBusy
 from quickquip.chat.period_report import (
     PERIOD_MONTHLY,
     PERIOD_WEEKLY,
@@ -315,8 +316,11 @@ def register_daily_summary_commands(on_command) -> None:
         if args in {"on", "开启", "启用"}:
             if not _is_admin(event):
                 await summary_cmd.finish("仅管理员可执行此操作")
-            daily_enabled_groups.add(group_id)
-            rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, _RULE_NAME, True)
+            try:
+                daily_enabled_groups.add(group_id)
+                rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, _RULE_NAME, True)
+            except ConfigurationBusy:
+                await summary_cmd.finish("配置维护中，暂时无法修改每日总结开关，请稍后再试")
             cfg = svc.config.daily_summary
             gen_time = cron_to_hhmm(cfg.generate_cron)
             pub_time = cron_to_hhmm(cfg.publish_cron)
@@ -328,8 +332,11 @@ def register_daily_summary_commands(on_command) -> None:
         elif args in {"off", "关闭", "禁用"}:
             if not _is_admin(event):
                 await summary_cmd.finish("仅管理员可执行此操作")
-            daily_enabled_groups.remove(group_id)
-            rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, _RULE_NAME, False)
+            try:
+                daily_enabled_groups.remove(group_id)
+                rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, _RULE_NAME, False)
+            except ConfigurationBusy:
+                await summary_cmd.finish("配置维护中，暂时无法修改每日总结开关，请稍后再试")
             await summary_cmd.finish("本群每日总结已关闭。")
 
         # ── /summary status ──────────────────────────────────────────
@@ -596,7 +603,10 @@ async def _handle_period_subcommand(
     if sub in {"on", "开启", "启用"}:
         if not _is_admin(event):
             await summary_cmd.finish("仅管理员可执行此操作")
-        enabled.add(group_id)
+        try:
+            enabled.add(group_id)
+        except ConfigurationBusy:
+            await summary_cmd.finish(f"配置维护中，暂时无法修改{kind_word}开关，请稍后再试")
         cfg = (
             svc.config.weekly_report
             if period_type == PERIOD_WEEKLY
@@ -613,7 +623,10 @@ async def _handle_period_subcommand(
     if sub in {"off", "关闭", "禁用"}:
         if not _is_admin(event):
             await summary_cmd.finish("仅管理员可执行此操作")
-        enabled.remove(group_id)
+        try:
+            enabled.remove(group_id)
+        except ConfigurationBusy:
+            await summary_cmd.finish(f"配置维护中，暂时无法修改{kind_word}开关，请稍后再试")
         await summary_cmd.finish(f"本群{kind_word}已关闭。")
         return True
 

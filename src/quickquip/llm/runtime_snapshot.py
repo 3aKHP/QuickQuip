@@ -402,11 +402,14 @@ class RuntimeSnapshotMixin:
         return asyncio.create_task(run())
 
     async def _close_resources(self, resources):
-        if resources.startup_task is not None:
-            resources.startup_task.cancel()
-            await asyncio.gather(resources.startup_task, return_exceptions=True)
-        await resources.manager.aclose()
-        self._retired_resources.discard(resources)
+        try:
+            if resources.startup_task is not None:
+                resources.startup_task.cancel()
+                await asyncio.gather(resources.startup_task, return_exceptions=True)
+            await resources.manager.aclose()
+        finally:
+            resources.closed = True
+            self._retired_resources.discard(resources)
 
     def prepare_configuration(self, config, *, force_mcp=False):
         old = self._runtime_snapshot
@@ -442,23 +445,43 @@ class RuntimeSnapshotMixin:
         self._configuration_stopping = True
 
     async def drain_configuration_resources(self, *, timeout: float | None = None):
+        import logging
+
         self._configuration_stopping = True
         generations = {*self._retired_resources, self._runtime_snapshot.resources}
 
-        async def _drain_all() -> None:
-            await asyncio.gather(*(resources.drained.wait() for resources in generations))
-            for resources in generations:
-                if not resources.closed:
-                    resources.closed = True
-                    await self._close_resources(resources)
+        # Phase 1: wait for active leases to drain (bounded when timeout is set).
+        wait_all = asyncio.gather(*(resources.drained.wait() for resources in generations))
+        if timeout is None:
+            await wait_all
+        else:
+            try:
+                await asyncio.wait_for(wait_all, timeout=timeout)
+            except asyncio.TimeoutError:
+                logging.getLogger(__name__).warning(
+                    "drain_configuration_resources timed out waiting for active leases; "
+                    "proceeding with resource teardown"
+                )
+
+        # Phase 2: unconditionally cancel pending startups/cleanups and close every
+        # unclosed resource generation under a separate bounded teardown budget.
+        async def _teardown_all() -> None:
+            close_tasks = [
+                self._close_resources(resources)
+                for resources in generations
+                if not resources.closed
+            ]
+            if close_tasks:
+                await asyncio.gather(*close_tasks, return_exceptions=True)
             if self._resource_cleanup_tasks:
-                await asyncio.gather(*self._resource_cleanup_tasks, return_exceptions=True)
+                await asyncio.gather(*list(self._resource_cleanup_tasks), return_exceptions=True)
 
         if timeout is None:
-            await _drain_all()
+            await _teardown_all()
             return
+        teardown_budget = max(2.0, min(timeout, 3.0))
         try:
-            await asyncio.wait_for(_drain_all(), timeout=timeout)
+            await asyncio.wait_for(_teardown_all(), timeout=teardown_budget)
         except asyncio.TimeoutError:
             pending = list(self._resource_cleanup_tasks)
             for resources in generations:

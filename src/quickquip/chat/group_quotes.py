@@ -154,6 +154,7 @@ class GroupQuoteStore:
                 CREATE INDEX IF NOT EXISTS idx_quotes_group
                     ON quotes(group_id, id);
             """)
+            conn.execute("BEGIN IMMEDIATE")
             self._migrate(conn)
             migrate(conn, "quotes")
             conn.commit()

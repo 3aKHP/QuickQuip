@@ -124,37 +124,60 @@ class ConfigRuntimeWorker:
                 with runtime.configuration_view(snapshot):
                     runtime.start_mcp_background()
 
-    def components(self):
+    def _capture_runtime_component_snapshot(self) -> dict:
+        """Capture event-loop-owned runtime & MCP status into an immutable snapshot."""
         runtime = self.runtime
-        statuses = runtime.mcp_manager.get_statuses()
+        statuses = tuple(
+            (s.id, bool(s.enabled), bool(s.connected), s.failure_kind)
+            for s in runtime.mcp_manager.get_statuses()
+        )
+        return {
+            "revision": runtime.config.revision,
+            "core_ready": bool(not runtime.config.load_error and runtime.storage_available),
+            "is_preparing": bool(runtime.is_mcp_initializing() or runtime.is_mcp_dirty()),
+            "statuses": statuses,
+        }
+
+    def _build_components_from_snapshot(self, snapshot: dict) -> dict:
+        """Pure SQLite/env component assembly safe to run on a worker thread."""
         required = set(environment_references(self.service.read("published")["document"]))
         required.update(environment_references(self.service.read("draft")["document"]))
-        core_ready = not runtime.config.load_error and runtime.storage_available
+        statuses = snapshot["statuses"]
+        is_preparing = snapshot["is_preparing"]
         return {
             "environment": [{"name": name, "configured": bool(runtime_env_get(name))}
                             for name in sorted(required)],
-            "core": {"state": "ready" if core_ready else "failed"},
+            "core": {"state": "ready" if snapshot["core_ready"] else "failed"},
             "mcp": {
-                "state": "preparing" if (
-                    runtime.is_mcp_initializing() or runtime.is_mcp_dirty()
-                ) else (
-                    "degraded" if any(s.enabled and not s.connected for s in statuses) else "ready"
+                "state": "preparing" if is_preparing else (
+                    "degraded"
+                    if any(enabled and not connected for _, enabled, connected, _ in statuses)
+                    else "ready"
                 ),
-                "servers": [{"id": s.id, "connected": s.connected,
-                             "failure_code": s.failure_kind} for s in statuses],
+                "servers": [{"id": server_id, "connected": connected,
+                             "failure_code": failure_code}
+                            for server_id, _, connected, failure_code in statuses],
             },
         }
 
-    def report(self):
+    def components(self):
+        return self._build_components_from_snapshot(self._capture_runtime_component_snapshot())
+
+    def _report_with_snapshot(self, snapshot: dict) -> None:
         try:
             self.service.report_bot(
-                self.boot_id, self.runtime.config.revision, self.components(),
+                self.boot_id,
+                snapshot["revision"],
+                self._build_components_from_snapshot(snapshot),
                 application_version=self.application_version,
             )
         except ConfigError as exc:
             if exc.code == "runtime_superseded":
                 self.runtime.fence_configuration_runtime()
             raise
+
+    def report(self):
+        self._report_with_snapshot(self._capture_runtime_component_snapshot())
 
     def _verify(self, operation):
         self.service.assert_bot_boot(self.boot_id)
@@ -182,10 +205,14 @@ class ConfigRuntimeWorker:
         return {alias: MCPBindingFingerprint.from_binding(binding)
                 for alias, binding in bindings.items()}
 
-    def _validate_local(self, config, document):
+    def _validate_local(self, config, document, *, known_bindings=None):
         from quickquip.llm.config_preflight import validate_runtime_configuration
 
-        bindings = self._known_surface_bindings(config)
+        bindings = (
+            dict(known_bindings)
+            if known_bindings is not None
+            else self._known_surface_bindings(config)
+        )
         validate_runtime_configuration(
             config, document, known_mcp_bindings=bindings, config_dir=self.service.config_dir,
         )
@@ -201,7 +228,25 @@ class ConfigRuntimeWorker:
             await asyncio.to_thread(
                 self.service.tasks.heartbeat, operation["id"], operation["claim_token"]
             )
+            await self._async_report()
+
+    async def _async_report(self) -> None:
+        if type(self).report is not ConfigRuntimeWorker.report or (
+            "report" in self.__dict__
+        ):
+            # Preserve direct monkeypatches on worker.report.
             await asyncio.to_thread(self.report)
+            return
+        snapshot = self._capture_runtime_component_snapshot()
+        await asyncio.to_thread(self._report_with_snapshot, snapshot)
+
+    async def _async_components(self) -> dict:
+        if type(self).components is not ConfigRuntimeWorker.components or (
+            "components" in self.__dict__
+        ):
+            return await asyncio.to_thread(self.components)
+        snapshot = self._capture_runtime_component_snapshot()
+        return await asyncio.to_thread(self._build_components_from_snapshot, snapshot)
 
     async def _probe(self, operation, config):
         session = create_session_identity()
@@ -311,7 +356,18 @@ class ConfigRuntimeWorker:
 
     async def _apply(self, operation, config, document):
         await asyncio.to_thread(self._verify, operation)
-        known_bindings = await asyncio.to_thread(self._validate_local, config, document)
+        if type(self)._validate_local is not ConfigRuntimeWorker._validate_local or (
+            "_validate_local" in self.__dict__
+        ):
+            known_bindings = await asyncio.to_thread(self._validate_local, config, document)
+        else:
+            captured_bindings = self._known_surface_bindings(config)
+            known_bindings = await asyncio.to_thread(
+                self._validate_local,
+                config,
+                document,
+                known_bindings=captured_bindings,
+            )
         snapshot = self.runtime.prepare_configuration(config)
         old_config = self.runtime.config
         rollback = None
@@ -336,22 +392,37 @@ class ConfigRuntimeWorker:
                 if self.schedules is not None:
                     with self.runtime.configuration_view(snapshot):
                         rollback = self.schedules(old_config, config)
-                await asyncio.to_thread(
-                    self.service.publish,
-                    operation["id"],
-                    operation["claim_token"],
-                    before_publish=lambda: self._validate_overrides(document),
-                    boot_id=self.boot_id,
-                )
-                published = True
-                operation["_published"] = True
+
+                def _publish_sync() -> None:
+                    self.service.publish(
+                        operation["id"],
+                        operation["claim_token"],
+                        before_publish=lambda: self._validate_overrides(document),
+                        boot_id=self.boot_id,
+                    )
+                    # Record commit on the worker thread immediately so cancellation
+                    # while awaiting cannot trigger rollback or mark the op failed.
+                    operation["_published"] = True
+
+                loop = asyncio.get_running_loop()
+                publish_future = loop.run_in_executor(None, _publish_sync)
+                try:
+                    await asyncio.shield(publish_future)
+                except asyncio.CancelledError:
+                    await asyncio.gather(publish_future, return_exceptions=True)
+                    if operation.get("_published"):
+                        published = True
+                        self.runtime.activate_configuration(snapshot)
+                    raise
+                if operation.get("_published"):
+                    published = True
                 self.runtime.activate_configuration(snapshot)
             with self.runtime.configuration_view(snapshot):
                 if snapshot.resources.dirty:
                     self.runtime.start_mcp_background()
             try:
                 await asyncio.to_thread(self._verify, operation)
-                await asyncio.to_thread(self.report)
+                await self._async_report()
             except ConfigError as exc:
                 if exc.code == "runtime_superseded":
                     self.runtime.fence_configuration_runtime()
@@ -367,6 +438,8 @@ class ConfigRuntimeWorker:
         except BaseException as exc:
             if isinstance(exc, ConfigError) and exc.code == "runtime_superseded":
                 self.runtime.fence_configuration_runtime()
+            if operation.get("_published"):
+                published = True
             if (
                 rollback is not None
                 and not published
@@ -377,8 +450,18 @@ class ConfigRuntimeWorker:
                 if snapshot.resources is not self.runtime._runtime_snapshot.resources:
                     await self.runtime._close_resources(snapshot.resources)
             raise
-        components = await asyncio.to_thread(self.components)
-        return {"loaded_revision": config.revision, "components": components}
+        try:
+            components = await self._async_components()
+        except Exception as exc:
+            logger.warning(
+                "Post-publish component snapshot failed for %s: %s",
+                operation["id"], type(exc).__name__,
+            )
+            components = None
+        result = {"loaded_revision": config.revision}
+        if components is not None:
+            result["components"] = components
+        return result
 
     async def tick(self):
         """Called every five seconds by the bot adapter; Web never executes this."""
@@ -386,7 +469,7 @@ class ConfigRuntimeWorker:
             return
         async with self._tick_lock:
             self.runtime._runtime_snapshot.apply_provider_limits()
-            await asyncio.to_thread(self.report)
+            await self._async_report()
             operation = await asyncio.to_thread(
                 self.service.tasks.claim, self.boot_id, boot_id=self.boot_id
             )

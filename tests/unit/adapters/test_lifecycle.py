@@ -248,3 +248,88 @@ async def test_degraded_service_runs_real_lifecycle_callbacks(monkeypatch, caplo
     await driver.startup()
     await driver.shutdown()
     assert "agent loop recovery failed" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_default_async_auto_save_and_state_sync_paths(monkeypatch, tmp_path):
+    """Exercise default off-loop auto-save and state-sync (including retry on bad file)."""
+    import json
+    from quickquip.adapters.nonebot import awakening_plugin
+
+    stats_path = tmp_path / "stats.json"
+    rule_path = tmp_path / "rule_switch.json"
+    awakening_path = tmp_path / "awakening.toml"
+    daily_path = tmp_path / "daily.json"
+    briefing_path = tmp_path / "briefing.json"
+    weekly_path = tmp_path / "weekly.json"
+    monthly_path = tmp_path / "monthly.json"
+    boredom_path = tmp_path / "boredom.json"
+    for p in (rule_path, daily_path, briefing_path, weekly_path, monthly_path, boredom_path):
+        p.write_text("{}", encoding="utf-8")
+    awakening_path.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(lifecycle, "STATS_PATH", stats_path)
+    monkeypatch.setattr(lifecycle, "RULE_SWITCH_PATH", rule_path)
+    monkeypatch.setattr(lifecycle, "CONFIG_AWAKENING_TOML", awakening_path)
+    monkeypatch.setattr(lifecycle.daily_enabled_groups, "path", daily_path)
+    monkeypatch.setattr(lifecycle.daily_briefing_enabled_groups, "path", briefing_path)
+    monkeypatch.setattr(lifecycle.weekly_enabled_groups, "path", weekly_path)
+    monkeypatch.setattr(lifecycle.monthly_enabled_groups, "path", monthly_path)
+    monkeypatch.setattr(lifecycle.boredom_enabled_groups, "path", boredom_path)
+    monkeypatch.setattr(awakening_plugin, "register_boredom_scan_job", lambda: None)
+
+    lifecycle._watched.clear()
+    lifecycle._init_mtimes()
+
+    captured = {}
+    fake_scheduler_module = types.ModuleType("nonebot_plugin_apscheduler")
+    fake_scheduler_module.scheduler = types.SimpleNamespace(
+        add_job=lambda fn, *args, **kwargs: captured.setdefault(kwargs["id"], fn)
+    )
+    monkeypatch.setitem(sys.modules, "nonebot_plugin_apscheduler", fake_scheduler_module)
+    lifecycle.register_lifecycle(_FakeDriver())
+
+    # 1. Default auto-save writes stats.json durably.
+    await captured["persistence_auto_save"]()
+    assert stats_path.exists()
+    assert isinstance(json.loads(stats_path.read_text(encoding="utf-8")), dict)
+
+    # 2. Corrupt rule_switch.json must NOT advance _watched so next valid write retries.
+    rule_path.write_text("{corrupt", encoding="utf-8")
+    _bump_mtime(rule_path)
+    prev_sig = lifecycle._watched[str(rule_path)]
+    await captured["web_admin_state_sync"]()
+    assert lifecycle._watched[str(rule_path)] == prev_sig
+
+    # 3. Valid updates for rule_switch, opt-in groups, awakening, and boredom all apply.
+    rule_path.write_text(json.dumps({"10001": ["llm_chat"]}), encoding="utf-8")
+    daily_path.write_text(json.dumps({"enabled": ["10001"]}), encoding="utf-8")
+    boredom_path.write_text(json.dumps({"enabled": ["10002"]}), encoding="utf-8")
+    awakening_path.write_text("[defaults]\nboredom_scan_interval = 123\n", encoding="utf-8")
+    for p in (rule_path, daily_path, boredom_path, awakening_path):
+        _bump_mtime(p)
+
+    await captured["web_admin_state_sync"]()
+    assert lifecycle.rule_switch.is_enabled("10001", "llm_chat") is False
+    assert lifecycle.daily_enabled_groups.contains("10001", reload=False) is True
+    assert lifecycle.boredom_enabled_groups.contains("10002", reload=False) is True
+    assert lifecycle._watched[str(rule_path)] != prev_sig
+
+
+@pytest.mark.asyncio
+async def test_sync_cron_status_job_writes_durably(monkeypatch, tmp_path):
+    import json
+    from quickquip.adapters.nonebot import cron_status_sync
+
+    target = tmp_path / "cron_jobs.json"
+    monkeypatch.setattr(cron_status_sync, "CRON_JOBS_JSON_PATH", target)
+    fake_job = types.SimpleNamespace(
+        id="daily_summary_gen", name="daily_summary_gen", trigger="cron", next_run_time=None
+    )
+    fake_sched = types.SimpleNamespace(get_jobs=lambda: [fake_job])
+    await cron_status_sync._sync_cron_status_job(
+        fake_sched, {"daily_summary_gen": {"last_status": "ok"}}
+    )
+    data = json.loads(target.read_text(encoding="utf-8"))
+    assert [j["id"] for j in data["jobs"]] == ["daily_summary_gen"]
+    assert data["jobs"][0]["last_status"] == "ok"

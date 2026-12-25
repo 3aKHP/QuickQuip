@@ -242,30 +242,43 @@ def test_action_queue_migration_coalescing_fencing_ttl_and_malformed_row(tmp_pat
 
 @pytest.mark.asyncio
 async def test_jsonrpc_and_sse_aclose_propagate_outer_cancellation():
+    closed = {"transport": False, "sse_client": False, "inbox": False}
+
     async def _hang():
         await asyncio.sleep(60)
 
     class _NoopTransport:
         async def aclose(self):
-            return None
+            closed["transport"] = True
 
     session = JsonRpcSession(_NoopTransport(), server_id="s1", timeout_seconds=5.0)
     session._reader_task = asyncio.create_task(_hang())
 
-    # Outer cancellation must propagate out of aclose().
+    # Outer cancellation must propagate out of aclose() AFTER closing transport.
     t = asyncio.create_task(session.aclose())
     await asyncio.sleep(0)
     t.cancel()
     with pytest.raises(asyncio.CancelledError):
         await t
+    assert closed["transport"] is True
+    assert session._reader_task is None
 
     sse = SseTransport.__new__(SseTransport)
     sse._sse_task = asyncio.create_task(_hang())
-    t2 = asyncio.create_task(sse._cancel_sse_task())
+
+    async def _fake_close_client():
+        closed["sse_client"] = True
+
+    sse._close_client = _fake_close_client
+    sse._close_inbox = lambda: closed.__setitem__("inbox", True)
+    t2 = asyncio.create_task(sse.aclose())
     await asyncio.sleep(0)
     t2.cancel()
     with pytest.raises(asyncio.CancelledError):
         await t2
+    assert closed["sse_client"] is True
+    assert closed["inbox"] is True
+    assert sse._sse_task is None
 
 
 def test_cap_trace_calls_bounds_count_and_bytes():
@@ -613,4 +626,417 @@ async def test_config_runtime_post_publish_error_never_rolls_back_or_fails():
     assert rolled_back == []
     assert worker.runtime.config.revision == 2
     assert finished == []
+
+
+@pytest.mark.asyncio
+async def test_config_runtime_cancel_during_publish_activates_without_rollback():
+    from types import SimpleNamespace
+    from quickquip.llm.config_runtime import ConfigRuntimeWorker
+
+    worker = ConfigRuntimeWorker.__new__(ConfigRuntimeWorker)
+    worker.boot_id = "boot-1"
+    worker._tick_lock = asyncio.Lock()
+    started = threading.Event()
+    release = threading.Event()
+    rolled_back = []
+    finished = []
+    published_flag = {"done": False}
+    activated = []
+
+    class _FakeTasks:
+        def update_stage(self, *_a):
+            return None
+
+        def assert_claim(self, *_a):
+            return None
+
+        def heartbeat(self, *_a):
+            return None
+
+        def claim(self, *_a, **_kw):
+            if published_flag["done"]:
+                return None
+            return {
+                "id": "op-cancel",
+                "kind": "apply",
+                "target_revision": 2,
+                "claim_token": "tok-1",
+                "payload": {},
+            }
+
+        def finish(self, *args, **kwargs):
+            finished.append((args, kwargs))
+
+    class _FakeExec:
+        def connect(self):
+            from contextlib import nullcontext
+
+            return nullcontext()
+
+    def _publish(*_a, **_kw):
+        started.set()
+        release.wait(timeout=5.0)
+        published_flag["done"] = True
+
+    class _FakeRuntime:
+        def __init__(self):
+            self._configuration_gate = asyncio.Lock()
+            self._runtime_snapshot = SimpleNamespace(
+                config=SimpleNamespace(revision=1, mcp=SimpleNamespace(enabled=False)),
+                resources=SimpleNamespace(dirty=False, manager=SimpleNamespace(bindings={})),
+                apply_provider_limits=lambda: None,
+            )
+            self.config = self._runtime_snapshot.config
+
+        def prepare_configuration(self, config):
+            return SimpleNamespace(
+                config=config,
+                resources=SimpleNamespace(dirty=False, manager=SimpleNamespace(bindings={})),
+            )
+
+        def configuration_view(self, _snap):
+            from contextlib import nullcontext
+
+            return nullcontext()
+
+        def activate_configuration(self, snap):
+            activated.append(snap.config.revision)
+            self._runtime_snapshot = snap
+            self.config = snap.config
+
+        def fence_configuration_runtime(self):
+            return None
+
+        async def _close_resources(self, _res):
+            return None
+
+    worker.runtime = _FakeRuntime()
+    worker.service = SimpleNamespace(
+        tasks=_FakeTasks(),
+        execution=_FakeExec(),
+        config_dir=Path("."),
+        publish=_publish,
+        assert_bot_boot=lambda _b: None,
+        read_execution=lambda rev: {"revision": rev, "document": {"providers": []}},
+        validate_group_overrides=lambda _d: None,
+    )
+    worker.compiler = lambda _doc, revision, config_dir: SimpleNamespace(
+        revision=revision, mcp=SimpleNamespace(enabled=False)
+    )
+    worker.schedules = lambda _old, _new: (lambda: rolled_back.append(True))
+    worker._verify = lambda _op: None
+    worker._validate_local = lambda _cfg, _doc: {}
+    worker.report = lambda: None
+    worker.components = lambda: {"core": {"state": "ready"}}
+
+    tick_task = asyncio.create_task(worker.tick())
+    while not started.is_set():
+        await asyncio.sleep(0.01)
+    tick_task.cancel()
+    await asyncio.sleep(0.05)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await tick_task
+
+    assert published_flag["done"] is True
+    assert rolled_back == []
+    assert activated == [2]
+    assert finished == []
+
+
+@pytest.mark.asyncio
+async def test_config_runtime_captures_event_loop_state_off_worker_thread():
+    from types import SimpleNamespace
+    from quickquip.llm.config_runtime import ConfigRuntimeWorker
+
+    main_thread_id = threading.get_ident()
+    observed_threads: list[tuple[str, int]] = []
+
+    class _FakeManager:
+        def get_statuses(self):
+            observed_threads.append(("get_statuses", threading.get_ident()))
+            return []
+
+    worker = ConfigRuntimeWorker.__new__(ConfigRuntimeWorker)
+    worker.boot_id = "boot-1"
+    worker.application_version = "1.0.0"
+    worker.runtime = SimpleNamespace(
+        config=SimpleNamespace(revision=3, load_error=None),
+        storage_available=True,
+        mcp_manager=_FakeManager(),
+        is_mcp_initializing=lambda: (
+            observed_threads.append(("is_mcp_initializing", threading.get_ident())) or False
+        ),
+        is_mcp_dirty=lambda: (
+            observed_threads.append(("is_mcp_dirty", threading.get_ident())) or False
+        ),
+        fence_configuration_runtime=lambda: None,
+    )
+    worker.service = SimpleNamespace(
+        read=lambda _kind: {"document": {"providers": []}},
+        report_bot=lambda *args, **kwargs: observed_threads.append(
+            ("report_bot", threading.get_ident())
+        ),
+    )
+
+    await worker._async_report()
+    comps = await worker._async_components()
+    assert comps["core"]["state"] == "ready"
+    for name, tid in observed_threads:
+        if name == "report_bot":
+            assert tid != main_thread_id
+        else:
+            assert tid == main_thread_id, f"{name} ran on worker thread {tid}"
+
+
+@pytest.mark.asyncio
+async def test_drain_configuration_resources_closes_manager_even_on_timeout():
+    from types import SimpleNamespace
+    from quickquip.llm.runtime_snapshot import RuntimeResources, RuntimeSnapshotMixin
+
+    closed_managers: list[str] = []
+
+    class _FakeManager:
+        def __init__(self, label):
+            self.label = label
+
+        async def aclose(self):
+            closed_managers.append(self.label)
+
+    class _Host(RuntimeSnapshotMixin):
+        pass
+
+    host = _Host()
+    live_res = RuntimeResources(_FakeManager("live"), SimpleNamespace())
+    live_res.leases = 1
+    live_res.drained.clear()
+    retired_res = RuntimeResources(_FakeManager("retired"), SimpleNamespace())
+    retired_res.retired = True
+    retired_res.drained.clear()
+
+    host._runtime_snapshot = SimpleNamespace(resources=live_res)
+    host._retired_resources = {retired_res}
+    host._resource_cleanup_tasks = set()
+    host._configuration_stopping = False
+
+    await host.drain_configuration_resources(timeout=0.05)
+    assert set(closed_managers) == {"live", "retired"}
+    assert live_res.closed is True
+    assert retired_res.closed is True
+
+
+@pytest.mark.asyncio
+async def test_mcp_lifecycle_legacy_shutdown_closes_manager_on_timeout():
+    from quickquip.llm.service_parts.mcp_lifecycle import McpLifecycleMixin
+
+    closed = {"called": False}
+
+    class _StubbornTaskHost(McpLifecycleMixin):
+        def __init__(self):
+            self._init_mcp_lifecycle()
+            self.mcp_manager = self
+
+        async def aclose(self):
+            closed["called"] = True
+
+    host = _StubbornTaskHost()
+
+    async def _shielded_hang():
+        while True:
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                await asyncio.sleep(10)
+
+    host._mcp_startup_task = asyncio.create_task(_shielded_hang())
+    await asyncio.sleep(0)
+    await host.shutdown(timeout=0.05)
+    assert closed["called"] is True
+
+
+def test_action_queue_coalesced_bypass_cap_and_strips_claim_token(tmp_path: Path):
+    queue = WebAdminActionQueue(tmp_path / "actions.db", max_queued=2)
+    queue.enqueue("clear_context", {"scope_key": "10001"})
+    queue.enqueue("clear_context", {"scope_key": "10002"})
+    with pytest.raises(ActionQueueFullError):
+        queue.enqueue("clear_context", {"scope_key": "10003"})
+
+    # Coalesced reload & epoch_snapshot signals still enqueue when non-coalesced cap is full.
+    reload_op = queue.enqueue("scheduler_reload", {})
+    assert reload_op["status"] == "queued"
+    snap_op = queue.enqueue("epoch_snapshot", {})
+    assert snap_op["status"] == "queued"
+
+    # claim() exposes claim_token internally, while get()/list_recent() strip it.
+    claimed = queue.claim(limit=1, boot_id="b1")[0]
+    assert claimed.claim_token
+    public_item = queue.get(claimed.id)
+    assert "claim_token" not in public_item
+    for item in queue.list_recent(10, include_internal=True):
+        assert "claim_token" not in item
+
+
+def test_action_queue_full_returns_429_and_scheduled_messages_busy_returns_409(
+    tmp_path: Path, monkeypatch
+):
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from fastapi.testclient import TestClient
+    from quickquip.app.web.routes import scheduled_messages as sm_routes
+
+    app = FastAPI()
+
+    @app.exception_handler(ConfigurationBusy)
+    async def _busy(_req, err):
+        return JSONResponse(
+            status_code=409, content={"code": "configuration_busy", "message": str(err)}
+        )
+
+    @app.exception_handler(ActionQueueFullError)
+    async def _full(_req, err):
+        return JSONResponse(
+            status_code=429, content={"code": "action_queue_full", "message": str(err)}
+        )
+
+    @app.post("/boom-full")
+    def _boom_full():
+        raise ActionQueueFullError("queue full")
+
+    app.include_router(sm_routes.router, prefix="/ops/api")
+
+    sm_path = tmp_path / "scheduled_messages.json"
+    _write_maintenance_marker(tmp_path)
+    monkeypatch.setattr(
+        sm_routes, "_get_store", lambda: ScheduledMessageStore(sm_path, data_dir=tmp_path)
+    )
+
+    client = TestClient(app)
+    r_full = client.post("/boom-full")
+    assert r_full.status_code == 429
+    assert r_full.json()["code"] == "action_queue_full"
+
+    r_busy = client.post(
+        "/ops/api/scheduled-messages",
+        json={"cron": "0 9 * * *", "group_ids": ["10001"], "message": "hi"},
+    )
+    assert r_busy.status_code == 409
+    assert r_busy.json()["code"] == "configuration_busy"
+
+
+@pytest.mark.asyncio
+async def test_rules_commands_reply_busy_on_maintenance(tmp_path: Path, monkeypatch):
+    from quickquip.adapters.nonebot.command_parts import rules as rules_cmd_mod
+
+    monkeypatch.setattr(rule_switch_mod, "SWITCHABLE_RULES", {"rule_a"})
+    _write_maintenance_marker(tmp_path)
+    monkeypatch.setattr(rules_cmd_mod, "RULE_SWITCH_PATH", tmp_path / "rule_switch.json")
+    monkeypatch.setattr(rules_cmd_mod, "_is_private_chat", lambda _e: False)
+    monkeypatch.setattr(rules_cmd_mod, "_is_admin", lambda _e: True)
+
+    class _Finished(Exception):
+        pass
+
+    class _FakeMatcher:
+        def __init__(self, name):
+            self.name = name
+            self.handler = None
+            self.messages = []
+
+        def handle(self):
+            def _dec(fn):
+                self.handler = fn
+                return fn
+            return _dec
+
+        async def finish(self, msg):
+            self.messages.append(msg)
+            raise _Finished()
+
+    matchers = {}
+
+    def _on_command(name, **_kw):
+        m = _FakeMatcher(name)
+        matchers[name] = m
+        return m
+
+    rules_cmd_mod.register_rules_commands(_on_command, None, None)
+
+    class _Event:
+        group_id = "10001"
+
+        def __init__(self, text):
+            self._text = text
+
+        def get_message(self):
+            return self._text
+
+    for cmd_name in ("disable", "enable"):
+        with pytest.raises(_Finished):
+            await matchers[cmd_name].handler(_Event(f"/{cmd_name} rule_a"))
+        assert "配置维护中" in matchers[cmd_name].messages[-1]
+
+
+def test_lazy_store_proxy_initializes_once_under_concurrency():
+    from quickquip.app.message_pipeline import _LazyStoreProxy
+
+    calls = 0
+    lock = threading.Lock()
+    barrier = threading.Barrier(6)
+
+    def _factory():
+        nonlocal calls
+        time.sleep(0.02)
+        with lock:
+            calls += 1
+        return object()
+
+    proxy = _LazyStoreProxy(_factory)
+    results = []
+
+    def _worker():
+        barrier.wait()
+        results.append(proxy._get_store())
+
+    threads = [threading.Thread(target=_worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert calls == 1
+    assert len({id(r) for r in results}) == 1
+
+
+def test_boredom_opt_in_reload_false_preserves_removal_diff(tmp_path: Path, monkeypatch):
+    from quickquip.adapters.nonebot import awakening_plugin
+
+    path = tmp_path / "boredom_groups.json"
+    path.write_text(json.dumps({"enabled": ["123", "456"]}), encoding="utf-8")
+    store = awakening_plugin.boredom_enabled_groups
+    monkeypatch.setattr(store, "path", path)
+    store.load()
+
+    state = awakening_plugin.get_state()
+    state.record_message("456")
+    state.mark_boredom_triggered("456")
+
+    # External edit removes 456; reload=False must NOT preempt reload_boredom_groups.
+    path.write_text(json.dumps({"enabled": ["123"]}), encoding="utf-8")
+    assert store.all_groups(reload=False) == ["123", "456"]
+    assert store.contains("456", reload=False) is True
+
+    awakening_plugin.reload_boredom_groups()
+    assert state.get_group_silence_seconds("456") is None
+
+
+def test_economy_and_niuniu_connect_require_available(tmp_path: Path):
+    eco = GameEconomyStore(str(tmp_path / "eco.db"))
+    eco._unavailable = True
+    with pytest.raises(RuntimeError, match="经济系统 数据库不可用"):
+        eco.connect()
+
+    nn = NiuNiuStore(str(tmp_path / "nn.db"))
+    nn._unavailable = True
+    with pytest.raises(RuntimeError, match="牛牛大作战 数据库不可用"):
+        nn.connect()
+
 
