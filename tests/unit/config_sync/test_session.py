@@ -198,3 +198,75 @@ def test_remote_prepare_write_failure_retains_operation_through_worker_envelope(
     assert session.run("push")["phase"] == "confirmed"
     assert receiver.read(operation)["phase"] == "confirmed"
     assert receiver.state.read("maintenance.json") is None
+
+
+@pytest.mark.parametrize("error_code", ["remote_command_failed", "compose_failed"])
+def test_continue_preserves_receipt_on_indeterminate_remote_errors(
+    tmp_path, monkeypatch, error_code
+):
+    root = tmp_path / "local"
+    project(root, "local")
+    workspace = Workspace(root=root)
+    workspace.unpack()
+    env = workspace.storage.directory / ".env"
+    env.write_text(env.read_text().replace("PORT=5000", "PORT=5002"))
+    workspace.pack()
+    session = Session(root)
+    original = Local.call
+    failed = False
+
+    def fail_once(self, action, body=None):
+        nonlocal failed
+        result = original(self, action, body)
+        if action == "install" and not failed:
+            failed = True
+            raise ConfigError(error_code, "post-commit ambiguity")
+        return result
+
+    monkeypatch.setattr(Local, "call", fail_once)
+    with pytest.raises(ConfigError) as exc:
+        session.run("push")
+    assert exc.value.code == error_code
+    assert session.pending() is not None
+    assert session.run("push")["phase"] == "confirmed"
+
+
+def test_recover_completes_local_confirmation_when_remote_already_confirmed(tmp_path):
+    left, right = tmp_path / "left", tmp_path / "right"
+    local, _ = project(left, "cloud"), project(right, "cloud")
+    session = Session(left, remote_factory=lambda *_: Local(right))
+    assert session.run("push")["phase"] == "unchanged"
+    document = local.read()["document"]
+    document["settings"]["runtime"]["history_limit"] = 27
+    local.replace(document, 1)
+    from quickquip.config_sync.installation import Installation
+
+    plan = session.preview("push", required=True)
+    record = {
+        **plan["_inputs"],
+        "id": "b" * 32,
+        "phase": "recovering",
+        "direction": "push",
+        "prefer": None,
+        "publish": True,
+        "original": Local(right).controller.inspect(),
+        "hot": False,
+    }
+    remote_peer = Local(right)
+    remote_peer.call(
+        "prepare",
+        {
+            "operation": record["id"],
+            "expected": record["before"],
+            "target": record["target"],
+            "publish": True,
+        },
+    )
+    receiver = Installation(right)
+    receiver.install(record["id"])
+    receiver.verify(record["id"])
+    receiver.confirm(record["id"])
+    session.state.write("qqsync/client.json", record)
+    assert session.run("push")["phase"] == "confirmed"
+    assert session.pending() is None
+    assert session.state.read("qqsync/peers.json")

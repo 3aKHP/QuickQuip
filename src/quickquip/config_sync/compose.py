@@ -158,8 +158,64 @@ class Compose:
 
     def restore(self, original):
         names = [name for name, value in original["services"].items() if value["running"]]
-        if names:
+        if not names:
+            return
+        if "env-agent" in names:
+            self.run(["up", "-d", "--no-deps", "env-agent"])
+            self._wait_env_agent_ready()
+            others = [name for name in names if name != "env-agent"]
+            if others:
+                self.run(["up", "-d", "--no-deps", *others])
+        else:
             self.run(["up", "-d", "--no-deps", *names])
+
+    def _wait_env_agent_ready(self, *, timeout=60):
+        probe = """import os, socket
+path = os.getenv('QUICKQUIP_ENV_SOCKET', '/run/quickquip-environment/control.sock')
+sock = socket.socket(socket.AF_UNIX)
+sock.settimeout(1)
+try:
+    sock.connect(path)
+    print('ready')
+except OSError:
+    print('waiting')
+finally:
+    sock.close()
+"""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                raw = self.run(["ps", "--format", "json", "env-agent"]).strip()
+                rows = (
+                    json.loads(raw)
+                    if raw.startswith("[")
+                    else [json.loads(line) for line in raw.splitlines() if line]
+                )
+                row = rows[0] if rows else None
+                if row and row.get("State") == "running":
+                    health = (row.get("Health") or "").strip().lower()
+                    if health == "healthy":
+                        return
+                    if health == "unhealthy":
+                        raise ConfigError(
+                            "service_start_failed", "Environment agent failed healthcheck"
+                        )
+                    if not health:
+                        if (
+                            self.run(["exec", "-T", "env-agent", "python", "-c", probe]).strip()
+                            == "ready"
+                        ):
+                            return
+            except ConfigError as error:
+                if error.code not in ("compose_failed", "remote_command_failed"):
+                    raise
+            except ValueError:
+                pass
+            if time.monotonic() >= deadline:
+                raise ConfigError(
+                    "service_start_failed", "Environment agent did not become ready"
+                )
+            time.sleep(0.2)
 
     def verify(self, original, *, timeout=45):
         deadline = time.monotonic() + timeout

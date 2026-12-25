@@ -291,8 +291,8 @@ def test_install_keeps_external_edit_made_while_other_files_are_writing(
         after["config/b.toml"] = entry(b"target")
     write = storage.durable_write
 
-    def concurrent_edit(path, value):
-        write(path, value)
+    def concurrent_edit(path, value, *, mode=None):
+        write(path, value, mode=mode)
         if path.name == "a.toml":
             (tmp_path / "config/b.toml").write_bytes(b"external editor")
 

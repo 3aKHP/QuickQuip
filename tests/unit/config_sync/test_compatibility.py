@@ -91,3 +91,42 @@ def test_legacy_pause_failure_restores_and_persists_original_states(tmp_path, mo
     assert all(value["running"] for value in states.values())
     saved = State(tmp_path / "data").read(f"clients/{operation}.json")
     assert all(value["running"] for value in saved["native_services"].values())
+
+
+def test_legacy_resume_respects_qqsync_client_lock(tmp_path):
+    from filelock import FileLock, Timeout
+
+    lock_dir = tmp_path / "data" / "config-sync"
+    lock_dir.mkdir(parents=True)
+    with FileLock(str(lock_dir / "qqsync-client.lock"), timeout=0):
+        with pytest.raises(Timeout):
+            resume(tmp_path, {"id": "a" * 32, "destination": {"host": "h", "root": "/r"}})
+
+
+def test_native_web_ready_handles_missing_env_and_ipv6_wildcard(tmp_path, monkeypatch):
+    import urllib.request
+    from quickquip.config_sync.native import Native
+
+    urls = []
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeOpener:
+        def open(self, url, timeout=1):
+            urls.append(url)
+            return FakeResponse()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: FakeOpener())
+    native = Native(tmp_path)
+    assert native._web_ready() is True
+    assert urls[-1] == "http://127.0.0.1:5104/ops/api/auth/me"
+    (tmp_path / ".env").write_text("WEB_ADMIN_HOST=::\nWEB_ADMIN_PORT=5200\n", encoding="utf-8")
+    assert native._web_ready() is True
+    assert urls[-1] == "http://[::1]:5200/ops/api/auth/me"

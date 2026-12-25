@@ -116,3 +116,38 @@ def test_recovery_helper_uses_recorded_image_without_loading_live_compose(tmp_pa
     assert calls[0][:3] == ["docker", "run", "--rm"]
     assert "sha256:recorded" in calls[0]
     assert "compose" not in calls[0]
+
+
+def test_restore_starts_env_agent_and_waits_for_health_before_consumers(tmp_path):
+    controller = project(tmp_path)
+    events = []
+    ps_checks = 0
+
+    def docker(command, *args):
+        nonlocal ps_checks
+        if "up" in command:
+            events.append(("up", tuple(command[command.index("--no-deps") + 1 :])))
+            return ""
+        if "ps" in command and "env-agent" in command:
+            ps_checks += 1
+            health = "starting" if ps_checks == 1 else "healthy"
+            events.append(("health", health))
+            return json.dumps([{"State": "running", "Health": health}])
+        return ""
+
+    controller.runner = docker
+    original = {
+        "services": {
+            "quickquip": {"running": True},
+            "web-admin": {"running": True},
+            "env-agent": {"running": True},
+            "searxng": {"running": False},
+        }
+    }
+    controller.restore(original)
+    assert events == [
+        ("up", ("env-agent",)),
+        ("health", "starting"),
+        ("health", "healthy"),
+        ("up", ("quickquip", "web-admin")),
+    ]

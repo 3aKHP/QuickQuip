@@ -167,3 +167,65 @@ def test_completed_cleanup_keeps_commit_when_remote_is_offline(tmp_path, monkeyp
     assert finish(session) == {'phase': 'confirmed', 'direction': 'push'}
     assert session.state.read('qqsync/client.json') == record
     assert 'transport_error' in caplog.text
+
+
+def test_prepare_marks_recovered_on_deterministic_error_only(tmp_path, monkeypatch):
+    from quickquip.configuration.errors import ConfigError
+
+    roots = [tmp_path / name for name in ("local", "remote")]
+    for root in roots:
+        root.mkdir()
+        ConfigService(root / "config/managed/config.db").initialize()
+        (root / ".env").write_text(
+            "QUICKQUIP_DEPLOY_LOCATION=cloud\nQUICKQUIP_DEPLOY_RUNTIME=docker\n"
+        )
+    original = Local.call
+
+    def reject(self, action, body=None):
+        if self.root == roots[1] and action == "prepare":
+            raise ConfigError("revision_conflict", "stale remote")
+        return original(self, action, body)
+
+    monkeypatch.setattr(Local, "call", reject)
+    session = Session(roots[0], remote_factory=lambda *_: Local(roots[1]))
+    with pytest.raises(ConfigError) as exc:
+        prepare(session, "push")
+    assert exc.value.code == "revision_conflict"
+    assert session.pending() is None
+    assert session.state.read("qqsync/client.json")["phase"] == "recovered"
+
+
+def test_finish_recovers_locally_when_remote_operation_is_missing(tmp_path, monkeypatch):
+    roots = [tmp_path / name for name in ("local", "remote")]
+    for root in roots:
+        root.mkdir()
+        ConfigService(root / "config/managed/config.db").initialize()
+        (root / ".env").write_text(
+            "QUICKQUIP_DEPLOY_LOCATION=cloud\nQUICKQUIP_DEPLOY_RUNTIME=docker\n"
+        )
+    session = Session(roots[0], remote_factory=lambda *_: Local(roots[1]))
+    operation = prepare(session, "push")
+    (roots[1] / "data/config-sync/qqsync/operations" / f"{operation}.json").unlink()
+    original = Local.call
+    prepare_calls = []
+
+    def track(self, action, body=None):
+        if self.root == roots[1] and action == "prepare":
+            prepare_calls.append(action)
+        return original(self, action, body)
+
+    monkeypatch.setattr(Local, "call", track)
+    assert finish(session)["phase"] == "recovered"
+    assert prepare_calls == []
+    assert session.pending() is None
+
+
+def test_deployment_main_finish_acquires_client_lock(tmp_path, capsys):
+    from filelock import FileLock
+    from quickquip.config_sync.deployment import main
+
+    lock_dir = tmp_path / "data" / "config-sync"
+    lock_dir.mkdir(parents=True)
+    with FileLock(str(lock_dir / "qqsync-client.lock"), timeout=0):
+        assert main(["deploy-finish", "--root", str(tmp_path)]) == 1
+    assert "deployment_configuration_failed" in capsys.readouterr().err

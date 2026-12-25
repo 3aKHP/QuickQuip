@@ -41,6 +41,7 @@ def test_candidate_assets_and_env_stage_before_offline_publication_and_restore(t
     execute(tmp_path, previous, "bind-deployment", operation, release)
     staged_env = tmp_path / ".deploy/incoming" / release / "shared/.env"
     assert b"PORT=5001" in staged_env.read_bytes()
+    assert (staged_env.stat().st_mode & 0o777) == 0o600
     execute(tmp_path, previous, "stage", operation, release)
     assert (old / "config/admins.toml").exists()
     assert not (new / "config/admins.toml").exists()

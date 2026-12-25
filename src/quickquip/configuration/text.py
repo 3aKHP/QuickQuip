@@ -133,6 +133,29 @@ def render_yaml(value, original):
     previous = yaml.safe_load(text)
     edits = []
 
+    def _block_end(index):
+        # PyYAML advances a block node's end_mark across the trailing newline and
+        # into the indentation of the following sibling line; walk back over spaces/tabs.
+        pos = index
+        while pos > 0 and text[pos - 1] in (" ", "\t"):
+            pos -= 1
+        return pos
+
+    def _delete_end(start_index, end_index):
+        pos = _block_end(end_index)
+        if pos > start_index and text[pos - 1] == "\n":
+            return pos
+        nl = text.find("\n", pos)
+        return len(text) if nl < 0 else nl + 1
+
+    def _replace_end(start_index, end_index):
+        pos = _block_end(end_index)
+        if pos > start_index and text[pos - 1] == "\n":
+            if pos >= start_index + 2 and text[pos - 2] == "\r":
+                return pos - 2
+            return pos - 1
+        return pos
+
     def patch(current, old, new):
         if same(old, new):
             return
@@ -148,7 +171,20 @@ def render_yaml(value, original):
                 for key, child in current.value
             }
             if set(nodes) != set(old):
-                edits.append((current.start_mark.index, current.end_mark.index, _yaml_dump(new)))
+                end = _replace_end(current.start_mark.index, current.end_mark.index)
+                edits.append((current.start_mark.index, end, _yaml_dump(new)))
+                return
+            deleted_first_seq_key = False
+            for key in old:
+                if key not in new:
+                    key_node, _ = nodes[key]
+                    line_start = text.rfind("\n", 0, key_node.start_mark.index) + 1
+                    if re.match(r"^\s*-\s+", text[line_start:key_node.start_mark.index]):
+                        deleted_first_seq_key = True
+                        break
+            if not new or deleted_first_seq_key:
+                end = _replace_end(current.start_mark.index, current.end_mark.index)
+                edits.append((current.start_mark.index, end, _yaml_dump(new)))
                 return
             for key in old:
                 key_node, child = nodes[key]
@@ -156,14 +192,14 @@ def render_yaml(value, original):
                     patch(child, old[key], new[key])
                 else:
                     start = text.rfind("\n", 0, key_node.start_mark.index) + 1
-                    end = text.find("\n", child.end_mark.index)
-                    edits.append((start, len(text) if end < 0 else end + 1, ""))
+                    end = _delete_end(key_node.start_mark.index, child.end_mark.index)
+                    edits.append((start, end, ""))
             additions = {key: item for key, item in new.items() if key not in old}
             if additions:
                 indent = current.value[0][0].start_mark.column if current.value else 0
                 rendered = yaml.safe_dump(additions, allow_unicode=True, sort_keys=False)
                 rendered = "".join(" " * indent + line + "\n" for line in rendered.splitlines())
-                position = current.end_mark.index
+                position = _block_end(current.end_mark.index)
                 prefix = "" if position == 0 or text[position - 1] == "\n" else "\n"
                 edits.append((position, position, prefix + rendered))
         elif isinstance(current, SequenceNode) and isinstance(old, list) and isinstance(new, list):
@@ -171,7 +207,12 @@ def render_yaml(value, original):
                 for child, before, after in zip(current.value, old, new):
                     patch(child, before, after)
             else:
-                edits.append((current.start_mark.index, current.end_mark.index, _yaml_dump(new)))
+                end = (
+                    current.end_mark.index
+                    if current.flow_style
+                    else _replace_end(current.start_mark.index, current.end_mark.index)
+                )
+                edits.append((current.start_mark.index, end, _yaml_dump(new)))
         else:
             rendered = _yaml_dump(new)
             if isinstance(current, ScalarNode) and isinstance(new, str):

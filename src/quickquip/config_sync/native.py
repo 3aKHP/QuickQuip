@@ -93,11 +93,16 @@ class Native:
             time.sleep(0.1)
 
     def _web_ready(self):
-        values = read_environment((self.root / ".env").read_text(encoding="utf-8"))
+        try:
+            values = read_environment((self.root / ".env").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError):
+            values = {}
         host = values.get("WEB_ADMIN_HOST") or "127.0.0.1"
-        if host in ("0.0.0.0", "::"):
+        if host == "0.0.0.0":
             host = "127.0.0.1"
-        if ":" in host:
+        elif host == "::":
+            host = "::1"
+        if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         port = values.get("WEB_ADMIN_PORT") or "5104"
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
