@@ -177,7 +177,7 @@ def _parse_face_id(raw_id: Any) -> str | None:
         return None
     if isinstance(raw_id, str):
         text = raw_id.strip()
-        if not _UNSIGNED_INT_RE.fullmatch(text):
+        if len(text) > 16 or not _UNSIGNED_INT_RE.fullmatch(text):
             return None
         value = int(text)
         if 0 <= value <= MAX_EMOJI_ID:
@@ -289,7 +289,7 @@ def parse_pinid_args(message: Any) -> PinParseResult:
     else:
         return PinParseResult(error="用法：引用消息后发送 /pinid [off] <数字ID>")
 
-    if not _UNSIGNED_INT_RE.fullmatch(raw_id):
+    if len(raw_id) > 16 or not _UNSIGNED_INT_RE.fullmatch(raw_id):
         return PinParseResult(error=f"无效的表情 ID，须为 0~{MAX_EMOJI_ID} 的整数")
     value = int(raw_id)
     if value > MAX_EMOJI_ID:
@@ -316,7 +316,7 @@ def extract_reply_message_id(event: Any) -> tuple[int | None, str | None]:
         mid = raw_mid
     elif isinstance(raw_mid, str):
         text = raw_mid.strip()
-        if not _SIGNED_INT_RE.fullmatch(text):
+        if len(text) > 16 or not _SIGNED_INT_RE.fullmatch(text):
             return None, "无法获取被引用消息的有效 ID"
         mid = int(text)
     else:
@@ -435,8 +435,8 @@ def register_pin_commands(on_command, Message, MessageSegment) -> None:
 
     @pinid_cmd.handle()
     async def _(event, bot=None):
-        parsed = parse_pinid_args(event.get_message())
-        if parsed.ignored:
+        _, ignored = _strip_command_prefix_from_segments(event.get_message(), "pinid")
+        if ignored:
             return
         if _is_private_chat(event):
             await pinid_cmd.finish(MessageSegment.text("该命令仅支持群聊"))
@@ -444,6 +444,10 @@ def register_pin_commands(on_command, Message, MessageSegment) -> None:
             await pinid_cmd.finish(MessageSegment.text("仅管理员可执行此操作"))
         if not rule_switch.is_enabled(event.group_id, EMOJI_PIN_RULE_NAME):
             await pinid_cmd.finish(MessageSegment.text("本群已关闭贴表情功能"))
+
+        parsed = parse_pinid_args(event.get_message())
+        if parsed.ignored:
+            return
 
         target_message_id, mid_error = extract_reply_message_id(event)
         if mid_error is not None:

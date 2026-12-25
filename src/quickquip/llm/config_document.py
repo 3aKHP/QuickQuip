@@ -93,6 +93,7 @@ def empty_document() -> dict:
     settings = {name: asdict(cls()) for name, cls in SETTINGS.items()}
     for name in ROUTES:
         settings[name].pop("model_cascade")
+    settings["group_history"].pop("recalled_visible_to_llm", None)
     return {
         "format_version": FORMAT_VERSION,
         "providers": [],
@@ -115,10 +116,8 @@ def restore_runtime_defaults(document: dict) -> None:
     if isinstance(runtime, dict):
         runtime.setdefault("group_max_concurrency", c.RuntimeConfig().group_max_concurrency)
     group_history = settings.get("group_history")
-    if isinstance(group_history, dict):
-        group_history.setdefault(
-            "recalled_visible_to_llm", c.GroupHistoryConfig().recalled_visible_to_llm
-        )
+    if isinstance(group_history, dict) and group_history.get("recalled_visible_to_llm") is True:
+        group_history.pop("recalled_visible_to_llm", None)
     settings.setdefault("capability_packs", asdict(c.CapabilityPacksConfig()))
 
 
@@ -742,6 +741,11 @@ def validate_document(
                 check_skills_filesystem=check_skills_filesystem,
             )
             output["settings"][name].update(raw)
+            if (
+                name == "group_history"
+                and output["settings"]["group_history"].get("recalled_visible_to_llm", True) is True
+            ):
+                output["settings"]["group_history"].pop("recalled_visible_to_llm", None)
     rt = output["settings"]["runtime"]
     header_value(rt["client_cluster"], "settings.runtime.client_cluster")
     rt["claude_code_device_id"] = normalize_device_id(rt["claude_code_device_id"])

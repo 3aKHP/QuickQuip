@@ -911,15 +911,41 @@ def test_s3_briefing_formats_recalled_sample_marker():
 def test_s4_qqconf_no_phantom_diff_for_recalled_visible_to_llm():
     from quickquip.config_workspace.codec import render_table
     from quickquip.config_workspace.layout import render_tree
-    from quickquip.llm.config_document import empty_document, restore_runtime_defaults
+    from quickquip.llm.config_document import (
+        compile_document,
+        empty_document,
+        restore_runtime_defaults,
+        validate_document,
+    )
 
     doc = empty_document()
-    del doc["settings"]["group_history"]["recalled_visible_to_llm"]
+    assert "recalled_visible_to_llm" not in doc["settings"]["group_history"]
+    assert compile_document(doc).group_history.recalled_visible_to_llm is True
+
+    # Default true is stored sparsely so v1.17.2 rollback and config_sync prepare stay compatible
+    doc["settings"]["group_history"]["recalled_visible_to_llm"] = True
+    validated_default = validate_document(doc)
+    assert "recalled_visible_to_llm" not in validated_default["settings"]["group_history"]
+    assert compile_document(validated_default).group_history.recalled_visible_to_llm is True
+
+    # Explicit false is persisted and compiled as false
+    doc["settings"]["group_history"]["recalled_visible_to_llm"] = False
+    validated_false = validate_document(doc)
+    assert validated_false["settings"]["group_history"]["recalled_visible_to_llm"] is False
+    assert compile_document(validated_false).group_history.recalled_visible_to_llm is False
+
+    # restore_runtime_defaults normalizes explicit true back to sparse omission
+    doc["settings"]["group_history"]["recalled_visible_to_llm"] = True
+    sparse_history = {
+        k: v
+        for k, v in doc["settings"]["group_history"].items()
+        if k != "recalled_visible_to_llm"
+    }
     original_files = {
-        "db/llm/settings/group_history.toml": render_table(doc["settings"]["group_history"])
+        "db/llm/settings/group_history.toml": render_table(sparse_history)
     }
     restore_runtime_defaults(doc)
-    assert doc["settings"]["group_history"]["recalled_visible_to_llm"] is True
+    assert "recalled_visible_to_llm" not in doc["settings"]["group_history"]
 
     tree = render_tree(
         {"document": doc, "scopes": {}, "text_modes": {}},

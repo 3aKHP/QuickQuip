@@ -193,6 +193,14 @@
                   :model-value="groupHistory.enabled"
                   @update:model-value="patchGroupHistory({ enabled: $event })"
                 />
+                <SettingField
+                  class="group-history-grid__wide"
+                  :label="groupHistoryLabel('recalled_visible_to_llm').label"
+                  :hint="groupHistoryLabel('recalled_visible_to_llm').hint"
+                  :meta="groupHistoryMeta('recalled_visible_to_llm')"
+                  :model-value="groupHistory.recalled_visible_to_llm"
+                  @update:model-value="patchGroupHistory({ recalled_visible_to_llm: $event })"
+                />
                 <div class="group-history-grid__wide">
                   <p class="group-history-sub-label">
                     {{ groupHistoryLabel('investigation_provider_id').label }}
@@ -552,6 +560,7 @@ const groupHistoryRaw = computed<JsonObject>(() => {
 })
 const groupHistory = computed(() => ({
   enabled: groupHistoryRaw.value.enabled === true,
+  recalled_visible_to_llm: groupHistoryRaw.value.recalled_visible_to_llm !== false,
   investigation_provider_id: String(groupHistoryRaw.value.investigation_provider_id ?? ''),
   investigation_model: String(groupHistoryRaw.value.investigation_model ?? ''),
   investigation_timeout_seconds: groupHistoryRaw.value.investigation_timeout_seconds ?? 240,
