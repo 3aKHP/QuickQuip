@@ -1,5 +1,8 @@
 import logging
+import os
+from pathlib import Path
 import re
+import threading
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, model_validator
@@ -17,12 +20,32 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 _DB = LLM_DB_PATH
+_LLM_STORE_LOCK = threading.Lock()
+_LLM_STORE_CACHE: dict[tuple[str, int, int], LLMStore] = {}
 
 _GROUP_ID_RE = re.compile(r"^(?:private:)?\d{5,12}$")
 
 
 def _store() -> LLMStore:
-    return LLMStore(_DB, identity_repository=web_identities)
+    path = Path(_DB)
+    try:
+        st = os.stat(path)
+        key = (str(path.resolve()), st.st_dev, st.st_ino)
+    except OSError:
+        key = (str(path.resolve()), -1, -1)
+    with _LLM_STORE_LOCK:
+        cached = _LLM_STORE_CACHE.get(key)
+        if cached is not None:
+            return cached
+        store = LLMStore(path, identity_repository=web_identities)
+        try:
+            st = os.stat(path)
+            real_key = (str(path.resolve()), st.st_dev, st.st_ino)
+        except OSError:
+            real_key = key
+        _LLM_STORE_CACHE.clear()
+        _LLM_STORE_CACHE[real_key] = store
+        return store
 
 
 def _capacity() -> int:

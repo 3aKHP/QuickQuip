@@ -237,6 +237,14 @@ def create_app() -> FastAPI:
             "code": "configuration_busy", "message": str(error),
         })
 
+    from quickquip.app.web.action_queue import ActionQueueFullError
+
+    @app.exception_handler(ActionQueueFullError)
+    async def action_queue_full_handler(request, error):
+        return JSONResponse(status_code=429, content={
+            "code": "action_queue_full", "message": str(error),
+        })
+
     _register_security_headers(app)
     app.add_middleware(RequestBodyLimitMiddleware)
 

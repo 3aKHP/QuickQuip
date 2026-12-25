@@ -1,5 +1,6 @@
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -18,6 +19,15 @@ class GroupStatsTracker:
     def __init__(self, max_groups: int = 1024):
         self.max_groups = max_groups
         self.stats: OrderedDict[str, GroupStats] = OrderedDict()
+        self._stat_sig: tuple[int, int, int] | None = None
+
+    @staticmethod
+    def _stat_signature(path: Path) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
 
     def _touch(self, group_key: str) -> None:
         if group_key in self.stats:
@@ -96,19 +106,51 @@ class GroupStatsTracker:
         }
 
     def from_dict(self, data: dict) -> None:
-        self.stats.clear()
+        if not isinstance(data, dict):
+            return
+        next_stats: OrderedDict[str, GroupStats] = OrderedDict()
         for gid, entry in data.items():
-            self.stats[str(gid)] = GroupStats(
+            if not isinstance(entry, dict):
+                continue
+            next_stats[str(gid)] = GroupStats(
                 total_messages=entry.get("total_messages", 0),
                 user_messages=entry.get("user_messages", {}),
                 user_names=entry.get("user_names", {}),
                 rule_triggers=entry.get("rule_triggers", {}),
             )
+        while len(next_stats) > self.max_groups:
+            next_stats.popitem(last=False)
+        self.stats = next_stats
 
     def save(self, path: str | Path) -> None:
-        save_json(path, self.to_dict())
+        target = Path(path)
+        save_json(target, self.to_dict())
+        self._stat_sig = self._stat_signature(target)
 
     def load(self, path: str | Path) -> None:
-        data = load_json(path)
-        if data is not None:
+        target = Path(path)
+        sig = self._stat_signature(target)
+        data = load_json(target)
+        if isinstance(data, dict):
             self.from_dict(data)
+            self._stat_sig = sig
+        elif not target.exists():
+            self._stat_sig = None
+
+    def reload_if_changed(self, path: str | Path) -> bool:
+        target = Path(path)
+        sig = self._stat_signature(target)
+        if sig is None:
+            if not target.exists() and self._stat_sig is not None:
+                self.stats = OrderedDict()
+                self._stat_sig = None
+                return True
+            return False
+        if sig == self._stat_sig:
+            return False
+        data = load_json(target)
+        if not isinstance(data, dict):
+            return False
+        self.from_dict(data)
+        self._stat_sig = sig
+        return True

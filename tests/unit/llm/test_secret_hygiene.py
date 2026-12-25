@@ -776,10 +776,11 @@ async def test_web_admin_actions_sanitizes_failed_error(monkeypatch):
     from quickquip.adapters.nonebot import web_admin_actions
 
     failed: list[tuple[str, str]] = []
+    pending = [SimpleNamespace(id="act-1", claim_token="tok-1")]
     monkeypatch.setattr(
         web_admin_actions.action_queue,
         "claim",
-        lambda limit: [SimpleNamespace(id="act-1")],
+        lambda limit, boot_id=None: [pending.pop(0)] if pending else [],
     )
 
     async def boom(action):
@@ -789,7 +790,7 @@ async def test_web_admin_actions_sanitizes_failed_error(monkeypatch):
     monkeypatch.setattr(
         web_admin_actions.action_queue,
         "fail",
-        lambda action_id, msg: failed.append((action_id, msg)),
+        lambda action_id, msg, claim_token=None: failed.append((action_id, msg)),
     )
     await web_admin_actions.process_web_admin_actions()
     assert len(failed) == 1

@@ -1,3 +1,4 @@
+from contextlib import closing
 import logging
 import re
 
@@ -60,7 +61,7 @@ async def list_users(request: Request, offset: int = 0, limit: int = 50, keyword
     from quickquip.app.message_pipeline import niuniu_store
 
     store: NiuNiuStore = niuniu_store
-    with store.connect() as conn:
+    with closing(store.connect()) as conn:
         if keyword and _UID_RE.match(keyword):
             rows = conn.execute(
                 """
@@ -138,12 +139,9 @@ async def adjust_length(uid: str, body: AdjustLengthBody, request: Request):
     from quickquip.app.message_pipeline import niuniu_store
 
     store: NiuNiuStore = niuniu_store
-    old_length = store.get_length(uid)
+    old_length = store.adjust_length(uid, body.length, action="admin_adjust")
     if old_length is None:
         raise HTTPException(404, "user not found")
-
-    store.update_length(uid, body.length)
-    store._add_record(uid, "admin_adjust", old_length, body.length)
 
     audit_logger.log(
         request,

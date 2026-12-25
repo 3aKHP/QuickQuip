@@ -14,6 +14,7 @@ from quickquip.chat.scheduled_messages import (
     validate_min_cron_interval,
 )
 from quickquip.common.admins import ActorRole, can_mutate_sticky_item, parse_actor_role
+from quickquip.common.config_writes import ConfigurationBusy
 from quickquip.common.sensitive_filter import scan_and_log
 from quickquip.llm.agent_records import TriggerKind
 from quickquip.llm.service_parts.scope_gate import PASSIVE_TRIGGER_KINDS
@@ -146,7 +147,10 @@ class ScheduleMessagesToolMixin:
         store = ScheduledMessageStore()
 
         if action == "list":
-            jobs = [job for job in store.list() if group_id in job.group_ids]
+            try:
+                jobs = [job for job in store.list() if group_id in job.group_ids]
+            except ConfigurationBusy:
+                return "配置维护中，暂时无法读取定时消息任务，请稍后再试。"
             if not jobs:
                 return "当前群没有定时消息任务。"
             lines = ["当前群定时消息任务："]
@@ -163,7 +167,10 @@ class ScheduleMessagesToolMixin:
                 message, channel="scheduled_message_create", scope=group_id
             ).blocked:
                 return "创建定时消息失败：消息内容被敏感词规则拦截。"
-            group_jobs = [job for job in store.list() if group_id in job.group_ids]
+            try:
+                group_jobs = [job for job in store.list() if group_id in job.group_ids]
+            except ConfigurationBusy:
+                return "创建定时消息失败：配置维护中，请稍后再试。"
             if len(group_jobs) >= _MAX_JOBS_PER_GROUP:
                 return f"创建定时消息失败：当前群任务数已达上限（{_MAX_JOBS_PER_GROUP}）。"
             if actor_role == ActorRole.MEMBER:
@@ -193,6 +200,8 @@ class ScheduleMessagesToolMixin:
                     owner_user_id=actor_user_id,
                     origin_role=actor_role.name,
                 )
+            except ConfigurationBusy:
+                return "创建定时消息失败：配置维护中，请稍后再试。"
             except ValueError as exc:
                 return f"创建定时消息失败：{exc}"
             _reload_scheduled_message_jobs()
@@ -202,7 +211,10 @@ class ScheduleMessagesToolMixin:
             job_id = str(arguments.get("job_id", "")).strip()
             if not job_id:
                 return f"{action} 需要提供 job_id。"
-            job = store.get(job_id)
+            try:
+                job = store.get(job_id)
+            except ConfigurationBusy:
+                return "操作定时消息失败：配置维护中，请稍后再试。"
             if job is None or group_id not in job.group_ids:
                 return f"当前群不存在定时消息任务 {job_id}。"
             if len(job.group_ids) > 1 and actor_role != ActorRole.GLOBAL_ADMIN:
@@ -224,11 +236,17 @@ class ScheduleMessagesToolMixin:
                     parse_actor_role(job.origin_role, default=ActorRole.MEMBER),
                     actor_role,
                 ).name
-                store.update(job_id, enabled=bool(enabled), origin_role=elevated_role)
+                try:
+                    store.update(job_id, enabled=bool(enabled), origin_role=elevated_role)
+                except ConfigurationBusy:
+                    return "修改定时消息失败：配置维护中，请稍后再试。"
                 _reload_scheduled_message_jobs()
                 state = "启用" if enabled else "停用"
                 return f"已将定时消息任务 {job_id} {state}。"
-            store.remove(job_id)
+            try:
+                store.remove(job_id)
+            except ConfigurationBusy:
+                return "删除定时消息失败：配置维护中，请稍后再试。"
             _reload_scheduled_message_jobs()
             return f"已删除定时消息任务 {job_id}。"
 

@@ -196,9 +196,9 @@ def reload_boredom_groups() -> None:
     供 web-admin 写入触发的 mtime 轮询使用；进程内命令路径
     （/awakening boredom off）直接调用 clear_boredom_state 清除。
     """
-    before = set(boredom_enabled_groups.all_groups())
+    before = set(boredom_enabled_groups.all_groups(reload=False))
     boredom_enabled_groups.load()
-    removed = before - set(boredom_enabled_groups.all_groups())
+    removed = before - set(boredom_enabled_groups.all_groups(reload=False))
     state = get_state()
     for gid in removed:
         state.clear_boredom_state(gid)
@@ -240,7 +240,7 @@ def register_awakening_commands(on_command) -> None:
             lines.append(f"答疑阈值: {settings.qa_threshold} (>=1 关闭)")
             if settings.boredom_dnd_start and settings.boredom_dnd_end:
                 lines.append(f"免打扰: {settings.boredom_dnd_start}-{settings.boredom_dnd_end}")
-            boredom_group = boredom_enabled_groups.contains(group_id)
+            boredom_group = boredom_enabled_groups.contains(group_id, reload=False)
             lines.append(f"无聊唤醒群启用: {'是' if boredom_group else '否'}")
             await cmd.finish("\n".join(lines))
 
@@ -256,9 +256,12 @@ def register_awakening_commands(on_command) -> None:
             rule_name = tokens[1]
             if rule_name not in AWAKENING_RULE_NAMES:
                 await cmd.finish(f"未知规则: {rule_name}")
-            rule_switch.enable(group_id, rule_name)
             from quickquip.app.message_pipeline import RULE_SWITCH_PATH
-            rule_switch.save(RULE_SWITCH_PATH)
+            from quickquip.common.config_writes import ConfigurationBusy
+            try:
+                rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, rule_name, True)
+            except ConfigurationBusy:
+                await cmd.finish("配置维护中，暂时无法修改唤醒规则开关，请稍后再试")
             await cmd.finish(f"已启用 {rule_name}")
 
         if action in {"off", "关闭", "禁用"}:
@@ -269,20 +272,30 @@ def register_awakening_commands(on_command) -> None:
             rule_name = tokens[1]
             if rule_name not in AWAKENING_RULE_NAMES:
                 await cmd.finish(f"未知规则: {rule_name}")
-            rule_switch.disable(group_id, rule_name)
             from quickquip.app.message_pipeline import RULE_SWITCH_PATH
-            rule_switch.save(RULE_SWITCH_PATH)
+            from quickquip.common.config_writes import ConfigurationBusy
+            try:
+                rule_switch.set_enabled_locked(RULE_SWITCH_PATH, group_id, rule_name, False)
+            except ConfigurationBusy:
+                await cmd.finish("配置维护中，暂时无法修改唤醒规则开关，请稍后再试")
             await cmd.finish(f"已禁用 {rule_name}")
 
         if action == "boredom":
             if not _is_admin(event):
                 await cmd.finish("仅管理员可执行此操作")
+            from quickquip.common.config_writes import ConfigurationBusy
             sub = tokens[1].lower() if len(tokens) >= 2 else ""
             if sub in {"on", "开启", "启用"}:
-                boredom_enabled_groups.add(group_id)
+                try:
+                    boredom_enabled_groups.add(group_id)
+                except ConfigurationBusy:
+                    await cmd.finish("配置维护中，暂时无法修改无聊唤醒开关，请稍后再试")
                 await cmd.finish("本群无聊唤醒已开启。")
             if sub in {"off", "关闭", "禁用"}:
-                boredom_enabled_groups.remove(group_id)
+                try:
+                    boredom_enabled_groups.remove(group_id)
+                except ConfigurationBusy:
+                    await cmd.finish("配置维护中，暂时无法修改无聊唤醒开关，请稍后再试")
                 get_state().clear_boredom_state(group_id)
                 await cmd.finish("本群无聊唤醒已关闭。")
             await cmd.finish("用法: /awakening boredom on|off")

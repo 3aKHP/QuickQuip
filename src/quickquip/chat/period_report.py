@@ -101,23 +101,53 @@ class PeriodReportStore:
     """
 
     def __init__(self, db_path: str | Path = PERIOD_REPORTS_DB_PATH):
+        from quickquip.common.sqlite_utils import SqliteInitRetry
+
         self.db_path = Path(db_path)
-        self._unavailable = False
+        self._init_retry = SqliteInitRetry(cooldown_seconds=60.0)
         try:
             self._init_db()
         except sqlite3.Error as exc:
             logger.error("PeriodReportStore 数据库初始化失败 (%s)：%s", self.db_path, exc)
-            self._unavailable = True
+            self._init_retry.mark_unavailable()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+    @property
+    def _unavailable(self) -> bool:
+        return self._init_retry.unavailable
+
+    @_unavailable.setter
+    def _unavailable(self, value: bool) -> None:
+        if value:
+            self._init_retry.mark_unavailable()
+        else:
+            self._init_retry.mark_available()
+
+    def _require_available(self) -> None:
+        if not self._init_retry.maybe_retry(self._init_db, label="PeriodReportStore"):
+            raise RuntimeError("周期报告数据库不可用")
+
+    def _raw_connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
         return conn
 
-    def _init_db(self) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = self._connect()
+    def _connect(self) -> sqlite3.Connection:
+        from quickquip.common.sqlite_utils import configure_connection
+
+        conn = self._raw_connect()
         try:
+            configure_connection(conn, busy_timeout_ms=10_000)
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+    def _init_db(self) -> None:
+        from quickquip.common.sqlite_utils import enable_wal
+
+        with closing(self._raw_connect()) as conn:
+            enable_wal(conn, busy_timeout_ms=10_000)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS period_reports (
                     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -136,18 +166,25 @@ class PeriodReportStore:
                 )
             """)
             # Migrate: add columns if this DB predates them
-            for ddl in (
-                "ALTER TABLE period_reports ADD COLUMN run_id TEXT",
-                "ALTER TABLE period_reports ADD COLUMN publish_attempts INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE period_reports ADD COLUMN last_publish_error TEXT DEFAULT NULL",
+            conn.execute("BEGIN IMMEDIATE")
+            cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(period_reports)").fetchall()
+            }
+            for name, ddl in (
+                ("run_id", "ALTER TABLE period_reports ADD COLUMN run_id TEXT"),
+                (
+                    "publish_attempts",
+                    "ALTER TABLE period_reports ADD COLUMN publish_attempts "
+                    "INTEGER NOT NULL DEFAULT 0",
+                ),
+                (
+                    "last_publish_error",
+                    "ALTER TABLE period_reports ADD COLUMN last_publish_error TEXT DEFAULT NULL",
+                ),
             ):
-                try:
+                if name not in cols:
                     conn.execute(ddl)
-                except sqlite3.OperationalError:
-                    pass  # Column already exists
             conn.commit()
-        finally:
-            conn.close()
 
     def upsert(
         self,
@@ -158,13 +195,12 @@ class PeriodReportStore:
         model_used: str | None = None,
         run_id: str | None = None,
     ) -> None:
-        if self._unavailable:
-            raise RuntimeError("周期报告数据库不可用")
+        self._require_available()
         if period_type not in _VALID_PERIOD_TYPES:
             raise ValueError(f"未知 period_type: {period_type!r}")
         generated_at = datetime.now(tz=timezone.utc).isoformat()
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 INSERT INTO period_reports
@@ -185,44 +221,33 @@ class PeriodReportStore:
                  model_used, run_id, len(content), content),
             )
             conn.commit()
-        finally:
-            conn.close()
 
     def get(self, group_id: int | str, period_type: str, period_key: str) -> dict | None:
-        if self._unavailable:
-            raise RuntimeError("周期报告数据库不可用")
-        conn = self._connect()
-        try:
+        self._require_available()
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT * FROM period_reports "
                 "WHERE group_id = ? AND period_type = ? AND period_key = ?",
                 (str(group_id), period_type, period_key),
             ).fetchone()
             return dict(row) if row else None
-        finally:
-            conn.close()
 
     def get_unpublished(self, period_type: str) -> list[dict]:
         """返回指定周期内等待调度的报告。"""
-        if self._unavailable:
-            raise RuntimeError("周期报告数据库不可用")
-        conn = self._connect()
-        try:
+        self._require_available()
+        with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM period_reports WHERE period_type = ? AND published_at IS NULL "
                 f"AND NOT ({BLOCKED_SQL}) ORDER BY period_key, group_id",
                 (period_type, *BLOCKED_PARAMS),
             ).fetchall()
             return [dict(r) for r in rows]
-        finally:
-            conn.close()
 
     def mark_published(
         self, group_id: int | str, period_type: str, period_key: str,
         *, expected: dict | None = None,
     ) -> bool:
-        if self._unavailable:
-            raise RuntimeError("报告数据库不可用")
+        self._require_available()
         with closing(self._connect()) as conn:
             key = (str(group_id), period_type, period_key)
             return record_delivery(conn, key, expected) is not None
@@ -231,8 +256,7 @@ class PeriodReportStore:
         self, group_id: int | str, period_type: str, period_key: str,
         *, expected: dict,
     ) -> bool:
-        if self._unavailable:
-            raise RuntimeError("报告数据库不可用")
+        self._require_available()
         with closing(self._connect()) as conn:
             return record_delivery(
                 conn, (str(group_id), period_type, period_key), expected, blocked=True,
@@ -242,8 +266,7 @@ class PeriodReportStore:
         self, group_id: int | str, period_type: str, period_key: str,
         error: str, *, expected: dict | None = None,
     ) -> int | None:
-        if self._unavailable:
-            raise RuntimeError("报告数据库不可用")
+        self._require_available()
         with closing(self._connect()) as conn:
             return record_delivery(
                 conn, (str(group_id), period_type, period_key), expected, failure=error,

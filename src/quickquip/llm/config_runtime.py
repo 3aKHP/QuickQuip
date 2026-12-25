@@ -8,6 +8,7 @@ import asyncio
 import errno
 from dataclasses import asdict, replace
 from importlib.metadata import PackageNotFoundError, version
+import json
 import logging
 from quickquip.common.runtime_environment import get as runtime_env_get
 import time
@@ -23,6 +24,36 @@ from quickquip.llm.provider.scheduler import CallPriority, provider_call_priorit
 from quickquip.llm.provider_health import probe_provider, validate_probe_target_syntax
 from quickquip.llm.sanitize import sanitize_trace_call_for_persistence
 from quickquip.llm.usage import configuration_pricing
+
+_MAX_INLINE_TRACE_CALLS = 20
+_MAX_INLINE_TRACE_CALLS_BYTES = 64 * 1024
+
+
+def _cap_trace_calls(trace_calls: list[dict]) -> list[dict]:
+    """Bound inline trace_calls stored inside config_operations.result."""
+    capped: list[dict] = []
+    total_bytes = 2  # "[]"
+    for entry in trace_calls[:_MAX_INLINE_TRACE_CALLS]:
+        try:
+            encoded = json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            encoded_len = len(encoded)
+        except (TypeError, ValueError):
+            continue
+        sep = 1 if capped else 0
+        if total_bytes + sep + encoded_len > _MAX_INLINE_TRACE_CALLS_BYTES:
+            if not capped:
+                # Keep a compact summary if even the first entry exceeds budget.
+                compact = {
+                    k: v
+                    for k, v in entry.items()
+                    if k in ("id", "provider", "model", "response_status", "duration_ms", "error")
+                }
+                compact["truncated"] = True
+                capped.append(compact)
+            break
+        capped.append(entry)
+        total_bytes += sep + encoded_len
+    return capped
 
 logger = logging.getLogger(__name__)
 
@@ -93,37 +124,60 @@ class ConfigRuntimeWorker:
                 with runtime.configuration_view(snapshot):
                     runtime.start_mcp_background()
 
-    def components(self):
+    def _capture_runtime_component_snapshot(self) -> dict:
+        """Capture event-loop-owned runtime & MCP status into an immutable snapshot."""
         runtime = self.runtime
-        statuses = runtime.mcp_manager.get_statuses()
+        statuses = tuple(
+            (s.id, bool(s.enabled), bool(s.connected), s.failure_kind)
+            for s in runtime.mcp_manager.get_statuses()
+        )
+        return {
+            "revision": runtime.config.revision,
+            "core_ready": bool(not runtime.config.load_error and runtime.storage_available),
+            "is_preparing": bool(runtime.is_mcp_initializing() or runtime.is_mcp_dirty()),
+            "statuses": statuses,
+        }
+
+    def _build_components_from_snapshot(self, snapshot: dict) -> dict:
+        """Pure SQLite/env component assembly safe to run on a worker thread."""
         required = set(environment_references(self.service.read("published")["document"]))
         required.update(environment_references(self.service.read("draft")["document"]))
-        core_ready = not runtime.config.load_error and runtime.storage_available
+        statuses = snapshot["statuses"]
+        is_preparing = snapshot["is_preparing"]
         return {
             "environment": [{"name": name, "configured": bool(runtime_env_get(name))}
                             for name in sorted(required)],
-            "core": {"state": "ready" if core_ready else "failed"},
+            "core": {"state": "ready" if snapshot["core_ready"] else "failed"},
             "mcp": {
-                "state": "preparing" if (
-                    runtime.is_mcp_initializing() or runtime.is_mcp_dirty()
-                ) else (
-                    "degraded" if any(s.enabled and not s.connected for s in statuses) else "ready"
+                "state": "preparing" if is_preparing else (
+                    "degraded"
+                    if any(enabled and not connected for _, enabled, connected, _ in statuses)
+                    else "ready"
                 ),
-                "servers": [{"id": s.id, "connected": s.connected,
-                             "failure_code": s.failure_kind} for s in statuses],
+                "servers": [{"id": server_id, "connected": connected,
+                             "failure_code": failure_code}
+                            for server_id, _, connected, failure_code in statuses],
             },
         }
 
-    def report(self):
+    def components(self):
+        return self._build_components_from_snapshot(self._capture_runtime_component_snapshot())
+
+    def _report_with_snapshot(self, snapshot: dict) -> None:
         try:
             self.service.report_bot(
-                self.boot_id, self.runtime.config.revision, self.components(),
+                self.boot_id,
+                snapshot["revision"],
+                self._build_components_from_snapshot(snapshot),
                 application_version=self.application_version,
             )
         except ConfigError as exc:
             if exc.code == "runtime_superseded":
                 self.runtime.fence_configuration_runtime()
             raise
+
+    def report(self):
+        self._report_with_snapshot(self._capture_runtime_component_snapshot())
 
     def _verify(self, operation):
         self.service.assert_bot_boot(self.boot_id)
@@ -151,10 +205,14 @@ class ConfigRuntimeWorker:
         return {alias: MCPBindingFingerprint.from_binding(binding)
                 for alias, binding in bindings.items()}
 
-    def _validate_local(self, config, document):
+    def _validate_local(self, config, document, *, known_bindings=None):
         from quickquip.llm.config_preflight import validate_runtime_configuration
 
-        bindings = self._known_surface_bindings(config)
+        bindings = (
+            dict(known_bindings)
+            if known_bindings is not None
+            else self._known_surface_bindings(config)
+        )
         validate_runtime_configuration(
             config, document, known_mcp_bindings=bindings, config_dir=self.service.config_dir,
         )
@@ -166,15 +224,36 @@ class ConfigRuntimeWorker:
     async def _renew(self, operation):
         while True:
             await asyncio.sleep(5)
-            self.service.assert_bot_boot(self.boot_id)
-            self.service.tasks.heartbeat(operation["id"], operation["claim_token"])
-            self.report()
+            await asyncio.to_thread(self.service.assert_bot_boot, self.boot_id)
+            await asyncio.to_thread(
+                self.service.tasks.heartbeat, operation["id"], operation["claim_token"]
+            )
+            await self._async_report()
+
+    async def _async_report(self) -> None:
+        if type(self).report is not ConfigRuntimeWorker.report or (
+            "report" in self.__dict__
+        ):
+            # Preserve direct monkeypatches on worker.report.
+            await asyncio.to_thread(self.report)
+            return
+        snapshot = self._capture_runtime_component_snapshot()
+        await asyncio.to_thread(self._report_with_snapshot, snapshot)
+
+    async def _async_components(self) -> dict:
+        if type(self).components is not ConfigRuntimeWorker.components or (
+            "components" in self.__dict__
+        ):
+            return await asyncio.to_thread(self.components)
+        snapshot = self._capture_runtime_component_snapshot()
+        return await asyncio.to_thread(self._build_components_from_snapshot, snapshot)
 
     async def _probe(self, operation, config):
         session = create_session_identity()
         epoch_id = create_epoch_id()
         payload = operation["payload"]
-        published_rev = (self.service.read("published") or {}).get("revision")
+        published_doc = await asyncio.to_thread(self.service.read, "published")
+        published_rev = (published_doc or {}).get("revision")
         is_draft = (
             payload.get("source") == "draft"
             or operation.get("target_revision") != published_rev
@@ -258,6 +337,7 @@ class ConfigRuntimeWorker:
                                 str(sanitized.get("response_text", "")), limit=200
                             )
                     trace_calls.append(sanitized)
+                trace_calls = _cap_trace_calls(trace_calls)
                 return {"revision": config.revision, "may_be_billable": True,
                         "automatic_retries": False, "text": response.text,
                         "model": response.model, "input_tokens": response.input_tokens,
@@ -275,13 +355,30 @@ class ConfigRuntimeWorker:
                 "may_be_billable": True, "automatic_retries": False}
 
     async def _apply(self, operation, config, document):
-        self._verify(operation)
-        known_bindings = self._validate_local(config, document)
+        await asyncio.to_thread(self._verify, operation)
+        if type(self)._validate_local is not ConfigRuntimeWorker._validate_local or (
+            "_validate_local" in self.__dict__
+        ):
+            known_bindings = await asyncio.to_thread(self._validate_local, config, document)
+        else:
+            captured_bindings = self._known_surface_bindings(config)
+            known_bindings = await asyncio.to_thread(
+                self._validate_local,
+                config,
+                document,
+                known_bindings=captured_bindings,
+            )
         snapshot = self.runtime.prepare_configuration(config)
         old_config = self.runtime.config
         rollback = None
+        published = False
         try:
-            self.service.tasks.update_stage(operation["id"], operation["claim_token"], "switching")
+            await asyncio.to_thread(
+                self.service.tasks.update_stage,
+                operation["id"],
+                operation["claim_token"],
+                "switching",
+            )
             async with self.runtime._configuration_gate:
                 current_bindings = self._surface_binding_versions(
                     self._known_surface_bindings(config),
@@ -295,28 +392,76 @@ class ConfigRuntimeWorker:
                 if self.schedules is not None:
                     with self.runtime.configuration_view(snapshot):
                         rollback = self.schedules(old_config, config)
-                self.service.publish(
-                    operation["id"], operation["claim_token"],
-                    before_publish=lambda: self._validate_overrides(document),
-                    boot_id=self.boot_id,
-                )
-                self._verify(operation)
+
+                def _publish_sync() -> None:
+                    self.service.publish(
+                        operation["id"],
+                        operation["claim_token"],
+                        before_publish=lambda: self._validate_overrides(document),
+                        boot_id=self.boot_id,
+                    )
+                    # Record commit on the worker thread immediately so cancellation
+                    # while awaiting cannot trigger rollback or mark the op failed.
+                    operation["_published"] = True
+
+                loop = asyncio.get_running_loop()
+                publish_future = loop.run_in_executor(None, _publish_sync)
+                try:
+                    await asyncio.shield(publish_future)
+                except asyncio.CancelledError:
+                    await asyncio.gather(publish_future, return_exceptions=True)
+                    if operation.get("_published"):
+                        published = True
+                        self.runtime.activate_configuration(snapshot)
+                    raise
+                if operation.get("_published"):
+                    published = True
                 self.runtime.activate_configuration(snapshot)
-                self._verify(operation)
             with self.runtime.configuration_view(snapshot):
                 if snapshot.resources.dirty:
                     self.runtime.start_mcp_background()
-            self.report()
+            try:
+                await asyncio.to_thread(self._verify, operation)
+                await self._async_report()
+            except ConfigError as exc:
+                if exc.code == "runtime_superseded":
+                    self.runtime.fence_configuration_runtime()
+                logger.warning(
+                    "Post-publish verification/report failed for %s: %s",
+                    operation["id"], exc.code,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Post-publish verification/report failed for %s: %s",
+                    operation["id"], type(exc).__name__,
+                )
         except BaseException as exc:
             if isinstance(exc, ConfigError) and exc.code == "runtime_superseded":
                 self.runtime.fence_configuration_runtime()
-            if rollback is not None and snapshot is not self.runtime._runtime_snapshot:
+            if operation.get("_published"):
+                published = True
+            if (
+                rollback is not None
+                and not published
+                and snapshot is not self.runtime._runtime_snapshot
+            ):
                 rollback()
-            if snapshot is not self.runtime._runtime_snapshot:
+            if not published and snapshot is not self.runtime._runtime_snapshot:
                 if snapshot.resources is not self.runtime._runtime_snapshot.resources:
                     await self.runtime._close_resources(snapshot.resources)
             raise
-        return {"loaded_revision": config.revision, "components": self.components()}
+        try:
+            components = await self._async_components()
+        except Exception as exc:
+            logger.warning(
+                "Post-publish component snapshot failed for %s: %s",
+                operation["id"], type(exc).__name__,
+            )
+            components = None
+        result = {"loaded_revision": config.revision}
+        if components is not None:
+            result["components"] = components
+        return result
 
     async def tick(self):
         """Called every five seconds by the bot adapter; Web never executes this."""
@@ -324,14 +469,18 @@ class ConfigRuntimeWorker:
             return
         async with self._tick_lock:
             self.runtime._runtime_snapshot.apply_provider_limits()
-            self.report()
-            operation = self.service.tasks.claim(self.boot_id, boot_id=self.boot_id)
+            await self._async_report()
+            operation = await asyncio.to_thread(
+                self.service.tasks.claim, self.boot_id, boot_id=self.boot_id
+            )
             if operation is None:
                 return
             heartbeat = asyncio.create_task(self._renew(operation))
             try:
-                target = self.service.read_execution(operation["target_revision"])
-                self._verify(operation)
+                target = await asyncio.to_thread(
+                    self.service.read_execution, operation["target_revision"]
+                )
+                await asyncio.to_thread(self._verify, operation)
                 config = self.compiler(
                     target["document"], revision=target["revision"],
                     config_dir=self.service.config_dir,
@@ -349,8 +498,13 @@ class ConfigRuntimeWorker:
                     await asyncio.gather(execution, return_exceptions=True)
                     heartbeat.result()
                 result = await execution
-                self._verify(operation)
-                self.service.tasks.finish(operation["id"], operation["claim_token"], result=result)
+                await asyncio.to_thread(self._verify, operation)
+                await asyncio.to_thread(
+                    self.service.tasks.finish,
+                    operation["id"],
+                    operation["claim_token"],
+                    result=result,
+                )
             except asyncio.CancelledError:
                 # Leave the fenced lease for restart recovery; probes are never replayed.
                 if "execution" in locals():
@@ -361,13 +515,25 @@ class ConfigRuntimeWorker:
                 if isinstance(exc, ConfigError) and exc.code == "runtime_superseded":
                     self.runtime.fence_configuration_runtime()
                     return
+                if operation.get("_published"):
+                    logger.warning(
+                        "Post-publish finish/verify failed for %s; not marking failed: %s",
+                        operation["id"],
+                        type(exc).__name__,
+                    )
+                    return
                 error = exc.as_dict() if isinstance(exc, ConfigError) else {
                     "code": "configuration_failed", "message": "Configuration operation failed",
                     "field_path": "", "details": {"exception_type": type(exc).__name__},
                 }
                 try:
-                    self.service.tasks.finish(operation["id"], operation["claim_token"],
-                                              status="failed", error=error)
+                    await asyncio.to_thread(
+                        self.service.tasks.finish,
+                        operation["id"],
+                        operation["claim_token"],
+                        status="failed",
+                        error=error,
+                    )
                 except ConfigError:
                     logger.warning("Configuration operation ownership expired")
             finally:

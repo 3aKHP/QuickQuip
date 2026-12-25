@@ -1,5 +1,8 @@
 import logging
+import os
+from pathlib import Path
 import re
+import threading
 from dataclasses import asdict
 
 from fastapi import APIRouter, HTTPException, Request
@@ -17,6 +20,30 @@ router = APIRouter(route_class=ConfigurationRoute)
 logger = logging.getLogger(__name__)
 
 _DB = LLM_DB_PATH
+_LLM_STORE_LOCK = threading.Lock()
+_LLM_STORE_CACHE: dict[tuple[str, int, int], LLMStore] = {}
+
+
+def _llm_store() -> LLMStore:
+    path = Path(_DB)
+    try:
+        st = os.stat(path)
+        key = (str(path.resolve()), st.st_dev, st.st_ino)
+    except OSError:
+        key = (str(path.resolve()), -1, -1)
+    with _LLM_STORE_LOCK:
+        cached = _LLM_STORE_CACHE.get(key)
+        if cached is not None:
+            return cached
+        store = LLMStore(path)
+        try:
+            st = os.stat(path)
+            real_key = (str(path.resolve()), st.st_dev, st.st_ino)
+        except OSError:
+            real_key = key
+        _LLM_STORE_CACHE.clear()
+        _LLM_STORE_CACHE[real_key] = store
+        return store
 
 # group_settings is keyed by LLMService.build_chat_scope_key output, which is
 # the raw numeric group_id for groups and "private:USER_ID" for private chats.
@@ -180,7 +207,7 @@ def _format_group_entry(group_id: str, row) -> dict:
 
 def _merge_history_flags(entries: list[dict]) -> None:
     """把 llm.db 群历史开关与已撤回可见性并入列表条目（group 专属，private 恒 None）。"""
-    store = LLMStore(_DB) if _DB.exists() else None
+    store = _llm_store() if _DB.exists() else None
     flags = store.list_group_history_flags() if store is not None else {}
     recalled_flags = (
         store.list_group_recalled_visibility_flags() if store is not None else {}
@@ -194,12 +221,14 @@ def _merge_history_flags(entries: list[dict]) -> None:
 @router.get("/group-settings")
 def list_group_settings():
     # Collect all known active group IDs from stats_tracker.
-    from quickquip.app.message_pipeline import stats_tracker
+    from quickquip.app.message_pipeline import STATS_PATH, stats_tracker
 
+    if hasattr(stats_tracker, "reload_if_changed"):
+        stats_tracker.reload_if_changed(STATS_PATH)
     active_groups = set(stats_tracker.to_dict().keys())
 
     db_entries = {row["group_id"]: row for row in _store().list()}
-    states = LLMStore(_DB).list_private_chat_states() if _DB.exists() else {}
+    states = _llm_store().list_private_chat_states() if _DB.exists() else {}
     for scope in states:
         db_entries.setdefault(scope, None)
 
@@ -229,18 +258,19 @@ def get_group_settings(group_id: str):
     store = _store()
     override = store.get_group_settings(group_id)
     result = asdict(override)
+    llm_store = _llm_store() if _DB.exists() else None
     result["history_enabled"] = (
-        LLMStore(_DB).get_group_history_flag(group_id)
-        if not group_id.startswith("private:") and _DB.exists()
+        llm_store.get_group_history_flag(group_id)
+        if not group_id.startswith("private:") and llm_store is not None
         else None
     )
     result["recalled_visible_to_llm"] = (
-        LLMStore(_DB).get_group_recalled_visibility_flag(group_id)
-        if not group_id.startswith("private:") and _DB.exists()
+        llm_store.get_group_recalled_visibility_flag(group_id)
+        if not group_id.startswith("private:") and llm_store is not None
         else None
     )
     if group_id.startswith("private:"):
-        result["session_active"] = LLMStore(_DB).private_chat_active(group_id.split(":", 1)[1])
+        result["session_active"] = _llm_store().private_chat_active(group_id.split(":", 1)[1])
     return result
 
 
@@ -260,9 +290,9 @@ def put_group_settings(group_id: str, body: GroupSettingsBody, request: Request)
     if not payload and not has_history and not has_recalled:
         raise HTTPException(status_code=400, detail="no fields to update")
     if has_history:
-        LLMStore(_DB).set_group_history_flag(group_id, history_enabled)
+        _llm_store().set_group_history_flag(group_id, history_enabled)
     if has_recalled:
-        LLMStore(_DB).set_group_recalled_visibility_flag(group_id, recalled_visible)
+        _llm_store().set_group_recalled_visibility_flag(group_id, recalled_visible)
     if payload:
         get_config_service().update_group_override(group_id, **payload)
     logger.info("group_settings updated: group=%s fields=%s", group_id, updated_fields)
@@ -283,7 +313,7 @@ def delete_group_settings(group_id: str, request: Request):
     # R07：历史开关独立存 llm.db，"清空全部覆盖"必须一并清理，否则
     # 用户收到成功但历史权限仍保持开启
     if not group_id.startswith("private:") and _DB.exists():
-        store_db = LLMStore(_DB)
+        store_db = _llm_store()
         store_db.set_group_history_flag(group_id, None)
         store_db.set_group_recalled_visibility_flag(group_id, None)
     logger.warning("group_settings cleared: group=%s deleted=%d", group_id, deleted)
@@ -303,13 +333,13 @@ class PrivateSessionStateBody(BaseModel):
 @router.get("/private-sessions/{user_id}/state")
 def private_session_state(user_id: str):
     _validate_group_id(f"private:{user_id}")
-    return {"active": LLMStore(_DB).private_chat_active(user_id)}
+    return {"active": _llm_store().private_chat_active(user_id)}
 
 
 @router.put("/private-sessions/{user_id}/state")
 def update_private_session_state(user_id: str, body: PrivateSessionStateBody, request: Request):
     _validate_group_id(f"private:{user_id}")
-    LLMStore(_DB).set_private_chat_active(user_id, body.active)
+    _llm_store().set_private_chat_active(user_id, body.active)
     audit_logger.log(request, action="update", target_type="private_session", target_id=user_id,
                      summary_after={"active": body.active})
     return {"active": body.active}

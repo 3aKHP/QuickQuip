@@ -1,8 +1,13 @@
 from collections import OrderedDict
+import os
 from pathlib import Path
 
+from filelock import FileLock
+
 from quickquip.chat.config import CHAIN_GAME_CONFIGS, CONTEXT_REPLY_RULES, TEXT_REPLY_RULES
+from quickquip.common.config_writes import configuration_write
 from quickquip.common.persistence import load_json, save_json
+from quickquip.configuration.paths import data_directory
 
 
 # 系统/模块规则与历史保留的规则名（保留是为了兼容已有 rule_switch.json）。
@@ -70,6 +75,21 @@ class GroupRuleSwitch:
         self.max_groups = max_groups
         self.disabled: OrderedDict[str, set[str]] = OrderedDict()
         self._saved = None
+        self._stat_sig: tuple[int, int, int] | None = None
+
+    @staticmethod
+    def _stat_signature(path: Path) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    @staticmethod
+    def _resolve_data_dir(target: Path, data_dir: Path | None) -> Path:
+        if data_dir is not None:
+            return Path(data_dir)
+        return data_directory(target.resolve())
 
     def _touch(self, group_key: str) -> None:
         if group_key in self.disabled:
@@ -122,26 +142,118 @@ class GroupRuleSwitch:
     def to_dict(self) -> dict:
         return {gid: sorted(rules) for gid, rules in self.disabled.items()}
 
-    def from_dict(self, data: dict) -> None:
-        self.disabled.clear()
+    def _build_disabled(self, data: dict) -> OrderedDict[str, set[str]]:
+        next_disabled: OrderedDict[str, set[str]] = OrderedDict()
         for gid, rules in data.items():
+            if not isinstance(rules, (list, tuple, set)):
+                continue
             valid = set(rules) & SWITCHABLE_RULES
             if valid:
-                self.disabled[str(gid)] = valid
+                next_disabled[str(gid)] = valid
+        while len(next_disabled) > self.max_groups:
+            next_disabled.popitem(last=False)
+        return next_disabled
 
-    def save(self, path: str | Path) -> None:
+    def from_dict(self, data: dict) -> None:
+        if not isinstance(data, dict):
+            return
+        self.disabled = self._build_disabled(data)
+
+    def set_enabled_locked(
+        self,
+        path: str | Path,
+        group_id: int | str,
+        rule_name: str,
+        enabled: bool,
+        *,
+        data_dir: Path | None = None,
+    ) -> bool:
+        """Atomically apply a single-rule toggle under write.lock -> file.lock.
+
+        Reads the current disk state into a fresh candidate dict, applies only
+        this rule's delta (preserving unrelated/legacy entries), writes durably,
+        and atomically swaps ``self.disabled``. Returns the previous enabled state.
+        """
+        if rule_name not in SWITCHABLE_RULES:
+            raise ValueError(f"Unknown rule: {rule_name}")
+        target = Path(path)
+        group_key = str(group_id)
+        resolved_data_dir = self._resolve_data_dir(target, data_dir)
+        with configuration_write(resolved_data_dir), FileLock(str(target) + ".lock"):
+            disk = load_json(target)
+            raw_disk: dict[str, list[str]] = {}
+            if isinstance(disk, dict):
+                for gid, rules in disk.items():
+                    if isinstance(rules, (list, tuple, set)):
+                        raw_disk[str(gid)] = [str(r) for r in rules]
+            elif target.exists():
+                # Existing file is corrupt JSON; fall back to current in-memory state.
+                raw_disk = self.to_dict()
+
+            current_rules = set(raw_disk.get(group_key, ()))
+            old_enabled = rule_name not in current_rules
+            if enabled:
+                current_rules.discard(rule_name)
+                if current_rules:
+                    raw_disk[group_key] = sorted(current_rules)
+                else:
+                    raw_disk.pop(group_key, None)
+            else:
+                current_rules.add(rule_name)
+                raw_disk[group_key] = sorted(current_rules)
+
+            # Prune only in-memory LRU representation while preserving unknown legacy rules on disk.
+            next_disabled = self._build_disabled(raw_disk)
+            save_json(target, raw_disk)
+            self.disabled = next_disabled
+            self._saved = self.to_dict()
+            self._stat_sig = self._stat_signature(target)
+        return old_enabled
+
+    def save(self, path: str | Path, *, data_dir: Path | None = None) -> None:
+        target = Path(path)
         value = self.to_dict()
         if self._saved == value:
             return
-        previous = load_json(path)
-        if previous == value or (previous is None and not value and not Path(path).exists()):
+        resolved_data_dir = self._resolve_data_dir(target, data_dir)
+        with configuration_write(resolved_data_dir), FileLock(str(target) + ".lock"):
+            previous = load_json(target)
+            if previous == value or (previous is None and not value and not target.exists()):
+                self._saved = value
+                self._stat_sig = self._stat_signature(target)
+                return
+            save_json(target, value)
             self._saved = value
-            return
-        save_json(path, value)
-        self._saved = value
+            self._stat_sig = self._stat_signature(target)
 
     def load(self, path: str | Path) -> None:
-        data = load_json(path)
-        if data is not None:
+        target = Path(path)
+        sig = self._stat_signature(target)
+        data = load_json(target)
+        if isinstance(data, dict):
             self.from_dict(data)
+            self._stat_sig = sig
+        elif not target.exists():
+            self._stat_sig = None
         self._saved = self.to_dict()
+
+    def reload_if_changed(self, path: str | Path) -> bool:
+        """Reload *path* only when ``(st_ino, st_mtime_ns, st_size)`` changed."""
+        target = Path(path)
+        sig = self._stat_signature(target)
+        if sig is None:
+            if not target.exists() and self._stat_sig is not None:
+                self._stat_sig = None
+                self.disabled = OrderedDict()
+                self._saved = {}
+                return True
+            return False
+        if sig == self._stat_sig:
+            return False
+        data = load_json(target)
+        if not isinstance(data, dict):
+            return False
+        self.from_dict(data)
+        self._saved = self.to_dict()
+        self._stat_sig = sig
+        return True

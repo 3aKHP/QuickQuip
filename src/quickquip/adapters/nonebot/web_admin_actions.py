@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import uuid
 from typing import Any
 
 from quickquip.app.message_pipeline import (
@@ -15,6 +17,9 @@ from quickquip.common.sanitize import sanitize_error_message
 from quickquip.llm.epoch_snapshot import build_epoch_snapshot
 from quickquip.llm.store_parts.agent_records import HistoryMutation, StaleRevision
 
+logger = logging.getLogger(__name__)
+BOOT_ID = uuid.uuid4().hex
+_HEARTBEAT_INTERVAL_SECONDS = 30.0
 _SCOPE_KEY_RE = re.compile(r"^(?:\d{5,12}|private:\d{5,15})$")
 _WEB_ADMIN_HEALTH_SCOPE = "__web_admin__"
 
@@ -184,11 +189,58 @@ async def execute_web_admin_action(action: WebAdminAction) -> dict[str, Any]:
     return await _execute_runtime_action(action)
 
 
+def recover_stale_actions_on_startup() -> int:
+    """Fail running rows orphaned by a prior bot boot."""
+    recovered = action_queue.recover_previous_boot(BOOT_ID)
+    if recovered:
+        logger.warning("recovered %d stale running web admin actions from previous boot", recovered)
+    return recovered
+
+
+async def _heartbeat_loop(action_id: str, claim_token: str) -> None:
+    while True:
+        await asyncio.sleep(_HEARTBEAT_INTERVAL_SECONDS)
+        try:
+            ok = await asyncio.to_thread(action_queue.heartbeat, action_id, claim_token)
+            if not ok:
+                return
+        except Exception:
+            logger.debug("web_admin_actions heartbeat failed for %s", action_id, exc_info=True)
+
+
 async def process_web_admin_actions(limit: int = 5) -> None:
-    for action in action_queue.claim(limit):
+    max_items = max(1, int(limit))
+    for _ in range(max_items):
+        claimed = action_queue.claim(limit=1, boot_id=BOOT_ID)
+        if not claimed:
+            break
+        action = claimed[0]
+        token = action.claim_token
+        heartbeat_task: asyncio.Task[None] | None = None
+        if token is not None:
+            heartbeat_task = asyncio.create_task(
+                _heartbeat_loop(action.id, token),
+                name=f"web-admin-action-hb-{action.id[:8]}",
+            )
         try:
             result = await execute_web_admin_action(action)
-        except Exception as exc:
-            action_queue.fail(action.id, sanitize_error_message(str(exc)))
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError) or not isinstance(exc, Exception):
+                if token is not None:
+                    action_queue.fail(
+                        action.id,
+                        "action cancelled during bot worker interruption",
+                        claim_token=token,
+                    )
+                raise
+            action_queue.fail(
+                action.id,
+                sanitize_error_message(str(exc)),
+                claim_token=token,
+            )
         else:
-            action_queue.complete(action.id, result)
+            action_queue.complete(action.id, result, claim_token=token)
+        finally:
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                await asyncio.gather(heartbeat_task, return_exceptions=True)

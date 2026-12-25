@@ -23,7 +23,8 @@ async def list_groups(request: Request):
     from quickquip.app.message_pipeline import group_quote_store
 
     store: GroupQuoteStore = group_quote_store
-    return {"groups": store.groups()}
+    groups = await asyncio.to_thread(store.groups)
+    return {"groups": groups}
 
 
 @router.get("/quotes")
@@ -58,7 +59,9 @@ async def get_by_seq(group_id: str, seq: int, request: Request):
     store: GroupQuoteStore = group_quote_store
     from quickquip.app.identities import web_identities
     snapshot = web_identities.snapshot(group_id)
-    q = store.get_by_seq(group_id, seq, identity_snapshot=snapshot)
+    q = await asyncio.to_thread(
+        store.get_by_seq, group_id, seq, identity_snapshot=snapshot
+    )
     if q is None:
         raise HTTPException(404, "quote not found")
     return _enrich_quote_rows([q], group_id, snapshot)[0]
@@ -69,7 +72,8 @@ async def delete_quote(quote_id: int, request: Request):
     from quickquip.app.message_pipeline import group_quote_store
 
     store: GroupQuoteStore = group_quote_store
-    if not store.delete(quote_id):
+    deleted = await asyncio.to_thread(store.delete, quote_id)
+    if not deleted:
         raise HTTPException(404, "quote not found")
     audit_logger.log(
         request,

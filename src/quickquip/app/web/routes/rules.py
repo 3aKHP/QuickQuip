@@ -131,6 +131,7 @@ def _build_rules_metadata() -> list[dict]:
 def get_rules():
     from quickquip.app.message_pipeline import rule_switch
 
+    rule_switch.reload_if_changed(RULE_SWITCH_PATH)
     tz_cfg = chat_config.TIMEZONE_CONFIG
     return {
         "disabled": rule_switch.to_dict(),
@@ -151,6 +152,7 @@ def dry_run_rules(body: RuleDryRunRequest):
     """纯只读规则试跑：不改动掷骰状态、不扣限流配额、不发起真实 LLM 调用。"""
     from quickquip.app.message_pipeline import custom_chain_games, rule_switch
 
+    rule_switch.reload_if_changed(RULE_SWITCH_PATH)
     group_id = (body.group_id or "").strip() or None
     if group_id is not None and not _GROUP_ID_RE.match(group_id):
         raise HTTPException(status_code=400, detail="group_id must be 5-12 digits")
@@ -226,13 +228,10 @@ def set_rule(group_id: str, rule_name: str, body: RuleToggle, request: Request):
         raise HTTPException(status_code=400, detail="group_id must be 5-12 digits")
     if rule_name not in SWITCHABLE_RULES:
         raise HTTPException(status_code=400, detail=f"Unknown rule: {rule_name}")
-    old_enabled = rule_switch.is_enabled(group_id, rule_name)
     new_enabled = body.enabled
-    if new_enabled:
-        rule_switch.enable(group_id, rule_name)
-    else:
-        rule_switch.disable(group_id, rule_name)
-    rule_switch.save(RULE_SWITCH_PATH)
+    old_enabled = rule_switch.set_enabled_locked(
+        RULE_SWITCH_PATH, group_id, rule_name, new_enabled
+    )
     audit_logger.log(
         request,
         action="toggle",

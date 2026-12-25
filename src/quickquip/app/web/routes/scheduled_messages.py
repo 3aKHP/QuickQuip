@@ -10,7 +10,7 @@ import logging
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from quickquip.app.web.action_queue import action_queue
+from quickquip.app.web.action_queue import ActionQueueFullError, action_queue
 from quickquip.app.web.audit import audit_logger
 from quickquip.chat.scheduled_messages import (
     MAX_MESSAGE_LENGTH,
@@ -19,6 +19,7 @@ from quickquip.chat.scheduled_messages import (
     validate_cron,
     validate_one_off_schedule,
 )
+from quickquip.common.config_writes import ConfigurationBusy
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -55,7 +56,10 @@ def _validate_kind(kind: str) -> None:
 
 
 def _reload_bot_scheduler() -> None:
-    action_queue.enqueue("scheduler_reload", {})
+    try:
+        action_queue.enqueue("scheduler_reload", {})
+    except ActionQueueFullError:
+        logger.warning("scheduler_reload enqueue skipped because action queue is full")
 
 
 @router.get("/scheduled-messages")
@@ -85,6 +89,8 @@ def create_scheduled_message(body: ScheduledMessageCreate, request: Request):
             owner_user_id="",
             origin_role="GLOBAL_ADMIN",
         )
+    except ConfigurationBusy:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     logger.warning("scheduled message created via web admin: %s", job.id)
@@ -150,6 +156,8 @@ def update_scheduled_message(job_id: str, body: ScheduledMessageUpdate, request:
         fields["origin"] = "web"
     try:
         before, updated = store.update_for_audit(job_id, **fields)
+    except ConfigurationBusy:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if before is None or updated is None:

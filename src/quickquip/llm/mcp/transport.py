@@ -469,30 +469,56 @@ class StdioTransport(Transport):
             raise
 
     async def aclose(self) -> None:
-        tasks = [task for task in (self._reader_task, self._stderr_task) if task is not None]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._close_inbox()
-
-        if self.process is None:
-            self._stdout_buffer.clear()
-            return
-
-        if self.process.stdin is not None:
-            self.process.stdin.close()
-
-        if self.process.returncode is None:
-            self.process.terminate()
+        try:
+            tasks = [task for task in (self._reader_task, self._stderr_task) if task is not None]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self._close_inbox()
+            process = self.process
             try:
-                await asyncio.wait_for(self.process.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                self.process.kill()
-                await self.process.wait()
-
-        self.process = None
-        self._stdout_buffer.clear()
+                if process is not None:
+                    if process.stdin is not None:
+                        process.stdin.close()
+                    if process.returncode is None:
+                        try:
+                            process.terminate()
+                        except (ProcessLookupError, OSError):
+                            pass
+                        else:
+                            try:
+                                await asyncio.wait_for(process.wait(), timeout=1.5)
+                            except asyncio.TimeoutError:
+                                try:
+                                    process.kill()
+                                except (ProcessLookupError, OSError):
+                                    pass
+                                else:
+                                    try:
+                                        await asyncio.wait_for(process.wait(), timeout=1.0)
+                                    except asyncio.TimeoutError:
+                                        pass
+                                    except asyncio.CancelledError:
+                                        if process.returncode is None:
+                                            try:
+                                                process.kill()
+                                            except (ProcessLookupError, OSError):
+                                                pass
+                                        raise
+                            except asyncio.CancelledError:
+                                if process.returncode is None:
+                                    try:
+                                        process.kill()
+                                    except (ProcessLookupError, OSError):
+                                        pass
+                                raise
+            finally:
+                self.process = None
+                self._stdout_buffer.clear()
+                self._reader_task = None
+                self._stderr_task = None
 
 
 async def _validate_mcp_http_url(server_id: str, url: str) -> str:
@@ -674,16 +700,12 @@ class SseTransport(Transport):
                 if task is ready_task:
                     task.cancel()
             if not done:
-                await self._cancel_sse_task()
-                await self._close_client()
                 raise MCPError(
                     f"MCP server {self.config.id} 等待 endpoint 事件超时",
                     failure_kind=MCP_FAILURE_TIMEOUT,
                 )
             if self._endpoint_error is not None:
                 err = self._endpoint_error
-                await self._cancel_sse_task()
-                await self._close_client()
                 if isinstance(err, MCPError):
                     raise err
                 raise MCPError(
@@ -692,16 +714,17 @@ class SseTransport(Transport):
                     failure_kind=MCP_FAILURE_TRANSPORT,
                 ) from err
             if not self._endpoint_ready.is_set() or self._post_url is None:
-                await self._cancel_sse_task()
-                await self._close_client()
                 raise MCPError(
                     f"MCP server {self.config.id} SSE 流在返回 endpoint 前已结束",
                     failure_kind=MCP_FAILURE_TRANSPORT,
                 )
         except BaseException:
-            if not ready_task.done():
-                ready_task.cancel()
-            await asyncio.gather(ready_task, return_exceptions=True)
+            try:
+                if not ready_task.done():
+                    ready_task.cancel()
+                await asyncio.gather(ready_task, return_exceptions=True)
+            finally:
+                await self.aclose()
             raise
         else:
             await asyncio.gather(ready_task, return_exceptions=True)
@@ -830,13 +853,19 @@ class SseTransport(Transport):
             self._push(envelope)
 
     async def _cancel_sse_task(self) -> None:
+        current = asyncio.current_task()
+        cancelling_before = current.cancelling() if current is not None else 0
         if self._sse_task is not None:
             self._sse_task.cancel()
             try:
                 await self._sse_task
-            except (asyncio.CancelledError, Exception):
+            except asyncio.CancelledError:
+                if current is not None and current.cancelling() > cancelling_before:
+                    raise
+            except Exception:
                 pass
-            self._sse_task = None
+            finally:
+                self._sse_task = None
 
     async def _close_client(self) -> None:
         if self._client is not None:
@@ -844,9 +873,11 @@ class SseTransport(Transport):
             self._client = None
 
     async def aclose(self) -> None:
-        await self._cancel_sse_task()
-        self._close_inbox()
-        await self._close_client()
+        try:
+            await self._cancel_sse_task()
+        finally:
+            self._close_inbox()
+            await self._close_client()
 
 
 def _parse_sse_block(body: str) -> list[dict[str, Any]]:

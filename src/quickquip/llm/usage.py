@@ -414,14 +414,34 @@ def _schedule_usage_record(
     task.add_done_callback(_USAGE_TASKS.discard)
 
 
-async def drain_usage_tasks(rounds: int = 3) -> None:
+async def drain_usage_tasks(rounds: int = 3, *, timeout: float | None = None) -> None:
     """等待在途计量任务完成（进程关停排空；测试亦用于断言前排空）。
 
     有界多轮排空覆盖 drain 期间新入队的任务（关停瞬间仍在途的聊天请求
-    会在其后才调度计量）；关停钩子不等待在途事件处理器，超出轮数的任务
-    按 best-effort 放弃。
+    会在其后才调度计量）；关停钩子不等待在途事件处理器，超出轮数或超时
+    的任务按 best-effort 取消并放弃。
     """
-    for _ in range(rounds):
-        if not _USAGE_TASKS:
-            break
-        await asyncio.gather(*list(_USAGE_TASKS), return_exceptions=True)
+    async def _drain() -> None:
+        for _ in range(rounds):
+            if not _USAGE_TASKS:
+                break
+            await asyncio.gather(*list(_USAGE_TASKS), return_exceptions=True)
+
+    if timeout is None:
+        await _drain()
+        return
+    try:
+        await asyncio.wait_for(_drain(), timeout=timeout)
+    except asyncio.TimeoutError:
+        pending = list(_USAGE_TASKS)
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=0.2,
+                )
+            except asyncio.TimeoutError:
+                pass

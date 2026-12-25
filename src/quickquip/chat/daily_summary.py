@@ -9,8 +9,14 @@ from pathlib import Path
 from quickquip.chat.report_publication import BLOCKED_PARAMS, BLOCKED_SQL, record_delivery
 from quickquip.common.opt_in_groups import OptInGroupSet
 from quickquip.common.paths import DAILY_SUMMARIES_DB_PATH
+from quickquip.common.sqlite_utils import (
+    SqliteInitRetry,
+    configure_connection,
+    enable_wal,
+)
 
 logger = logging.getLogger(__name__)
+_BUSY_TIMEOUT_MS = 10_000
 
 
 class DailySummaryStore:
@@ -18,22 +24,46 @@ class DailySummaryStore:
 
     def __init__(self, db_path: str | Path = DAILY_SUMMARIES_DB_PATH):
         self.db_path = Path(db_path)
-        self._unavailable = False
+        self._init_retry = SqliteInitRetry(cooldown_seconds=60.0)
         try:
             self._init_db()
         except sqlite3.Error as exc:
             logger.error("DailySummaryStore 数据库初始化失败 (%s)：%s", self.db_path, exc)
-            self._unavailable = True
+            self._init_retry.mark_unavailable()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+    @property
+    def _unavailable(self) -> bool:
+        return self._init_retry.unavailable
+
+    @_unavailable.setter
+    def _unavailable(self, value: bool) -> None:
+        if value:
+            self._init_retry.mark_unavailable()
+        else:
+            self._init_retry.mark_available()
+
+    def _require_available(self) -> None:
+        if not self._init_retry.maybe_retry(self._init_db, label="DailySummaryStore"):
+            raise RuntimeError("每日总结 数据库不可用")
+
+    def _raw_connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=_BUSY_TIMEOUT_MS / 1000)
         conn.row_factory = sqlite3.Row
         return conn
 
-    def _init_db(self) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = self._connect()
+    def _connect(self) -> sqlite3.Connection:
+        conn = self._raw_connect()
         try:
+            configure_connection(conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+    def _init_db(self) -> None:
+        with closing(self._raw_connect()) as conn:
+            enable_wal(conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS summaries (
                     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -51,19 +81,23 @@ class DailySummaryStore:
                 )
             """)
             # Migrate: add columns if this DB predates them
-            for ddl in (
-                "ALTER TABLE summaries ADD COLUMN published_at TEXT DEFAULT NULL",
-                "ALTER TABLE summaries ADD COLUMN run_id TEXT",
-                "ALTER TABLE summaries ADD COLUMN publish_attempts INTEGER NOT NULL DEFAULT 0",
-                "ALTER TABLE summaries ADD COLUMN last_publish_error TEXT DEFAULT NULL",
+            conn.execute("BEGIN IMMEDIATE")
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(summaries)").fetchall()}
+            for name, ddl in (
+                ("published_at", "ALTER TABLE summaries ADD COLUMN published_at TEXT DEFAULT NULL"),
+                ("run_id", "ALTER TABLE summaries ADD COLUMN run_id TEXT"),
+                (
+                    "publish_attempts",
+                    "ALTER TABLE summaries ADD COLUMN publish_attempts INTEGER NOT NULL DEFAULT 0",
+                ),
+                (
+                    "last_publish_error",
+                    "ALTER TABLE summaries ADD COLUMN last_publish_error TEXT DEFAULT NULL",
+                ),
             ):
-                try:
+                if name not in cols:
                     conn.execute(ddl)
-                except sqlite3.OperationalError:
-                    pass  # Column already exists
             conn.commit()
-        finally:
-            conn.close()
 
     def upsert(
         self,
@@ -73,11 +107,10 @@ class DailySummaryStore:
         model_used: str | None = None,
         run_id: str | None = None,
     ) -> None:
-        if self._unavailable:
-            raise RuntimeError("每日总结 数据库不可用")
+        self._require_available()
         generated_at = datetime.now(tz=timezone.utc).isoformat()
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 INSERT INTO summaries
@@ -97,43 +130,32 @@ class DailySummaryStore:
                  model_used, run_id, len(content), content),
             )
             conn.commit()
-        finally:
-            conn.close()
 
     def get(self, group_id: int | str, summary_date: str) -> dict | None:
-        if self._unavailable:
-            raise RuntimeError("每日总结 数据库不可用")
-        conn = self._connect()
-        try:
+        self._require_available()
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT * FROM summaries WHERE group_id = ? AND summary_date = ?",
                 (str(group_id), summary_date),
             ).fetchone()
             return dict(row) if row else None
-        finally:
-            conn.close()
 
     def get_unpublished(self) -> list[dict]:
         """Return pending summaries eligible for scheduling."""
-        if self._unavailable:
-            raise RuntimeError("每日总结 数据库不可用")
-        conn = self._connect()
-        try:
+        self._require_available()
+        with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM summaries WHERE published_at IS NULL "
                 f"AND NOT ({BLOCKED_SQL}) ORDER BY summary_date, group_id",
                 BLOCKED_PARAMS,
             ).fetchall()
             return [dict(r) for r in rows]
-        finally:
-            conn.close()
 
     def mark_published(
         self, group_id: int | str, summary_date: str,
         *, expected: dict | None = None,
     ) -> bool:
-        if self._unavailable:
-            raise RuntimeError("报告数据库不可用")
+        self._require_available()
         with closing(self._connect()) as conn:
             return record_delivery(conn, (str(group_id), summary_date), expected) is not None
 
@@ -141,8 +163,7 @@ class DailySummaryStore:
         self, group_id: int | str, summary_date: str,
         *, expected: dict,
     ) -> bool:
-        if self._unavailable:
-            raise RuntimeError("报告数据库不可用")
+        self._require_available()
         with closing(self._connect()) as conn:
             return record_delivery(
                 conn, (str(group_id), summary_date), expected, blocked=True,
@@ -152,8 +173,7 @@ class DailySummaryStore:
         self, group_id: int | str, summary_date: str,
         error: str, *, expected: dict | None = None,
     ) -> int | None:
-        if self._unavailable:
-            raise RuntimeError("报告数据库不可用")
+        self._require_available()
         with closing(self._connect()) as conn:
             return record_delivery(
                 conn, (str(group_id), summary_date), expected, failure=error,
