@@ -510,14 +510,17 @@ def test_runtime_environment_start_sanitizes_ack_payload_for_strict_agent(store,
 
     monkeypatch.setattr(runtime, '_values', None)
     monkeypatch.setattr(runtime, '_version', None)
-    monkeypatch.setitem(os.environ, 'EXAMPLE_API_KEY', 'old-key')
-    monkeypatch.setitem(os.environ, 'PORT', '8080')
-    monkeypatch.setitem(os.environ, 'WEB_ADMIN_PORT', '5104')
-    monkeypatch.setitem(os.environ, 'PROGRAMFILES(X86)', 'C:\\Program Files (x86)')
-    monkeypatch.setitem(os.environ, 'BASH_FUNC_which%%', '() { :; }')
-    monkeypatch.setitem(os.environ, 'HUGE_UNRELATED_VAR', 'x' * (70 * 1024))
-    for i in range(600):
-        monkeypatch.setitem(os.environ, f'UNRELATED_ENV_{i:04d}', 'v')
+    fake_env = dict(os.environ)
+    fake_env.update({
+        'EXAMPLE_API_KEY': 'old-key',
+        'PORT': '8080',
+        'WEB_ADMIN_PORT': '5104',
+        'PROGRAMFILES(X86)': 'C:\\Program Files (x86)',
+        'BASH_FUNC_which%%': '() { :; }',
+        'HUGE_UNRELATED_VAR': 'x' * (70 * 1024),
+        **{f'UNRELATED_ENV_{i:04d}': 'v' for i in range(600)},
+    })
+    monkeypatch.setattr(runtime.os, 'environ', fake_env)
 
     class NoopThread:
         def __init__(self, *args, **kwargs):
