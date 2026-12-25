@@ -387,3 +387,38 @@ async def test_load_forum_feed_data_detects_challenge_on_timeout_and_avoids_none
     with pytest.raises(TiebaServiceError) as err_exc:
         await crawler.load_forum_feed_data(page_err, "测试")
     assert "None" not in str(err_exc.value)
+
+    # Nit 5: load_thread_data checks challenge page on expect_response failure.
+    with pytest.raises(TiebaLoginRequiredError):
+        await crawler.load_thread_data(page, "https://tieba.baidu.com/p/123")
+
+
+async def test_collect_threads_stops_playwright_and_releases_lock_on_close_cancel(
+    crawler: TiebaCrawler, monkeypatch
+) -> None:
+    import asyncio
+
+    mock_context = AsyncMock()
+    mock_context.pages = []
+    mock_context.new_page = AsyncMock(return_value=AsyncMock())
+    mock_context.close = AsyncMock(side_effect=asyncio.CancelledError)
+    mock_playwright = MagicMock()
+    mock_playwright.chromium.launch_persistent_context = AsyncMock(return_value=mock_context)
+    mock_playwright.stop = AsyncMock()
+
+    class _FakeAsyncPlaywright:
+        async def start(self):
+            return mock_playwright
+
+    monkeypatch.setattr("quickquip.tieba.crawler.async_playwright", _FakeAsyncPlaywright)
+    monkeypatch.setattr(
+        crawler, "load_forum_feed_data", AsyncMock(return_value={"page_data": {"feed_list": []}})
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await crawler.collect_threads("测试")
+
+    mock_playwright.stop.assert_awaited_once()
+    probe_lock = FileLock(crawler._browser_lock_path)
+    probe_lock.acquire(timeout=0)
+    probe_lock.release()

@@ -227,6 +227,8 @@ async def _render_forward_content(
         segment_type, data = segment_type_and_data(segment)
 
         if segment_type == "forward":
+            if budget.nodes_truncated:
+                continue
             nested_id = str(_get_field(data, "id")).strip()
             nested_nodes = data.get("content") or []
 

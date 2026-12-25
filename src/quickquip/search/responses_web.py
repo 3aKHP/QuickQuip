@@ -671,7 +671,8 @@ def select_directed_output(
             continue
 
         all_lines = body.splitlines()
-        if len(all_lines) > _MAX_DIRECTED_LINES_PER_SECTION:
+        section_lines_capped = len(all_lines) > _MAX_DIRECTED_LINES_PER_SECTION
+        if section_lines_capped:
             lines = all_lines[:_MAX_DIRECTED_LINES_PER_SECTION]
             any_truncated = True
         else:
@@ -686,7 +687,13 @@ def select_directed_output(
                 present_linenos.add(lnum)
                 parsed_lines.append((line_idx, lnum, m.group(2)))
 
+        max_present_lineno = max(present_linenos) if present_linenos else None
         for missing_lineno in sorted(target_linenos - present_linenos):
+            if (section_lines_capped or input_capped) and (
+                max_present_lineno is None or missing_lineno > max_present_lineno
+            ):
+                _record_local_omission("open")
+                continue
             unmet_ops.append({
                 "op": "open",
                 "reason": "endpoint_missing",
@@ -732,10 +739,11 @@ def select_directed_output(
 
         # Pass 1: Guarantee matched target lines (slicing ultra-long lines around hit).
         per_match_budget = max(24, content_budget // max(1, len(matched_positions)))
-        for line_idx, lnum, lbody, kind in matched_positions:
+        for pos_idx, (line_idx, lnum, lbody, kind) in enumerate(matched_positions):
             remaining = content_budget - ledger.current_cost()
             if remaining <= 0:
-                _record_local_omission(kind)
+                for _, _, _, rem_kind in matched_positions[pos_idx:]:
+                    _record_local_omission(rem_kind)
                 break
             full_line = lines[line_idx]
             full_cost = estimate_tokens_fn(full_line)
@@ -745,7 +753,8 @@ def select_directed_output(
             # Line too long: slice around find match or prefix for open(lineno).
             avail = min(per_match_budget, remaining - nl_cost - 4)
             if avail <= 0:
-                _record_local_omission(kind)
+                for _, _, _, rem_kind in matched_positions[pos_idx:]:
+                    _record_local_omission(rem_kind)
                 break
             sliced: str | None
             if kind == "find":

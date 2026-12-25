@@ -685,7 +685,51 @@ def test_directed_reading_linear_cost_and_deduplicated_omissions():
     assert calls < 400
     omissions = [u for u in res.unmet_operations if u["reason"] == "local_omission"]
     find_omissions = [u for u in omissions if u["op"] == "find"]
-    assert len(find_omissions) <= 1
+    assert len(find_omissions) == 1
+
+
+def test_directed_reading_open_past_local_line_cap_reports_local_omission():
+    from quickquip.search.responses_web import _MAX_DIRECTED_LINES_PER_SECTION
+
+    lines = [f"L{k}: body" for k in range(_MAX_DIRECTED_LINES_PER_SECTION + 50)]
+    doc = "Doc (https://example.org/cap)\n\ue200cite\ue202turn0view0\ue201\n" + "\n".join(lines)
+    res = select_directed_output(
+        doc,
+        {
+            "find": [{"ref_id": "turn0view0", "pattern": "body"}],
+            "open": [{"ref_id": "turn0view0", "lineno": _MAX_DIRECTED_LINES_PER_SECTION + 25}],
+        },
+        [],
+        token_budget=200,
+        estimate_tokens_fn=estimate_tokens,
+    )
+    pairs = {(u["op"], u["reason"]) for u in res.unmet_operations}
+    assert ("open", "local_omission") in pairs
+    assert ("open", "endpoint_missing") not in pairs
+
+
+def test_directed_reading_pass1_break_records_remaining_kinds():
+    lines = [
+        f"L{k}: " + ("alpha " if k == 1 else "pad" if k == 2 else "noise")
+        for k in range(5)
+    ]
+    doc = "Doc (https://example.org/k)\n\ue200cite\ue202turn0view0\ue201\n" + "\n".join(lines)
+
+    # Exact char estimator: header consumes almost all of sec_budget (32), so L1 (find)
+    # fills/exhausts remaining budget and Pass 1 breaks before L2 (open).
+    res = select_directed_output(
+        doc,
+        {
+            "find": [{"ref_id": "turn0view0", "pattern": "alpha"}],
+            "open": [{"ref_id": "turn0view0", "lineno": 2}],
+        },
+        [],
+        token_budget=80,
+        estimate_tokens_fn=lambda s: len(s),
+    )
+    pairs = {(u["op"], u["reason"]) for u in res.unmet_operations}
+    assert ("find", "local_omission") in pairs
+    assert ("open", "local_omission") in pairs
 
 
 def test_web_run_offloads_select_directed_output_to_thread(monkeypatch):

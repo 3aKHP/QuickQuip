@@ -117,6 +117,27 @@ class TiebaCrawler:
 
         await page.route("**/*", _handle_route)
 
+    async def _check_challenge_page(
+        self,
+        page: Page,
+        *,
+        label: str,
+        cause: Exception | None = None,
+    ) -> None:
+        try:
+            title = clean_text(await page.title())
+            content = clean_text(await page.content(), limit=10_000)
+            current_url = clean_text(page.url)
+        except Exception:
+            if cause is not None:
+                return
+            raise
+        if self.is_challenge_page(title, content, current_url):
+            message = f"{label} 命中百度安全验证，需要人工续签登录态"
+            if cause is not None:
+                raise TiebaLoginRequiredError(message) from cause
+            raise TiebaLoginRequiredError(message)
+
     async def load_forum_feed_data(self, page: Page, forum_keyword: str) -> dict[str, object]:
         try:
             async with page.expect_response(
@@ -128,26 +149,10 @@ class TiebaCrawler:
             raw = await response.text()
             data = json.loads(raw)
         except Exception as exc:
-            try:
-                title = clean_text(await page.title())
-                content = clean_text(await page.content(), limit=10_000)
-                current_url = clean_text(page.url)
-            except Exception:
-                pass
-            else:
-                if self.is_challenge_page(title, content, current_url):
-                    raise TiebaLoginRequiredError(
-                        f"{forum_keyword} 吧主页命中百度安全验证，需要人工续签登录态"
-                    ) from exc
+            await self._check_challenge_page(page, label=f"{forum_keyword} 吧主页", cause=exc)
             raise TiebaServiceError(f"贴吧首页接口解析失败：{exc}") from exc
 
-        title = clean_text(await page.title())
-        content = clean_text(await page.content(), limit=10_000)
-        current_url = clean_text(page.url)
-        if self.is_challenge_page(title, content, current_url):
-            raise TiebaLoginRequiredError(
-                f"{forum_keyword} 吧主页命中百度安全验证，需要人工续签登录态"
-            )
+        await self._check_challenge_page(page, label=f"{forum_keyword} 吧主页")
 
         if not isinstance(data, dict):
             raise TiebaServiceError(f"贴吧首页接口响应格式异常：{forum_keyword}")
@@ -208,6 +213,7 @@ class TiebaCrawler:
             response = await response_info.value
             data = await response.json()
         except Exception as exc:
+            await self._check_challenge_page(page, label="帖子详情页", cause=exc)
             raise TiebaServiceError(f"帖子页面加载失败或未触发详情接口：{exc}") from exc
 
         if not isinstance(data, dict):
@@ -477,26 +483,28 @@ class TiebaCrawler:
                     f"贴吧采集超时（>{crawl_timeout:.0f}s）：{forum_keyword}"
                 ) from exc
             finally:
-                if context is not None:
-                    try:
-                        await asyncio.wait_for(
-                            context.close(), timeout=_CONTEXT_CLOSE_TIMEOUT_SECONDS
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Tieba browser context close timed out or failed",
-                            exc_info=True,
-                        )
-                if playwright is not None:
-                    try:
-                        await asyncio.wait_for(
-                            playwright.stop(), timeout=_PLAYWRIGHT_STOP_TIMEOUT_SECONDS
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Tieba playwright stop timed out or failed",
-                            exc_info=True,
-                        )
+                try:
+                    if context is not None:
+                        try:
+                            await asyncio.wait_for(
+                                context.close(), timeout=_CONTEXT_CLOSE_TIMEOUT_SECONDS
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Tieba browser context close timed out or failed",
+                                exc_info=True,
+                            )
+                finally:
+                    if playwright is not None:
+                        try:
+                            await asyncio.wait_for(
+                                playwright.stop(), timeout=_PLAYWRIGHT_STOP_TIMEOUT_SECONDS
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Tieba playwright stop timed out or failed",
+                                exc_info=True,
+                            )
         finally:
             browser_lock.release()
 

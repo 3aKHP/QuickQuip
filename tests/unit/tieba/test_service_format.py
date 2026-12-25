@@ -197,3 +197,15 @@ async def test_peek_random_thread_validates_locks_and_wraps_playwright_error(
     monkeypatch.setattr(service.crawler, "collect_threads", AsyncMock(side_effect=pw_err))
     with pytest.raises(TiebaServiceError, match="Playwright 访问失败"):
         await service.peek_random_thread("测试")
+
+    # Does NOT wrap TiebaLoginRequiredError even when PLAYWRIGHT_ERROR_TYPES is RuntimeError.
+    from quickquip.tieba.errors import TiebaLoginRequiredError
+
+    monkeypatch.setattr("quickquip.tieba.service.PLAYWRIGHT_ERROR_TYPES", (RuntimeError,))
+    monkeypatch.setattr(
+        service.crawler,
+        "collect_threads",
+        AsyncMock(side_effect=TiebaLoginRequiredError("需要重新登录")),
+    )
+    with pytest.raises(TiebaLoginRequiredError, match="需要重新登录"):
+        await service.peek_random_thread("测试")

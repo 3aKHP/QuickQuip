@@ -281,6 +281,8 @@ class TiebaService:
         async with self._sync_lock:
             try:
                 threads = await self.crawler.collect_threads(target_forum, limit=5)
+            except TiebaServiceError:
+                raise
             except PLAYWRIGHT_ERROR_TYPES as exc:
                 raise TiebaServiceError(f"Playwright 访问失败：{exc}") from exc
         valid = [t for t in threads if t.cover_image_url or t.image_urls]
