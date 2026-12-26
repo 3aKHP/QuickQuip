@@ -114,7 +114,7 @@ services:
       QUICKQUIP_EGRESS_PROXY: "http://egress-proxy:3128"
       HTTP_PROXY: "http://egress-proxy:3128"
       HTTPS_PROXY: "http://egress-proxy:3128"
-      NO_PROXY: "localhost,127.0.0.1,::1,searxng"
+      NO_PROXY: "${QUICKQUIP_NO_PROXY:-localhost,127.0.0.1,::1}"
       PYTHONPATH: "/app/src"
       QUICKQUIP_MANAGED_CONTAINER: "1"
     shm_size: "1gb"
@@ -171,7 +171,7 @@ services:
       QUICKQUIP_EGRESS_PROXY: "http://egress-proxy:3128"
       HTTP_PROXY: "http://egress-proxy:3128"
       HTTPS_PROXY: "http://egress-proxy:3128"
-      NO_PROXY: "localhost,127.0.0.1,::1,searxng"
+      NO_PROXY: "${QUICKQUIP_NO_PROXY:-localhost,127.0.0.1,::1}"
       PYTHONPATH: "/app/src"
       QUICKQUIP_MANAGED_CONTAINER: "1"
     # 默认经由 Unix Domain Socket 暴露（配合 Nginx 或 SSH 隧道）；

@@ -914,8 +914,8 @@ def get_egress_proxy_url() -> str | None:
 
 def host_matches_no_proxy(host: str, port: int | None = None) -> bool:
     """Return True if ``host`` (and optional ``port``) matches ``NO_PROXY`` / ``no_proxy``."""
-    raw = os.environ.get("NO_PROXY", "") or os.environ.get("no_proxy", "")
-    if not raw.strip():
+    raw = os.environ.get("NO_PROXY", "").strip() or os.environ.get("no_proxy", "").strip()
+    if not raw:
         return False
     target_host = _normalize_unicode_dots(host).strip().strip("[]").rstrip(".").lower()
     if not target_host:

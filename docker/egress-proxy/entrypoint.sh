@@ -41,7 +41,7 @@ is_valid_ipv4() {
 is_valid_hostname() {
     h="$1"
     case "$h" in
-        ''|'_'|.*|-*|*-|*..*|*-.*|*.-*) return 1 ;;
+        ''|'_'|.*|*.|-*|*-|*..*|*-.*|*.-*) return 1 ;;
     esac
     # Only ASCII DNS / container hostname characters allowed (no wildcards, brackets, whitespace).
     printf '%s' "$h" | grep -Eq '^[A-Za-z0-9._-]+$' || return 1
@@ -49,6 +49,13 @@ is_valid_hostname() {
     if printf '%s' "$h" | grep -Eq '^[0-9.]+$'; then
         return 1
     fi
+    # Reject cloud metadata hostnames (case-insensitive) even if explicitly configured.
+    lower="$(printf '%s' "$h" | LC_ALL=C tr 'A-Z' 'a-z')"
+    case "$lower" in
+        metadata.google.internal|metadata.goog|instance-data|instance-data.ec2.internal)
+            return 1
+            ;;
+    esac
     return 0
 }
 
@@ -98,17 +105,22 @@ if [ -n "$RAW_TARGETS" ]; then
 
         if printf '%s' "$host" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
             is_valid_ipv4 "$host" || fail "invalid or blocked IPv4 target: $entry"
-            acl_line="acl allow_internal_host_${idx} dst ${host}/32"
+            {
+                # Bind both literal Host/CONNECT target and resolved destination IP so an
+                # attacker domain cannot DNS-rebind onto an allowlisted internal IPv4.
+                printf 'acl allow_internal_dom_%s dstdomain -n %s\n' "$idx" "$host"
+                printf 'acl allow_internal_host_%s dst %s/32\n' "$idx" "$host"
+                printf 'acl allow_internal_port_%s port %s\n' "$idx" "$port"
+                printf 'http_access allow localnet allow_internal_dom_%s allow_internal_host_%s allow_internal_port_%s\n' "$idx" "$idx" "$idx"
+            } >> "$RULES_FILE"
         else
             is_valid_hostname "$host" || fail "invalid hostname target: $entry"
-            acl_line="acl allow_internal_host_${idx} dstdomain ${host}"
+            {
+                printf 'acl allow_internal_host_%s dstdomain %s\n' "$idx" "$host"
+                printf 'acl allow_internal_port_%s port %s\n' "$idx" "$port"
+                printf 'http_access allow localnet allow_internal_host_%s allow_internal_port_%s\n' "$idx" "$idx"
+            } >> "$RULES_FILE"
         fi
-
-        {
-            printf '%s\n' "$acl_line"
-            printf 'acl allow_internal_port_%s port %s\n' "$idx" "$port"
-            printf 'http_access allow localnet allow_internal_host_%s allow_internal_port_%s\n' "$idx" "$idx"
-        } >> "$RULES_FILE"
 
         idx=$((idx + 1))
         [ "$has_more" -eq 1 ] || break

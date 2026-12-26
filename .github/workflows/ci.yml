@@ -97,6 +97,14 @@ jobs:
         run: python -m pip install -r requirements-dev.txt
       - name: Verify public Compose with an external OneBot endpoint
         run: python scripts/ci/verify_onebot_compose.py
+      - name: Build and verify egress proxy sidecar
+        run: |
+          docker build -t quickquip-egress-proxy-smoke ./docker/egress-proxy
+          docker run --rm --read-only --tmpfs /tmp:size=32m --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -e EGRESS_ALLOW_INTERNAL_TARGETS="searxng:8080,172.20.0.5:443" \
+            --entrypoint sh quickquip-egress-proxy-smoke -c \
+            'sed "s|exec squid -N -f \"\$OUTPUT\"|squid -k parse -f \"\$OUTPUT\"|" /usr/local/bin/entrypoint.sh | sh'
       - name: Build application smoke image
         run: >-
           docker build -f docker/Dockerfile.prod -t quickquip-qqsync-smoke

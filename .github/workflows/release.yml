@@ -5,6 +5,9 @@ on:
     tags:
       - 'v*.*.*'
 
+permissions:
+  contents: read
+
 jobs:
   tests:
     uses: ./.github/workflows/_tests.yml
@@ -120,6 +123,12 @@ jobs:
           if len(zips) != 1:
               raise SystemExit(f"Expected exactly 1 release zip, found: {zips}")
           zip_path = zips[0]
+          release_tag = os.environ["RELEASE_TAG"]
+          expected_zip_name = f"QuickQuip-{release_tag}-windows-x64.zip"
+          if zip_path.name != expected_zip_name:
+              raise SystemExit(
+                  f"Unexpected release zip name: expected {expected_zip_name}, got {zip_path.name}"
+              )
 
           checksum_text = Path("release-checksum.txt").read_text(encoding="utf-8-sig")
           match = re.search(r"Hash\s*:\s*([0-9A-Fa-f]{64})", checksum_text)
@@ -137,7 +146,6 @@ jobs:
               "project"
           ]["version"]
           expected_sha = os.environ["EXPECTED_SHA"]
-          release_tag = os.environ["RELEASE_TAG"]
           if identity.get("sha") != expected_sha:
               raise SystemExit(
                   f"Release identity SHA mismatch: expected {expected_sha}, got {identity.get('sha')}"

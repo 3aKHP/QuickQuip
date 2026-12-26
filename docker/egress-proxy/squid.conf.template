@@ -23,10 +23,16 @@ acl SSL_ports port 443
 acl Safe_ports port 80 443
 acl CONNECT method CONNECT
 
+# Unconditionally deny cloud metadata endpoints before any allowlist entries.
+acl deny_metadata_ip dst 169.254.0.0/16 100.100.100.200/32 fd00:ec2::254/128
+acl deny_metadata_host dstdomain -n metadata.google.internal metadata.goog instance-data instance-data.ec2.internal
+http_access deny deny_metadata_ip
+http_access deny deny_metadata_host
+
 # Block all non-public, loopback, link-local, metadata, multicast, and transition ranges.
 # Note: omit ::ffff:0:0/96 because Squid 6 collapses it to 0.0.0.0/0 and blocks all IPv4;
 # Squid maps IPv4-mapped IPv6 literals against the IPv4 CIDRs listed below automatically.
-acl deny_private dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4 ::1/128 fc00::/7 fe80::/10 ff00::/8 64:ff9b::/96
+acl deny_private dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4 ::/128 ::1/128 64:ff9b::/96 64:ff9b:1::/48 100::/64 2001::/32 2001:db8::/32 2002::/16 fc00::/7 fe80::/10 ff00::/8
 
 # Explicit internal allowlist entries injected from EGRESS_ALLOW_INTERNAL_TARGETS:
 # __INTERNAL_ALLOW_RULES__

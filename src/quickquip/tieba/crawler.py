@@ -7,7 +7,7 @@ import logging
 import os
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 from filelock import FileLock, Timeout
@@ -81,7 +81,21 @@ def _build_playwright_proxy() -> dict[str, str] | None:
             raise TiebaServiceError(f"贴吧代理配置不受支持：{exc}") from exc
     if not proxy_url:
         return None
-    proxy_cfg: dict[str, str] = {"server": proxy_url}
+    parsed = urlsplit(proxy_url)
+    scheme = parsed.scheme.lower()
+    if scheme == "socks5h":
+        scheme = "socks5"
+    host = parsed.hostname or ""
+    formatted_host = f"[{host}]" if ":" in host else host
+    server_netloc = f"{formatted_host}:{parsed.port}" if parsed.port is not None else formatted_host
+    proxy_cfg: dict[str, str] = {"server": f"{scheme}://{server_netloc}"}
+    if parsed.username is not None or parsed.password is not None:
+        if scheme == "socks5":
+            raise TiebaServiceError("贴吧代理配置不受支持：Chromium 不支持带认证的 SOCKS5 代理")
+        if parsed.username is not None:
+            proxy_cfg["username"] = unquote(parsed.username)
+        if parsed.password is not None:
+            proxy_cfg["password"] = unquote(parsed.password)
     bypass = os.environ.get("NO_PROXY", "").strip() or os.environ.get("no_proxy", "").strip()
     if bypass:
         proxy_cfg["bypass"] = bypass

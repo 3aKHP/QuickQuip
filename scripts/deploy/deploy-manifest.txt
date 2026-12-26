@@ -13,6 +13,7 @@ llm_about
 skills.example
 src
 docker/Dockerfile.prod
+docker/egress-proxy
 docker/searxng/settings.yml
 prod/docker-compose.yml
 scripts/maintenance/backfill_chat_archive.py

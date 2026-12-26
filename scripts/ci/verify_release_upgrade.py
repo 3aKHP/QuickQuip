@@ -134,6 +134,11 @@ def main():
                 container,
                 "--network",
                 "none",
+                *(
+                    ["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
+                    if hasattr(os, "getuid")
+                    else []
+                ),
                 "-e",
                 "QUICKQUIP_MANAGED_CONTAINER=1",
                 "-v",

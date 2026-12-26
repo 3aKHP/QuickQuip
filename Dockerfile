@@ -67,13 +67,17 @@ RUN set -eux; \
         virtualenv --no-download --no-setuptools /opt/venv; \
     fi; \
     /opt/venv/bin/python -m pip install --no-cache-dir --require-hashes -r requirements-prod.txt; \
-    /opt/venv/bin/python -m pip install --no-cache-dir setuptools==84.2.1 wheel==0.48.0; \
+    printf '%s\n' \
+        'setuptools==84.2.1 --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2' \
+        'wheel==0.48.0 --hash=sha256:3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab' \
+        > /tmp/build-deps.txt; \
+    /opt/venv/bin/python -m pip install --no-cache-dir --require-hashes --no-deps -r /tmp/build-deps.txt; \
     for pkg in virtualenv filelock distlib platformdirs; do \
         if python3 -m pip show "$pkg" >/dev/null 2>&1; then \
             python3 -m pip uninstall -y --break-system-packages "$pkg"; \
         fi; \
     done; \
-    rm -rf /root/.local/share/virtualenv /etc/pip.conf
+    rm -rf /root/.local/share/virtualenv /etc/pip.conf /tmp/build-deps.txt
 ENV VIRTUAL_ENV=/opt/venv \
     PATH="/opt/venv/bin:$PATH"
 
@@ -83,10 +87,13 @@ COPY LICENSE THIRD-PARTY-NOTICES.md ./
 COPY pyproject.toml ./
 COPY src/ src/
 COPY scripts/maintenance/backfill_chat_archive.py scripts/maintenance/backfill_record_identities.py scripts/maintenance/sync_preset_skills.py scripts/maintenance/reset_niuniu_lengths.py scripts/maintenance/
-# --no-deps --no-build-isolation: runtime and build deps already installed above.
+# --no-deps --no-build-isolation: runtime and hash-pinned build deps already installed above.
 # requirements.txt (COPY'd earlier, still present) is read by setuptools dynamic
 # deps during metadata generation, so it must remain in the image at this point.
-RUN pip install --no-deps --no-build-isolation --no-cache-dir .
+# Remove build-only setuptools/wheel immediately after installation.
+RUN set -eux; \
+    pip install --no-deps --no-build-isolation --no-cache-dir .; \
+    pip uninstall -y setuptools wheel
 # NoneBot derives plugin names relative to /app. Provide /app/plugins beside
 # the installed package so load_plugins resolves the expected module names.
 COPY src/plugins/ plugins/
@@ -96,8 +103,14 @@ COPY skills.example/ skills.example/
 COPY --from=frontend-builder /build/dist/ frontend/dist/
 
 RUN set -eux; \
-    mkdir -p /app/data /home/quickquip; \
-    chown -R quickquip:quickquip /app /home/quickquip; \
+    mkdir -p /app/data /home/quickquip \
+        /var/lib/quickquip-web /var/lib/quickquip-env-agent \
+        /run/quickquip-environment /run/quickquip-environment-write /run/quickquip-web; \
+    chown -R quickquip:quickquip /app /home/quickquip \
+        /var/lib/quickquip-web /var/lib/quickquip-env-agent \
+        /run/quickquip-environment /run/quickquip-environment-write /run/quickquip-web; \
+    chmod 2770 /var/lib/quickquip-web /var/lib/quickquip-env-agent \
+        /run/quickquip-environment /run/quickquip-environment-write /run/quickquip-web; \
     if [ -d /ms-playwright ]; then \
         chmod -R a+rX /ms-playwright; \
     fi

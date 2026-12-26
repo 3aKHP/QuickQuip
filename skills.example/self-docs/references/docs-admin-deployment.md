@@ -103,8 +103,9 @@ cp prod.example/docker-compose.yml prod/docker-compose.yml
      docker network inspect bridge --format 'QUICKQUIP_SEARXNG_BASE_URL=http://{{(index .IPAM.Config 0).Gateway}}:8888'
      ```
   3. 将最后一行命令输出的 `QUICKQUIP_SEARXNG_BASE_URL=http://...` 复制写入根目录 `.env`（替换掉原本被注释的那一行）。
+  4. 由于生产模板的 `quickquip` 与 `web-admin` 通过 `egress-proxy` 转发外部请求，请在根 `.env` 中将同一目标加入 `EGRESS_ALLOW_INTERNAL_TARGETS`（例如 `EGRESS_ALLOW_INTERNAL_TARGETS=172.17.0.1:8888`；若使用自建容器名则填写 `searxng:8080`）。只有确实需要直连绕过代理的内网目标才添加到 `QUICKQUIP_NO_PROXY`。
 
-> **原理解析**：这条 Linux Docker 路线会将 SearXNG 端口绑定在默认的 Docker 网桥网关地址上，专供同宿主机的 Bot 容器跨网桥访问（关于跨网桥访问已发布端口的原理，详见 [Docker 端口映射说明](https://docs.docker.com/engine/network/port-publishing/)）。因为使用了独立的 Compose 项目名 `quickquip-search`，后续 QuickQuip 应用发布或重启时，这个搜索服务会一直保留运行。
+> **原理解析**：这条 Linux Docker 路线会将 SearXNG 端口绑定在默认的 Docker 网桥网关地址上，专供同宿主机的 Bot 容器经 `egress-proxy` 显式白名单访问（关于跨网桥访问已发布端口的原理，详见 [Docker 端口映射说明](https://docs.docker.com/engine/network/port-publishing/)）。因为使用了独立的 Compose 项目名 `quickquip-search`，后续 QuickQuip 应用发布或重启时，这个搜索服务会一直保留运行。
 
 #### 3.3 准备人格与运维配置
 
@@ -129,11 +130,19 @@ cp prod.example/docker-compose.yml prod/docker-compose.yml
   cd frontend && pnpm install --frozen-lockfile && pnpm build
   ```
 
+随后在项目根目录准备非 root 容器（默认 UID/GID `10001:10001`）需要写入的宿主机挂载目录并设置属主（全新安装与从旧版 root 容器升级均需执行一次）：
+
+```bash
+cd /path/to/QuickQuip
+mkdir -p data config/managed skills run/web
+sudo chown -R 10001:10001 data config/managed skills run/web
+```
+
 随后进入 `prod/` 目录，依次执行构建镜像、初始化配置库、后台启动服务：
 
 ```bash
 cd /path/to/QuickQuip/prod
-docker compose --env-file ../.env build quickquip
+docker compose --env-file ../.env build quickquip egress-proxy
 docker compose --env-file ../.env run --rm --no-deps web-admin python -m quickquip.llm.config_cli init
 docker compose --env-file ../.env up -d
 ```
@@ -170,11 +179,19 @@ docker compose --env-file ../.env logs -f quickquip
 
 ### 7. 登录 Web 管理后台与首次启用 LLM
 
-Compose 启动时会同时运行同镜像的 `env-agent`、`quickquip` 和 `web-admin` 三个容器（其中 `web-admin` 内部运行 `python web_api.py` 监听 `0.0.0.0:5104`，宿主机侧仅绑定在 `127.0.0.1:5104`）。
+Compose 启动时会同时运行 `egress-proxy`、`env-agent`、`quickquip` 和 `web-admin` 四个容器（`env-agent`、`quickquip`、`web-admin` 共用同一应用镜像）。生产模板 `prod.example/docker-compose.yml` 默认让 `web-admin` 监听 Unix Domain Socket（`${QUICKQUIP_ROOT:-..}/run/web/web.sock`）；根目录自包含模板 `docker-compose.example.yml` 默认绑定宿主机回环 `127.0.0.1:5104`。
 
 #### 7.1 建立 SSH 隧道并登录后台
 
 在**自己电脑的另一个终端窗口**建立 SSH 隧道（将 `user@server` 替换为服务器账号与地址）：
+
+生产模板（UDS 方式，将 `/path/to/quickquip/run/web/web.sock` 替换为服务器实际路径）：
+
+```bash
+ssh -N -L 127.0.0.1:5104:/path/to/quickquip/run/web/web.sock user@server
+```
+
+自包含模板或回环 TCP 方式：
 
 ```bash
 ssh -N -L 5104:127.0.0.1:5104 user@server
@@ -335,7 +352,7 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 
 ### OneBot 连接与配置重载
 
-- **OneBot 连接**：按照[接入说明](onebot-adapters.md#连接-quickquip)在根 `.env` 和协议端配置 WebSocket 及令牌。修改地址、驱动或令牌后，使用新环境重建 Bot 容器，并重新核对连接。
+- **OneBot 连接**：按照[接入说明](onebot-adapters.md#连接-quickquip)在根 `.env` 和协议端配置 WebSocket 及令牌；独立 Compose 部署请按[共享内部网络步骤](onebot-adapters.md#两个独立-compose-使用共享网络)将 `quickquip` 同时保留在 `app-internal` 并加入 `onebot-shared`。修改地址、驱动或令牌后，使用新环境重建 Bot 容器，并重新核对连接。
 - **配置库共享与在线热重载机制**：
   - Bot 和 Web 共享本机的 `config/managed/config.db`。自动部署脚本会保留生产环境数据库（本地配置库和旧 TOML 由各自的配置运维流程管理），并在切换发行版目录（release）后强制重建一次应用容器，确保源码和配置挂载指向最新发行目录。
   - **LLM 配置生效方式**：Bot 启动或重启时只读取**已发布快照（Published）**；在 Web Admin“LLM 配置”页修改配置后，需点击“保存草稿”并“应用”，等待配置任务完成及 Bot 确认实际加载版本。修改模型价格等无关字段时不会断开现有的 MCP 连接；若修改了 MCP 配置，其连接状态会独立回报。
