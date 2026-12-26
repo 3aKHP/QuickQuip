@@ -61,7 +61,8 @@ def call(action, body=None):
     if not environment_management_enabled():
         raise EnvironmentError('environment_management_disabled')
     address = os.environ.get('QUICKQUIP_ENV_SOCKET')
-    if action in ('preview', 'changes'):
+    write_actions = ('preview', 'changes', 'list', 'operation', 'retry')
+    if action in write_actions or (isinstance(body, dict) and body.get('role') == 'web'):
         address = os.environ.get('QUICKQUIP_ENV_WRITE_SOCKET', address)
     if not address:
         if os.getenv('QUICKQUIP_MANAGED_CONTAINER') == '1':
@@ -131,6 +132,11 @@ def main():
                     raise EnvironmentError('Initialization belongs to agent startup')
                 if action in ('preview', 'changes') and not self.writable:
                     raise EnvironmentError('Read-only environment endpoint')
+                if not self.writable and action in ('snapshot', 'ack'):
+                    if isinstance(body, dict) and body.get('role') == 'web':
+                        raise EnvironmentError('Read-only environment endpoint')
+                    if action == 'snapshot':
+                        body = {**(body or {}), 'role': 'bot'}
                 result = store.execute(action, body)
             except Exception as exc:
                 logger.warning('Environment agent request failed (%s)', type(exc).__name__)

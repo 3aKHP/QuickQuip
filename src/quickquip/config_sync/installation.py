@@ -50,16 +50,19 @@ class Installation:
                 actual_digest, expected_digest
             ):
                 raise ConfigError("target_tampered", "Configuration target digest mismatch")
-            if isinstance(stored_digest, str) and not hmac.compare_digest(
+            if not isinstance(stored_digest, str) or not hmac.compare_digest(
                 stored_digest, expected_digest
             ):
                 raise ConfigError(
                     "target_tampered", "Prepared configuration target digest mismatch"
                 )
-        if isinstance(stored_digest, str) and not hmac.compare_digest(
-            actual_digest, stored_digest
-        ):
-            raise ConfigError("target_tampered", "Prepared configuration target was modified")
+        elif record.get("deployment") is not None or "target_digest" in record:
+            if not isinstance(stored_digest, str):
+                raise ConfigError(
+                    "target_tampered", "Prepared configuration target digest is missing"
+                )
+            if not hmac.compare_digest(actual_digest, stored_digest):
+                raise ConfigError("target_tampered", "Prepared configuration target was modified")
         return validate(target)
 
     def _name(self, operation):
@@ -272,7 +275,9 @@ class Installation:
 
     def verify(self, operation, *, running=False, timeout=150):
         with self.owned(operation) as record:
-            if record["phase"] not in ("installed", "confirmed"):
+            if record["phase"] == "confirmed":
+                return self.summary(record)
+            if record["phase"] != "installed":
                 raise ConfigError("operation_conflict", "Configuration has not been installed")
             if not (record["publish"] and running):
                 self._assert_verified(record)
@@ -392,7 +397,10 @@ class Installation:
 
     def recovered(self, operation, *, running=False):
         with self.owned(operation) as record:
-            if record["phase"] not in ("restored", "recovered"):
+            if record["phase"] == "recovered":
+                self.state.clear_maintenance(operation)
+                return self.summary(record)
+            if record["phase"] != "restored":
                 raise ConfigError("operation_conflict", "Configuration has not been restored")
             if not (running and record["publish"] and "recovery_revision" in record):
                 return self._finalize_recovered(operation, record)

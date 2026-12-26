@@ -217,6 +217,7 @@ def main(argv=None):
     parser.add_argument("--host-alias")
     parser.add_argument("--remote-dir")
     parser.add_argument("--operation")
+    parser.add_argument("--print-target-digest", action="store_true")
     args = parser.parse_args(argv)
     session = Session(args.root, host=args.host_alias, remote_dir=args.remote_dir)
     try:
@@ -225,7 +226,12 @@ def main(argv=None):
             print(mode.host, mode.remote_dir)
             return 0
         if args.action == "deploy-prepare":
-            print(prepare(session, args.mode))
+            op_id = prepare(session, args.mode)
+            if args.print_target_digest:
+                record = session.state.read("qqsync/client.json") or {}
+                print(op_id, record.get("target_digest", ""))
+            else:
+                print(op_id)
             return 0
         if args.action == "plan":
             result = public_preview(session.preview(args.mode))

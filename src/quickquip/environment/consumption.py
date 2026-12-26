@@ -323,6 +323,7 @@ def build_directory(root, documents, legacy_rows, warning_for_name=None,
                     references=None, mode_for=None, *, values=None, deleted=(),
                     managed=(), example_names=()):
     from quickquip.environment.catalog import CATALOG, fixed_usages
+    from quickquip.environment.store import is_blocked_variable
 
     root = Path(root)
     warning_for_name = warning_for_name or (lambda name: '')
@@ -403,7 +404,9 @@ def build_directory(root, documents, legacy_rows, warning_for_name=None,
             definition['conflict'] = True
         entry['definition'] = definition
         active = present and not deletion_marker
-        if active:
+        if is_blocked_variable(name):
+            allowed = []
+        elif active:
             allowed = ['replace', 'empty', 'delete']
         elif catalog_entry is not None and catalog_entry['internal']:
             allowed = []

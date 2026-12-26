@@ -11,6 +11,7 @@ Action="${4:?action required}"
 Target="${5:-}"
 ConfigSync=${CONFIG_SYNC:-off}
 SyncOperation=${SYNC_OPERATION:-}
+SyncTargetDigest=${SYNC_TARGET_DIGEST:-}
 ConfigSyncProtocol=${CONFIG_SYNC_PROTOCOL:-1}
 [[ "$ConfigSyncProtocol" =~ ^[12]$ ]] || exit 2
 MigrateStorage=${MIGRATE_STORAGE:-0}
@@ -18,6 +19,7 @@ MigrateStorage=${MIGRATE_STORAGE:-0}
 [[ "$MigrateStorage" = 0 || ( "$ConfigSync" = off && "${SKIP_HEALTH:-0}" = 0 ) ]] || exit 2
 [[ "$ConfigSync" =~ ^(auto|push|pull|off)$ ]] || exit 2
 [[ -z "$SyncOperation" || "$SyncOperation" =~ ^[a-f0-9]{32}$ ]] || exit 2
+[[ -z "$SyncTargetDigest" || "$SyncTargetDigest" =~ ^[a-f0-9]{64}$ ]] || exit 2
 [[ "$Action" = status || "$Action" = rollback || "$ConfigSync" = off || -n "$SyncOperation" ]] || exit 2
 [[ "$Root" =~ ^/[a-zA-Z0-9_./-]+$ && "$Root" != / && "$Root" != *'/../'* ]] || exit 2
 [[ "$Id" =~ ^[0-9]{8}-[0-9]{6}-[a-f0-9]{12}$ ]] || exit 2
@@ -165,14 +167,48 @@ compose() {
 sync_rpc() {
     local release="$1"; shift
     if [ "$ConfigSyncProtocol" = 2 ]; then
+        local action="${1:-}" digest_args=()
+        if [ -n "$SyncTargetDigest" ] && [[ "$action" = bind-deployment || "$action" = stage || "$action" = candidate-commit ]]; then
+            digest_args=(--target-digest "$SyncTargetDigest")
+        fi
         compose "$release" run --rm --no-deps -T -v "$Root:/qqsync-host" \
             -e PYTHONDONTWRITEBYTECODE=1 -e QUICKQUIP_SYNC_UID="$(id -u)" -e QUICKQUIP_SYNC_GID="$(id -g)" web-admin \
-            python -m quickquip.config_sync.deployment_worker "$@" \
+            python -m quickquip.config_sync.deployment_worker "$@" "${digest_args[@]}" \
             --root /qqsync-host --application-release "$release"
     else
         compose "$release" run --rm --no-deps -T web-admin \
             python -m quickquip.config_sync.rpc "$@"
     fi
+}
+compose_has_service() {
+    local release="$1" svc="$2"
+    compose "$release" config --format json 2>/dev/null \
+        | "$Python" -c 'import json,sys
+try:
+    data = json.load(sys.stdin)
+    sys.exit(0 if sys.argv[1] in (data.get("services") or {}) else 1)
+except (ValueError, TypeError, AttributeError):
+    sys.exit(1)' "$svc"
+}
+compose_service_has_build() {
+    local release="$1" svc="$2"
+    compose "$release" config --format json 2>/dev/null \
+        | "$Python" -c 'import json,sys
+try:
+    data = json.load(sys.stdin)
+    spec = (data.get("services") or {}).get(sys.argv[1])
+    sys.exit(0 if isinstance(spec, dict) and "build" in spec else 1)
+except (ValueError, TypeError, AttributeError):
+    sys.exit(1)' "$svc"
+}
+release_services() {
+    local release="$1" svcs=(quickquip web-admin) svc
+    for svc in env-agent egress-proxy; do
+        if compose_has_service "$release" "$svc"; then
+            svcs+=("$svc")
+        fi
+    done
+    printf '%s\n' "${svcs[@]}"
 }
 verify_release() {
     local release="$1" image images
@@ -185,7 +221,9 @@ verify_release() {
     done <<< "$images"
 }
 up() {
-    compose "$1" up -d --no-build --pull never --force-recreate quickquip web-admin
+    local svcs=()
+    mapfile -t svcs < <(release_services "$1")
+    compose "$1" up -d --no-build --pull never --force-recreate "${svcs[@]}"
 }
 # Copy configuration assets into fresh inodes; existing candidate assets have priority.
 copy_configuration_assets() {
@@ -345,28 +383,61 @@ connection_health() {
         api_url="$("$Python" - "$Root/prod/sendkey.env" ONEBOT_STATUS_API_URL <<'PY'
 import os, sys
 path, wanted = sys.argv[1], sys.argv[2]
+_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
+def parse_value(raw_val, is_literal):
+    v = raw_val.lstrip()
+    if not v:
+        return ""
+    if v[0] == '"':
+        out = []
+        i = 1
+        while i < len(v):
+            ch = v[i]
+            if ch == "\\" and i + 1 < len(v):
+                nxt = v[i + 1]
+                out.append(_ESCAPES.get(nxt, "\\" + nxt))
+                i += 2
+                continue
+            if ch == '"':
+                result = "".join(out)
+                return result.replace("$$", "$") if is_literal else result
+            out.append(ch)
+            i += 1
+        return v
+    if v[0] == "'":
+        end = v.find("'", 1)
+        if end != -1:
+            result = v[1:end]
+            return result.replace("$$", "$") if is_literal else result
+        return v
+    if v.startswith("#"):
+        return ""
+    for i, ch in enumerate(v):
+        if ch == "#" and i > 0 and v[i - 1].isspace():
+            v = v[:i].rstrip()
+            break
+    else:
+        v = v.rstrip()
+    return v.replace("$$", "$") if is_literal else v
 def parse(p, key):
-    flags = os.O_RDONLY | (getattr(os, "O_NOFOLLOW", 0))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(p, flags)
     with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
         value = ""
         for raw in fh:
-            line = raw.strip()
-            if not line or line.startswith("#"):
+            line = raw.rstrip("\r\n")
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
                 continue
-            if line.startswith("export "):
-                line = line[7:].lstrip()
-            if "=" not in line:
+            if stripped.startswith("export "):
+                stripped = stripped[7:].lstrip()
+            if "=" not in stripped:
                 continue
-            k, v = line.split("=", 1)
+            k, v = stripped.split("=", 1)
             if k.strip() != key:
                 continue
-            v = v.strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-                v = v[1:-1]
-            elif " #" in v:
-                v = v.split(" #", 1)[0].rstrip()
-            value = v
+            is_literal = "quickquip:literal" in v and "#" in v
+            value = parse_value(v, is_literal)
         return value
 try:
     print(parse(path, wanted), end="")
@@ -395,10 +466,11 @@ PY
 }
 
 health() {
-    local release="$1" deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT:-150})) bad container service
+    local release="$1" deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT:-150})) bad container service svcs=()
+    mapfile -t svcs < <(release_services "$release")
     while [ "$SECONDS" -lt "$deadline" ]; do
         bad=0
-        for service in quickquip web-admin; do
+        for service in "${svcs[@]}"; do
             container="$(compose "$release" ps -q "$service")" || return 1
             [ -n "$container" ] && [ "$(docker inspect -f '{{.State.Running}}' "$container")" = true ] || bad=1
         done
@@ -594,9 +666,14 @@ if [ "$Action" = rollback ]; then
     mkdir -p "$Incoming/shared"
     mkdir -m 700 "$Backup"
     printf '[]\n' > "$Backup/index.json"
+    ServicesStopped=1
+    record_transaction
+    compose "$Prev" stop || fail "could not stop current services before rollback"
     Changed=1
+    record_transaction
     set_link current "$Target"
     Activated=1
+    record_transaction
     SkillLayout="$(compose "$Target" config --format json | "$Python" "$StateTool" skill-layout "$Root")" \
         || fail "rollback Skill mount layout could not be resolved"
     if [ "$SkillLayout" = shared ]; then
@@ -647,9 +724,14 @@ rsync -ar --chmod=D755,F644 --exclude=__pycache__ --exclude='*.pyc' \
     --exclude=/config/ --exclude=/llm_about/ \
     "${LinkDest[@]}" "$Incoming/tree/" "$Release/"
 # Copy mutable configuration trees without cross-release hardlinks so edits in release N never mutate N-1.
+MutableChmod="D755,F644"
+if [ -n "${QUICKQUIP_APP_GID:-}" ] && [ "$(id -g)" = "${QUICKQUIP_APP_GID}" ]; then
+    MutableChmod="D775,F664"
+fi
 for mutable_dir in config llm_about; do
     if [ -d "$Incoming/tree/$mutable_dir" ]; then
-        rsync -ar --chmod=D755,F644 --exclude=__pycache__ --exclude='*.pyc' \
+        rsync -ar --chmod="$MutableChmod" --exclude=__pycache__ --exclude='*.pyc' \
+            --exclude='*.egg-info' --exclude='*.dist-info' --exclude='*.pyo' \
             "$Incoming/tree/$mutable_dir/" "$Release/$mutable_dir/"
     fi
 done
@@ -678,7 +760,11 @@ if "$Python" -c 'import json,sys; sys.exit("llbot" not in json.load(sys.stdin)["
         [ "$pulled" = 1 ] || fail "LLBot pull failed before activation"
     fi
 fi
-compose "$Id" build quickquip
+BuildServices=(quickquip)
+if compose_service_has_build "$Id" egress-proxy; then
+    BuildServices+=(egress-proxy)
+fi
+compose "$Id" build "${BuildServices[@]}"
 # Version identity: deployed pyproject version + the server-side build
 # timestamp captured when the image build finishes (e.g.
 # 1.15.3-dev.2+build.20260909.065235). It is echoed into the transaction
@@ -791,6 +877,6 @@ if [ "${#ValidReleases[@]}" -gt 0 ]; then
         rm -rf -- "$target" \
             || sudo -n rm -rf -- "$target" \
             || { step "cleanup pending: $target"; continue; }
-        docker rmi "quickquip-app:$stale" >/dev/null 2>&1 || true
+        docker rmi "quickquip-app:$stale" "quickquip-egress-proxy:$stale" >/dev/null 2>&1 || true
     done < <(printf '%s\0' "${ValidReleases[@]}" | LC_ALL=C sort -zr)
 fi

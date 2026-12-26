@@ -41,6 +41,10 @@ class Compose:
                 raise ConfigError(
                     "invalid_compose", "PYTHONPATH bind mount must reside inside application"
                 )
+            if src_norm == root_norm:
+                raise ConfigError(
+                    "invalid_compose", "PYTHONPATH bind mount must not mount deployment root"
+                )
             if src_norm.is_relative_to(app_norm / "data") or src_norm.is_relative_to(
                 root_norm / "data"
             ):
@@ -54,6 +58,10 @@ class Compose:
         if not src_resolved.is_relative_to(app_resolved):
             raise ConfigError(
                 "invalid_compose", "PYTHONPATH bind mount must reside inside application"
+            )
+        if src_resolved == root_resolved:
+            raise ConfigError(
+                "invalid_compose", "PYTHONPATH bind mount must not mount deployment root"
             )
         if src_resolved.is_relative_to(app_resolved / "data") or src_resolved.is_relative_to(
             root_resolved / "data"

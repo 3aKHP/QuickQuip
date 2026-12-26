@@ -191,3 +191,47 @@ def test_host_metrics_collector_refuses_symlink_dir(tmp_path):
     )
     assert result.returncode != 0
     assert not (outside / "host_metrics.json").exists()
+
+
+def test_deploy_state_preserves_permission_error(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+
+    def deny(*args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(os, "open", deny)
+    with pytest.raises(PermissionError):
+        STATE["_read_file_and_mode_at"](root, ".env")
+
+
+def test_quote_aware_dotenv_parser_in_check_bot(tmp_path):
+    check_bot = PROJECT / "scripts/ops/check_bot.sh"
+    body = (
+        check_bot.read_text(encoding="utf-8")
+        .split("read_env_key() {", 1)[1]
+        .split("\n}\n", 1)[0]
+    )
+    fn_block = "read_env_key() {" + body + "\n}\n"
+    env_file = tmp_path / "sample.env"
+    env_file.write_text(
+        'LIT="a$$b # c" # quickquip:literal\n'
+        'HASHED="a # b" # trailing comment\n'
+        "SINGLE='literal # val' # comment\n"
+        "PLAIN=hello # inline comment\n",
+        encoding="utf-8",
+    )
+    for key, expected in (
+        ("LIT", "a$b # c"),
+        ("HASHED", "a # b"),
+        ("SINGLE", "literal # val"),
+        ("PLAIN", "hello"),
+    ):
+        proc = subprocess.run(
+            ["bash", "-c", f"{fn_block}\nread_env_key {str(env_file)!r} {key}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout == expected

@@ -94,13 +94,72 @@ def test_legacy_qqsync_peers_migrated_and_cleaned_up(tmp_path):
     assert not legacy.exists()
 
 
-def test_legacy_qqsync_preserved_when_active_operation_exists(tmp_path):
+def test_legacy_qqsync_migrates_in_flight_operation_and_scrubs_terminal(tmp_path):
     legacy = tmp_path / "data/config-sync/qqsync"
-    legacy.mkdir(parents=True)
-    (legacy / "client.json").write_text(json.dumps({"phase": "installing"}), encoding="utf-8")
+    legacy_ops = legacy / "operations"
+    legacy_ops.mkdir(parents=True)
+    active_op = "a" * 32
+    done_op = "b" * 32
+    (legacy_ops / f"{active_op}.json").write_text(
+        json.dumps({"id": active_op, "phase": "installing"}), encoding="utf-8"
+    )
+    (legacy_ops / f"{done_op}.json").write_text(
+        json.dumps(
+            {
+                "id": done_op,
+                "phase": "confirmed",
+                "target": {"files": {".env": entry(b"SECRET=leak\n")}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (legacy / "client.json").write_text(
+        json.dumps({"id": active_op, "phase": "installing"}), encoding="utf-8"
+    )
     state = State(tmp_path / "data", private=tmp_path / ".config-sync")
-    assert state.read("qqsync/peers.json", []) == []
-    assert legacy.exists()
+    assert state.read("qqsync/client.json")["id"] == active_op
+    assert state.read(f"qqsync/operations/{active_op}.json")["phase"] == "installing"
+    scrubbed = state.read(f"qqsync/operations/{done_op}.json")
+    assert scrubbed["target"]["files"][".env"]["redacted"] is True
+    assert "content" not in scrubbed["target"]["files"][".env"]
+    assert not legacy.exists()
+
+
+def test_verify_and_recovered_are_idempotent_after_secret_scrubbing(tmp_path):
+    previous = "20261025-000000-111111111111"
+    old = tmp_path / "releases" / previous
+    old.mkdir(parents=True)
+    (tmp_path / "current").symlink_to(old, target_is_directory=True)
+    (tmp_path / ".env").write_text(
+        "QUICKQUIP_DEPLOY_LOCATION=cloud\nQUICKQUIP_DEPLOY_RUNTIME=docker\nPORT=5000\n",
+        encoding="utf-8",
+    )
+    service = ConfigService(
+        tmp_path / "config/managed/config.db", config_dir=old / "config", data_dir=tmp_path / "data"
+    )
+    service.initialize()
+    receiver = Installation(tmp_path)
+    before = capture_read(receiver.layout, "published")
+    target = deepcopy(before["snapshot"])
+    target["files"][".env"] = entry(b"QUICKQUIP_DEPLOY_LOCATION=cloud\nPORT=5001\n")
+    op = uuid.uuid4().hex
+    receiver.prepare(op, before, target, publish=True)
+    receiver.install(op)
+    receiver.verify(op)
+    receiver.confirm(op)
+    # Must remain idempotent even though SECRET_FILES are now scrubbed.
+    assert receiver.verify(op)["phase"] == "confirmed"
+
+    # Recovery path must also remain idempotent after scrubbing.
+    op2 = uuid.uuid4().hex
+    before2 = capture_read(receiver.layout, "published")
+    target2 = deepcopy(before2["snapshot"])
+    target2["files"][".env"] = entry(b"QUICKQUIP_DEPLOY_LOCATION=cloud\nPORT=5002\n")
+    receiver.prepare(op2, before2, target2, publish=True)
+    receiver.install(op2)
+    receiver.restore(op2)
+    receiver.recovered(op2)
+    assert receiver.recovered(op2)["phase"] == "recovered"
 
 
 def test_installation_and_deployment_worker_reject_tampered_target(tmp_path):
@@ -139,15 +198,23 @@ def test_installation_and_deployment_worker_reject_tampered_target(tmp_path):
         worker_execute(tmp_path, previous, "bind-deployment", op, release)
     assert exc.value.code == "target_tampered"
 
-    # Also verify caller-supplied target_digest mismatch is rejected even when record is intact.
+    # Reject deployment records missing target_digest.
     record["target"] = target
+    record.pop("target_digest", None)
+    record["deployment"] = release
+    receiver.save(record)
+    with pytest.raises(ConfigError) as exc:
+        worker_execute(tmp_path, previous, "stage", op, release)
+    assert exc.value.code == "target_tampered"
+
+    # Also verify caller-supplied target_digest mismatch is rejected even when record is intact.
+    record["target_digest"] = bundle_digest(target)
     receiver.save(record)
     with pytest.raises(ConfigError) as exc:
         worker_execute(
             tmp_path, previous, "bind-deployment", op, release, target_digest="0" * 64
         )
     assert exc.value.code == "target_tampered"
-    assert bundle_digest(target) != "0" * 64
 
 
 def test_native_relaunch_ignores_untrusted_command_and_validates_root(tmp_path, monkeypatch):

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import threading
 import time
 
@@ -62,25 +63,59 @@ def is_blocked_variable(name):
     return False
 
 
-def _assert_no_symlink(path, *, label='Environment path'):
+_OS_ROOT_PREFIXES = frozenset({
+    '/', '/var', '/tmp', '/private', '/private/var', '/private/tmp',
+    '/run', '/var/run', '/usr', '/bin', '/sbin', '/lib', '/lib64',
+})
+
+
+def _assert_no_symlink(path, *, base=None, label='Environment path'):
+    """Reject symlinks on *path* and components between *base* and *path*.
+
+    Never rejects OS root prefixes such as ``/var`` / ``/tmp`` on macOS or
+    walks above *base* when *path* is inside *base*.
+    """
     current = Path(path)
+    if base is not None:
+        base_path = Path(base)
+        try:
+            rel = current.relative_to(base_path)
+        except ValueError:
+            rel = None
+        if rel is not None:
+            cursor = base_path
+            for part in rel.parts:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    raise EnvironmentError(f'{label} must not contain symbolic links')
+            return
+    cursor = current
     while True:
-        if current.is_symlink():
-            raise EnvironmentError(f'{label} must not contain symbolic links')
-        parent = current.parent
-        if parent == current:
+        if cursor.as_posix() in _OS_ROOT_PREFIXES or cursor.parent == cursor:
             break
-        current = parent
+        if cursor.is_symlink():
+            raise EnvironmentError(f'{label} must not contain symbolic links')
+        cursor = cursor.parent
 
 
-def _read_regular_bytes(path, *, label='Environment file'):
-    _assert_no_symlink(path, label=label)
+def _read_regular_bytes(path, *, base=None, label='Environment file'):
+    _assert_no_symlink(path, base=base, label=label)
+    if os.name != 'nt' and hasattr(os, 'O_NOFOLLOW'):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise EnvironmentError(f'{label} must be a regular file') from exc
+        with os.fdopen(fd, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise EnvironmentError(f'{label} must be a regular file')
+            return stream.read()
     if not path.exists():
         return None
-    if os.name != 'nt' and hasattr(os, 'O_NOFOLLOW'):
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, 'rb') as stream:
-            return stream.read()
+    if not path.is_file():
+        raise EnvironmentError(f'{label} must be a regular file')
     return path.read_bytes()
 
 
@@ -138,13 +173,35 @@ class Store:
         self._local_lock = threading.RLock()
 
     def _check_paths(self, *filenames):
-        _assert_no_symlink(self.path, label='Root environment')
-        _assert_no_symlink(self.directory, label='Environment state directory')
+        _assert_no_symlink(self.path, base=self.root, label='Root environment')
+        _assert_no_symlink(self.directory, base=self.root, label='Environment state directory')
         for name in filenames:
-            _assert_no_symlink(self.directory / name, label='Environment state file')
+            _assert_no_symlink(
+                self.directory / name, base=self.directory, label='Environment state file'
+            )
+
+    def _pending_marker_path(self):
+        return self.root / 'data/environment/active.json'
+
+    def _set_pending_marker(self):
+        marker = self._pending_marker_path()
+        if marker == self.directory / 'active.json':
+            return
+        _assert_no_symlink(marker, base=self.root, label='Environment pending marker')
+        durable_write(marker, b'{"pending": true}\n', mode=0o600)
+
+    def _clear_pending_marker(self):
+        marker = self._pending_marker_path()
+        if marker == self.directory / 'active.json':
+            return
+        if marker.exists() and not marker.is_symlink():
+            marker.unlink(missing_ok=True)
+            sync_directory(marker.parent)
 
     def _json(self, name, default):
-        raw = _read_regular_bytes(self.directory / name, label='Environment state file')
+        raw = _read_regular_bytes(
+            self.directory / name, base=self.directory, label='Environment state file'
+        )
         return json.loads(raw.decode('utf-8')) if raw is not None else default
 
     def _own(self, path):
@@ -168,7 +225,9 @@ class Store:
             # Persist the intended complete file before the metadata; repeating either
             # replacement after a crash is safe and never restores a committed old key.
             candidate_path = self.directory / 'candidate.env'
-            candidate = _read_regular_bytes(candidate_path, label='Environment candidate')
+            candidate = _read_regular_bytes(
+                candidate_path, base=self.directory, label='Environment candidate'
+            )
             if candidate is None:
                 logger.warning('Refusing environment recovery: candidate.env is missing')
                 raise EnvironmentError(
@@ -186,7 +245,7 @@ class Store:
                 raise EnvironmentError(
                     'Environment recovery candidate integrity check failed; inspect private journal'
                 )
-            current = _read_regular_bytes(self.path, label='Root environment')
+            current = _read_regular_bytes(self.path, base=self.root, label='Root environment')
             current = b'' if current is None else current
             if (hashlib.sha256(current).hexdigest() != journal['before']
                     and current != candidate):
@@ -199,9 +258,10 @@ class Store:
             (self.directory / 'active.json').unlink()
             sync_directory(self.directory)
             candidate_path.unlink(missing_ok=True)
+            self._clear_pending_marker()
 
     def _replace(self, data):
-        _assert_no_symlink(self.path, label='Root environment')
+        _assert_no_symlink(self.path, base=self.root, label='Root environment')
         before = self.path.stat() if self.path.exists() else None
         target_mode = (before.st_mode & 0o777) if before else 0o600
         owner = (
@@ -217,7 +277,7 @@ class Store:
     def _state(self):
         self._check_paths('state.json')
         state = self._json('state.json', {'salt': secrets.token_hex(32)})
-        raw = _read_regular_bytes(self.path, label='Root environment')
+        raw = _read_regular_bytes(self.path, base=self.root, label='Root environment')
         raw = b'' if raw is None else raw
         version = hmac.new(state['salt'].encode(), raw, hashlib.sha256).hexdigest()
         if state.get('version') != version:
@@ -335,7 +395,7 @@ class Store:
     def _snapshot_response(self, state, raw, body):
         managed, deleted = markers(raw.decode('utf-8'))
         values = self._values(raw, state)
-        if body.get('role') == 'bot':
+        if body.get('role') != 'web':
             values = {k: v for k, v in values.items() if k not in ADMIN_ONLY_SECRETS}
             managed = managed - ADMIN_ONLY_SECRETS
             deleted = deleted - ADMIN_ONLY_SECRETS
@@ -504,6 +564,7 @@ class Store:
             stat_info = self.path.stat()
             owner = (stat_info.st_uid, stat_info.st_gid)
         durable_write(self.directory / 'candidate.env', candidate, mode=0o600, owner=owner)
+        self._set_pending_marker()
         self._write('active.json', {
             'state': state,
             'operations': trimmed,
@@ -594,7 +655,9 @@ class Store:
             example = Path('/app/.env.example')
         example_values = (read_environment(example.read_text(encoding='utf-8'))
                           if example.exists() else {})
-        suggestions = sorted(set(example_values) - set(values))
+        suggestions = sorted(
+            name for name in set(example_values) - set(values) if not is_blocked_variable(name)
+        )
         result = {'version': state['version'], 'suggestions': suggestions,
                   'variables': [{**row, 'states': statuses[row['name']]} for row in rows],
                   'consumers': self._consumers()}

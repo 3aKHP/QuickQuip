@@ -710,7 +710,7 @@ def fixed_usages(root):
     usages = []
     for name, entry in CATALOG.items():
         for relation in entry['relations']:
-            target_name = relation.get('target_name', name)
+            target_name = relation.get('target_name') or name
             usages.append({
                 'name': name,
                 'group': entry['groups'],

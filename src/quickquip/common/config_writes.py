@@ -60,8 +60,14 @@ def _read_marker_field(path: Path, field: str, busy_message: str) -> str | None:
 
 
 def check_writable(data_dir: Path = DATA_DIR) -> None:
-    env_recovery = Path(data_dir) / "environment" / "active.json"
-    if env_recovery.exists() and _OWNER.get() != "environment":
+    env_recovery_paths = [Path(data_dir) / "environment" / "active.json"]
+    configured_env_state = os.environ.get("QUICKQUIP_ENV_STATE_DIR")
+    if configured_env_state:
+        env_recovery_paths.append(Path(configured_env_state).expanduser() / "active.json")
+    if (
+        _OWNER.get() != "environment"
+        and any(candidate.exists() for candidate in env_recovery_paths)
+    ):
         raise ConfigurationBusy(
             "Interrupted environment write; open environment management to recover"
         )

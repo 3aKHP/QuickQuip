@@ -93,3 +93,4 @@ node_modules/
 # Local configuration workspaces and generated candidates
 /.config-workspace/
 /.config-staging*/
+/.config-sync/

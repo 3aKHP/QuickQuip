@@ -4,6 +4,7 @@ import base64
 from contextlib import contextmanager
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -13,14 +14,28 @@ import uuid
 
 from filelock import FileLock
 
+from quickquip.config_sync.host_files import return_ownership
 from quickquip.configuration.inventory import SECRET_FILES
 from quickquip.llm.config_durability import durable_write, sync_directory
 from quickquip.llm.config_errors import ConfigError
 from quickquip.config_sync.bundle import digest
 
+logger = logging.getLogger(__name__)
 _QQSYNC_PREFIX = "qqsync/"
 _TERMINAL_PHASES = frozenset({"confirmed", "recovered"})
 _CLIENT_LOCK_STATE = threading.local()
+
+
+def _sync_owner() -> tuple[int, int] | None:
+    uid, gid = os.getenv("QUICKQUIP_SYNC_UID"), os.getenv("QUICKQUIP_SYNC_GID")
+    if (
+        os.name == "posix"
+        and getattr(os, "geteuid", lambda: 1)() == 0
+        and uid is not None
+        and gid is not None
+    ):
+        return (int(uid), int(gid))
+    return None
 
 
 def identifier(value: str) -> str:
@@ -62,9 +77,19 @@ def scrub_record_secrets(record):
 
 
 def _ensure_private_dir(path: Path) -> None:
+    missing = []
+    cursor = path
+    while not cursor.exists() and cursor != cursor.parent:
+        missing.append(cursor)
+        cursor = cursor.parent
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     if os.name != "nt":
         path.chmod(0o700)
+    for created in reversed(missing):
+        if os.name != "nt":
+            created.chmod(0o700)
+        return_ownership(created)
+    return_ownership(path)
 
 
 class State:
@@ -75,42 +100,63 @@ class State:
         )
         self._migrated = False
 
+    def _migrate_file(self, src: Path, dst: Path, *, scrub_terminal: bool = False) -> bool:
+        if dst.exists() or not src.is_file():
+            return False
+        if src.is_symlink():
+            logger.warning("Skipping symlinked legacy qqsync file: %s", src.name)
+            return False
+        raw = src.read_bytes()
+        if scrub_terminal:
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict) and parsed.get("phase") in _TERMINAL_PHASES:
+                    scrub_record_secrets(parsed)
+                    raw = (json.dumps(parsed, ensure_ascii=False) + "\n").encode("utf-8")
+            except (OSError, ValueError) as exc:
+                logger.warning("Legacy qqsync file parse failed (%s): %s", src.name, exc)
+        _ensure_private_dir(dst.parent)
+        durable_write(dst, raw, mode=0o600, owner=_sync_owner())
+        return True
+
     def _migrate_legacy_qqsync(self) -> None:
         if self._migrated:
             return
         self._migrated = True
         legacy_dir = self.directory / "qqsync"
-        if not legacy_dir.is_dir():
+        if not legacy_dir.is_dir() or legacy_dir.is_symlink():
             return
-        legacy_peers = legacy_dir / "peers.json"
-        target_peers = self.private_directory / "peers.json"
-        if legacy_peers.is_file() and not target_peers.exists():
-            _ensure_private_dir(self.private_directory)
-            durable_write(target_peers, legacy_peers.read_bytes(), mode=0o600)
-        has_active = False
-        legacy_client = legacy_dir / "client.json"
-        if legacy_client.is_file():
+        _ensure_private_dir(self.private_directory)
+        failed = False
+        for name, scrub in (("peers.json", False), ("client.json", True)):
             try:
-                client = json.loads(legacy_client.read_text(encoding="utf-8"))
-                if isinstance(client, dict) and client.get("phase") not in _TERMINAL_PHASES:
-                    has_active = True
-            except (OSError, ValueError):
-                has_active = True
+                self._migrate_file(
+                    legacy_dir / name, self.private_directory / name, scrub_terminal=scrub
+                )
+            except OSError as exc:
+                failed = True
+                logger.warning("Failed migrating legacy qqsync %s: %s", name, exc)
         legacy_ops = legacy_dir / "operations"
-        if not has_active and legacy_ops.is_dir():
-            for op_path in legacy_ops.glob("*.json"):
+        if legacy_ops.is_dir() and not legacy_ops.is_symlink():
+            for op_path in sorted(legacy_ops.glob("*.json")):
                 try:
-                    op = json.loads(op_path.read_text(encoding="utf-8"))
-                    if isinstance(op, dict) and op.get("phase") not in _TERMINAL_PHASES:
-                        has_active = True
-                        break
-                except (OSError, ValueError):
-                    has_active = True
-                    break
-        if not has_active:
-            shutil.rmtree(legacy_dir, ignore_errors=True)
-            if os.name != "nt" and self.directory.is_dir():
-                sync_directory(self.directory)
+                    self._migrate_file(
+                        op_path,
+                        self.private_directory / "operations" / op_path.name,
+                        scrub_terminal=True,
+                    )
+                except OSError as exc:
+                    failed = True
+                    logger.warning(
+                        "Failed migrating legacy qqsync operation %s: %s", op_path.name, exc
+                    )
+        if not failed:
+            try:
+                shutil.rmtree(legacy_dir)
+                if os.name != "nt" and self.directory.is_dir():
+                    sync_directory(self.directory)
+            except OSError as exc:
+                logger.warning("Failed removing legacy qqsync directory: %s", exc)
 
     def _resolve(self, name: str) -> tuple[Path, bool]:
         if name.startswith(_QQSYNC_PREFIX):
@@ -122,7 +168,10 @@ class State:
     def client_lock_path(self) -> Path:
         self._migrate_legacy_qqsync()
         _ensure_private_dir(self.private_directory)
-        return self.private_directory / "qqsync-client.lock"
+        lock_path = self.private_directory / "qqsync-client.lock"
+        if lock_path.exists():
+            return_ownership(lock_path)
+        return lock_path
 
     @contextmanager
     def client_lock(self, *, timeout: float = 1):
@@ -142,6 +191,7 @@ class State:
                 depths[key] -= 1
             return
         with FileLock(str(path), timeout=timeout):
+            return_ownership(path)
             depths[key] = 1
             try:
                 yield
@@ -158,8 +208,12 @@ class State:
         _ensure_private_dir(base)
         if path.parent != base:
             _ensure_private_dir(path.parent)
+        owner = _sync_owner() if is_private else None
         durable_write(
-            path, (json.dumps(value, ensure_ascii=False) + "\n").encode(), mode=0o600
+            path,
+            (json.dumps(value, ensure_ascii=False) + "\n").encode(),
+            mode=0o600,
+            owner=owner,
         )
 
     def identity(self, *, create=False):

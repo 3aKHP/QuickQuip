@@ -1,6 +1,7 @@
 """Filesystem transactions and flat-layout snapshots for the deployment runner."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -36,7 +37,7 @@ SHARED_FILES = {
     "data/tieba/storage_state.json": 0o600,
 }
 APP_SERVICES = {"quickquip", "web-admin"}
-BASELINE_SERVICES = APP_SERVICES | {"env-agent", "llbot"}
+BASELINE_SERVICES = APP_SERVICES | {"env-agent", "egress-proxy", "llbot"}
 # Deployment-root subdirectories whose bind-mounted content is shared state;
 # migration keeps their live source path. Prefix match: a mount of a data/ or
 # skills/ subdirectory is still shared state, not release-private content.
@@ -59,8 +60,12 @@ def _normalize_relative(relative: str) -> tuple[str, ...]:
 def _open_root_fd(root: Path) -> int:
     try:
         return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except PermissionError:
+        raise
     except OSError as exc:
-        raise ValueError(f"deployment root is not a real directory: {root}") from exc
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"deployment root is not a real directory: {root}") from exc
+        raise
 
 
 def _walk_parent_fd(
@@ -86,22 +91,30 @@ def _walk_parent_fd(
                     next_fd = os.open(
                         part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current_fd
                     )
-                    if hasattr(os, "fchmod"):
-                        os.fchmod(next_fd, dir_mode)
-                    if (
-                        new_owner is not None
-                        and hasattr(os, "fchown")
-                        and getattr(os, "geteuid", lambda: 1)() == 0
-                    ):
-                        os.fchown(next_fd, *new_owner)
-                    os.fsync(current_fd)
+                    try:
+                        if hasattr(os, "fchmod"):
+                            os.fchmod(next_fd, dir_mode)
+                        if (
+                            new_owner is not None
+                            and hasattr(os, "fchown")
+                            and getattr(os, "geteuid", lambda: 1)() == 0
+                        ):
+                            os.fchown(next_fd, *new_owner)
+                        os.fsync(current_fd)
+                    except BaseException:
+                        os.close(next_fd)
+                        raise
                 elif allow_missing:
                     os.close(current_fd)
                     return None
                 else:
                     raise
+            except PermissionError:
+                raise
             except OSError as exc:
-                raise ValueError(f"symlink or non-directory in path: {relative}") from exc
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"symlink or non-directory in path: {relative}") from exc
+                raise
             os.close(current_fd)
             current_fd = next_fd
         return current_fd, parts[-1]
@@ -193,8 +206,12 @@ def _read_file_and_mode_at(root: Path, relative: str) -> tuple[bytes, int] | Non
             fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
         except FileNotFoundError:
             return None
+        except PermissionError:
+            raise
         except OSError as exc:
-            raise ValueError(f"symlink not permitted: {relative}") from exc
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f"symlink not permitted: {relative}") from exc
+            raise
         with os.fdopen(fd, "rb") as stream:
             st = os.fstat(stream.fileno())
             if not stat.S_ISREG(st.st_mode):

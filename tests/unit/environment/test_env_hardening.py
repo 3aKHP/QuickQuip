@@ -35,7 +35,8 @@ def test_env_state_dir_isolates_journal_and_rejects_symlinks(tmp_path, monkeypat
     _save(store, [{"name": "EXAMPLE_KEY", "action": "replace", "value": "new"}])
     assert (state_dir / "state.json").is_file()
     assert (state_dir / "operations.json").is_file()
-    assert not (root / "data/environment").exists()
+    for leaked in ("state.json", "operations.json", "active.json", "candidate.env"):
+        assert not (root / "data/environment" / leaked).exists()
 
     # Symlink on state dir parent must be rejected.
     real_dir = tmp_path / "real"
@@ -108,12 +109,12 @@ def test_replace_non_root_skips_chown_and_root_uses_pre_replace_fchown(tmp_path,
 
     chown_calls = []
     fchown_calls = []
-    monkeypatch.setattr(os, "chown", lambda *args: chown_calls.append(args))
+    monkeypatch.setattr(os, "chown", lambda *args: chown_calls.append(args), raising=False)
     if hasattr(os, "fchown"):
-        monkeypatch.setattr(os, "fchown", lambda *args: fchown_calls.append(args))
+        monkeypatch.setattr(os, "fchown", lambda *args: fchown_calls.append(args), raising=False)
 
     # Non-root: neither chown nor fchown may be called.
-    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
     store._replace(b"PORT=8081\n")
     assert chown_calls == []
     assert fchown_calls == []
@@ -122,8 +123,10 @@ def test_replace_non_root_skips_chown_and_root_uses_pre_replace_fchown(tmp_path,
     if hasattr(os, "fchown"):
         events = []
         real_replace = os.replace
-        monkeypatch.setattr(os, "geteuid", lambda: 0)
-        monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: events.append(("fchown", uid, gid)))
+        monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+        monkeypatch.setattr(
+            os, "fchown", lambda fd, uid, gid: events.append(("fchown", uid, gid)), raising=False
+        )
         def spy_replace(src, dst):
             events.append(("replace",))
             return real_replace(src, dst)
@@ -227,14 +230,89 @@ def test_bot_snapshot_filters_admin_only_secrets(tmp_path):
         encoding="utf-8",
     )
     store = Store(tmp_path, state_dir=tmp_path / "state")
-    bot_snap = store.execute("snapshot", {"role": "bot"})
-    assert bot_snap["values"] == {"API_KEY": "keep"}
-    assert "WEB_ADMIN_PASSWORD" not in bot_snap["deleted"]
-    assert "WEB_ADMIN_SESSION_SECRET" not in bot_snap["deleted"]
+    for body in ({}, {"role": "bot"}, {"role": "unknown"}):
+        snap = store.execute("snapshot", body)
+        assert snap["values"] == {"API_KEY": "keep"}
+        assert "WEB_ADMIN_PASSWORD" not in snap["deleted"]
+        assert "WEB_ADMIN_SESSION_SECRET" not in snap["deleted"]
 
     web_snap = store.execute("snapshot", {"role": "web"})
     assert web_snap["values"]["WEB_ADMIN_PASSWORD"] == "admin-pw"
     assert web_snap["values"]["WEB_ADMIN_SESSION_SECRET"] == "session-sec"
+
+
+def test_transport_routes_web_calls_to_write_socket(tmp_path, monkeypatch):
+    import socket
+    import threading
+
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("Unix sockets unavailable")
+    ro_sock = tmp_path / "ro.sock"
+    rw_sock = tmp_path / "rw.sock"
+    monkeypatch.setenv("QUICKQUIP_ENV_MANAGEMENT_ENABLED", "true")
+    monkeypatch.setenv("QUICKQUIP_ENV_SOCKET", str(ro_sock))
+    monkeypatch.setenv("QUICKQUIP_ENV_WRITE_SOCKET", str(rw_sock))
+
+    seen = []
+
+    def serve(path, label):
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(path))
+        srv.listen(4)
+        for _ in range(2):
+            conn, _ = srv.accept()
+            with conn:
+                data = conn.recv(4096)
+                seen.append((label, json.loads(data.decode())))
+                conn.sendall(b'{"ok":true}\n')
+        srv.close()
+
+    t_ro = threading.Thread(target=serve, args=(ro_sock, "ro"), daemon=True)
+    t_rw = threading.Thread(target=serve, args=(rw_sock, "rw"), daemon=True)
+    t_ro.start()
+    t_rw.start()
+    try:
+        transport.call("snapshot", {"role": "bot"})
+        transport.call("snapshot")
+        transport.call("snapshot", {"role": "web"})
+        transport.call("list")
+    finally:
+        t_ro.join(timeout=2)
+        t_rw.join(timeout=2)
+    ro_actions = [item for item in seen if item[0] == "ro"]
+    rw_actions = [item for item in seen if item[0] == "rw"]
+    assert len(ro_actions) == 2
+    assert len(rw_actions) == 2
+    assert {item[1]["action"] for item in rw_actions} == {"snapshot", "list"}
+
+
+def test_check_writable_observes_env_state_dir_and_pending_marker(tmp_path, monkeypatch):
+    from quickquip.common.config_writes import ConfigurationBusy, check_writable
+
+    state_dir = tmp_path / "isolated-state"
+    state_dir.mkdir()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setenv("QUICKQUIP_ENV_STATE_DIR", str(state_dir))
+    (state_dir / "active.json").write_text('{"pending":true}\n', encoding="utf-8")
+    with pytest.raises(ConfigurationBusy):
+        check_writable(data_dir)
+    (state_dir / "active.json").unlink()
+    check_writable(data_dir)
+
+
+def test_blocked_variables_excluded_from_suggestions_and_directory_actions(tmp_path):
+    (tmp_path / ".env").write_text("SAFE=1\n", encoding="utf-8")
+    (tmp_path / ".env.example").write_text(
+        "SAFE=1\nLD_PRELOAD=/evil.so\nCUSTOM_KEY=ok\n", encoding="utf-8"
+    )
+    store = Store(tmp_path, state_dir=tmp_path / "state")
+    listing = store.execute("list", {"include_directory": True})
+    assert "LD_PRELOAD" not in listing["suggestions"]
+    assert "CUSTOM_KEY" in listing["suggestions"]
+    by_name = {item["name"]: item for item in listing["directory"]}
+    assert by_name["QUICKQUIP_ENV_STATE_DIR"]["allowed_actions"] == []
+    assert by_name["PIP_INDEX_URL"]["allowed_actions"] == []
 
 
 def test_transport_socket_mode_validation():

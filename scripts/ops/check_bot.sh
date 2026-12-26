@@ -16,28 +16,61 @@ read_env_key() {
     python3 - "$file" "$key" <<'PY'
 import os, sys
 path, wanted = sys.argv[1], sys.argv[2]
+_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
+def parse_value(raw_val, is_literal):
+    v = raw_val.lstrip()
+    if not v:
+        return ""
+    if v[0] == '"':
+        out = []
+        i = 1
+        while i < len(v):
+            ch = v[i]
+            if ch == "\\" and i + 1 < len(v):
+                nxt = v[i + 1]
+                out.append(_ESCAPES.get(nxt, "\\" + nxt))
+                i += 2
+                continue
+            if ch == '"':
+                result = "".join(out)
+                return result.replace("$$", "$") if is_literal else result
+            out.append(ch)
+            i += 1
+        return v
+    if v[0] == "'":
+        end = v.find("'", 1)
+        if end != -1:
+            result = v[1:end]
+            return result.replace("$$", "$") if is_literal else result
+        return v
+    if v.startswith("#"):
+        return ""
+    for i, ch in enumerate(v):
+        if ch == "#" and i > 0 and v[i - 1].isspace():
+            v = v[:i].rstrip()
+            break
+    else:
+        v = v.rstrip()
+    return v.replace("$$", "$") if is_literal else v
 def parse(p, key):
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(p, flags)
     with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
         value = ""
         for raw in fh:
-            line = raw.strip()
-            if not line or line.startswith("#"):
+            line = raw.rstrip("\r\n")
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
                 continue
-            if line.startswith("export "):
-                line = line[7:].lstrip()
-            if "=" not in line:
+            if stripped.startswith("export "):
+                stripped = stripped[7:].lstrip()
+            if "=" not in stripped:
                 continue
-            k, v = line.split("=", 1)
+            k, v = stripped.split("=", 1)
             if k.strip() != key:
                 continue
-            v = v.strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-                v = v[1:-1]
-            elif " #" in v:
-                v = v.split(" #", 1)[0].rstrip()
-            value = v
+            is_literal = "quickquip:literal" in v and "#" in v
+            value = parse_value(v, is_literal)
         return value
 try:
     print(parse(path, wanted), end="")
@@ -139,7 +172,8 @@ if [ "$ws_state" != CONNECTED ]; then
 fi
 
 # Phase 2: authenticated OneBot HTTP API check strictly on the host.
-python3 - "$REMOTE_DIR/prod/sendkey.env" "$REMOTE_DIR/.env" <<'PY'
+python3 - "$REMOTE_DIR/prod/sendkey.env" "$REMOTE_DIR/.env" "$container" <<'PY'
+import ipaddress
 import json
 import os
 import re
@@ -148,6 +182,45 @@ import subprocess
 import sys
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import ProxyHandler, Request, build_opener
+
+_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
+
+
+def parse_value(raw_val, is_literal):
+    v = raw_val.lstrip()
+    if not v:
+        return ""
+    if v[0] == '"':
+        out = []
+        i = 1
+        while i < len(v):
+            ch = v[i]
+            if ch == "\\" and i + 1 < len(v):
+                nxt = v[i + 1]
+                out.append(_ESCAPES.get(nxt, "\\" + nxt))
+                i += 2
+                continue
+            if ch == '"':
+                result = "".join(out)
+                return result.replace("$$", "$") if is_literal else result
+            out.append(ch)
+            i += 1
+        return v
+    if v[0] == "'":
+        end = v.find("'", 1)
+        if end != -1:
+            result = v[1:end]
+            return result.replace("$$", "$") if is_literal else result
+        return v
+    if v.startswith("#"):
+        return ""
+    for i, ch in enumerate(v):
+        if ch == "#" and i > 0 and v[i - 1].isspace():
+            v = v[:i].rstrip()
+            break
+    else:
+        v = v.rstrip()
+    return v.replace("$$", "$") if is_literal else v
 
 
 def parse_env(path):
@@ -161,56 +234,116 @@ def parse_env(path):
         return values
     with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
         for raw in fh:
-            line = raw.strip()
-            if not line or line.startswith("#"):
+            line = raw.rstrip("\r\n")
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
                 continue
-            if line.startswith("export "):
-                line = line[7:].lstrip()
-            if "=" not in line:
+            if stripped.startswith("export "):
+                stripped = stripped[7:].lstrip()
+            if "=" not in stripped:
                 continue
-            key, val = line.split("=", 1)
+            key, val = stripped.split("=", 1)
             key = key.strip()
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
                 continue
-            val = val.strip()
-            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-                val = val[1:-1]
-            elif " #" in val:
-                val = val.split(" #", 1)[0].rstrip()
-            values[key] = val
+            is_literal = "quickquip:literal" in val and "#" in val
+            values[key] = parse_value(val, is_literal)
     return values
 
 
-def resolve_host_url(base):
-    parsed = urlsplit(base)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("Unsupported OneBot status API URL")
-    host = parsed.hostname
+def _is_ip_or_localhost(host):
+    if host.lower() == "localhost":
+        return True
     try:
-        socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-        return base, None
-    except socket.gaierror:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _docker_container_ip(host, bot_container):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
+        return ""
+    try:
+        proc = subprocess.run(
+            [
+                "docker", "inspect",
+                "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{\"\\n\"}}{{end}}",
+                host,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                candidate = line.strip()
+                if candidate:
+                    return candidate
+    except (OSError, subprocess.SubprocessError):
         pass
-    ip = ""
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
-        try:
-            proc = subprocess.run(
-                [
-                    "docker", "inspect",
-                    "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{\"\\n\"}}{{end}}",
-                    host,
-                ],
+    if not bot_container:
+        return ""
+    try:
+        net_proc = subprocess.run(
+            ["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", bot_container],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+        if net_proc.returncode != 0:
+            return ""
+        networks = json.loads(net_proc.stdout or "{}")
+        if not isinstance(networks, dict):
+            return ""
+        for net_name in networks:
+            ps_proc = subprocess.run(
+                ["docker", "ps", "--filter", f"network={net_name}", "-q"],
                 capture_output=True,
                 text=True,
                 timeout=4,
             )
-            if proc.returncode == 0:
-                for line in proc.stdout.splitlines():
-                    candidate = line.strip()
-                    if candidate:
-                        ip = candidate
-                        break
-        except (OSError, subprocess.SubprocessError):
+            if ps_proc.returncode != 0:
+                continue
+            ids = [cid.strip() for cid in ps_proc.stdout.splitlines() if cid.strip()]
+            if not ids:
+                continue
+            insp = subprocess.run(
+                ["docker", "inspect", *ids],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if insp.returncode != 0:
+                continue
+            for item in json.loads(insp.stdout or "[]"):
+                net_info = (item.get("NetworkSettings", {}).get("Networks") or {}).get(net_name) or {}
+                aliases = net_info.get("Aliases") or []
+                labels = (item.get("Config") or {}).get("Labels") or {}
+                service = labels.get("com.docker.compose.service", "")
+                name = (item.get("Name") or "").lstrip("/")
+                if host in aliases or host == service or host == name:
+                    ip = (net_info.get("IPAddress") or "").strip()
+                    if ip:
+                        return ip
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def resolve_host_url(base, bot_container=""):
+    parsed = urlsplit(base)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Unsupported OneBot status API URL")
+    host = parsed.hostname
+    if _is_ip_or_localhost(host):
+        return base, None
+    ip = _docker_container_ip(host, bot_container)
+    if not ip:
+        try:
+            socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            return base, None
+        except socket.gaierror:
             pass
     target_host = ip or "127.0.0.1"
     if ":" in target_host and not target_host.startswith("["):
@@ -224,6 +357,7 @@ def resolve_host_url(base):
 try:
     sendkey_env = parse_env(sys.argv[1])
     root_env = parse_env(sys.argv[2])
+    bot_container = sys.argv[3] if len(sys.argv) > 3 else ""
     base = sendkey_env.get("ONEBOT_STATUS_API_URL", "")
     token = (
         sendkey_env.get("ONEBOT_STATUS_API_TOKEN")
@@ -232,7 +366,7 @@ try:
         or ""
     )
     qq_account = root_env.get("QQ_ACCOUNT", "")
-    target_url, host_header = resolve_host_url(base)
+    target_url, host_header = resolve_host_url(base, bot_container)
     opener = build_opener(ProxyHandler({}))
 
     def call(action):

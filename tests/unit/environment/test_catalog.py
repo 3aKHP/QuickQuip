@@ -123,7 +123,7 @@ def test_undefined_fixed_items_stay_out_of_legacy_variables(tmp_path):
     by_name = {item['name']: item for item in rows}
     assert 'PIP_INDEX_URL' in by_name
     assert by_name['PIP_INDEX_URL']['definition']['present'] is False
-    assert by_name['PIP_INDEX_URL']['allowed_actions'] == ['create']
+    assert by_name['PIP_INDEX_URL']['allowed_actions'] == []
     assert by_name['PYTHONPATH']['evidence_flags'].get('internal') is True
     assert by_name['PYTHONPATH']['allowed_actions'] == []
     assert 'QUICK_LOGIN_QQ' not in by_name
