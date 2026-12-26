@@ -1,36 +1,55 @@
 # Generic MCP sidecar template: wrap an upstream stdio-only MCP image with
-# mcp-proxy, exposing SSE on port 8080.
+# mcp-proxy, exposing SSE on port 8080 as a non-root user.
 #
 # Usage:
 #   1. Copy this file to docker/mcp-<your-server>.Dockerfile
-#   2. Adjust the FROM image and the upstream command after `--`
+#   2. Pin FROM to a specific upstream tag or digest and set the upstream command after `--`
 #   3. Build via docker compose or `docker build`
 #
-# Include --pass-environment in ENTRYPOINT to forward container environment
-# variables, including API credentials, to the upstream command. Set the
-# required credentials in the container environment before starting the service.
+# Security defaults:
+#   - Pin `mcp-proxy` to an exact version.
+#   - Run as dedicated non-root user `mcp` (UID/GID 10002).
+#   - Omit `--pass-environment` unless the upstream MCP server requires specific
+#     API credentials from the container environment. When needed, keep only the
+#     required credentials in that sidecar's Compose `environment:`.
+#   - Route outbound requests through `egress-proxy` via HTTP_PROXY/HTTPS_PROXY
+#     when deployed on an `internal: true` container network.
 
 # ── Pattern A: Debian-based Python venv upstream ──────────────────────────
-# FROM <upstream-image>
+# FROM <upstream-image>@sha256:<digest>
 # ARG PIP_INDEX_URL=https://pypi.org/simple
 # ARG PIP_TRUSTED_HOST=
+# ARG MCP_PROXY_VERSION=0.15.4
+# ARG MCP_UID=10002
+# ARG MCP_GID=10002
 # RUN pip install --no-cache-dir --break-system-packages \
 #     --index-url "${PIP_INDEX_URL}" \
 #     ${PIP_TRUSTED_HOST:+--trusted-host "${PIP_TRUSTED_HOST}"} \
-#     mcp-proxy
+#     "mcp-proxy==${MCP_PROXY_VERSION}" \
+#  && groupadd -g "${MCP_GID}" mcp \
+#  && useradd -u "${MCP_UID}" -g "${MCP_GID}" -m -s /usr/sbin/nologin mcp
+# USER mcp
 # EXPOSE 8080
-# ENTRYPOINT ["mcp-proxy", "--pass-environment", "--port", "8080", "--host", "0.0.0.0", \
+# ENTRYPOINT ["mcp-proxy", "--port", "8080", "--host", "0.0.0.0", \
 #             "--", "<upstream-command>"]
+# # Add "--pass-environment" only if the upstream server requires container env vars.
 
 # ── Pattern B: Alpine-based Node upstream ─────────────────────────────────
-# FROM <upstream-image>
+# FROM <upstream-image>@sha256:<digest>
 # ARG PIP_INDEX_URL=https://pypi.org/simple
 # ARG PIP_TRUSTED_HOST=
+# ARG MCP_PROXY_VERSION=0.15.4
+# ARG MCP_UID=10002
+# ARG MCP_GID=10002
 # RUN apk add --no-cache python3 py3-pip \
 #  && pip3 install --no-cache-dir --break-system-packages \
 #     --index-url "${PIP_INDEX_URL}" \
 #     ${PIP_TRUSTED_HOST:+--trusted-host "${PIP_TRUSTED_HOST}"} \
-#     mcp-proxy
+#     "mcp-proxy==${MCP_PROXY_VERSION}" \
+#  && addgroup -g "${MCP_GID}" -S mcp \
+#  && adduser -u "${MCP_UID}" -G mcp -S -D -h /home/mcp mcp
+# USER mcp
 # EXPOSE 8080
-# ENTRYPOINT ["mcp-proxy", "--pass-environment", "--port", "8080", "--host", "0.0.0.0", \
+# ENTRYPOINT ["mcp-proxy", "--port", "8080", "--host", "0.0.0.0", \
 #             "--", "<upstream-command>"]
+# # Add "--pass-environment" only if the upstream server requires container env vars.

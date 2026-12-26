@@ -32,6 +32,8 @@ from quickquip.common.http_client import (
     SafeHttpError,
     UnsafeUrlError,
     async_resolve_non_metadata_ips,
+    get_egress_proxy_url,
+    host_matches_no_proxy,
     is_cloud_metadata_hostname,
     is_cloud_metadata_ip,
     is_same_origin,
@@ -631,13 +633,29 @@ async def _validate_mcp_http_url(server_id: str, url: str) -> str:
             raise UnsafeUrlError("target host is a cloud metadata hostname")
         if is_cloud_metadata_ip(normalized.host):
             raise UnsafeUrlError("target host targets cloud metadata IP address")
-        await async_resolve_non_metadata_ips(normalized.host, normalized.effective_port)
+        egress_proxy = get_egress_proxy_url()
+        use_egress_proxy = (
+            egress_proxy is not None
+            and not host_matches_no_proxy(normalized.host, normalized.effective_port)
+        )
+        if not use_egress_proxy:
+            await async_resolve_non_metadata_ips(normalized.host, normalized.effective_port)
     except UnsafeUrlError as exc:
         raise MCPError(
             f"MCP server {server_id} URL 不受支持：{_sanitize_error_message(exc)}",
             failure_kind=MCP_FAILURE_CONFIG,
         ) from exc
     return normalized.url
+
+
+def _resolve_mcp_egress_proxy(url: str) -> str | None:
+    egress_proxy = get_egress_proxy_url()
+    if egress_proxy is None:
+        return None
+    normalized = validate_http_url(url)
+    if host_matches_no_proxy(normalized.host, normalized.effective_port):
+        return None
+    return egress_proxy
 
 
 async def _read_bounded_httpx_response(
@@ -674,11 +692,15 @@ class StreamableHttpTransport(Transport):
         if not self.config.url:
             raise MCPError(f"MCP server {self.config.id} 缺少 url")
         await _validate_mcp_http_url(self.config.id, self.config.url)
-        self._client = httpx.AsyncClient(
-            headers=self.config.headers,
-            timeout=self.config.timeout_seconds,
-            follow_redirects=False,
-        )
+        client_kwargs: dict[str, Any] = {
+            "headers": self.config.headers,
+            "timeout": self.config.timeout_seconds,
+            "follow_redirects": False,
+        }
+        egress_proxy = _resolve_mcp_egress_proxy(self.config.url)
+        if egress_proxy is not None:
+            client_kwargs["proxy"] = egress_proxy
+        self._client = httpx.AsyncClient(**client_kwargs)
 
     async def send(self, payload: dict[str, Any]) -> None:
         if self._client is None or self._closed:
@@ -785,11 +807,15 @@ class SseTransport(Transport):
             raise MCPError(f"MCP server {self.config.id} 缺少 url")
         await _validate_mcp_http_url(self.config.id, self.config.url)
 
-        self._client = httpx.AsyncClient(
-            headers=self.config.headers,
-            timeout=httpx.Timeout(self.config.timeout_seconds, read=None),
-            follow_redirects=False,
-        )
+        client_kwargs: dict[str, Any] = {
+            "headers": self.config.headers,
+            "timeout": httpx.Timeout(self.config.timeout_seconds, read=None),
+            "follow_redirects": False,
+        }
+        egress_proxy = _resolve_mcp_egress_proxy(self.config.url)
+        if egress_proxy is not None:
+            client_kwargs["proxy"] = egress_proxy
+        self._client = httpx.AsyncClient(**client_kwargs)
         self._sse_task = asyncio.create_task(self._sse_loop(), name=f"mcp-sse-{self.config.id}")
         ready_task = asyncio.create_task(self._endpoint_ready.wait())
 

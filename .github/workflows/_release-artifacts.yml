@@ -23,11 +23,11 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref || github.sha }}
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
 
@@ -39,12 +39,12 @@ jobs:
         run: python scripts/ci/release_identity.py
 
       - name: Set up pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 10.31.0
 
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .node-version
           cache: pnpm
@@ -56,8 +56,13 @@ jobs:
 
       - name: Download embedded Python 3.11
         run: |
-          curl -L -o python-embed.zip https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip
+          curl.exe -fsSL -o python-embed.zip https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download embedded Python 3.11.9" }
+          $actual = (Get-FileHash python-embed.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = "009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b"
+          if ($actual -ne $expected) { throw "Embedded Python SHA-256 mismatch: $actual" }
           7z x python-embed.zip -ostaging\python
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract embedded Python" }
 
       - name: Enable pip in embedded Python
         run: |
@@ -67,8 +72,15 @@ jobs:
             $lines = @("..") + $lines
           }
           $lines -replace '#import site', 'import site' | Set-Content $pth
-          curl -L -o staging\get-pip.py https://bootstrap.pypa.io/get-pip.py
+          curl.exe -fsSL -o staging\get-pip.py https://raw.githubusercontent.com/pypa/get-pip/3897b07008457fda1295d51757966f9190d612b1/public/get-pip.py
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download get-pip.py" }
+          $actual = (Get-FileHash staging\get-pip.py -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = "5e94c07a6edd97b0253953e677990add4f01a9ae5a56ee3ff00fbfa17156985f"
+          if ($actual -ne $expected) { throw "get-pip.py SHA-256 mismatch: $actual" }
           staging\python\python.exe staging\get-pip.py --no-warn-script-location
+          $pipExit = $LASTEXITCODE
+          Remove-Item -Force -ErrorAction SilentlyContinue staging\get-pip.py
+          if ($pipExit -ne 0) { throw "get-pip.py installation failed" }
 
       - name: Install Python dependencies
         run: staging\python\python.exe -m pip install --no-warn-script-location -r requirements.txt
@@ -77,7 +89,7 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH: "0"
 
       - name: Install pywebview (Windows-only webview)
-        run: staging\python\python.exe -m pip install --no-warn-script-location pywebview
+        run: staging\python\python.exe -m pip install --no-warn-script-location "pywebview==6.2.1"
         env:
           PIP_NO_CACHE_DIR: "1"
 
@@ -88,7 +100,7 @@ jobs:
 
       - name: Install QuickQuip project
         run: |
-          staging\python\python.exe -m pip install --no-warn-script-location "setuptools>=68" wheel
+          staging\python\python.exe -m pip install --no-warn-script-location "setuptools==84.2.1" "wheel==0.48.0"
           if ($LASTEXITCODE -ne 0) { throw "QuickQuip build dependencies installation failed" }
           # Embedded Python uses ._pth; build with the installed backend.
           staging\python\python.exe -m pip install --no-deps --no-build-isolation --no-warn-script-location .
@@ -159,7 +171,9 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH: "0"
         run: |
           verified\python\python.exe -m compileall -q verified\bot.py verified\web_api.py verified\webview_launcher.py verified\quickquip verified\plugins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           verified\python\python.exe -c "import webview; print('pywebview ok')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           verified\python\python.exe -c "from importlib.metadata import version; from pathlib import Path; from packaging.version import Version; import tomllib; expected = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']; assert Version(version('quickquip')) == Version(expected); print('QuickQuip installed version ok')"
           if ($LASTEXITCODE -ne 0) { throw "QuickQuip package version smoke test failed" }
           Push-Location verified
@@ -191,6 +205,7 @@ jobs:
             .\python\python.exe -c "from quickquip.chat.archive import ChatArchive; assert ChatArchive().stats()['messages'] == 1; print('chat archive backfill ok')"
             if ($LASTEXITCODE -ne 0) { throw "Chat archive contents smoke test failed" }
             .\python\python.exe -c "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); browser = p.chromium.launch(headless=True); browser.close(); p.stop(); print('playwright chromium ok')"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Copy-Item .env.example .env -Force
             $env:WEB_ADMIN_PASSWORD = "smoke"
             $env:WEB_ADMIN_HOST = "127.0.0.1"
@@ -237,7 +252,7 @@ jobs:
           }
 
       - name: Checkout upgrade baseline
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: v1.16.3
           path: baseline
@@ -254,7 +269,7 @@ jobs:
 
       - name: Retain Windows acceptance evidence
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-release-evidence
           path: |
@@ -266,7 +281,7 @@ jobs:
             verified/web-api-smoke.*.log
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: lazy-package
           path: QuickQuip-${{ steps.identity.outputs.label }}-windows-x64.zip
@@ -280,11 +295,11 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref || github.sha }}
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
 
@@ -295,13 +310,13 @@ jobs:
         run: python scripts/ci/release_identity.py
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Verify public Compose with an external OneBot endpoint
         run: python scripts/ci/verify_onebot_compose.py
 
       - name: Build smoke image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: ./Dockerfile
@@ -316,7 +331,7 @@ jobs:
 
       - name: Smoke test Docker image
         run: |
-          docker run --rm quickquip:smoke sh -euxc 'test -f /app/LICENSE && test -f /app/THIRD-PARTY-NOTICES.md && test -f /app/frontend/dist/index.html && test -f /app/llm_about/vocab.yaml.example && docker --version && python -m compileall -q bot.py web_api.py && python -m quickquip.llm.config_cli init && python -m quickquip.llm.config_cli validate config/llm.json.example && python -c "import quickquip, plugins, web_api"'
+          docker run --rm quickquip:smoke sh -euxc 'test "$(id -u)" -ne 0 && ! command -v docker >/dev/null 2>&1 && test -f /app/LICENSE && test -f /app/THIRD-PARTY-NOTICES.md && test -f /app/frontend/dist/index.html && test -f /app/llm_about/vocab.yaml.example && python -m compileall -q bot.py web_api.py && python -m quickquip.llm.config_cli init && python -m quickquip.llm.config_cli validate config/llm.json.example && python -c "import quickquip, plugins, web_api"'
           docker run --rm quickquip:smoke sh -euxc '
             python -c "import os, pathlib, re, sys, filelock, jieba, quickquip; assert sys.prefix == \"/opt/venv\"; assert os.environ.get(\"VIRTUAL_ENV\") == \"/opt/venv\"; m = re.search(r\"^filelock==([^\s\\\\]+)\", pathlib.Path(\"/app/requirements-prod.txt\").read_text(\"utf-8\"), re.M); assert m and filelock.__version__ == m.group(1); print(\"venv ok\", sys.prefix, filelock.__version__)"
             for py in /usr/bin/python3 /usr/local/bin/python3; do
@@ -333,7 +348,7 @@ jobs:
           docker run --rm --shm-size=1g quickquip:smoke python -c "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); browser = p.chromium.launch(headless=True, args=['--no-sandbox']); browser.close(); p.stop()"
 
       - name: Checkout upgrade baseline
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: v1.16.3
           path: baseline
@@ -350,7 +365,7 @@ jobs:
           sha256sum release-image.tar.zst > release-image.sha256
 
       - name: Retain verified image
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: verified-release-image
           compression-level: 0
@@ -363,7 +378,7 @@ jobs:
 
       - name: Retain Docker acceptance evidence
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: docker-release-evidence
           path: |

@@ -198,6 +198,10 @@ QUICKQUIP_ENV_MANAGEMENT_ENABLED=false
 | `WEB_ADMIN_SESSION_TTL_HOURS` | `168`（7 天） | 会话空闲滑动续期窗口（小时） |
 | `WEB_ADMIN_SESSION_MAX_AGE_HOURS` | `168`（7 天） | 会话绝对寿命上限（小时），自创建起超过该时长必须重新登录 |
 | `WEB_ADMIN_COOKIE_SECURE` | `auto`（可选 `auto` / `true` / `false`） | 控制是否给 Cookie 打上 `Secure` 标记（仅允许通过 HTTPS 传输） |
+| `WEB_ADMIN_UDS` | 空（未启用） | Unix Domain Socket 监听路径（如 `/run/quickquip-web/web.sock`）；生产模板默认启用 |
+| `WEB_ADMIN_UDS_MODE` | `0660` | UDS 文件权限模式 |
+| `WEB_ADMIN_ALLOWED_HOSTS` | 空 | 允许的 `Host` 列表（逗号分隔），用于反向代理主机名校验 |
+| `WEB_ADMIN_TRUSTED_PROXIES` | 空 | 可信反向代理来源列表（逗号分隔），用于解析转发头 |
 | `QUICKQUIP_ENV_MANAGEMENT_ENABLED` | `false`（可选 `true` / `false`） | 是否启用后台“环境变量”页面与运行时凭据热更新（公开 Docker 模板已在服务环境中显式设为 `"true"`，详见[环境变量管理](environment.md#启用与升级)） |
 
 > **启动与加载优先级**：`web_api.py` 启动时会自动读取根目录 `.env`（如果当前系统进程环境中已经存在同名环境变量，则进程环境变量优先）。源码安装需先在 `frontend/` 下构建前端产物，再从项目根目录运行 `python web_api.py`；修改上述启动参数后需重启进程或重新创建容器才能生效。
@@ -214,8 +218,27 @@ QUICKQUIP_ENV_MANAGEMENT_ENABLED=false
 proxy_set_header X-Forwarded-Proto $scheme;
 proxy_set_header Host $host;
 proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Forwarded-Host "";
 ```
 
+生产模板 `prod.example/docker-compose.yml` 默认通过 Unix Domain Socket（`${QUICKQUIP_ROOT:-..}/run/web/web.sock`）暴露 Web Admin，对应 Nginx 转发配置与本地 SSH 隧道命令如下：
+
+```nginx
+location /ops/ {
+    proxy_pass http://unix:/path/to/quickquip/run/web/web.sock:;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Host "";
+}
+```
+
+```bash
+ssh -N -L 127.0.0.1:5104:/path/to/quickquip/run/web/web.sock user@server
+```
+
+- **为什么清空 `X-Forwarded-Host`？**
+  清空客户端传入的 `X-Forwarded-Host` 可防止未受信任主机名覆盖校验依据，确保服务端始终使用代理显式转发的 `Host`。
 - **为什么需要 `X-Forwarded-Proto $scheme`？**
   只有传递了该 Header，`WEB_ADMIN_COOKIE_SECURE=auto` 才能识别出外部请求走的是 HTTPS，从而正确下发带 `Secure` 标记的 Cookie（如果你的站点已经明确只走 HTTPS，但暂时不方便修改 Nginx 配置补 Header，也可以直接在 `.env` 中设置 `WEB_ADMIN_COOKIE_SECURE=true`）。
 - **为什么 `X-Forwarded-For` 固定填 `$remote_addr`（不追加 `$proxy_add_x_forwarded_for`）？**

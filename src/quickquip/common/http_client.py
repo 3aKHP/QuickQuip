@@ -18,6 +18,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import ipaddress
 import json
+import os
 import re
 import socket
 import ssl
@@ -888,6 +889,106 @@ def _validate_status(
     )
 
 
+def _validate_untrusted_literal_ip(host: str) -> None:
+    """Reject non-public IP literals without performing local DNS resolution."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if parse_public_ip(host) is None:
+        raise UnsafeUrlError("target IP address is not public")
+
+
+def get_egress_proxy_url() -> str | None:
+    """Return validated ``QUICKQUIP_EGRESS_PROXY`` URL (http/https only), or None."""
+    raw = os.environ.get("QUICKQUIP_EGRESS_PROXY", "").strip()
+    if not raw:
+        return None
+    normalized = validate_proxy_url(raw)
+    if normalized.scheme not in {"http", "https"}:
+        raise UnsafeUrlError(
+            f"QUICKQUIP_EGRESS_PROXY scheme not allowed: {normalized.scheme}"
+        )
+    return normalized.url
+
+
+def host_matches_no_proxy(host: str, port: int | None = None) -> bool:
+    """Return True if ``host`` (and optional ``port``) matches ``NO_PROXY`` / ``no_proxy``."""
+    raw = os.environ.get("NO_PROXY", "") or os.environ.get("no_proxy", "")
+    if not raw.strip():
+        return False
+    target_host = _normalize_unicode_dots(host).strip().strip("[]").rstrip(".").lower()
+    if not target_host:
+        return False
+    try:
+        target_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(
+            target_host
+        )
+    except ValueError:
+        target_ip = None
+
+    for raw_entry in raw.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        if entry == "*":
+            return True
+        entry_port: int | None = None
+        entry_host = entry
+        if entry.startswith("["):
+            if "]:" in entry:
+                host_part, port_part = entry[1:].rsplit("]:", 1)
+                entry_host = host_part
+                try:
+                    entry_port = int(port_part)
+                except ValueError:
+                    continue
+            elif entry.endswith("]"):
+                entry_host = entry[1:-1]
+        elif entry.count(":") == 1 and "/" not in entry:
+            host_part, port_part = entry.rsplit(":", 1)
+            entry_host = host_part
+            try:
+                entry_port = int(port_part)
+            except ValueError:
+                continue
+
+        if entry_port is not None and port is not None and entry_port != port:
+            continue
+        if entry_port is not None and port is None:
+            continue
+
+        norm_entry = _normalize_unicode_dots(entry_host).strip().rstrip(".").lower()
+        if not norm_entry:
+            continue
+
+        if "/" in norm_entry:
+            if target_ip is None:
+                continue
+            try:
+                if target_ip in ipaddress.ip_network(norm_entry, strict=False):
+                    return True
+            except ValueError:
+                continue
+            continue
+
+        if target_ip is not None:
+            try:
+                if target_ip == ipaddress.ip_address(norm_entry):
+                    return True
+            except ValueError:
+                pass
+            continue
+
+        if norm_entry.startswith("."):
+            suffix = norm_entry[1:]
+            if target_host == suffix or target_host.endswith(norm_entry):
+                return True
+        elif target_host == norm_entry or target_host.endswith(f".{norm_entry}"):
+            return True
+    return False
+
+
 def fetch_untrusted_bytes(
     url: str,
     *,
@@ -903,7 +1004,8 @@ def fetch_untrusted_bytes(
     wall_timeout: float = DEFAULT_WALL_TIMEOUT_SECONDS,
     verify: bool | ssl.SSLContext = True,
 ) -> HttpResponse:
-    """Profile 1 (sync): fetch an untrusted public HTTP(S) URL with pinned DNS and caps."""
+    """Profile 1 (sync): fetch an untrusted public HTTP(S) URL with pinned DNS or egress proxy."""
+    egress_proxy = get_egress_proxy_url()
     current = validate_http_url(
         url,
         allowed_schemes=allowed_schemes,
@@ -916,16 +1018,27 @@ def fetch_untrusted_bytes(
     for hop in range(max_redirects + 1):
         if is_cloud_metadata_hostname(current.host):
             raise UnsafeUrlError("target host is a cloud metadata hostname")
-        pinned_ips = resolve_public_ips(current.host, current.effective_port)
         hop_timeout = _remaining_timeout(deadline, timeout)
-        transport = _build_pinned_sync_transport(current.host, pinned_ips, verify=verify)
+        if egress_proxy is not None:
+            _validate_untrusted_literal_ip(current.host)
+            client_kwargs: dict[str, Any] = {
+                "follow_redirects": False,
+                "timeout": hop_timeout,
+                "trust_env": False,
+                "proxy": egress_proxy,
+                "verify": verify,
+            }
+        else:
+            pinned_ips = resolve_public_ips(current.host, current.effective_port)
+            transport = _build_pinned_sync_transport(current.host, pinned_ips, verify=verify)
+            client_kwargs = {
+                "follow_redirects": False,
+                "timeout": hop_timeout,
+                "trust_env": False,
+                "transport": transport,
+            }
         try:
-            with httpx.Client(
-                follow_redirects=False,
-                timeout=hop_timeout,
-                trust_env=False,
-                transport=transport,
-            ) as client:
+            with httpx.Client(**client_kwargs) as client:
                 with client.stream("GET", current.url, headers=req_headers) as response:
                     if 300 <= response.status_code < 400:
                         if hop >= max_redirects:
@@ -980,7 +1093,8 @@ async def afetch_untrusted_bytes(
     wall_timeout: float = DEFAULT_WALL_TIMEOUT_SECONDS,
     verify: bool | ssl.SSLContext = True,
 ) -> HttpResponse:
-    """Profile 1 (async): fetch an untrusted public HTTP(S) URL with pinned DNS and caps."""
+    """Profile 1 (async): fetch an untrusted public HTTP(S) URL with pinned DNS or egress proxy."""
+    egress_proxy = get_egress_proxy_url()
     current = validate_http_url(
         url,
         allowed_schemes=allowed_schemes,
@@ -994,16 +1108,31 @@ async def afetch_untrusted_bytes(
             for hop in range(max_redirects + 1):
                 if is_cloud_metadata_hostname(current.host):
                     raise UnsafeUrlError("target host is a cloud metadata hostname")
-                pinned_ips = await async_resolve_public_ips(current.host, current.effective_port)
                 hop_timeout = _remaining_timeout(deadline, timeout)
-                transport = _build_pinned_async_transport(current.host, pinned_ips, verify=verify)
+                if egress_proxy is not None:
+                    _validate_untrusted_literal_ip(current.host)
+                    client_kwargs: dict[str, Any] = {
+                        "follow_redirects": False,
+                        "timeout": hop_timeout,
+                        "trust_env": False,
+                        "proxy": egress_proxy,
+                        "verify": verify,
+                    }
+                else:
+                    pinned_ips = await async_resolve_public_ips(
+                        current.host, current.effective_port
+                    )
+                    transport = _build_pinned_async_transport(
+                        current.host, pinned_ips, verify=verify
+                    )
+                    client_kwargs = {
+                        "follow_redirects": False,
+                        "timeout": hop_timeout,
+                        "trust_env": False,
+                        "transport": transport,
+                    }
                 try:
-                    async with httpx.AsyncClient(
-                        follow_redirects=False,
-                        timeout=hop_timeout,
-                        trust_env=False,
-                        transport=transport,
-                    ) as client:
+                    async with httpx.AsyncClient(**client_kwargs) as client:
                         async with client.stream("GET", current.url, headers=req_headers) as resp:
                             if 300 <= resp.status_code < 400:
                                 if hop >= max_redirects:
@@ -1433,6 +1562,8 @@ __all__ = [
     "async_resolve_non_metadata_ips",
     "async_resolve_public_ips",
     "fetch_untrusted_bytes",
+    "get_egress_proxy_url",
+    "host_matches_no_proxy",
     "is_allowed_domain",
     "is_cloud_metadata_hostname",
     "is_cloud_metadata_ip",
