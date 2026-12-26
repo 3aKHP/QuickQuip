@@ -37,6 +37,7 @@ class SSHRemote:
             text=True,
             encoding="utf-8",
             capture_output=True,
+            timeout=120,
         )
         if result.returncode:
             if result.returncode == 75:

@@ -28,6 +28,8 @@ class Deployment:
 
 def read(root, *, required=False):
     path = Path(root) / ".env"
+    if path.is_symlink():
+        raise ConfigError("invalid_deployment_mode", "Root .env must not be a symbolic link")
     values = read_environment(path.read_text(encoding="utf-8")) if path.exists() else {}
     modes = []
     for suffix, choices in (("LOCATION", ("local", "cloud")), ("RUNTIME", ("source", "docker"))):
@@ -40,7 +42,15 @@ def read(root, *, required=False):
     remote = values.get("QUICKQUIP_DEPLOY_REMOTE_DIR") or "/opt/QuickQuip"
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", host):
         raise ConfigError("invalid_deployment_mode", "Invalid SSH host alias")
-    if not re.fullmatch(r"/[A-Za-z0-9_./-]+", remote) or ".." in remote or remote == "/":
+    if (
+        not re.fullmatch(r"/[A-Za-z0-9_./-]+", remote)
+        or ".." in remote
+        or "//" in remote
+        or remote == "/"
+    ):
         raise ConfigError("invalid_deployment_mode", "Invalid remote project root")
-    result = Deployment(*modes, host, remote.rstrip("/"))
+    normalized_remote = remote.rstrip("/")
+    if not normalized_remote:
+        raise ConfigError("invalid_deployment_mode", "Invalid remote project root")
+    result = Deployment(*modes, host, normalized_remote)
     return result.require() if required else result

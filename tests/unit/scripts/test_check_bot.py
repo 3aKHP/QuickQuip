@@ -75,12 +75,20 @@ class _OneBotServer:
         self._httpd.server_close()
 
 
-def _install_docker_stub(tmp_path: Path, container_env: dict[str, str],
-                         *, running: bool = True, container_id: str = "cid-qq") -> Path:
+def _install_docker_stub(
+    tmp_path: Path,
+    container_env: dict[str, str],
+    *,
+    running: bool = True,
+    container_id: str = "cid-qq",
+    inspect_ip: str = "",
+    exec_log: Path | None = None,
+) -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     env_file = tmp_path / "container_env.json"
     env_file.write_text(json.dumps(container_env), encoding="utf-8")
+    log_path = str(exec_log) if exec_log is not None else ""
     docker = bin_dir / "docker"
     docker.write_text(
         f"#!{sys.executable}\n"
@@ -90,8 +98,16 @@ args = sys.argv[1:]
 if args[0] == "compose":
     print({container_id!r})
 elif args[0] == "inspect":
-    print({"true" if running else "false"!r})
+    if "{{{{.State.Running}}}}" in args:
+        print({"true" if running else "false"!r})
+    elif {inspect_ip!r}:
+        print({inspect_ip!r})
+    else:
+        sys.exit(1)
 elif args[0] == "exec":
+    if {log_path!r}:
+        with open({log_path!r}, "a", encoding="utf-8") as log:
+            log.write(json.dumps({{"args": args, "stdin": sys.stdin.read()}}) + "\\n")
     idx = args.index("-c")
     probe = args[idx + 1]
     url = args[idx + 2]
@@ -111,10 +127,18 @@ else:
     return bin_dir
 
 
-def _run_check(tmp_path: Path, bin_dir: Path, sendkey_lines: list[str]) -> str:
+def _run_check(
+    tmp_path: Path,
+    bin_dir: Path,
+    sendkey_lines: list[str],
+    root_env_lines: list[str] | None = None,
+) -> str:
     remote_dir = tmp_path / "remote"
     (remote_dir / "prod").mkdir(parents=True, exist_ok=True)
-    (remote_dir / ".env").write_text("", encoding="utf-8")
+    (remote_dir / ".env").write_text(
+        ("\n".join(root_env_lines) + "\n") if root_env_lines else "",
+        encoding="utf-8",
+    )
     (remote_dir / "prod/docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
     sendkey = remote_dir / "prod/sendkey.env"
     if sendkey_lines:
@@ -150,34 +174,60 @@ def test_unconfigured_without_status_api_url(tmp_path):
     assert _run_check(tmp_path, bin_dir, []) == "UNCONFIGURED"
 
 
-def test_online_and_token_precedence(tmp_path):
+def test_online_and_token_precedence_without_passing_secrets_to_container(tmp_path):
     listener, client, accepted, ws_port = _established_loopback_peer()
+    exec_log = tmp_path / "exec.jsonl"
     try:
         with _OneBotServer(expected_token="v11-secret", user_id=123456) as api:
-            bin_dir = _install_docker_stub(tmp_path, {
-                "ONEBOT_V11_WS_URLS": json.dumps([f"ws://127.0.0.1:{ws_port}/"]),
-                "ONEBOT_V11_ACCESS_TOKEN": "v11-secret",
-                "ONEBOT_ACCESS_TOKEN": "",
-                "QQ_ACCOUNT": "123456",
-            })
-            status = _run_check(tmp_path, bin_dir, [
-                f"ONEBOT_STATUS_API_URL=http://127.0.0.1:{api.port}",
-            ])
+            bin_dir = _install_docker_stub(
+                tmp_path,
+                {
+                    "ONEBOT_V11_WS_URLS": json.dumps([f"ws://127.0.0.1:{ws_port}/"]),
+                },
+                exec_log=exec_log,
+            )
+            status = _run_check(
+                tmp_path,
+                bin_dir,
+                [f"ONEBOT_STATUS_API_URL=http://127.0.0.1:{api.port}"],
+                root_env_lines=[
+                    "ONEBOT_V11_ACCESS_TOKEN=v11-secret",
+                    "ONEBOT_ACCESS_TOKEN=",
+                    "QQ_ACCOUNT=123456",
+                ],
+            )
             assert status == "ONLINE"
             assert api.seen_tokens == ["Bearer v11-secret", "Bearer v11-secret"]
 
         with _OneBotServer(expected_token="override-secret", user_id=123456) as api:
-            bin_dir = _install_docker_stub(tmp_path, {
-                "ONEBOT_WS_URLS": json.dumps([f"ws://127.0.0.1:{ws_port}/"]),
-                "ONEBOT_V11_ACCESS_TOKEN": "v11-secret",
-                "ONEBOT_ACCESS_TOKEN": "base-secret",
-            })
-            status = _run_check(tmp_path, bin_dir, [
-                f"ONEBOT_STATUS_API_URL=http://127.0.0.1:{api.port}",
-                "ONEBOT_STATUS_API_TOKEN=override-secret",
-            ])
+            bin_dir = _install_docker_stub(
+                tmp_path,
+                {
+                    "ONEBOT_WS_URLS": json.dumps([f"ws://127.0.0.1:{ws_port}/"]),
+                },
+                exec_log=exec_log,
+            )
+            status = _run_check(
+                tmp_path,
+                bin_dir,
+                [
+                    f"ONEBOT_STATUS_API_URL=http://127.0.0.1:{api.port}",
+                    "ONEBOT_STATUS_API_TOKEN=override-secret",
+                ],
+                root_env_lines=[
+                    "ONEBOT_V11_ACCESS_TOKEN=v11-secret",
+                    "ONEBOT_ACCESS_TOKEN=base-secret",
+                ],
+            )
             assert status == "ONLINE"
             assert api.seen_tokens == ["Bearer override-secret", "Bearer override-secret"]
+        exec_entries = [json.loads(line) for line in exec_log.read_text().splitlines()]
+        assert exec_entries
+        for entry in exec_entries:
+            assert "-i" not in entry["args"]
+            assert entry["stdin"] == ""
+            assert "override-secret" not in " ".join(entry["args"])
+            assert "v11-secret" not in " ".join(entry["args"])
     finally:
         for sock in (client, accepted, listener):
             sock.close()
@@ -201,12 +251,16 @@ def test_offline_conditions(tmp_path, server_kwargs, qq_account, connect_ws, exp
         with _OneBotServer(expected_token="tok", **server_kwargs) as api:
             bin_dir = _install_docker_stub(tmp_path, {
                 "ONEBOT_WS_URLS": json.dumps([f"ws://127.0.0.1:{ws_port}/"]),
-                "ONEBOT_ACCESS_TOKEN": "tok",
-                "QQ_ACCOUNT": qq_account,
             })
-            status = _run_check(tmp_path, bin_dir, [
-                f"ONEBOT_STATUS_API_URL=http://127.0.0.1:{api.port}",
-            ])
+            status = _run_check(
+                tmp_path,
+                bin_dir,
+                [
+                    f"ONEBOT_STATUS_API_URL=http://127.0.0.1:{api.port}",
+                    "ONEBOT_STATUS_API_TOKEN=tok",
+                ],
+                root_env_lines=[f"QQ_ACCOUNT={qq_account}"],
+            )
             assert status == expected
     finally:
         for sock in (client, accepted, listener):
@@ -219,19 +273,38 @@ def test_unknown_on_reverse_ws_or_auth_failure(tmp_path):
         with _OneBotServer(expected_token="right-token", user_id=123456) as api:
             bin_dir = _install_docker_stub(tmp_path, {
                 "ONEBOT_WS_URLS": "[]",
-                "ONEBOT_ACCESS_TOKEN": "right-token",
             })
-            assert _run_check(tmp_path, bin_dir, [
-                f"ONEBOT_STATUS_API_URL=http://127.0.0.1:{api.port}",
-            ]) == "UNKNOWN"
+            assert _run_check(
+                tmp_path,
+                bin_dir,
+                [
+                    f"ONEBOT_STATUS_API_URL=http://127.0.0.1:{api.port}",
+                    "ONEBOT_STATUS_API_TOKEN=right-token",
+                ],
+            ) == "UNKNOWN"
 
             bin_dir = _install_docker_stub(tmp_path, {
                 "ONEBOT_WS_URLS": json.dumps([f"ws://127.0.0.1:{ws_port}/"]),
-                "ONEBOT_ACCESS_TOKEN": "wrong-token",
             })
-            assert _run_check(tmp_path, bin_dir, [
-                f"ONEBOT_STATUS_API_URL=http://127.0.0.1:{api.port}",
-            ]) == "UNKNOWN"
+            assert _run_check(
+                tmp_path,
+                bin_dir,
+                [
+                    f"ONEBOT_STATUS_API_URL=http://127.0.0.1:{api.port}",
+                    "ONEBOT_STATUS_API_TOKEN=wrong-token",
+                ],
+            ) == "UNKNOWN"
     finally:
         for sock in (client, accepted, listener):
             sock.close()
+
+
+def test_sendkey_env_is_never_shell_evaluated(tmp_path):
+    pwned = tmp_path / "pwned"
+    bin_dir = _install_docker_stub(tmp_path, {})
+    status = _run_check(tmp_path, bin_dir, [
+        f"SENDKEY=$(touch {pwned})",
+        f"SERVER3_URL=`touch {pwned}`",
+    ])
+    assert status == "UNCONFIGURED"
+    assert not pwned.exists()

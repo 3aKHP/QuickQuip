@@ -15,7 +15,7 @@ def start(role):
         try:
             call('initialize')
             runtime_environment.start(
-                lambda: call('snapshot'), lambda body: call('ack', body), role
+                lambda: call('snapshot', {'role': role}), lambda body: call('ack', body), role
             )
             return
         except (OSError, EnvironmentError):

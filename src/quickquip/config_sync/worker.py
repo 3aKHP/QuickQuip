@@ -11,6 +11,7 @@ from filelock import Timeout
 
 from quickquip.common.config_writes import ConfigurationBusy, check_writable
 from quickquip.config_sync import capture
+from quickquip.config_sync.host_files import restore_runtime_tree
 from quickquip.config_sync.installation import Installation
 from quickquip.config_sync.native import Native
 from quickquip.configuration.deployment import read as deployment_mode
@@ -20,6 +21,13 @@ from quickquip.configuration.inventory import MAX_TOTAL_BYTES
 
 def execute(root, action, body):
     installation = Installation(root, release=body.get("release"))
+    try:
+        return _execute_with_installation(installation, root, action, body)
+    finally:
+        restore_runtime_tree(installation.root)
+
+
+def _execute_with_installation(installation, root, action, body):
     if action == "capture":
         check_writable(installation.root / "data")
         result = capture.read(installation.layout, body.get("source", "draft"))
@@ -54,6 +62,8 @@ def execute(root, action, body):
         options = {"environment": body.get("environment")}
         if action == "install":
             options["hot"] = body.get("hot", False)
+            if "target_digest" in body:
+                options["target_digest"] = body.get("target_digest")
         return getattr(installation, action)(body["operation"], **options)
     if action in ("verify", "recovered"):
         return getattr(installation, action)(body["operation"], running=body.get("running", False))

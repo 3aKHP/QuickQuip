@@ -18,6 +18,7 @@ EnvSource=server
 EnvSourceExplicit=0
 ConfigPlan=0
 SyncOperation=""
+SyncTargetDigest=""
 SyncPython=""
 Note=""
 
@@ -159,11 +160,12 @@ if [ "$Mode" = deploy ] || [ "$Mode" = migrate ]; then
     fi
     command -v rsync >/dev/null || die "local rsync required"
     if [ "$ConfigSync" != off ]; then
-        SyncOperation="$("$SyncPython" -m quickquip.config_sync.deployment deploy-prepare --root "$PWD" --mode "$ConfigSync" --host-alias "$HostAlias" --remote-dir "$RemoteDir")" || die "configuration preparation failed; inspect sync status"
+        SyncPrep="$("$SyncPython" -m quickquip.config_sync.deployment deploy-prepare --root "$PWD" --mode "$ConfigSync" --host-alias "$HostAlias" --remote-dir "$RemoteDir" --print-target-digest)" || die "configuration preparation failed; inspect sync status"
+        read -r SyncOperation SyncTargetDigest <<< "$SyncPrep"
         [[ "$SyncOperation" =~ ^[a-f0-9]{32}$ ]] || die "invalid synchronization operation"
+        [[ -z "$SyncTargetDigest" || "$SyncTargetDigest" =~ ^[a-f0-9]{64}$ ]] || die "invalid synchronization target digest"
         EnvSource=sync
-        printf 'Configuration operation: %s
-' "$SyncOperation"
+        printf 'Configuration operation: %s\n' "$SyncOperation"
     fi
 fi
 
@@ -188,7 +190,7 @@ if [ "$Mode" = deploy ] || [ "$Mode" = migrate ]; then
 fi
 EncodedNote="$(printf '%s' "$Note" | base64 | tr -d '\r\n')"
 ssh "${ssh_args[@]}" "$HostAlias" \
-    "DEPLOY_VERSION='$Version' DEPLOY_NOTE_B64='$EncodedNote' DETACH=1 MIGRATE_STORAGE=$MigrateStorage SKIP_HEALTH=$SkipHealth ENV_SOURCE='$EnvSource' CONFIG_SYNC_PROTOCOL=2 CONFIG_SYNC='$ConfigSync' SYNC_OPERATION='$SyncOperation' bash '$Incoming/remote-deploy-v4.sh' '$RemoteDir' '$Id' '$KeepReleases' '$Mode' '$ReleaseId'" \
+    "DEPLOY_VERSION='$Version' DEPLOY_NOTE_B64='$EncodedNote' DETACH=1 MIGRATE_STORAGE=$MigrateStorage SKIP_HEALTH=$SkipHealth ENV_SOURCE='$EnvSource' CONFIG_SYNC_PROTOCOL=2 CONFIG_SYNC='$ConfigSync' SYNC_OPERATION='$SyncOperation' SYNC_TARGET_DIGEST='$SyncTargetDigest' bash '$Incoming/remote-deploy-v4.sh' '$RemoteDir' '$Id' '$KeepReleases' '$Mode' '$ReleaseId'" \
     || die "launch uncertain; inspect $RemoteDir/.deploy/$Id.log and .exit before retrying"
 Log="$RemoteDir/.deploy/$Id.log"
 ExitFile="$RemoteDir/.deploy/$Id.exit"
