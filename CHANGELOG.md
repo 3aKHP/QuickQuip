@@ -6,6 +6,35 @@
 
 （暂无）
 
+## [1.17.5] - 2026-12-26
+
+本版为 **v1.17「分层工坊／能力编排更新」** 第五个累积维护版本，聚焦 **非 root 容器底座与独立命名卷隔离、Web Admin Unix Socket 与反代头／Host 白名单加固、生产级容器出站代理（Egress Proxy）、`env-agent`／`config_sync`／宿主机脚本边界收口、CI 与发行供应链固定，以及引用纯文字转发占位修复**。
+
+> [!IMPORTANT]
+> **从 `1.17.4` 升级至 `1.17.5` 包含 Docker 容器用户、命名卷、网络隔离与 Web Admin 访问边界升级；升级前请先停服并备份 `.env`、`config/`、`data/`、Compose 文件及宿主机反代配置。** Windows 懒人包与本地源码部署保持原有目录与 TCP 监听兼容，仅需留意下方第 3 项的 Host 白名单与反代头说明。
+>
+> 1. **容器切换为非 root 用户（`10001:10001`）并移除内置 Docker CLI**：`Dockerfile` 与 `docker/Dockerfile.prod` 以 `USER quickquip`（默认 `10001:10001`，可通过 `QUICKQUIP_APP_UID`／`QUICKQUIP_APP_GID` 覆写）运行并启用 `cap_drop: [ALL]`、`no-new-privileges:true` 与 `stop_grace_period: 35s`。升级存量 Docker 部署前须执行一次目录属主对齐（`chown -R 10001:10001 data config config/managed llm_about skills run/web`），`env-agent` 则以宿主机 `.env` 属主与共享应用组（默认 `1000:10001`）配合 `network_mode: none` 运行。
+> 2. **独立私有卷与宿主机 `.config-sync/` 隔离**：Compose 模板新增 `web-admin-state`（`QUICKQUIP_WEB_ADMIN_STATE_DIR=/var/lib/quickquip-web`，隔离 `web_admin_sessions.db`、`audit.db`、`tmp/skill-import` 与 `0o600` HMAC 会话密钥；首次启动自动从旧 `data/audit.db` 只读迁移审计日志）与 `env-agent-state`（`QUICKQUIP_ENV_STATE_DIR=/var/lib/quickquip-env-agent`）；`qqsync` 同步日志迁至宿主机 `.config-sync/`（已加入 `.gitignore`／`.dockerignore`）并在终态自动剥离涉密文件明文。升级后既有 Web Admin 登录会话需重新登录一次。
+> 3. **Web Admin Unix Socket、Host 白名单与可信反代头**：
+>    - `prod.example/docker-compose.yml` 默认将 `web-admin` 切换为 Unix Socket（`WEB_ADMIN_UDS=/run/quickquip-web/web.sock`），宿主机 Nginx 改配 `proxy_pass http://unix:<root>/run/web/web.sock:;` 并添加 `proxy_set_header X-Forwarded-Host "";`，本地排障可使用 `ssh -N -L 127.0.0.1:5104:<root>/run/web/web.sock <host>`；`docker-compose.example.yml`、Windows 懒人包与本地源码继续默认 TCP 回环监听。
+>    - 新增 `WEB_ADMIN_ALLOWED_HOSTS` 防 DNS 重绑定中间件，未配置时默认仅放行 `localhost`、`127.0.0.1` 与 `[::1]`（任意端口）；通过公网域名反代访问的部署须显式配置 `WEB_ADMIN_ALLOWED_HOSTS=<域名>,localhost,127.0.0.1,[::1]`。使用 TCP 反代时须配置 `WEB_ADMIN_TRUSTED_PROXIES`（如 `127.0.0.1,::1`）才会采信 `X-Forwarded-For`／`X-Forwarded-Proto`。
+> 4. **内部隔离网络与 Egress Proxy Sidecar**：Compose 模板将业务容器收敛至 `app-internal`（`internal: true`），所有外网 HTTP／HTTPS、MCP 与贴吧 Playwright 出站经只读非 root `egress-proxy` sidecar 转发并在 DNS 解析后拦截私网、环回、CGNAT、云元数据与 IPv6 过渡段。如需访问部署在同一宿主或外部网络上的 SearXNG、内部 API 或 MCP 端点，须在 `egress-proxy` 显式配置 `EGRESS_ALLOW_INTERNAL_TARGETS`（逗号分隔 `host:port`）；OneBot 协议端可通过独立 `--internal` 共享网络与 `quickquip` 互通。源码构建时需同步构建 `quickquip` 与 `egress-proxy`。
+> 5. **回退说明**：本版不引入不兼容的数据库 Schema 变更；如需回退至 `1.17.4`，恢复升级前备份的 Compose 文件与反代配置、切回 `1.17.4` 镜像即可（`data/audit.db` 旧库在迁移时原样保留）。
+
+### 安全
+
+- **非 root 容器底座、生产级 Egress Proxy Sidecar 与供应链固定**：应用镜像（`Dockerfile` 与 `docker/Dockerfile.prod`）移除内置 Docker CLI 并切换至非 root 用户 `quickquip`（`10001:10001`，镜像内预建 `2770` 命名卷目标目录），构建期 `setuptools`／`wheel` 按 SHA-256 哈希校验并在安装后卸载、清理生产镜像残留 `/etc/pip.conf`；Compose 模板全面启用 `cap_drop: [ALL]`、`no-new-privileges:true`、`stop_grace_period: 35s`、`pids_limit` 与日志轮转、`env-agent` 断网（`network_mode: none`）与双套接字健康检查、Bot 环境显式置空 `WEB_ADMIN_PASSWORD`、构建参数与 `.env` 脱钩，并新增 Alpine + Squid 6 非 root 只读 `egress-proxy` sidecar（内置云元数据前置阻断、`dst -n` 字面量 IPv4 防 DNS 重绑定及全量私网／过渡段 ACL）与 `internal: true` 内部网；应用层为 `http_client`、SearXNG、MCP HTTP／SSE（含 `ModernHttpSession`）与贴吧 Playwright 补齐显式 `QUICKQUIP_EGRESS_PROXY` 代理分支（未配置时保持直连与本地 DNS 钉选）；全仓 GitHub Actions 锁定至 40 位提交 SHA 并补齐最小权限、Windows 懒人包 SHA-256 校验与发行产物完整性核验，加固 `mcp-example.Dockerfile.example` 并修正 `searxng` 只读配置挂载。
+- **Web Admin Unix Socket、独占状态卷与反代头／Host 加固**：新增 Unix Domain Socket 监听（`WEB_ADMIN_UDS`／`WEB_ADMIN_UDS_MODE`，在受限 `umask` 下预绑定并在优雅 `SIGTERM` 时清理套接字）与独占状态目录（`QUICKQUIP_WEB_ADMIN_STATE_DIR`），将会话库、审计库、Skill 导入暂存目录与自动生成的 `0o600` HMAC-SHA256 会话签名密钥与 Bot 共享 `data/` 隔离（`AuditLogger` 补齐首次迁移锁、WAL 与异常隔离）；新增 `WEB_ADMIN_ALLOWED_HOSTS` 中间件防范 DNS 重绑定、禁用 Uvicorn 默认反代头改写并收紧 `X-Forwarded-For`（多头右向严格 IP 校验、拦截 IPv6 `%zone` 与 UDS 空客户端兼容）、`X-Forwarded-Proto` 与 `Host` 校验，修正 `/ops` 无斜杠相对重定向，并为 `/ops/api/*` 补充 `Cache-Control: no-store` 与登录限流线程锁。
+- **`env-agent`、配置同步与宿主机脚本边界加固**：`env-agent` 新增独立状态目录（`QUICKQUIP_ENV_STATE_DIR`）、`candidate_sha256` 恢复核验、边界符号链接拦截、跨 UID `0660` 套接字模式与服务端危险构建／执行环境变量黑名单（后台面板同步标示只读），并在只读套接字边界强制剥离管理密钥；`config_sync` 将含 `.env`／`prod/sendkey.env` 的同步日志迁出容器共享卷至宿主机独占 `.config-sync/`（终态自动剥离密文并保持 `verify()`／`recovered()` 幂等）、端到端校验目标摘要、`Native._relaunch()` 改用受信任固定入口命令、一次性辅助容器启用 `--network none` 与双域属主归还（`restore_runtime_tree()`）；运维与部署脚本废除 `source prod/sendkey.env` 改用引号感知纯数据解析、`check_bot.sh` 改为容器零令牌探活加宿主机直连 OneBot HTTP API、`cron_check_bot.sh` 消除命令行参数凭据与 `/tmp` 固定标记、`deploy-state.py` 与 `host_metrics_collector.py` 改用 `O_NOFOLLOW` 目录描述符遍历防符号链接 TOCTOU，并在 `remote-deploy-v4.sh` 中前置停服、解除可写配置跨版本硬链接、兼容 `WEB_ADMIN_UDS` 探活与 `egress-proxy` 启停。
+
+### 修复
+
+- **修复引用纯文字合并转发无正文时的输入占位**：修复引用或转发纯文字合并转发消息且未输入额外文字时，模型输入末尾被误标为 `[图片消息]` 导致模型误判缺图的问题；无当前消息图片的空正文发言现在按实际载荷使用准确的引用／转发占位。
+
+### 预置 Skill 变动
+
+`self-docs` 同步 `docs/admin/deployment.md`、`docs/admin/web-admin.md`、`docs/admin/configuration.md`、`docs/admin/environment.md`、`docs/admin/onebot-adapters.md`、`prod.example/README.md` 与 `CHANGELOG.md` 快照及索引。已安装副本可通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py` 检查，再加 `--apply` 更新；操作见 [Skill 管理](docs/admin/skills.md)。
+
 ## [1.17.4] - 2026-12-26
 
 本版为 **v1.17「分层工坊／能力编排更新」** 第四个累积维护版本，聚焦 **多进程 SQLite 与受管 JSON 并发一致性、配置热更新与优雅停机稳定性、`qqsync`／`env-agent`／Bot 三进程死锁根治、MCP／合并转发／定向搜索／贴吧 Playwright 运行态抗阻塞加固，以及 LLM 撤回清理、21 点边界、前端计费配置与 `/pin` 外观修饰符修复**。
@@ -1405,7 +1434,8 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
 - 初始化项目骨架：NoneBot2 + OneBot V11，规则驱动回复
 - 时区猜测、复读检测、好姐姐接龙、文字 meme 回复
 
-[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.4...HEAD
+[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.5...HEAD
+[1.17.5]: https://github.com/3aKHP/QuickQuip/compare/v1.17.4...v1.17.5
 [1.17.4]: https://github.com/3aKHP/QuickQuip/compare/v1.17.3...v1.17.4
 [1.17.3]: https://github.com/3aKHP/QuickQuip/compare/v1.17.2...v1.17.3
 [1.17.2]: https://github.com/3aKHP/QuickQuip/compare/v1.17.1...v1.17.2
