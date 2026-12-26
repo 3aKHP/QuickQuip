@@ -69,6 +69,8 @@ def test_compose_sync_reloads_credentials_and_preserves_service_states(
         encoding="utf-8",
     )
     (remote / "data").mkdir(exist_ok=True)
+    for rel in ("data/config-sync/qqsync/operations", ".config-sync/operations"):
+        (remote / rel).mkdir(parents=True, exist_ok=True, mode=0o700)
     service = ConfigService(remote / "config/managed/config.db")
     service.initialize()
     _chown_tree_for_container(remote)
