@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import time
 
+from quickquip.common.config_writes import ensure_shared_dir, ensure_shared_file_mode
 from quickquip.configuration.errors import ConfigError
 from quickquip.llm.config_durability import durable_write
 
@@ -141,6 +142,16 @@ def service_guard(root, role):
         ) from exc
     try:
         require_ready(root)
+        # Ensure cross-UID coordination dirs exist with group-writable 2770/0660
+        # permissions so non-root env-agent (shared app GID) can acquire write.lock
+        # and manage pending markers even on fresh manual Compose deployments.
+        try:
+            sync_dir = Path(root) / "data/config-sync"
+            ensure_shared_dir(sync_dir, 0o2770)
+            ensure_shared_file_mode(sync_dir / "write.lock", 0o660, create=True)
+            ensure_shared_dir(Path(root) / "data/environment", 0o2770)
+        except OSError:
+            pass
         durable_write(
             path / f"{role}.json",
             json.dumps(

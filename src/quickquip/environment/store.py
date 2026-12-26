@@ -10,13 +10,19 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import threading
 import time
 
 from filelock import FileLock
 
 from quickquip.common.dotenv import DELETED, markers, read_environment
-from quickquip.common.config_writes import configuration_write, write_lock
+from quickquip.common.config_writes import (
+    configuration_write,
+    ensure_shared_dir,
+    ensure_shared_file_mode,
+    write_lock,
+)
 from quickquip.common.fs_durability import durable_write, sync_directory
 from quickquip.common.runtime_environment import HOT, STARTUP
 from quickquip.configuration.errors import ConfigError
@@ -24,9 +30,108 @@ from quickquip.configuration.text import parse
 
 logger = logging.getLogger(__name__)
 _READ_HANDSHAKE_ACTIONS = frozenset({'initialize', 'snapshot', 'ack'})
+MAX_OPERATIONS = 100
+ADMIN_ONLY_SECRETS = frozenset({'WEB_ADMIN_PASSWORD', 'WEB_ADMIN_SESSION_SECRET'})
+BLOCKED_PREFIXES = (
+    'PYTHON', 'LD_', 'COMPOSE_', 'DOCKER_', 'PIP_', 'PLAYWRIGHT_',
+    'QUICKQUIP_DEPLOY_', 'QUICKQUIP_ENV_', 'QUICKQUIP_WEB_ADMIN_',
+    'QUICKQUIP_EGRESS_', 'QUICKQUIP_CONFIG_SYNC_',
+)
+BLOCKED_NAMES = frozenset({
+    'QUICKQUIP_MANAGED_CONTAINER', 'PATH', 'HOME', 'SHELL', 'ENV', 'BASH_ENV',
+    'NODE_OPTIONS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE',
+    'CURL_CA_BUNDLE', 'UV_INDEX_URL', 'EGRESS_ALLOW_INTERNAL_TARGETS',
+    'WEB_ADMIN_UDS', 'WEB_ADMIN_UDS_MODE', 'WEB_ADMIN_SESSION_SECRET',
+    'WEB_ADMIN_TRUSTED_PROXIES', 'WEB_ADMIN_TRUST_PROXY_HEADERS',
+})
 
 NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
 ID = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
+
+
+def is_blocked_variable(name):
+    if not isinstance(name, str):
+        return False
+    upper = name.upper()
+    if upper in BLOCKED_NAMES or upper.startswith(BLOCKED_PREFIXES):
+        return True
+    from quickquip.environment.catalog import CATALOG
+    entry = CATALOG.get(name) or CATALOG.get(upper)
+    if entry is not None:
+        if entry.get('internal') is True:
+            return True
+        if any(
+            rel.get('delivery') == 'container_env_fixed'
+            for rel in entry.get('relations', ())
+        ):
+            return True
+    return False
+
+
+_OS_ROOT_PREFIXES = frozenset({
+    '/', '/var', '/tmp', '/private', '/private/var', '/private/tmp',
+    '/run', '/var/run', '/usr', '/bin', '/sbin', '/lib', '/lib64',
+})
+
+
+def _assert_no_symlink(path, *, base=None, label='Environment path'):
+    """Reject symlinks on *path* and components between *base* and *path*.
+
+    Never rejects OS root prefixes such as ``/var`` / ``/tmp`` on macOS or
+    walks above *base* when *path* is inside *base*.
+    """
+    current = Path(path)
+    if base is not None:
+        base_path = Path(base)
+        try:
+            rel = current.relative_to(base_path)
+        except ValueError:
+            rel = None
+        if rel is not None:
+            cursor = base_path
+            for part in rel.parts:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    raise EnvironmentError(f'{label} must not contain symbolic links')
+            return
+    cursor = current
+    while True:
+        if cursor.as_posix() in _OS_ROOT_PREFIXES or cursor.parent == cursor:
+            break
+        if cursor.is_symlink():
+            raise EnvironmentError(f'{label} must not contain symbolic links')
+        cursor = cursor.parent
+
+
+def _read_regular_bytes(path, *, base=None, label='Environment file'):
+    _assert_no_symlink(path, base=base, label=label)
+    if os.name != 'nt' and hasattr(os, 'O_NOFOLLOW'):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise EnvironmentError(f'{label} must be a regular file') from exc
+        with os.fdopen(fd, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise EnvironmentError(f'{label} must be a regular file')
+            return stream.read()
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise EnvironmentError(f'{label} must be a regular file')
+    return path.read_bytes()
+
+
+def _trim_operations(operations):
+    if len(operations) <= MAX_OPERATIONS:
+        return operations
+    ordered = sorted(
+        operations.items(),
+        key=lambda item: item[1].get('saved_at', 0),
+    )
+    return dict(ordered[-MAX_OPERATIONS:])
 
 
 class EnvironmentError(ValueError):
@@ -61,33 +166,93 @@ def literal(name, value):
 
 
 class Store:
-    def __init__(self, root):
+    def __init__(self, root, *, state_dir=None):
         self.root = Path(root)
-        self.directory = self.root / 'data/environment'
+        configured = (
+            state_dir if state_dir is not None else os.environ.get('QUICKQUIP_ENV_STATE_DIR')
+        )
+        self.directory = (
+            Path(configured).expanduser() if configured else self.root / 'data/environment'
+        )
         self.path = self.root / '.env'
         self._local_lock = threading.RLock()
 
+    def _check_paths(self, *filenames):
+        _assert_no_symlink(self.path, base=self.root, label='Root environment')
+        _assert_no_symlink(self.directory, base=self.root, label='Environment state directory')
+        for name in filenames:
+            _assert_no_symlink(
+                self.directory / name, base=self.directory, label='Environment state file'
+            )
+
+    def _pending_marker_path(self):
+        return self.root / 'data/environment/active.json'
+
+    def _set_pending_marker(self):
+        marker = self._pending_marker_path()
+        if marker == self.directory / 'active.json':
+            return
+        _assert_no_symlink(marker, base=self.root, label='Environment pending marker')
+        ensure_shared_dir(marker.parent, 0o2770)
+        durable_write(marker, b'{"pending": true}\n', mode=0o660)
+
+    def _clear_pending_marker(self):
+        marker = self._pending_marker_path()
+        if marker == self.directory / 'active.json':
+            return
+        if marker.exists() and not marker.is_symlink():
+            marker.unlink(missing_ok=True)
+            sync_directory(marker.parent)
+
     def _json(self, name, default):
-        p = self.directory / name
-        return json.loads(p.read_text(encoding='utf-8')) if p.exists() else default
+        raw = _read_regular_bytes(
+            self.directory / name, base=self.directory, label='Environment state file'
+        )
+        return json.loads(raw.decode('utf-8')) if raw is not None else default
 
     def _own(self, path):
-        if hasattr(os, 'geteuid') and os.geteuid() == 0 and self.path.exists():
+        if getattr(os, 'geteuid', lambda: 1)() == 0 and self.path.exists():
             owner = self.path.stat()
             os.chown(path, owner.st_uid, owner.st_gid)
 
     def _write(self, name, value):
+        self._check_paths(name)
         path = self.directory / name
-        durable_write(path, json.dumps(value, ensure_ascii=False).encode())
-        self._own(path)
+        owner = None
+        if getattr(os, 'geteuid', lambda: 1)() == 0 and self.path.exists():
+            stat_info = self.path.stat()
+            owner = (stat_info.st_uid, stat_info.st_gid)
+        durable_write(path, json.dumps(value, ensure_ascii=False).encode(), mode=0o600, owner=owner)
 
     def _recover(self):
+        self._check_paths('active.json', 'candidate.env')
         journal = self._json('active.json', None)
         if journal:
             # Persist the intended complete file before the metadata; repeating either
             # replacement after a crash is safe and never restores a committed old key.
-            candidate = (self.directory / 'candidate.env').read_bytes()
-            current = self.path.read_bytes() if self.path.exists() else b''
+            candidate_path = self.directory / 'candidate.env'
+            candidate = _read_regular_bytes(
+                candidate_path, base=self.directory, label='Environment candidate'
+            )
+            if candidate is None:
+                logger.warning('Refusing environment recovery: candidate.env is missing')
+                raise EnvironmentError(
+                    'Environment recovery candidate integrity check failed; inspect private journal'
+                )
+            expected_sha = journal.get('candidate_sha256')
+            actual_sha = hashlib.sha256(candidate).hexdigest()
+            if (
+                not isinstance(expected_sha, str)
+                or not hmac.compare_digest(actual_sha, expected_sha)
+            ):
+                logger.warning(
+                    'Refusing environment recovery: candidate checksum missing or mismatched'
+                )
+                raise EnvironmentError(
+                    'Environment recovery candidate integrity check failed; inspect private journal'
+                )
+            current = _read_regular_bytes(self.path, base=self.root, label='Root environment')
+            current = b'' if current is None else current
             if (hashlib.sha256(current).hexdigest() != journal['before']
                     and current != candidate):
                 raise EnvironmentError(
@@ -95,23 +260,31 @@ class Store:
                 )
             self._replace(candidate)
             self._write('state.json', journal['state'])
-            self._write('operations.json', journal['operations'])
+            self._write('operations.json', _trim_operations(journal['operations']))
             (self.directory / 'active.json').unlink()
             sync_directory(self.directory)
-            (self.directory / 'candidate.env').unlink(missing_ok=True)
+            candidate_path.unlink(missing_ok=True)
+            self._clear_pending_marker()
 
     def _replace(self, data):
-        if self.path.is_symlink():
-            raise EnvironmentError('Root environment must be a regular file')
+        _assert_no_symlink(self.path, base=self.root, label='Root environment')
         before = self.path.stat() if self.path.exists() else None
         target_mode = (before.st_mode & 0o777) if before else 0o600
-        durable_write(self.path, data, mode=target_mode)
-        if before and hasattr(os, 'chown'):
-            os.chown(self.path, before.st_uid, before.st_gid)
+        owner = (
+            (before.st_uid, before.st_gid)
+            if before and getattr(os, 'geteuid', lambda: 1)() == 0
+            else None
+        )
+        if owner is not None:
+            durable_write(self.path, data, mode=target_mode, owner=owner)
+        else:
+            durable_write(self.path, data, mode=target_mode)
 
     def _state(self):
+        self._check_paths('state.json')
         state = self._json('state.json', {'salt': secrets.token_hex(32)})
-        raw = self.path.read_bytes() if self.path.exists() else b''
+        raw = _read_regular_bytes(self.path, base=self.root, label='Root environment')
+        raw = b'' if raw is None else raw
         version = hmac.new(state['salt'].encode(), raw, hashlib.sha256).hexdigest()
         if state.get('version') != version:
             state.update(version=version)
@@ -134,10 +307,25 @@ class Store:
         if (self.root / 'data/qqconf/active.json').exists():
             raise EnvironmentError('Recover the interrupted configuration write first')
 
+    def _ensure_state_dir(self):
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name != 'nt' and hasattr(os, 'geteuid'):
+            euid = os.geteuid()
+            st = os.lstat(self.directory)
+            if st.st_uid == euid or euid == 0:
+                if (st.st_mode & 0o7777) != 0o700:
+                    os.chmod(self.directory, 0o700)
+            elif not os.access(self.directory, os.R_OK | os.W_OK | os.X_OK):
+                raise PermissionError(
+                    f'Environment state directory {self.directory} is not accessible '
+                    f'(mode {oct(st.st_mode & 0o7777)}, uid {st.st_uid}, euid {euid})'
+                )
+        self._own(self.directory)
+
     @contextmanager
     def _agent_lock(self):
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._own(self.directory)
+        self._check_paths('agent.lock')
+        self._ensure_state_dir()
         with self._local_lock, FileLock(str(self.directory / 'agent.lock'), timeout=10):
             yield
 
@@ -158,7 +346,8 @@ class Store:
                 yield
             return
         directory = self.root / 'data/config-sync'
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ensure_shared_dir(directory, 0o2770)
+        ensure_shared_file_mode(directory / 'write.lock', 0o660, create=True)
         with write_lock(directory.resolve()):
             self._check_maintenance_markers()
             with self._agent_lock():
@@ -224,6 +413,26 @@ class Store:
         self._write(role + '.json', ack)
         return {'acknowledged': True}
 
+    def _snapshot_response(self, state, raw, body):
+        managed, deleted = markers(raw.decode('utf-8'))
+        values = self._values(raw, state)
+        if body.get('role') != 'web':
+            values = {k: v for k, v in values.items() if k not in ADMIN_ONLY_SECRETS}
+            managed = managed - ADMIN_ONLY_SECRETS
+            deleted = deleted - ADMIN_ONLY_SECRETS
+        return {'version': state['version'], 'values': values,
+                'managed': sorted(managed), 'deleted': sorted(deleted)}
+
+    def _is_superseded(self, state, raw, record):
+        desired = record.get('_desired', {})
+        if not desired:
+            return False
+        current = self._values(raw, state)
+        return any(
+            digest != self._fingerprint(state, name in current, current.get(name, ''))
+            for name, digest in desired.items()
+        )
+
     def execute(self, action, body=None):
         if body is None:
             body = {}
@@ -245,25 +454,22 @@ class Store:
                         if not need_adopt:
                             return {'initialized': True}
                     elif action == 'snapshot':
-                        managed, deleted = markers(raw.decode('utf-8'))
-                        return {'version': state['version'], 'values': self._values(raw, state),
-                                'managed': sorted(managed), 'deleted': sorted(deleted)}
+                        return self._snapshot_response(state, raw, body)
                     else:
                         return self._record_ack(state, body)
             if need_recover:
                 # Release agent.lock before write.lock to keep ordering strictly
                 # write.lock -> agent.lock.
                 directory = self.root / 'data/config-sync'
-                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                ensure_shared_dir(directory, 0o2770)
+                ensure_shared_file_mode(directory / 'write.lock', 0o660, create=True)
                 with write_lock(directory.resolve()):
                     self._check_maintenance_markers()
                     with self._agent_lock():
                         self._recover()
                         state, raw = self._state()
                         if action == 'snapshot':
-                            managed, deleted = markers(raw.decode('utf-8'))
-                            return {'version': state['version'], 'values': self._values(raw, state),
-                                    'managed': sorted(managed), 'deleted': sorted(deleted)}
+                            return self._snapshot_response(state, raw, body)
                         if action == 'ack':
                             return self._record_ack(state, body)
                         if not (directory / 'maintenance.json').exists():
@@ -279,11 +485,12 @@ class Store:
                     maintenance_owner,
                 )
                 sync_dir = self.root / 'data/config-sync'
-                sync_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                ensure_shared_dir(sync_dir, 0o2770)
+                ensure_shared_file_mode(sync_dir / 'write.lock', 0o660, create=True)
                 try:
                     with (
                         maintenance_owner('environment'),
-                        FileLock(str(sync_dir.resolve() / 'write.lock'), timeout=0),
+                        FileLock(str(sync_dir.resolve() / 'write.lock'), timeout=0, mode=0o660),
                     ):
                         check_writable(self.root / 'data')
                         with self._agent_lock():
@@ -299,8 +506,7 @@ class Store:
                     )
             return {'initialized': True}
         with self._guard(action):
-            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            self._own(self.directory)
+            self._ensure_state_dir()
             self._recover()
             state, raw = self._state()
             if action == 'list':
@@ -316,11 +522,7 @@ class Store:
                 rows = [{**row, 'mode': mode(row['name'], references),
                          'references': references.get(row['name'], [])}
                         for row in result['changes']]
-                current = self._values(raw, state)
-                superseded = any(
-                    digest != self._fingerprint(state, name in current, current.get(name, ''))
-                    for name, digest in result.get('_desired', {}).items()
-                )
+                superseded = self._is_superseded(state, raw, result)
                 return {**{k: v for k, v in result.items() if not k.startswith('_')},
                         'changes': rows, 'phase': 'superseded' if superseded else result['phase'],
                         'consumers': self._consumers(),
@@ -336,8 +538,10 @@ class Store:
                                       hashlib.sha256).hexdigest()
                     if previous.get('_digest') != digest:
                         raise EnvironmentError('Request ID already used for different changes')
+                    superseded = self._is_superseded(state, raw, previous)
                     return {
                         **{k: v for k, v in previous.items() if not k.startswith('_')},
+                        'phase': 'superseded' if superseded else previous['phase'],
                         'consumers': self._consumers(),
                         'states': self._statuses(state, raw, previous.get('changes', [])),
                     }
@@ -372,13 +576,23 @@ class Store:
                     'states': self._statuses(state, candidate, changed)}
 
     def _commit(self, state, raw, candidate, operations):
+        self._check_paths('candidate.env', 'active.json')
+        trimmed = _trim_operations(operations)
         state['version'] = hmac.new(
             state['salt'].encode(), candidate, hashlib.sha256
         ).hexdigest()
-        durable_write(self.directory / 'candidate.env', candidate)
-        self._own(self.directory / 'candidate.env')
-        self._write('active.json', {'state': state, 'operations': operations,
-                                    'before': hashlib.sha256(raw).hexdigest()})
+        owner = None
+        if getattr(os, 'geteuid', lambda: 1)() == 0 and self.path.exists():
+            stat_info = self.path.stat()
+            owner = (stat_info.st_uid, stat_info.st_gid)
+        durable_write(self.directory / 'candidate.env', candidate, mode=0o600, owner=owner)
+        self._set_pending_marker()
+        self._write('active.json', {
+            'state': state,
+            'operations': trimmed,
+            'before': hashlib.sha256(raw).hexdigest(),
+            'candidate_sha256': hashlib.sha256(candidate).hexdigest(),
+        })
         self._recover()
 
     def _pending_deletions(self, raw):
@@ -463,7 +677,9 @@ class Store:
             example = Path('/app/.env.example')
         example_values = (read_environment(example.read_text(encoding='utf-8'))
                           if example.exists() else {})
-        suggestions = sorted(set(example_values) - set(values))
+        suggestions = sorted(
+            name for name in set(example_values) - set(values) if not is_blocked_variable(name)
+        )
         result = {'version': state['version'], 'suggestions': suggestions,
                   'variables': [{**row, 'states': statuses[row['name']]} for row in rows],
                   'consumers': self._consumers()}
@@ -495,6 +711,10 @@ class Store:
             name, op = item.get('name', ''), item.get('action')
             if not isinstance(name, str) or not NAME.fullmatch(name) or name in edits:
                 raise EnvironmentError('Invalid or duplicate variable name')
+            if is_blocked_variable(name):
+                raise EnvironmentError(
+                    f'blocked_variable: {name} is managed by the host and cannot be modified'
+                )
             if op not in ('create', 'replace', 'empty', 'delete'):
                 raise EnvironmentError('Invalid edit action')
             if (op == 'create') == (name in old and name not in deleted):

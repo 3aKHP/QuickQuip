@@ -29,12 +29,20 @@ def ensure_directory(path: Path) -> None:
         sync_directory(directory.parent)
 
 
-def durable_write(path: Path, content: bytes, *, mode: int | None = None) -> None:
+def durable_write(
+    path: Path,
+    content: bytes,
+    *,
+    mode: int | None = None,
+    owner: tuple[int, int] | None = None,
+) -> None:
     """Atomically write *content* to *path* using a unique temp file and fsync.
 
     When *mode* is provided on POSIX, ``os.fchmod`` is applied to the temporary
     descriptor before closing and replacing the target so the published file
-    never appears with overly permissive default permissions.
+    never appears with overly permissive default permissions. When *owner* is
+    provided and the process runs as root on POSIX, ``os.fchown`` is applied on
+    the temporary descriptor before ``os.replace`` to avoid post-replace races.
     """
     ensure_directory(path.parent)
     descriptor, name = tempfile.mkstemp(
@@ -50,6 +58,13 @@ def durable_write(path: Path, content: bytes, *, mode: int | None = None) -> Non
             os.fsync(stream.fileno())
             if mode is not None and os.name != "nt":
                 os.fchmod(stream.fileno(), mode)
+            if (
+                owner is not None
+                and os.name != "nt"
+                and hasattr(os, "fchown")
+                and getattr(os, "geteuid", lambda: 1)() == 0
+            ):
+                os.fchown(stream.fileno(), owner[0], owner[1])
         os.replace(temporary, path)
         sync_directory(path.parent)
     finally:

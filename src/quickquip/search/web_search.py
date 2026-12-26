@@ -13,6 +13,8 @@ from quickquip.common.http_client import (
     UnsafeUrlError,
     UpstreamStatusError,
     arequest_upstream_bytes,
+    get_egress_proxy_url,
+    host_matches_no_proxy,
     validate_http_url,
 )
 from quickquip.common.sanitize import sanitize_error_message
@@ -100,14 +102,33 @@ class SearXNGSearchClient:
         search_url = f"{validated_base.url.rstrip('/')}/search?{parse.urlencode(params)}"
 
         try:
+            egress_proxy = get_egress_proxy_url()
+        except UnsafeUrlError as exc:
+            raise SearXNGSearchError(f"代理配置不受支持：{exc}") from exc
+        bypass_proxy = host_matches_no_proxy(validated_base.host, validated_base.effective_port)
+        has_proxy_env = bool(
+            egress_proxy
+            or os.getenv("HTTP_PROXY", "").strip()
+            or os.getenv("HTTPS_PROXY", "").strip()
+            or os.getenv("http_proxy", "").strip()
+            or os.getenv("https_proxy", "").strip()
+        )
+        explicit_proxy = egress_proxy if egress_proxy and not bypass_proxy else None
+        request_kwargs: dict[str, object] = {
+            "headers": {"Accept": "application/json"},
+            "trust_env": has_proxy_env and not bypass_proxy,
+            "max_bytes": _MAX_SEARXNG_RESPONSE_BYTES,
+            "timeout": self.timeout_seconds,
+            "wall_timeout": max(self.timeout_seconds, 1.0),
+        }
+        if explicit_proxy is not None:
+            request_kwargs["proxy"] = explicit_proxy
+
+        try:
             response = await arequest_upstream_bytes(
                 "GET",
                 search_url,
-                headers={"Accept": "application/json"},
-                trust_env=False,
-                max_bytes=_MAX_SEARXNG_RESPONSE_BYTES,
-                timeout=self.timeout_seconds,
-                wall_timeout=max(self.timeout_seconds, 1.0),
+                **request_kwargs,  # type: ignore[arg-type]
             )
         except UpstreamStatusError as exc:
             hint = ""

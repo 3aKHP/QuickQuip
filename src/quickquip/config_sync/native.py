@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -48,18 +49,24 @@ class Native:
                 self._relaunch(role, saved)
 
     def _relaunch(self, role, saved):
+        if role not in ("bot", "web"):
+            raise ConfigError("service_unmanaged", "Unknown service role", role)
         record = saved.get("record")
         if record is None or not saved["managed"]:
             raise ConfigError(
                 "service_unmanaged", "Original service has no managed entrypoint", role
             )
-        command = record.get("command")
+        recorded_root = record.get("root")
         if (
-            not isinstance(command, list)
-            or not command
-            or any(not isinstance(value, str) for value in command)
+            not isinstance(recorded_root, str)
+            or Path(recorded_root).resolve() != self.root.resolve()
         ):
-            raise ConfigError("service_control_unavailable", "Original entrypoint is missing", role)
+            raise ConfigError(
+                "service_control_unavailable", "Original service belongs to another project", role
+            )
+        # Never execute untrusted command vectors persisted in supervisor metadata.
+        entrypoint = "bot.py" if role == "bot" else "web_api.py"
+        command = [sys.executable, str(self.root / entrypoint)]
         log_path = self.root / "data" / ("web-admin.log" if role == "web" else "bot.log")
         log_path.parent.mkdir(parents=True, exist_ok=True)
         options = (

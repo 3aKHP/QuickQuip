@@ -205,5 +205,5 @@ scripts/deploy/deploy-v4.ps1 -ConfigSync pull
     ```bash
     python -m quickquip.config_sync.deployment deploy-finish
     ```
-  - **切勿删除恢复目录**：在恢复与确认彻底完成前，请保留 `data/config-sync/` 和部署目录下的 `.deploy/`。
+  - **切勿删除恢复目录**：在恢复与确认彻底完成前，请保留宿主机独占 `.config-sync/`、`data/config-sync/` 和部署目录下的 `.deploy/`。
   - **旧版事务与冲突状态核验**：旧版同步工具留下的共同基线会自动接入字段级同步，未走完的旧事务也会先按原目标处理完毕；若旧格式部署记录中同时存在完成标记与失败退出记录，工具会暂停自动处理，请先登录服务器核对当前实际运行的版本与配置后再确认。

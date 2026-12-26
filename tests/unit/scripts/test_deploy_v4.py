@@ -106,6 +106,10 @@ if args[0] == "compose":
         )
     elif "run" in args and os.environ.get("FAIL_CONFIG_INIT") == "1":
         sys.exit(1)
+    elif "run" in args and "candidate-commit" in args and os.environ.get("KILL_COMMIT") == "1":
+        os.kill(os.getppid(), 9)
+    elif "run" in args and "confirm" in args and os.environ.get("FAIL_CONFIRM") == "1":
+        sys.exit(1)
     elif "up" in args:
         if os.environ.get("FAIL_UP") == "all" or (
             os.environ.get("FAIL_UP") == "new" and release == os.environ["TEST_NEW"]
@@ -122,6 +126,20 @@ if args[0] == "compose":
         parser.add_argument("--require-loaded", action="store_true")
         parser.parse_args(args[args.index("status") + 1:])
         print(json.dumps({"bot": {"heartbeat_at": float(os.environ.get("BOT_HEARTBEAT", "2"))}}))
+elif args[0] == "run":
+    if "stage" in args and os.environ.get("STAGED_COMPOSE"):
+        target = (
+            args[args.index("--release") + 1]
+            if "--release" in args
+            else os.environ["TEST_NEW"]
+        )
+        (root / "releases" / target / "prod/docker-compose.yml").write_text(
+            os.environ["STAGED_COMPOSE"]
+        )
+    if "candidate-commit" in args and os.environ.get("KILL_COMMIT") == "1":
+        os.kill(os.getppid(), 9)
+    if "confirm" in args and os.environ.get("FAIL_CONFIRM") == "1":
+        sys.exit(1)
 elif args[0] == "inspect":
     print("1970-01-01T00:00:01Z" if "{{.State.StartedAt}}" in args else "true")
 """
@@ -433,7 +451,7 @@ def test_migration_build_failure_keeps_flat_files_and_no_current(deployment):
 def test_sudo_atomic_write_assigns_new_owner_and_preserves_existing(tmp_path, monkeypatch):
     owners = []
     monkeypatch.setattr(os, "geteuid", lambda: 0)
-    monkeypatch.setattr(os, "chown", lambda path, uid, gid: owners.append((uid, gid)))
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: owners.append((uid, gid)))
     path = tmp_path / "new/ops/sendkey.env"
     STATE["atomic_write"](path, b"synthetic", 0o600, (1234, 5678))
     assert owners == [(1234, 5678)] * 3
@@ -457,7 +475,7 @@ def test_sudo_new_shared_file_uses_invoking_user(tmp_path, monkeypatch):
     monkeypatch.setenv("SUDO_UID", "1234")
     monkeypatch.setenv("SUDO_GID", "5678")
     monkeypatch.setattr(os, "geteuid", lambda: 0)
-    monkeypatch.setattr(os, "chown", lambda path, uid, gid: owners.append((uid, gid)))
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: owners.append((uid, gid)))
     STATE["apply_shared"](root, incoming, backup)
     assert owners == [(1234, 5678)]
 
@@ -941,7 +959,8 @@ def test_configuration_asset_sudo_copy_keeps_candidate_and_old_release(deploymen
         assert path.stat().st_mode & 0o777 == 0o600
     assert (copied / "personas" / original.name).read_bytes() == original.read_bytes()
     assert (copied / generation.name).read_bytes() == generation.read_bytes()
-    assert (copied / "personas" / kept.name).stat().st_ino == kept.stat().st_ino
+    assert (copied / "personas" / kept.name).stat().st_ino != kept.stat().st_ino
+    assert (copied / "personas" / kept.name).read_bytes() == kept.read_bytes()
     assert len((root / "asset-sudo").read_text().splitlines()) == 2
     owners = (root / "asset-owners").read_text().splitlines()
     assert len(owners) == 2
@@ -1046,14 +1065,6 @@ def test_sync_exact_assets_do_not_reinherit_deleted_files(deployment):
 
 def test_interrupted_deployment_recovers_using_durable_journal(deployment):
     root, inbox = _sync_candidate(deployment)
-    docker = Path(deployment[2]['PATH'].split(os.pathsep)[0]) / 'docker'
-    body = docker.read_text().replace(
-        '    elif "up" in args:',
-        '''    elif "candidate-commit" in args and os.environ.get("KILL_COMMIT") == "1":
-        os.kill(os.getppid(), 9)
-    elif "up" in args:''',
-    )
-    docker.write_text(body)
     result = run_deploy(deployment, CONFIG_SYNC='auto', SYNC_OPERATION='a' * 32, KILL_COMMIT='1')
     assert result.returncode == -9
     assert (root / 'current').readlink() == Path('releases') / NEW
@@ -1184,13 +1195,8 @@ def test_retention_failure_keeps_commit_and_finishes_confirmation(deployment):
 
 def test_confirmation_failure_retains_commit_and_recovery_material(deployment):
     root, inbox = _sync_candidate(deployment)
-    docker = Path(deployment[2]['PATH'].split(os.pathsep)[0]) / 'docker'
-    docker.write_text(docker.read_text().replace(
-        '    elif "up" in args:',
-        '    elif "confirm" in args:\n        sys.exit(1)\n    elif "up" in args:',
-    ))
     result = run_deploy(deployment, CONFIG_SYNC='push', CONFIG_SYNC_PROTOCOL='2',
-                        SYNC_OPERATION='a' * 32)
+                        SYNC_OPERATION='a' * 32, FAIL_CONFIRM='1')
     assert result.returncode == 1
     assert (root / 'current').readlink().name == NEW
     assert json.loads((root / '.deploy' / f'{NEW}.transaction.json').read_text())['committed']

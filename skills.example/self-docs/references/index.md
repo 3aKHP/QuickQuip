@@ -17,7 +17,7 @@
 
 ## Root 文档
 
-- `CHANGELOG.md` → `references/root-changelog.md` — Changelog ｜ 关键词：qqsync、env-agent、/pin、1.17.3、1.17.4、data/web_admin_actions.db、POST、/ops/api/tieba/peek、GET、mode & 0o002
+- `CHANGELOG.md` → `references/root-changelog.md` — Changelog ｜ 关键词：env-agent、config_sync、1.17.4、1.17.5、.env、config/、data/、10001:10001、Dockerfile、docker/Dockerfile.prod
 - `CLAUDE.md` → `references/root-claude.md` — CLAUDE.md — AI 协作者说明 ｜ 关键词：docs/dev/documenting.md、docs/dev/、docs/admin/、docs/user/、prod.example/、scripts/deploy/、scripts/ops/、prod/、.venv、uv venv
 - `CODE_OF_CONDUCT.md` → `references/root-code_of_conduct.md` — RFC 325799 — QuickQuip Code of Conduct ｜ 关键词：∀t: Reading(t) → Reading(t)、submit(x) → (User(x) ↔ User(x))、|P| ∈ {0, 1} → ∀p ∈ P: Civil(p, air)、Comply(x) → ¬Violate(x)、Disagree(x) → (C ≡ C)、P(reply) + P(¬reply) = 1
 - `CONTRIBUTING.md` → `references/root-contributing.md` — Contributing to QuickQuip ｜ 关键词：docs/dev/README.md、docs/dev/branching.md、docs/dev/workflow.md、style.md、testing.md、documenting.md、src/、python、pre-push、.node-version
@@ -49,7 +49,7 @@
 - `docs/admin/config-workspace.md` → `references/docs-admin-config-workspace.md` — 用 qqconf 编辑本地配置 ｜ 关键词：config/managed/config.db、.env、qqconf、.config-workspace/、unpack、refresh、pack、python -m quickquip.config_workspace、--root /path/to/QuickQuip、--workspace /path/to/workspace
 - `docs/admin/configuration.md` → `references/docs-admin-configuration.md` — QuickQuip 配置参考 ｜ 关键词：.env、config/managed/config.db、qqconf pack、local、cloud、qqsync push、generation.toml、awakening.toml、chat_rules.toml、DRIVER
 - `docs/admin/deployment.md` → `references/docs-admin-deployment.md` — QuickQuip 云端 Docker 部署指南 ｜ 关键词：deploy-v4、local、cloud、source、docker、prod.example/、prod/、scripts/deploy/、scripts/ops/、.env
-- `docs/admin/environment.md` → `references/docs-admin-environment.md` — 管理环境变量 ｜ 关键词：.env、PYTHONPATH、QUICKQUIP_ENV_MANAGEMENT_ENABLED=false、env-agent、data/environment/、QUICKQUIP_ENV_MANAGEMENT_ENABLED=true、docker-compose.example.yml、prod.example/docker-compose.yml、prod/docker-compose.yml、depends_on
+- `docs/admin/environment.md` → `references/docs-admin-environment.md` — 管理环境变量 ｜ 关键词：.env、PYTHONPATH、QUICKQUIP_DEPLOY_*、QUICKQUIP_ENV_MANAGEMENT_ENABLED=false、env-agent、data/environment/、QUICKQUIP_ENV_MANAGEMENT_ENABLED=true、docker-compose.example.yml、prod.example/docker-compose.yml、prod/docker-compose.yml
 - `docs/admin/game-config.md` → `references/docs-admin-game-config.md` — 游戏系统管理 ｜ 关键词：config/games.toml、/game list、/game stop、/rules、/disable <rule_name>、/enable <rule_name>、config/games.toml.example、[economy]、sign_base_gold、10
 - `docs/admin/global-admins.md` → `references/docs-admin-global-admins.md` — 全局管理员 ｜ 关键词：/llm reload、/llm probe、/llm mcp reload、/llm health verbose、/reload_rules、/reload_personas、config/admins.toml、config/admins.toml.example、ADMIN_TRACE、registry_loaded
 - `docs/admin/installation.md` → `references/docs-admin-installation.md` — 安装与部署方式 ｜ 关键词：.env、QUICKQUIP_DEPLOY_LOCATION、QUICKQUIP_DEPLOY_RUNTIME、start.bat、ONEBOT_WS_URLS、3001、ONEBOT_ACCESS_TOKEN、QuickQuip-*-windows-x64.zip、python\python.exe、tar -xf

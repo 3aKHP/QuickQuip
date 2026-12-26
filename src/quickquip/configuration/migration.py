@@ -32,7 +32,9 @@ def require_fresh_layout(root):
     for filename, table in (("llm.db", "group_settings"), ("niuniu.db", "niuniu_group_text")):
         path = paths.root / "data" / filename
         if path.exists():
-            with sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) as connection:
+            with closing(
+                sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+            ) as connection:
                 if connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
                 ).fetchone():

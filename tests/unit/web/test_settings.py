@@ -51,3 +51,51 @@ def test_get_web_admin_host(monkeypatch, raw, expected):
     else:
         monkeypatch.setenv("WEB_ADMIN_HOST", raw)
     assert settings.get_web_admin_host() == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, 0o660),
+        ("", 0o660),
+        ("0600", 0o600),
+        ("0640", 0o640),
+        ("0660", 0o660),
+        ("0666", 0o666),
+    ],
+)
+def test_get_web_admin_uds_mode_valid(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("WEB_ADMIN_UDS_MODE", raising=False)
+    else:
+        monkeypatch.setenv("WEB_ADMIN_UDS_MODE", raw)
+    assert settings.get_web_admin_uds_mode() == expected
+
+
+@pytest.mark.parametrize("bad", ["0777", "0755", "0400", "4660", "0668", "not-octal"])
+def test_get_web_admin_uds_mode_rejects_invalid(monkeypatch, bad):
+    monkeypatch.setenv("WEB_ADMIN_UDS_MODE", bad)
+    with pytest.raises(ValueError):
+        settings.get_web_admin_uds_mode()
+
+
+def test_get_web_admin_allowed_hosts_and_trusted_proxies(monkeypatch):
+    monkeypatch.delenv("WEB_ADMIN_ALLOWED_HOSTS", raising=False)
+    assert settings.get_web_admin_allowed_hosts() == ("localhost", "127.0.0.1", "[::1]", "::1")
+
+    monkeypatch.setenv("WEB_ADMIN_ALLOWED_HOSTS", " Admin.Example.com , *.ops.local ")
+    assert settings.get_web_admin_allowed_hosts() == ("admin.example.com", "*.ops.local")
+
+    monkeypatch.delenv("WEB_ADMIN_TRUSTED_PROXIES", raising=False)
+    assert settings.get_web_admin_trusted_proxies() == ()
+
+    monkeypatch.setenv("WEB_ADMIN_TRUSTED_PROXIES", "127.0.0.1, invalid-cidr, 172.18.0.0/16")
+    nets = settings.get_web_admin_trusted_proxies()
+    assert [str(n) for n in nets] == ["127.0.0.1/32", "172.18.0.0/16"]
+
+    monkeypatch.delenv("WEB_ADMIN_TRUST_PROXY_HEADERS", raising=False)
+    assert settings.should_trust_proxy_headers_on_uds() is True
+    monkeypatch.setenv("WEB_ADMIN_TRUST_PROXY_HEADERS", "false")
+    assert settings.should_trust_proxy_headers_on_uds() is False
+    monkeypatch.setenv("WEB_ADMIN_TRUST_PROXY_HEADERS", "typo-val")
+    assert settings.should_trust_proxy_headers_on_uds() is False

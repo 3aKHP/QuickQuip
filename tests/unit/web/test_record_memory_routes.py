@@ -91,7 +91,7 @@ def test_candidates_from_web_files_and_scope(client, tmp_path):
 def test_members_route_protected():
     from quickquip.app.web.app import create_app
     app = create_app()
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         assert client.get("/ops/api/members/10001").status_code == 401
 
 

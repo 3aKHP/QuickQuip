@@ -101,8 +101,9 @@ cp prod.example/docker-compose.yml prod/docker-compose.yml
      docker network inspect bridge --format 'QUICKQUIP_SEARXNG_BASE_URL=http://{{(index .IPAM.Config 0).Gateway}}:8888'
      ```
   3. 将最后一行命令输出的 `QUICKQUIP_SEARXNG_BASE_URL=http://...` 复制写入根目录 `.env`（替换掉原本被注释的那一行）。
+  4. 由于生产模板的 `quickquip` 与 `web-admin` 通过 `egress-proxy` 转发外部请求，请在根 `.env` 中将同一目标加入 `EGRESS_ALLOW_INTERNAL_TARGETS`（例如 `EGRESS_ALLOW_INTERNAL_TARGETS=172.17.0.1:8888`；若使用自建容器名则填写 `searxng:8080`）。只有确实需要直连绕过代理的内网目标才添加到 `QUICKQUIP_NO_PROXY`。
 
-> **原理解析**：这条 Linux Docker 路线会将 SearXNG 端口绑定在默认的 Docker 网桥网关地址上，专供同宿主机的 Bot 容器跨网桥访问（关于跨网桥访问已发布端口的原理，详见 [Docker 端口映射说明](https://docs.docker.com/engine/network/port-publishing/)）。因为使用了独立的 Compose 项目名 `quickquip-search`，后续 QuickQuip 应用发布或重启时，这个搜索服务会一直保留运行。
+> **原理解析**：这条 Linux Docker 路线会将 SearXNG 端口绑定在默认的 Docker 网桥网关地址上，专供同宿主机的 Bot 容器经 `egress-proxy` 显式白名单访问（关于跨网桥访问已发布端口的原理，详见 [Docker 端口映射说明](https://docs.docker.com/engine/network/port-publishing/)）。因为使用了独立的 Compose 项目名 `quickquip-search`，后续 QuickQuip 应用发布或重启时，这个搜索服务会一直保留运行。
 
 #### 3.3 准备人格与运维配置
 
@@ -127,11 +128,20 @@ cp prod.example/docker-compose.yml prod/docker-compose.yml
   cd frontend && pnpm install --frozen-lockfile && pnpm build
   ```
 
+随后在项目根目录准备非 root 容器（默认 UID/GID `10001:10001`）需要写入的宿主机挂载目录并设置属主（全新安装与从旧版 root 容器升级均需执行一次）：
+
+```bash
+cd /path/to/QuickQuip
+mkdir -p data data/config-sync data/environment config/managed llm_about skills run/web
+sudo chown -R 10001:10001 data config config/managed llm_about skills run/web
+sudo chmod 2770 data/config-sync data/environment
+```
+
 随后进入 `prod/` 目录，依次执行构建镜像、初始化配置库、后台启动服务：
 
 ```bash
 cd /path/to/QuickQuip/prod
-docker compose --env-file ../.env build quickquip
+docker compose --env-file ../.env build quickquip egress-proxy
 docker compose --env-file ../.env run --rm --no-deps web-admin python -m quickquip.llm.config_cli init
 docker compose --env-file ../.env up -d
 ```
@@ -168,11 +178,19 @@ docker compose --env-file ../.env logs -f quickquip
 
 ### 7. 登录 Web 管理后台与首次启用 LLM
 
-Compose 启动时会同时运行同镜像的 `env-agent`、`quickquip` 和 `web-admin` 三个容器（其中 `web-admin` 内部运行 `python web_api.py` 监听 `0.0.0.0:5104`，宿主机侧仅绑定在 `127.0.0.1:5104`）。
+Compose 启动时会同时运行 `egress-proxy`、`env-agent`、`quickquip` 和 `web-admin` 四个容器（`env-agent`、`quickquip`、`web-admin` 共用同一应用镜像）。生产模板 `prod.example/docker-compose.yml` 默认让 `web-admin` 监听 Unix Domain Socket（`${QUICKQUIP_ROOT:-..}/run/web/web.sock`）；根目录自包含模板 `docker-compose.example.yml` 默认绑定宿主机回环 `127.0.0.1:5104`。
 
 #### 7.1 建立 SSH 隧道并登录后台
 
 在**自己电脑的另一个终端窗口**建立 SSH 隧道（将 `user@server` 替换为服务器账号与地址）：
+
+生产模板（UDS 方式，将 `/path/to/quickquip/run/web/web.sock` 替换为服务器实际路径）：
+
+```bash
+ssh -N -L 127.0.0.1:5104:/path/to/quickquip/run/web/web.sock user@server
+```
+
+自包含模板或回环 TCP 方式：
 
 ```bash
 ssh -N -L 5104:127.0.0.1:5104 user@server
@@ -321,7 +339,10 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 
 `prod/docker-compose.yml` 启动时会完成以下挂载与环境配置：
 - **搜索与环境变量**：通过 `../.env` 向 Bot 和 Web Admin 注入应用环境变量，并使用第 3 步配置的 `QUICKQUIP_SEARXNG_BASE_URL` 连接独立 SearXNG 服务。
-- **环境变量代理（`env-agent`）与双通信卷**：模板默认启用在线环境变量管理（`QUICKQUIP_ENV_MANAGEMENT_ENABLED: "true"`），运行同镜像的 `env-agent` 服务并将部署根目录单独挂载到 `/host/project`。`env-agent` 不开放网络端口、也不挂载 Docker Socket，通过两个私有 Unix Socket 命名卷隔离权限：`environment-control` 供 `env-agent`、`quickquip` 和 `web-admin` 同步只读环境快照，`environment-write` 仅挂载给 `env-agent` 与 `web-admin` 执行根 `.env` 写入。
+- **环境变量代理（`env-agent`）与双通信卷**：模板默认启用在线环境变量管理（`QUICKQUIP_ENV_MANAGEMENT_ENABLED: "true"`），运行同镜像的 `env-agent` 服务并将部署根目录单独挂载到 `/host/project`。`env-agent` 使用 `network_mode: none` 且运行于非 root UID/GID（默认 `${QUICKQUIP_HOST_UID:-1000}:${QUICKQUIP_APP_GID:-10001}`），私有状态目录保存在命名卷 `env-agent-state`（`/var/lib/quickquip-env-agent`）。两个私有 Unix Socket 命名卷（权限模式 `0660`）用于隔离访问：`environment-control` 供 `env-agent`、`quickquip` 和 `web-admin` 同步只读环境快照，`environment-write` 仅挂载给 `env-agent` 与 `web-admin` 执行根 `.env` 写入；健康检查会同时探测这两个 Socket。
+- **非 root 应用容器与优雅退出**：`quickquip` 和 `web-admin` 默认以非 root 用户（`${QUICKQUIP_APP_UID:-10001}:${QUICKQUIP_APP_GID:-10001}`）运行，移除全部 Linux Capabilities（`cap_drop: [ALL]`），启用 `no-new-privileges:true` 与进程数上限 `pids_limit: 512`，并配置 `stop_grace_period: 35s` 以确保关闭阶段完成状态落盘。`web-admin` 的内部运行状态保存在私有命名卷 `web-admin-state`（`/var/lib/quickquip-web`）。
+- **出口代理与内部网络隔离（`egress-proxy`）**：`quickquip` 与 `web-admin` 仅接入 `internal: true` 的 `app-internal` 网络，所有公网出站流量经由 `egress-proxy` sidecar（Squid，只读根文件系统、`tmpfs: /tmp:size=32m`、`stop_grace_period: 10s`）转发；代理默认封禁私网、回环、链路本地、云元数据及非 80/443 端口目标。若需从容器访问受控内部目标（例如独立部署的 SearXNG `searxng:8080`），在根 `.env` 中设置逗号分隔的 `EGRESS_ALLOW_INTERNAL_TARGETS="host:port"`。
+- **镜像构建参数**：`prod.example/docker-compose.yml` 的 `build.args` 与 `.env` 解耦；需要切换镜像源时，在构建命令中显式传入 `--build-arg PIP_INDEX_URL=... --build-arg PIP_TRUSTED_HOST=... --build-arg PLAYWRIGHT_BASE_IMAGE=...`。应用镜像不包含 Docker CLI，外部 MCP 工具建议通过独立 SSE 或 Streamable HTTP sidecar 接入。
 - **配置文件挂载**：将 `../config` 只读挂载到 Bot 容器内的 `/app/config`（注：`config/managed/` 由 Bot 和 Web 共享可写）。
 - **Skill 目录挂载**：将部署根目录共享的 `skills/`（扁平安装时即项目根 `skills/`，与 `data/` 同级）挂载到容器内 `/app/skills`——其中 `quickquip` 容器为**只读**，`web-admin` 容器为**读写**（供 Web 后台 Skill 页在线管理）。
 - **群资料与词表挂载**：将 `../llm_about`（含全局与按群覆盖的 `vocab.yaml` / `identities.yaml`）挂载到 `/app/llm_about`。
@@ -330,7 +351,7 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 
 ### OneBot 连接与配置重载
 
-- **OneBot 连接**：按照[接入说明](onebot-adapters.md#连接-quickquip)在根 `.env` 和协议端配置 WebSocket 及令牌。修改地址、驱动或令牌后，使用新环境重建 Bot 容器，并重新核对连接。
+- **OneBot 连接**：按照[接入说明](onebot-adapters.md#连接-quickquip)在根 `.env` 和协议端配置 WebSocket 及令牌；独立 Compose 部署请按[共享内部网络步骤](onebot-adapters.md#两个独立-compose-使用共享网络)将 `quickquip` 同时保留在 `app-internal` 并加入 `onebot-shared`。修改地址、驱动或令牌后，使用新环境重建 Bot 容器，并重新核对连接。
 - **配置库共享与在线热重载机制**：
   - Bot 和 Web 共享本机的 `config/managed/config.db`。自动部署脚本会保留生产环境数据库（本地配置库和旧 TOML 由各自的配置运维流程管理），并在切换发行版目录（release）后强制重建一次应用容器，确保源码和配置挂载指向最新发行目录。
   - **LLM 配置生效方式**：Bot 启动或重启时只读取**已发布快照（Published）**；在 Web Admin“LLM 配置”页修改配置后，需点击“保存草稿”并“应用”，等待配置任务完成及 Bot 确认实际加载版本。修改模型价格等无关字段时不会断开现有的 MCP 连接；若修改了 MCP 配置，其连接状态会独立回报。
@@ -346,13 +367,16 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 | `../config` | `/app/config` | **读写** | 在线编辑独立 TOML 配置及首次迁移提取资产（同目录下的 `sensitive_words.toml` 不开放 Web 读写） |
 | `../llm_about` | `/app/llm_about` | **读写** | 在后台“身份与词表”页在线编辑群词表与成员身份 |
 | `${QUICKQUIP_ROOT:-..}/skills`（扁平安装即 `../skills`） | `/app/skills` | **读写** | 在后台“Skill”页在线安装、编辑和同步预置技能包 |
+| `web-admin-state`（命名卷） | `/var/lib/quickquip-web` | **读写** | Web Admin 私有运行状态目录 |
+| `env-agent-state`（命名卷） | `/var/lib/quickquip-env-agent` | —（仅 `env-agent`） | `env-agent` 私有运行状态目录 |
+| `${QUICKQUIP_ROOT:-..}/run/web` | `/run/quickquip-web` | **读写** | 生产模板中 Web Admin Unix Domain Socket（`web.sock`）所在目录 |
 | `environment-control`（命名卷） | `/run/quickquip-environment` | **读写** | 连接 `env-agent` 只读通道同步环境变量快照 |
 | `environment-write`（命名卷） | `/run/quickquip-environment-write` | **读写** | 连接 `env-agent` 管理通道提交根 `.env` 修改 |
 | `../frontend/dist` | `/app/frontend/dist` | 只读 | 前端静态构建产物 |
 | `../web_api.py` | `/app/web_api.py` | 只读 | Web 后端入口脚本 |
 | `../src` | `/app/src` | 只读 | Hybrid 混合模式下热更新 Python 源码 |
 
-> **权限隔离边界**：`quickquip`（Bot 主容器）对 `../config`、`../llm_about` 和共享 `skills/` 均保持**只读挂载（`:ro`）**，配置类目录中仅 `config/managed/` 可写（运行期数据写入 `../data`），并通过只读快照通道 `environment-control` 获取环境变量（不挂载 `environment-write`）；`env-agent` 单独将部署根目录挂载到 `/host/project`（应用逻辑仅读写根目录 `.env` 与 `data/environment/`，不访问业务数据库），不挂载 Docker Socket，也不开放外部网络端口。
+> **权限隔离边界**：`quickquip`（Bot 主容器）对 `../config`、`../llm_about` 和共享 `skills/` 均保持**只读挂载（`:ro`）**，配置类目录中仅 `config/managed/` 可写（运行期数据写入 `../data`），通过只读快照通道 `environment-control` 获取环境变量（不挂载 `environment-write`），且其环境中的 `WEB_ADMIN_PASSWORD` 被置空；`env-agent` 单独将部署根目录挂载到 `/host/project`（应用逻辑仅读写根目录 `.env` 与私有状态卷，不访问业务数据库），使用 `network_mode: none` 且不挂载 Docker Socket。
 
 ---
 

@@ -34,9 +34,9 @@ Web Admin 采用服务端持久化 Session 与 `HttpOnly` Cookie 授权，设计
 ### 2. 登录与 Session 生命周期机制
 
 1. **前端鉴权与登录流**：浏览器访问 `/ops/`（若配置了外层代理认证则先完成站点认证）加载 Vue SPA 后，前端首先请求 `GET /ops/api/auth/me` 检查会话状态；无有效会话时展示登录页，由管理员提交 `WEB_ADMIN_PASSWORD` 至 `POST /ops/api/auth/login`。后端校验密码通过后创建随机 Session 记录，通过 `Set-Cookie` 下发会话 Cookie；此后所有 `/ops/api/*` 请求凭该 Cookie 鉴权放行，主动退出调用 `POST /ops/api/auth/logout` 销毁服务端记录。
-2. **Session 持久化存储（`data/web_admin_sessions.db`）**：
-   - 会话独立存放在专用 SQLite 库中。
-   - **仅存储哈希摘要**：数据表只保存 `session_id` 的 **SHA-256 哈希值**（明文 Session ID 仅驻留浏览器 Cookie），同时记录创建时间、过期时间、最近活跃时间、客户端 IP 与 User-Agent。
+2. **Session 持久化存储（`QUICKQUIP_WEB_ADMIN_STATE_DIR/web_admin_sessions.db`）**：
+   - 会话独立存放在 Web Admin 独占状态目录下的专用 SQLite 库中；Docker 模板将其挂载到 `web-admin-state` 命名卷（`/var/lib/quickquip-web`），未设置环境变量时回退至 `data/`。
+   - **仅存储 HMAC-SHA256 摘要**：数据表只保存 `session_id` 的 **HMAC-SHA256 摘要**（密钥由 `WEB_ADMIN_SESSION_SECRET` 提供，未配置时在状态目录自动生成 `0o600` 的 `session_hmac.key`；明文 Session ID 仅驻留浏览器 Cookie），同时记录创建时间、过期时间、最近活跃时间、客户端 IP 与 User-Agent。
    - **滑动续期与绝对寿命双控**：管理员操作后台期间，会话过期时间按 `WEB_ADMIN_SESSION_TTL_HOURS` 自动滑动顺延；自创建时刻起达到 `WEB_ADMIN_SESSION_MAX_AGE_HOURS` 绝对上限后，会话强制失效并清理，须重新输入密码登录。
 3. **Cookie 安全属性与 CSRF 纵深防御**：
    - **`HttpOnly`**：禁止前端脚本读取会话 Cookie，阻断 XSS 窃取令牌。

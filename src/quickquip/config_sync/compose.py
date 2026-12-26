@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import subprocess
 import time
 
@@ -31,6 +32,45 @@ class Compose:
         self.helper_mounts = original.get("helper_mounts", [])
         self.target_project = target_project
 
+    def _validate_helper_mount(self, source):
+        if self.remote:
+            app_norm = PurePosixPath(posixpath.normpath(str(self.application)))
+            src_norm = PurePosixPath(posixpath.normpath(str(source)))
+            root_norm = PurePosixPath(posixpath.normpath(str(self.root)))
+            if not src_norm.is_absolute() or not src_norm.is_relative_to(app_norm):
+                raise ConfigError(
+                    "invalid_compose", "PYTHONPATH bind mount must reside inside application"
+                )
+            if src_norm == root_norm:
+                raise ConfigError(
+                    "invalid_compose", "PYTHONPATH bind mount must not mount deployment root"
+                )
+            if src_norm.is_relative_to(app_norm / "data") or src_norm.is_relative_to(
+                root_norm / "data"
+            ):
+                raise ConfigError(
+                    "invalid_compose", "PYTHONPATH bind mount must not reference data directory"
+                )
+            return str(src_norm)
+        app_resolved = Path(self.application).resolve()
+        src_resolved = Path(source).resolve()
+        root_resolved = Path(self.root).resolve()
+        if not src_resolved.is_relative_to(app_resolved):
+            raise ConfigError(
+                "invalid_compose", "PYTHONPATH bind mount must reside inside application"
+            )
+        if src_resolved == root_resolved:
+            raise ConfigError(
+                "invalid_compose", "PYTHONPATH bind mount must not mount deployment root"
+            )
+        if src_resolved.is_relative_to(app_resolved / "data") or src_resolved.is_relative_to(
+            root_resolved / "data"
+        ):
+            raise ConfigError(
+                "invalid_compose", "PYTHONPATH bind mount must not reference data directory"
+            )
+        return str(src_resolved)
+
     def image(self, definition=None):
         if self.helper_image is None:
             definition = definition or json.loads(self.run(["config", "--format", "json"]))
@@ -38,15 +78,18 @@ class Compose:
             image = service["image"]
             self.helper_pythonpath = service.get("environment", {}).get("PYTHONPATH")
             paths = (self.helper_pythonpath or "").split(":")
-            self.helper_mounts = [
-                {"source": volume["source"], "target": volume["target"]}
-                for volume in service.get("volumes", [])
-                if volume["type"] == "bind"
-                and any(
+            mounts = []
+            for volume in service.get("volumes", []):
+                if volume["type"] != "bind":
+                    continue
+                if not any(
                     path == volume["target"] or path.startswith(volume["target"].rstrip("/") + "/")
                     for path in paths
-                )
-            ]
+                ):
+                    continue
+                validated_source = self._validate_helper_mount(volume["source"])
+                mounts.append({"source": validated_source, "target": volume["target"]})
+            self.helper_mounts = mounts
             self.helper_image = self.runner(
                 ["docker", "image", "inspect", image, "--format", "{{.Id}}"],
                 {},
@@ -149,8 +192,9 @@ class Compose:
                     item.split("=", 1) for item in row["Labels"].split(",") if "=" in item
                 )
                 service = labels.get("com.docker.compose.service")
-                if service in original["services"] and row["State"] == "running":
-                    if not original["services"][service]["running"]:
+                state = row.get("State")
+                if service in original["services"] and state in ("running", "restarting", "paused"):
+                    if state == "running" and not original["services"][service]["running"]:
                         raise ConfigError("service_state_changed", "A stopped service was started")
                     ids.append(row["ID"])
         if ids:
@@ -231,17 +275,49 @@ finally:
             time.sleep(0.2)
 
     def web_ready(self):
-        program = """import os, urllib.request, urllib.error
-host = '[::1]' if ':' in os.getenv('WEB_ADMIN_HOST', '') else '127.0.0.1'
-url = 'http://' + host + ':' + os.getenv('WEB_ADMIN_PORT', '5104') + '/ops/api/auth/me'
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-try:
-    with opener.open(url, timeout=1) as response:
-        print('ready' if response.status == 200 else 'waiting')
-except urllib.error.HTTPError as error:
-    print('ready' if error.code == 401 else 'waiting')
-except Exception:
-    print('waiting')
+        program = """import http.client, os, socket, urllib.request, urllib.error
+def _probe_host():
+    try:
+        from quickquip.app.web.settings import get_web_admin_allowed_hosts
+        allowed = list(get_web_admin_allowed_hosts())
+    except Exception:
+        return 'localhost'
+    if not allowed or 'localhost' in allowed or '*' in allowed:
+        return 'localhost'
+    first = allowed[0]
+    if first.startswith('*.'):
+        return 'probe.' + first[2:]
+    return first
+probe_host = _probe_host()
+uds = os.getenv('WEB_ADMIN_UDS', '').strip()
+if uds:
+    class _UnixConn(http.client.HTTPConnection):
+        def connect(self):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(self.timeout)
+            sock.connect(uds)
+            self.sock = sock
+    try:
+        conn = _UnixConn(probe_host, timeout=1)
+        conn.request('GET', '/ops/api/auth/me', headers={'Host': probe_host})
+        resp = conn.getresponse()
+        resp.read()
+        print('ready' if resp.status in (200, 401) else 'waiting')
+        conn.close()
+    except Exception:
+        print('waiting')
+else:
+    host = '[::1]' if ':' in os.getenv('WEB_ADMIN_HOST', '') else '127.0.0.1'
+    url = 'http://' + host + ':' + os.getenv('WEB_ADMIN_PORT', '5104') + '/ops/api/auth/me'
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={'Host': probe_host})
+    try:
+        with opener.open(req, timeout=1) as response:
+            print('ready' if response.status == 200 else 'waiting')
+    except urllib.error.HTTPError as error:
+        print('ready' if error.code == 401 else 'waiting')
+    except Exception:
+        print('waiting')
 """
         try:
             return self.run(["exec", "-T", "web-admin", "python", "-c", program]).strip() == "ready"
@@ -257,6 +333,8 @@ except Exception:
         ownership = []
         if self.description["uid"] is not None:
             ownership = [
+                "--user",
+                "0:0",
                 "-e",
                 f"QUICKQUIP_SYNC_UID={self.description['uid']}",
                 "-e",
@@ -274,6 +352,8 @@ except Exception:
                 "run",
                 "--rm",
                 "-i",
+                "--network",
+                "none",
                 "--entrypoint",
                 "python",
                 "-e",

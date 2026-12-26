@@ -33,7 +33,12 @@ _P_SUPERVISOR = 'src/quickquip/configuration/process_supervisor.py'
 SERVICE_IDS = {'quickquip': 'bot', 'web-admin': 'web', 'env-agent': 'env-agent',
                'searxng': 'searxng', 'config-init': 'config-init'}
 TEMPLATE_FILES = ('prod.example/docker-compose.yml', 'docker-compose.example.yml')
-_INTERPOLATION = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)(?::[-?][^}]*)?\}')
+_INTERPOLATION = re.compile(r'\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)(:[-?])?[^}]*\}')
+
+
+def _find_interpolations(text):
+    return [(match.group(1), match.group(2))
+            for match in _INTERPOLATION.finditer(text) if match.group(1)]
 BUILD_TEMPLATES = {
     'docker/Dockerfile.prod': 'quickquip-app',
     'docker/mcp-fetch.Dockerfile': 'mcp-fetch',
@@ -181,6 +186,73 @@ CATALOG = {
     'QUICKQUIP_ENV_ROOT': _entry('环境代理的部署根路径；编排注入，进程启动时固定',
                                  'string', ['runtime.admin'],
                                  [_code('environment.transport', path=_P_TRANSPORT)]),
+    'QUICKQUIP_ENV_STATE_DIR': _entry(
+        '环境代理私有状态目录；宿主/代理隔离存储，进程启动时固定',
+        'string', ['runtime.admin'],
+        [_code('environment.store', path=_P_STORE, target_service='env-agent',
+               delivery='container_env_fixed')],
+        internal=True),
+    'QUICKQUIP_ENV_SOCKET_MODE': _entry(
+        '环境代理 Unix Socket 权限模式（0600/0660）；进程启动时固定',
+        'string', ['runtime.admin'],
+        [_code('environment.transport', path=_P_TRANSPORT, target_service='env-agent',
+               delivery='container_env_fixed')],
+        internal=True),
+    'QUICKQUIP_WEB_ADMIN_STATE_DIR': _entry(
+        'Web 管理后台私有状态目录（会话与审计）；进程启动时固定',
+        'string', ['runtime.admin'],
+        [_code('app.web', path=_P_SESSION, target_service='web',
+               delivery='container_env_fixed')],
+        internal=True),
+    'WEB_ADMIN_UDS': _entry(
+        'Web 管理后台 Unix Socket 监听路径；进程启动时固定',
+        'string', ['runtime.admin'],
+        [_code('web_api', path='web_api.py', target_service='web',
+               delivery='container_env_fixed')],
+        internal=True),
+    'WEB_ADMIN_UDS_MODE': _entry(
+        'Web 管理后台 Unix Socket 权限模式；进程启动时固定',
+        'string', ['runtime.admin'],
+        [_code('web_api', path='web_api.py', target_service='web',
+               delivery='container_env_fixed')],
+        internal=True),
+    'WEB_ADMIN_ALLOWED_HOSTS': _entry(
+        'Web 管理后台允许的 Host 请求头列表；Web 进程启动时读取',
+        'list', ['runtime.admin'],
+        [_code('web_api', path='web_api.py', target_service='web',
+               target_kind='config_field')]),
+    'WEB_ADMIN_TRUSTED_PROXIES': _entry(
+        'Web 管理后台受信任反向代理地址列表；进程启动时固定',
+        'list', ['runtime.admin'],
+        [_code('app.web', path=_P_SESSION, target_service='web',
+               delivery='container_env_fixed')],
+        internal=True),
+    'WEB_ADMIN_TRUST_PROXY_HEADERS': _entry(
+        'Web 管理后台信任反向代理转发头开关；进程启动时固定',
+        'bool', ['runtime.admin'],
+        [_code('app.web', path=_P_SESSION, target_service='web',
+               delivery='container_env_fixed')],
+        internal=True),
+    'WEB_ADMIN_SESSION_SECRET': _entry(
+        'Web 管理后台会话签名密钥；仅 Web 进程启动时读取',
+        'secret', ['runtime.admin'],
+        [_code('app.web', path=_P_SESSION, target_service='web',
+               delivery='container_env_fixed')],
+        internal=True),
+    'QUICKQUIP_EGRESS_PROXY': _entry(
+        '受限出站 HTTP 代理地址；进程启动时固定',
+        'string', ['runtime.framework'],
+        [_code('common.http_client', path='src/quickquip/common/http_client.py',
+               delivery='container_env_fixed')],
+        internal=True),
+    'EGRESS_ALLOW_INTERNAL_TARGETS': _entry(
+        '出站代理显式放行的内部 host:port 列表（逗号分隔）；代理容器启动时固定',
+        'list', ['runtime.framework'],
+        [_code('egress-proxy', path='docker/egress-proxy/entrypoint.sh',
+               target_service='egress-proxy',
+               delivery='container_env_fixed',
+               action='edit_compose_then_recreate')],
+        internal=True),
     # 运行与内置功能 — 贴吧
     'TIEBA_FORUM_KEYWORD': _tieba_entry('贴吧论坛关键词', 'string', hot=True),
     'TIEBA_FORUM_KEYWORDS': _tieba_entry('贴吧论坛关键词列表', 'list', hot=True),
@@ -494,8 +566,8 @@ def _env_entry_usages(target, value, target_service, template, path):
             'source': _source(template, path, 'compose', 'container_env'),
         }]
     text = str(value)
-    matches = _INTERPOLATION.findall(text)
-    if not matches:
+    found = _find_interpolations(text)
+    if not found:
         if '$$' in text:
             return []
         return [{
@@ -511,10 +583,13 @@ def _env_entry_usages(target, value, target_service, template, path):
             'source': _source(template, path, 'compose', 'container_env_fixed',
                               override_kind='compose_static'),
         }]
+    modifiers = {}
+    for name, mod in found:
+        modifiers.setdefault(name, set()).add(mod)
     usages = []
-    for name in dict.fromkeys(matches):
-        has_default = re.search(r'\$\{' + re.escape(name) + r':-', text) is not None
-        required = re.search(r'\$\{' + re.escape(name) + r':\?', text) is not None
+    for name, mods in modifiers.items():
+        has_default = ':-' in mods
+        required = ':?' in mods
         usages.append({
             'name': name, 'group': 'runtime.framework', 'internal_only': False,
             'required_from_template': required,
@@ -535,7 +610,7 @@ def _env_entry_usages(target, value, target_service, template, path):
 
 def _arg_usages(arg, value, template, path):
     text = str(value)
-    matches = _INTERPOLATION.findall(text)
+    matches = [name for name, _ in _find_interpolations(text)]
     if not matches:
         return [{
             'name': arg, 'group': 'deployment.image', 'internal_only': True,
@@ -573,7 +648,7 @@ def _scan_interpolations(value, group, delivery, action, template, path):
             target_service='compose', target_kind='config_field', target_name=path,
             resolution='compose', delivery=delivery, required_action=action),
         'source': _source(template, path, 'compose_interpolation', delivery),
-    } for name in dict.fromkeys(_INTERPOLATION.findall(value))]
+    } for name in dict.fromkeys(name for name, _ in _find_interpolations(value))]
 
 
 def _source(template, path, kind, delivery, *, override_kind=None, target_name=None):
@@ -637,7 +712,7 @@ def fixed_usages(root):
     usages = []
     for name, entry in CATALOG.items():
         for relation in entry['relations']:
-            target_name = relation.get('target_name', name)
+            target_name = relation.get('target_name') or name
             usages.append({
                 'name': name,
                 'group': entry['groups'],

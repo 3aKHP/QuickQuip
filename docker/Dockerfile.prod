@@ -1,50 +1,80 @@
 ARG PLAYWRIGHT_BASE_IMAGE=m.daocloud.io/mcr.microsoft.com/playwright/python:v1.58.0-noble
 
-FROM docker:27-cli AS docker_cli
-
 FROM ${PLAYWRIGHT_BASE_IMAGE}
 
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 ARG PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn
+ARG QUICKQUIP_UID=10001
+ARG QUICKQUIP_GID=10001
 
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1
 
+RUN set -eux; \
+    groupadd -g "${QUICKQUIP_GID}" quickquip; \
+    useradd -u "${QUICKQUIP_UID}" -g "${QUICKQUIP_GID}" -m -s /usr/sbin/nologin quickquip
+
 COPY requirements.txt requirements-prod.txt ./
 RUN set -eux; \
-    printf "[global]\nindex-url = %s\ntrusted-host = %s\n" "${PIP_INDEX_URL}" "${PIP_TRUSTED_HOST}" > /etc/pip.conf; \
+    if [ -n "${PIP_INDEX_URL:-}" ]; then \
+        { \
+            printf "[global]\nindex-url = %s\n" "${PIP_INDEX_URL}"; \
+            if [ -n "${PIP_TRUSTED_HOST:-}" ]; then \
+                printf "trusted-host = %s\n" "${PIP_TRUSTED_HOST}"; \
+            fi; \
+        } > /etc/pip.conf; \
+    fi; \
     if python3 -m ensurepip --version >/dev/null 2>&1; then \
         python3 -m venv /opt/venv; \
     else \
         virtualenv --no-download --no-setuptools /opt/venv; \
     fi; \
     /opt/venv/bin/python -m pip install --no-cache-dir --require-hashes -r requirements-prod.txt; \
+    printf '%s\n' \
+        'setuptools==84.2.1 --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2' \
+        'wheel==0.48.0 --hash=sha256:3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab' \
+        > /tmp/build-deps.txt; \
+    /opt/venv/bin/python -m pip install --no-cache-dir --require-hashes --no-deps -r /tmp/build-deps.txt; \
     for pkg in virtualenv filelock distlib platformdirs; do \
         if python3 -m pip show "$pkg" >/dev/null 2>&1; then \
             python3 -m pip uninstall -y --break-system-packages "$pkg"; \
         fi; \
     done; \
-    rm -rf /root/.local/share/virtualenv
+    rm -rf /root/.local/share/virtualenv /etc/pip.conf /tmp/build-deps.txt
 ENV VIRTUAL_ENV=/opt/venv \
     PATH="/opt/venv/bin:$PATH"
-
-COPY --from=docker_cli /usr/local/bin/docker /usr/local/bin/docker
 
 COPY bot.py .env.example LICENSE THIRD-PARTY-NOTICES.md ./
 COPY web_api.py .
 COPY pyproject.toml .
 COPY scripts/maintenance/backfill_chat_archive.py scripts/maintenance/backfill_record_identities.py scripts/maintenance/sync_preset_skills.py scripts/maintenance/reset_niuniu_lengths.py scripts/maintenance/
 COPY src/ src/
-# --no-deps: runtime deps already installed above. requirements.txt (COPY'd
-# earlier, still present) is read by setuptools dynamic deps during metadata
-# generation, so it must remain in the image at this point.
-RUN pip install --no-deps --no-cache-dir .
+# --no-deps --no-build-isolation: runtime and hash-pinned build deps already installed above.
+# requirements.txt (COPY'd earlier, still present) is read by setuptools dynamic
+# deps during metadata generation, so it must remain in the image at this point.
+# Remove build-only setuptools/wheel immediately after installation.
+RUN set -eux; \
+    pip install --no-deps --no-build-isolation --no-cache-dir .; \
+    pip uninstall -y setuptools wheel
 # NoneBot discovers plugin module names relative to /app. Provide /app/plugins
 # alongside the installed package so load_plugins resolves the expected names.
 COPY src/plugins/ plugins/
 COPY llm_about/ llm_about/
 COPY skills.example/ skills.example/
-RUN mkdir -p data
+RUN set -eux; \
+    mkdir -p /app/data /home/quickquip \
+        /var/lib/quickquip-web /var/lib/quickquip-env-agent \
+        /run/quickquip-environment /run/quickquip-environment-write /run/quickquip-web; \
+    chown -R quickquip:quickquip /app /home/quickquip \
+        /var/lib/quickquip-web /var/lib/quickquip-env-agent \
+        /run/quickquip-environment /run/quickquip-environment-write /run/quickquip-web; \
+    chmod 2770 /var/lib/quickquip-web /var/lib/quickquip-env-agent \
+        /run/quickquip-environment /run/quickquip-environment-write /run/quickquip-web; \
+    if [ -d /ms-playwright ]; then \
+        chmod -R a+rX /ms-playwright; \
+    fi
+
+USER quickquip
 
 EXPOSE 8080
 

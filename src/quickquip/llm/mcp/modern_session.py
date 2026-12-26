@@ -18,6 +18,7 @@ from quickquip.llm.mcp.transport import (
     _read_bounded_httpx_response,
     _require_httpx,
     _validate_mcp_http_url,
+    build_mcp_http_client_kwargs,
 )
 from quickquip.llm.mcp.types import (
     MCPLegacyFallbackSignal,
@@ -58,9 +59,12 @@ class ModernHttpSession:
             raise MCPError(f"MCP server {self.config.id} 缺少 url")
         await _validate_mcp_http_url(self.config.id, self.config.url)
         self._client = httpx.AsyncClient(
-            headers=self.config.headers,
-            timeout=self.config.timeout_seconds,
-            follow_redirects=False,
+            **build_mcp_http_client_kwargs(
+                self.config.url,
+                headers=self.config.headers,
+                timeout=self.config.timeout_seconds,
+                follow_redirects=False,
+            )
         )
 
     async def discover(

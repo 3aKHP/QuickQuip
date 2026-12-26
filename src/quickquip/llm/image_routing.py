@@ -7,7 +7,11 @@ from quickquip.llm.image_preprocessor import (
     MAX_IMAGES_PER_PREPROCESSING_REQUEST,
     ImageDescription,
 )
-from quickquip.llm.prompting import collect_recent_image_urls
+from quickquip.llm.prompting import (
+    CURRENT_IMAGE_CONTEXT_PREFIX,
+    QUOTED_IMAGE_CONTEXT_PREFIX,
+    collect_recent_image_urls,
+)
 
 
 IMAGE_PREPROCESSING_UNAVAILABLE_REPLY = (
@@ -73,8 +77,8 @@ def plan_non_vision_images(
     """Build the bounded image set that a non-vision main model needs described."""
     candidates: list[ImageCandidate] = []
     seen: set[str] = set()
-    _append_candidates(candidates, seen, image_urls, "当前消息图片")
-    _append_candidates(candidates, seen, quoted_image_urls, "引用消息图片")
+    _append_candidates(candidates, seen, image_urls, CURRENT_IMAGE_CONTEXT_PREFIX)
+    _append_candidates(candidates, seen, quoted_image_urls, QUOTED_IMAGE_CONTEXT_PREFIX)
     _append_candidates(candidates, seen, forward_image_urls, FORWARD_IMAGE_CONTEXT_PREFIX)
 
     if len(candidates) > MAX_IMAGES_PER_PREPROCESSING_REQUEST:

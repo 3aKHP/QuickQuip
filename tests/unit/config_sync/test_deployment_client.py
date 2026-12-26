@@ -205,7 +205,7 @@ def test_finish_recovers_locally_when_remote_operation_is_missing(tmp_path, monk
         )
     session = Session(roots[0], remote_factory=lambda *_: Local(roots[1]))
     operation = prepare(session, "push")
-    (roots[1] / "data/config-sync/qqsync/operations" / f"{operation}.json").unlink()
+    (roots[1] / ".config-sync/operations" / f"{operation}.json").unlink()
     original = Local.call
     prepare_calls = []
 
@@ -224,7 +224,7 @@ def test_deployment_main_finish_acquires_client_lock(tmp_path, capsys):
     from filelock import FileLock
     from quickquip.config_sync.deployment import main
 
-    lock_dir = tmp_path / "data" / "config-sync"
+    lock_dir = tmp_path / ".config-sync"
     lock_dir.mkdir(parents=True)
     with FileLock(str(lock_dir / "qqsync-client.lock"), timeout=0):
         assert main(["deploy-finish", "--root", str(tmp_path)]) == 1

@@ -34,14 +34,33 @@ class Layout:
         return result
 
     def install(self, before, after):
+        missing_parents = []
+        seen_parents = set()
+        for name in after:
+            owner_root = self.owner(name)
+            target = inventory.safe_path(owner_root, name)
+            cursor = target.parent
+            while cursor != owner_root and cursor != cursor.parent:
+                if cursor in seen_parents:
+                    break
+                seen_parents.add(cursor)
+                if not cursor.exists():
+                    missing_parents.append(cursor)
+                cursor = cursor.parent
         for root in {self.root, self.application}:
             install(
                 root,
                 {name: value for name, value in before.items() if self.owner(name) == root},
                 {name: value for name, value in after.items() if self.owner(name) == root},
             )
+        for parent in missing_parents:
+            return_ownership(parent, root=self.root, application=self.application)
         for name in after:
-            return_ownership(inventory.safe_path(self.owner(name), name))
+            return_ownership(
+                inventory.safe_path(self.owner(name), name),
+                root=self.root,
+                application=self.application,
+            )
 
     @property
     def config_dir(self):

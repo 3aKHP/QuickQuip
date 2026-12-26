@@ -85,7 +85,7 @@ def status(root, role):
     ):
         raise ConfigError("service_control_unavailable", "Service control record is invalid")
     running = held(directory(root) / f"{role}.lock") or (
-        managed and record is not None and record.get("state") in ("starting", "running")
+        managed and record is not None and record.get("state") == "running"
     )
     return {"running": running, "managed": managed, "record": record}
 

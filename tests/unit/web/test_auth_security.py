@@ -89,7 +89,7 @@ def _login(client) -> str:
 
 def _backdate_created_at(store: WebAdminSessionStore, session_id: str, *, hours: float) -> None:
     created = datetime.now(timezone.utc) - timedelta(hours=hours)
-    key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+    key = store._hash_session_id(session_id)
     with sqlite3.connect(store.path) as conn:
         conn.execute(
             "UPDATE admin_sessions SET created_at = ? WHERE session_id = ?",
@@ -125,7 +125,7 @@ class TestSessionAbsoluteExpiry:
 
     def test_corrupted_created_at_is_treated_as_expired(self, client):
         session_id = _login(client)
-        key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+        key = client.sessions._hash_session_id(session_id)
         with sqlite3.connect(client.sessions.path) as conn:
             conn.execute(
                 "UPDATE admin_sessions SET created_at = ? WHERE session_id = ?",
@@ -139,12 +139,19 @@ class TestSessionAbsoluteExpiry:
 
 
 class TestSessionIdHashing:
-    def test_db_stores_only_sha256_of_session_id(self, client):
+    def test_db_stores_only_hmac_sha256_of_session_id(self, client):
+        import hmac
+
         session_id = _login(client)
         with sqlite3.connect(client.sessions.path) as conn:
             rows = conn.execute("SELECT session_id FROM admin_sessions").fetchall()
         assert len(rows) == 1
-        assert rows[0][0] == hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+        expected = hmac.new(
+            client.sessions._secret, session_id.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        bare_sha256 = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+        assert rows[0][0] == expected
+        assert rows[0][0] != bare_sha256
         assert rows[0][0] != session_id
 
     def test_logout_invalidates_server_side_session(self, client):

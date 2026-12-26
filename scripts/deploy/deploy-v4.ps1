@@ -39,6 +39,7 @@ if ($MigrateStorage) {
     $ConfigSync = 'off'
 }
 $SyncOperation = ''
+$SyncTargetDigest = ''
 $SelectedEnvSource = $EnvSource
 if ($ConfigSync -ne 'off' -and $PSBoundParameters.ContainsKey('EnvSource')) {
     throw 'EnvSource is for ConfigSync off; normal synchronization includes root .env'
@@ -112,8 +113,13 @@ try {
             }
         }
         if (-not $DryRun -and $ConfigSync -ne 'off') {
-            $SyncOperation = & $SyncPython -m quickquip.config_sync.deployment deploy-prepare --root $ProjectRoot --mode $ConfigSync --host-alias $HostAlias --remote-dir $RemoteDir
-            if ($LASTEXITCODE -ne 0 -or $SyncOperation -cnotmatch '^[a-f0-9]{32}$') { throw 'Configuration preparation failed; inspect sync status' }
+            $syncPrep = & $SyncPython -m quickquip.config_sync.deployment deploy-prepare --root $ProjectRoot --mode $ConfigSync --host-alias $HostAlias --remote-dir $RemoteDir --print-target-digest
+            if ($LASTEXITCODE -ne 0) { throw 'Configuration preparation failed; inspect sync status' }
+            $syncParts = "$syncPrep".Trim().Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+            $SyncOperation = if ($syncParts.Count -ge 1) { $syncParts[0] } else { '' }
+            $SyncTargetDigest = if ($syncParts.Count -ge 2) { $syncParts[1] } else { '' }
+            if ($SyncOperation -cnotmatch '^[a-f0-9]{32}$') { throw 'Configuration preparation failed; inspect sync status' }
+            if ($SyncTargetDigest -and $SyncTargetDigest -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid synchronization target digest' }
             $SelectedEnvSource = 'sync'
             Write-Host "Configuration operation: $SyncOperation"
         }
@@ -171,7 +177,7 @@ try {
     $storage = if ($MigrateStorage) { '1' } else { '0' }
     $encodedNote = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Message))
     Invoke-Native 'launch (if uncertain, inspect operation log before retrying)' {
-        ssh @SshArgs $HostAlias "DEPLOY_VERSION='$Version' DEPLOY_NOTE_B64='$encodedNote' DETACH=1 MIGRATE_STORAGE=$storage SKIP_HEALTH=$skip ENV_SOURCE='$SelectedEnvSource' CONFIG_SYNC_PROTOCOL=2 CONFIG_SYNC='$ConfigSync' SYNC_OPERATION='$SyncOperation' bash '$Incoming/remote-deploy-v4.sh' '$RemoteDir' '$Id' '$KeepReleases' '$Mode' '$ReleaseId'"
+        ssh @SshArgs $HostAlias "DEPLOY_VERSION='$Version' DEPLOY_NOTE_B64='$encodedNote' DETACH=1 MIGRATE_STORAGE=$storage SKIP_HEALTH=$skip ENV_SOURCE='$SelectedEnvSource' CONFIG_SYNC_PROTOCOL=2 CONFIG_SYNC='$ConfigSync' SYNC_OPERATION='$SyncOperation' SYNC_TARGET_DIGEST='$SyncTargetDigest' bash '$Incoming/remote-deploy-v4.sh' '$RemoteDir' '$Id' '$KeepReleases' '$Mode' '$ReleaseId'"
     }
     $Log = "$RemoteDir/.deploy/$Id.log"
     $ExitFile = "$RemoteDir/.deploy/$Id.exit"

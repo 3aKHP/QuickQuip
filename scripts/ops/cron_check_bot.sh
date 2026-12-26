@@ -1,28 +1,193 @@
 #!/bin/bash
 # QuickQuip Bot health check for cron.
-set -e
+set -euo pipefail
 
 REMOTE_DIR="${REMOTE_DIR:-/opt/QuickQuip}"
-if [ -f "$REMOTE_DIR/prod/sendkey.env" ]; then
-    source "$REMOTE_DIR/prod/sendkey.env"
-fi
-if [ -z "${SENDKEY:-}" ] && [ -z "${SERVER3_URL:-}" ]; then
+SENDKEY_FILE="$REMOTE_DIR/prod/sendkey.env"
+
+_has_notify_config() {
+    [ -f "$SENDKEY_FILE" ] || return 1
+    python3 - "$SENDKEY_FILE" <<'PY'
+import os, sys
+_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
+def parse_value(raw_val, is_literal):
+    v = raw_val.lstrip()
+    if not v:
+        return ""
+    if v[0] == '"':
+        out = []
+        i = 1
+        while i < len(v):
+            ch = v[i]
+            if ch == "\\" and i + 1 < len(v):
+                nxt = v[i + 1]
+                out.append(_ESCAPES.get(nxt, "\\" + nxt))
+                i += 2
+                continue
+            if ch == '"':
+                result = "".join(out)
+                return result.replace("$$", "$") if is_literal else result
+            out.append(ch)
+            i += 1
+        return v
+    if v[0] == "'":
+        end = v.find("'", 1)
+        if end != -1:
+            result = v[1:end]
+            return result.replace("$$", "$") if is_literal else result
+        return v
+    if v.startswith("#"):
+        return ""
+    for i, ch in enumerate(v):
+        if ch == "#" and i > 0 and v[i - 1].isspace():
+            v = v[:i].rstrip()
+            break
+    else:
+        v = v.rstrip()
+    return v.replace("$$", "$") if is_literal else v
+def parse_keys(path):
+    values = {}
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return values
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n")
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("export "):
+                stripped = stripped[7:].lstrip()
+            if "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            k = k.strip()
+            if k in ("SENDKEY", "SERVER3_URL"):
+                is_literal = "quickquip:literal" in v and "#" in v
+                values[k] = parse_value(v, is_literal)
+    return values
+vals = parse_keys(sys.argv[1])
+sys.exit(0 if vals.get("SENDKEY") or vals.get("SERVER3_URL") else 1)
+PY
+}
+
+if ! _has_notify_config; then
     echo "ERROR: neither SENDKEY nor SERVER3_URL set"
     exit 1
 fi
 
-_notify() {
-    local title="$1" desp="$2"
-    if [ -n "${SENDKEY:-}" ]; then
-        curl -s -X POST "https://sctapi.ftqq.com/${SENDKEY}.send" -d "title=$title" -d "desp=$desp" -o /dev/null
-    fi
-    if [ -n "${SERVER3_URL:-}" ]; then
-        curl -s -X POST "$SERVER3_URL" -d "title=$title" -d "desp=$desp" -o /dev/null
-    fi
+_send_target() {
+    local target_kind="$1" title="$2" desp="$3"
+    python3 - "$SENDKEY_FILE" "$target_kind" "$title" "$desp" <<'PY' || true
+import os, subprocess, sys
+_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
+def parse_value(raw_val, is_literal):
+    v = raw_val.lstrip()
+    if not v:
+        return ""
+    if v[0] == '"':
+        out = []
+        i = 1
+        while i < len(v):
+            ch = v[i]
+            if ch == "\\" and i + 1 < len(v):
+                nxt = v[i + 1]
+                out.append(_ESCAPES.get(nxt, "\\" + nxt))
+                i += 2
+                continue
+            if ch == '"':
+                result = "".join(out)
+                return result.replace("$$", "$") if is_literal else result
+            out.append(ch)
+            i += 1
+        return v
+    if v[0] == "'":
+        end = v.find("'", 1)
+        if end != -1:
+            result = v[1:end]
+            return result.replace("$$", "$") if is_literal else result
+        return v
+    if v.startswith("#"):
+        return ""
+    for i, ch in enumerate(v):
+        if ch == "#" and i > 0 and v[i - 1].isspace():
+            v = v[:i].rstrip()
+            break
+    else:
+        v = v.rstrip()
+    return v.replace("$$", "$") if is_literal else v
+def parse_keys(path):
+    values = {}
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return values
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n")
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("export "):
+                stripped = stripped[7:].lstrip()
+            if "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            k = k.strip()
+            if k in ("SENDKEY", "SERVER3_URL"):
+                is_literal = "quickquip:literal" in v and "#" in v
+                values[k] = parse_value(v, is_literal)
+    return values
+def q(value):
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "\\n") + '"'
+path, kind, title, desp = sys.argv[1:5]
+vals = parse_keys(path)
+if kind == "sendkey":
+    key = vals.get("SENDKEY", "")
+    url = f"https://sctapi.ftqq.com/{key}.send" if key else ""
+elif kind == "server3":
+    url = vals.get("SERVER3_URL", "")
+else:
+    url = ""
+if url:
+    cfg = "\n".join([
+        f"url = {q(url)}",
+        'request = "POST"',
+        f"data-urlencode = {q('title=' + title)}",
+        f"data-urlencode = {q('desp=' + desp)}",
+    ]) + "\n"
+    subprocess.run(
+        ["curl", "--silent", "--show-error", "--fail", "--max-time", "15", "--config", "-", "-o", "/dev/null"],
+        input=cfg,
+        text=True,
+        check=False,
+    )
+PY
 }
 
-FLAG_FILE="/tmp/quickquip_bot_offline_flag"
-LOG_FILE="/tmp/quickquip_bot_check.log"
+_notify() {
+    local title="$1" desp="$2"
+    _send_target sendkey "$title" "$desp"
+    _send_target server3 "$title" "$desp"
+}
+
+STATE_DIR="$REMOTE_DIR/.deploy"
+if mkdir -p -m 700 "$STATE_DIR" 2>/dev/null && [ -w "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ]; then
+    FLAG_FILE="$STATE_DIR/bot-offline.flag"
+    LOG_FILE="$STATE_DIR/bot-check.log"
+else
+    RUNTIME_FALLBACK="${XDG_RUNTIME_DIR:-${HOME:-/tmp}/.cache/quickquip-ops-$(id -u)}"
+    mkdir -p -m 700 "$RUNTIME_FALLBACK"
+    if [ -L "$RUNTIME_FALLBACK" ] || [ ! -O "$RUNTIME_FALLBACK" ]; then
+        echo "ERROR: unsafe ops runtime state directory: $RUNTIME_FALLBACK" >&2
+        exit 1
+    fi
+    FLAG_FILE="$RUNTIME_FALLBACK/quickquip_bot_offline_flag"
+    LOG_FILE="$RUNTIME_FALLBACK/quickquip_bot_check.log"
+fi
 
 log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE"
@@ -41,7 +206,8 @@ case "$STATUS" in
     OFFLINE)
         if [ ! -f "$FLAG_FILE" ]; then
             _notify "QuickQuip Bot offline" "The Bot container or its OneBot connection is offline. Check QuickQuip and the configured OneBot service. $(date '+%Y-%m-%d %H:%M:%S')"
-            touch "$FLAG_FILE"
+            : > "$FLAG_FILE"
+            chmod 600 "$FLAG_FILE" 2>/dev/null || true
             log "Bot offline, notification sent"
         fi
         ;;

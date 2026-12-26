@@ -31,16 +31,16 @@ QuickQuip 的 Docker 模板在容器内固定监听 `8080` 端口：若双方容
 当 QuickQuip 与协议端各自使用独立的 Docker Compose 编排时，推荐在宿主机上创建一个外部共享网络将两者打通。以下以 `onebot-shared` 为例：
 
 ```bash
-docker network create onebot-shared
+docker network create --internal onebot-shared
 ```
 
-将下列网络配置合入实际使用的 QuickQuip Compose 文件（使用 `deploy-v4` 时编辑本地 `prod/docker-compose.yml`；若 `quickquip` 服务已配置其他网络，保留原有列表并追加 `onebot-shared`）：
+将下列网络配置合入实际使用的 QuickQuip Compose 文件（使用 `deploy-v4` 时编辑本地 `prod/docker-compose.yml`；务必保留原有 `app-internal` 并追加 `onebot-shared`）：
 
 ```yaml
 services:
   quickquip:
     networks:
-      - default
+      - app-internal
       - onebot-shared
 
 networks:

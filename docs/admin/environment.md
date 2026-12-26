@@ -11,7 +11,7 @@
 - **来源与传递路径**：变量在配置文件、应用代码或 Compose 编排模板中的引用与注入路径；
 - **进程加载状态与后续动作**：运行进程是否已同步最新环境快照，以及是否仍需重启进程或重建容器。
 
-仅支持通过根 `.env` 维护的变量会显示输入框。由容器编排或进程内部注入的专用项（如 `PYTHONPATH`）仅展示用途说明，不支持从面板新建；若此前已手动写入根 `.env`，仍可在面板中修改或删除。状态标注“部分用途需重启或重建”表示同一变量在不同模块中的读取时机不同；若某项在 Compose 文件中被显式写死为固定值，仅修改根 `.env` 不会改变容器内的生效值，需直接修改实际使用的 Compose 文件并重建容器。
+仅支持通过根 `.env` 维护的变量会显示输入框。由宿主机、容器编排或进程内部管理的变量（如 `PYTHONPATH`、`QUICKQUIP_DEPLOY_*`）在面板中以只读方式展示用途与状态；如需调整，请直接在宿主机根目录 `.env` 或实际使用的 Compose 文件中修改并重建容器。状态标注“部分用途需重启或重建”表示同一变量在不同模块中的读取时机不同；若某项在 Compose 文件中被显式写死为固定值，仅修改根 `.env` 不会改变容器内的生效值，需直接修改实际使用的 Compose 文件并重建容器。
 
 ## 启用与升级
 
@@ -20,8 +20,9 @@
 需要启用在线管理时，按部署方式配置：
 
 - **源码运行与 Windows 懒人包**：启用后由进程直接读写本机项目根目录下的 `.env`。在根 `.env` 中设置 `QUICKQUIP_ENV_MANAGEMENT_ENABLED=true`，然后重启 Bot 和 Web Admin。该开关在进程启动时固定读取，运行期间修改开关本身后需再次重启进程。
-- **Docker Compose 部署**：公开模板 [`docker-compose.example.yml`](../../docker-compose.example.yml) 与 [`prod.example/docker-compose.yml`](../../prod.example/docker-compose.yml) 已默认启用环境管理。维护私有 `prod/docker-compose.yml` 的部署可对照生产模板接入 `env-agent` 服务、`depends_on` 健康依赖、通信环境变量以及两个私有通信卷，随后重新创建 `env-agent`、`quickquip` 和 `web-admin` 容器：
-  - `env-agent` 单独挂载部署根目录（`/host/project`），不开放网络端口，也不挂载 Docker Socket，仅通过私有 Unix Socket 分发环境快照与提交文件修改；
+- **Docker Compose 部署**：公开模板 [`docker-compose.example.yml`](../../docker-compose.example.yml) 与 [`prod.example/docker-compose.yml`](../../prod.example/docker-compose.yml) 已默认启用环境管理。维护私有 `prod/docker-compose.yml` 的部署可对照生产模板接入 `env-agent` 服务、`depends_on` 健康依赖、通信环境变量以及私有通信与状态卷，随后重新创建 `env-agent`、`quickquip` 和 `web-admin` 容器：
+  - `env-agent` 以 `network_mode: none` 和非 root 用户（默认 `1000:10001`，与宿主机 `.env` 属主及共享应用组对齐）单独挂载部署根目录（`/host/project`），不开放网络端口，也不挂载 Docker Socket，仅通过私有 Unix Socket（`QUICKQUIP_ENV_SOCKET_MODE: "0660"`）分发环境快照与提交文件修改；
+  - `env-agent-state` 命名卷（`QUICKQUIP_ENV_STATE_DIR=/var/lib/quickquip-env-agent`）独立保存 `env-agent` 的事务日志、候选文件、操作历史与消费者确认状态；
   - `environment-control` 卷同时挂载给 `env-agent`、`quickquip` 和 `web-admin` 用于只读同步快照，`environment-write` 卷仅挂载给 `env-agent` 和 `web-admin` 以隔离管理写入权限；
   - 公开模板在这三个服务的 `environment` 中显式声明了 `QUICKQUIP_ENV_MANAGEMENT_ENABLED: "true"`，其优先级高于根 `.env` 中的同名配置。开启状态下若 `env-agent` 未就绪，Bot 与 Web 进程启动会报错，页面也会提示环境代理不可用；接入完成后，日常轮换 API Key 等凭据无需再重建容器。
 
@@ -33,7 +34,7 @@
 
 1. 在列表中搜索目标变量，或输入合法变量名后点击“新增”。
 2. 填写完整新值。未编辑的空白输入框会保留原值；点击“设置空值”会写入空字符串；点击“删除”会移除根 `.env` 中该变量的全部同名定义，并写入 `# quickquip:deleted 变量名` 注释标记（重新新增同名变量时会自动清除该删除标记）。
-3. 点击“预览修改”，核对各消费者的生效方式、关联渠道引用及风险说明。部署位置（`QUICKQUIP_DEPLOY_LOCATION`）和运行方式等高危参数允许修改，预览界面会说明潜在影响；部署位置仅决定后续运行配置同步工具时的目标流向，当前面板提交固定作用于当前项目根目录。
+3. 点击“预览修改”，核对各消费者的生效方式、关联渠道引用及风险说明。受宿主机或编排保护的变量（如 `QUICKQUIP_DEPLOY_*`、`PYTHONPATH`）不在面板中开放修改，需在宿主机直接编辑根目录 `.env` 或 Compose 文件。
 4. 输入当前 Web Admin 管理员口令并确认保存。保存成功后输入框自动清空，页面随即刷新加载结果。
 
 若预览或保存期间遇到版本冲突，刷新页面状态后重新预览即可，当前尚未提交的输入内容会保留在表单中。
@@ -61,6 +62,6 @@
 
 ## 故障恢复与配置回流
 
-若修改环境变量期间进程意外中断，重新打开“环境变量”页面时会自动恢复未完成的文件事务。在环境事务恢复完毕前，`qqsync` 等其他配置写入工具会拒绝覆盖文件；请完整保留 `data/environment/` 目录下的恢复资料，待恢复完成后再运行同步命令。
+若修改环境变量期间进程意外中断，重新打开“环境变量”页面时会自动恢复未完成的文件事务。在环境事务恢复完毕前，`qqsync` 等其他配置写入工具会拒绝覆盖文件；容器部署下请保留 `env-agent-state` 命名卷（源码部署下保留 `data/environment/`）及 `data/environment/active.json` 待恢复标记，待恢复完成后再运行同步命令。
 
 在线上面板中修改并保存的环境变量可通过 `qqsync pull` 拉回本地真实配置目录，随后运行 `qqconf unpack` 合入本地工作副本。回流内容包含私有 `.env` 的实际配置值、`# quickquip:literal` 字面值标记与 `# quickquip:deleted` 删除标记，具体流程见[配置同步](config-sync.md)。

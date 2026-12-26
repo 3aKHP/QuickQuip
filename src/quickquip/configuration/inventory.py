@@ -4,7 +4,6 @@ import os
 import base64
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
-import stat
 
 from quickquip.configuration.errors import ConfigError
 
@@ -131,6 +130,6 @@ def read_files(root):
         total += len(content)
         if len(content) > MAX_FILE_BYTES or total > MAX_TOTAL_BYTES:
             raise ConfigError("body_too_large", "Configuration exceeds its size limit", name)
-        mode = stat.S_IMODE(path.stat().st_mode) if os.name != "nt" else 0o600
+        mode = (path.stat().st_mode & 0o777) if os.name != "nt" else 0o600
         result[name] = entry(content, mode)
     return result

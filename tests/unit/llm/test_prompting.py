@@ -5,6 +5,8 @@ from datetime import datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from quickquip.llm.identity import IdentityEntry, IdentityIndex
 from quickquip.llm.image_preprocessor import ImageDescription
 from quickquip.llm.prompting import (
@@ -240,8 +242,122 @@ def test_current_scene_empty_prompt_with_quoted():
         quoted_text="你好", quoted_sender_name="小明", quoted_user_id="789",
     )
     assert len(scene.speakers) == 2
-    # When prompt is empty, should still render the current speaker with placeholder
-    assert scene.speakers[1]["text"] == "[图片消息]"
+    assert scene.speakers[1]["text"] == "[引用消息]"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_text"),
+    [
+        (
+            {
+                "image_urls": ["https://example.test/current.png"],
+                "quoted_text": "你好",
+                "quoted_sender_name": "小明",
+                "quoted_user_id": "789",
+            },
+            "[图片消息]",
+        ),
+        (
+            {
+                "image_urls": [],
+                "quoted_text": "[合并转发消息]",
+                "quoted_sender_name": "小明",
+                "quoted_user_id": "789",
+                "forward_text": "1. 小明：第92章正文",
+            },
+            "[引用转发消息]",
+        ),
+        (
+            {
+                "image_urls": [],
+                "forward_text": "1. 小明：纯文字合并转发",
+            },
+            "[转发消息]",
+        ),
+        (
+            {
+                "image_urls": [],
+                "quoted_text": "原文",
+                "quoted_image_urls": ["https://example.test/quoted.png"],
+                "quoted_sender_name": "小明",
+                "quoted_user_id": "789",
+            },
+            "[引用消息]",
+        ),
+        (
+            {
+                "image_urls": [],
+                "quoted_text": "[合并转发消息]",
+                "forward_text": "1. 小明：[图片]",
+                "forward_image_urls": ["https://example.test/fwd.png"],
+                "quoted_sender_name": "小明",
+                "quoted_user_id": "789",
+            },
+            "[引用转发消息]",
+        ),
+        (
+            {
+                "image_urls": [],
+            },
+            "[空消息]",
+        ),
+    ],
+    ids=[
+        "current-image-with-quote",
+        "quoted-text-forward",
+        "direct-text-forward",
+        "quoted-image-without-current-image",
+        "quoted-forward-with-image",
+        "truly-empty",
+    ],
+)
+def test_current_scene_empty_prompt_placeholder_matches_actual_payload(kwargs, expected_text):
+    scene = _build_scene_from_current_message(
+        prompt="",
+        sender_name="扎师傅",
+        user_id="123456",
+        **kwargs,
+    )
+    assert scene.speakers[-1]["text"] == expected_text
+
+
+def test_current_scene_empty_prompt_with_non_vision_current_image_description():
+    scene = _build_scene_from_current_message(
+        prompt="",
+        image_urls=[],
+        sender_name="扎师傅",
+        user_id="123456",
+        quoted_text="原文",
+        quoted_sender_name="小明",
+        quoted_user_id="789",
+        image_descriptions=[
+            ImageDescription(
+                source_url="https://example.test/current.png",
+                text_description="一只猫",
+                success=True,
+                context_label="当前消息图片 1",
+            )
+        ],
+    )
+    assert scene.speakers[-1]["text"] == "[图片消息]"
+
+
+def test_current_scene_empty_prompt_with_non_vision_quoted_image_description():
+    scene = _build_scene_from_current_message(
+        prompt="",
+        image_urls=[],
+        sender_name="扎师傅",
+        user_id="123456",
+        image_descriptions=[
+            ImageDescription(
+                source_url="https://example.test/quoted.png",
+                text_description="一张截图",
+                success=True,
+                context_label="引用消息图片 1",
+            )
+        ],
+    )
+    assert scene.speakers[-1]["text"] == "[引用消息]"
 
 
 def test_current_scene_image_only_quoted():

@@ -198,6 +198,11 @@ QUICKQUIP_ENV_MANAGEMENT_ENABLED=false
 | `WEB_ADMIN_SESSION_TTL_HOURS` | `168`（7 天） | 会话空闲滑动续期窗口（小时） |
 | `WEB_ADMIN_SESSION_MAX_AGE_HOURS` | `168`（7 天） | 会话绝对寿命上限（小时），自创建起超过该时长必须重新登录 |
 | `WEB_ADMIN_COOKIE_SECURE` | `auto`（可选 `auto` / `true` / `false`） | 控制是否给 Cookie 打上 `Secure` 标记（仅允许通过 HTTPS 传输） |
+| `WEB_ADMIN_UDS` | 空（未启用） | Unix Domain Socket 监听路径（如 `/run/quickquip-web/web.sock`）；生产模板默认启用 |
+| `WEB_ADMIN_UDS_MODE` | `0660` | UDS 文件权限模式 |
+| `WEB_ADMIN_ALLOWED_HOSTS` | `localhost, 127.0.0.1, [::1]`（任意端口） | 允许的 `Host` 列表（逗号分隔），用于防 DNS 重绑定与主机名校验；通过公网域名反代访问时须设置为 `<公网域名>,localhost,127.0.0.1,[::1]` |
+| `WEB_ADMIN_TRUSTED_PROXIES` | 空 | 可信反向代理 IP／CIDR 列表（逗号分隔）；TCP 模式下仅在直连对端命中该列表时采信转发头，UDS 模式下用于跳过可信代理跳点 |
+| `WEB_ADMIN_TRUST_PROXY_HEADERS` | `true`（仅 UDS 模式） | 是否在 Unix Domain Socket 模式下采信 `X-Forwarded-For`／`X-Forwarded-Proto` 转发头 |
 | `QUICKQUIP_ENV_MANAGEMENT_ENABLED` | `false`（可选 `true` / `false`） | 是否启用后台“环境变量”页面与运行时凭据热更新（公开 Docker 模板已在服务环境中显式设为 `"true"`，详见[环境变量管理](environment.md#启用与升级)） |
 
 > **启动与加载优先级**：`web_api.py` 启动时会自动读取根目录 `.env`（如果当前系统进程环境中已经存在同名环境变量，则进程环境变量优先）。源码安装需先在 `frontend/` 下构建前端产物，再从项目根目录运行 `python web_api.py`；修改上述启动参数后需重启进程或重新创建容器才能生效。
@@ -206,7 +211,10 @@ QUICKQUIP_ENV_MANAGEMENT_ENABLED=false
 
 ## 反向代理注意事项
 
-如果你通过 Nginx + HTTPS 反向代理暴露 Web Admin，请务必注意以下转发头、真实 IP 识别与限流配置：
+如果你通过 Nginx + HTTPS 反向代理暴露 Web Admin，请同时核对主机名白名单、转发头、真实 IP 识别与限流配置：
+
+- **公网域名白名单**：在根目录 `.env` 中显式设置 `WEB_ADMIN_ALLOWED_HOSTS=<公网域名>,localhost,127.0.0.1,[::1]`，否则后台会拒绝携带公网域名的 `Host` 请求头（默认仅放行 `localhost`、`127.0.0.1` 与 `[::1]` 的任意端口）。
+- **TCP 反代可信代理列表**：若 Nginx 通过 TCP 回环端口转发到 Web Admin，须同时设置 `WEB_ADMIN_TRUSTED_PROXIES=127.0.0.1,::1`（或实际反代来源网段）；默认列表为空，TCP 模式会忽略未受信任对端的 `X-Forwarded-For` 与 `X-Forwarded-Proto`。
 
 ### 1. 推荐传递的 Nginx 代理头
 
@@ -214,23 +222,44 @@ QUICKQUIP_ENV_MANAGEMENT_ENABLED=false
 proxy_set_header X-Forwarded-Proto $scheme;
 proxy_set_header Host $host;
 proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Forwarded-Host "";
 ```
 
-- **为什么需要 `X-Forwarded-Proto $scheme`？**
-  只有传递了该 Header，`WEB_ADMIN_COOKIE_SECURE=auto` 才能识别出外部请求走的是 HTTPS，从而正确下发带 `Secure` 标记的 Cookie（如果你的站点已经明确只走 HTTPS，但暂时不方便修改 Nginx 配置补 Header，也可以直接在 `.env` 中设置 `WEB_ADMIN_COOKIE_SECURE=true`）。
-- **为什么 `X-Forwarded-For` 固定填 `$remote_addr`（不追加 `$proxy_add_x_forwarded_for`）？**
-  - QuickQuip 后端的真实客户端 IP 提取算法是：**当直连对端（Peer）是内网地址时，从 `X-Forwarded-For`（XFF）链条中取最右侧的第一个非内网 IP 作为真实客户端 IP**，并以此 IP 作为登录防爆破限流的计数键。
-  - 若使用 `$proxy_add_x_forwarded_for` 追加客户端请求头，外部伪造的 XFF 地址会保留在链条前端；直接写入 **`$remote_addr` 替换原头**，则能确保 XFF 中只留下 Nginx 实际看到的客户端连接地址。
+生产模板 `prod.example/docker-compose.yml` 默认通过 Unix Domain Socket（`${QUICKQUIP_ROOT:-..}/run/web/web.sock`）暴露 Web Admin，对应 Nginx 转发配置与本地 SSH 隧道命令如下：
 
-### 2. 特殊网络拓扑的安全警告（CDN 前置代理 vs 无代理裸露内网）
+```nginx
+location /ops/ {
+    proxy_pass http://unix:/path/to/quickquip/run/web/web.sock:;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Host "";
+}
+```
 
-上述 IP 识别算法假定“位于后端前面的可信代理全部是内网地址”。在以下两种特殊拓扑中需要特别注意：
-- **拓扑 A：Nginx 前面还套了一层公网代理（如 CDN、云厂商公网负载均衡）**：
-  此时后端从 XFF 最右侧取到的非内网 IP 将落到 **CDN 或负载均衡的公网回源 IP**（无法区分背后的不同终端用户）！这会导致所有经过同一 CDN 节点的管理员共享同一个登录失败限流计数器，一旦有人输错密码触发封禁，会误伤同节点的其他管理员。**在此拓扑下，请将登录限流配置在最外层的公网代理上。**
-- **拓扑 B：不加反向代理，直接把 `web_api.py` 裸露在不可信的局域网/二层网络中（如源码安装时显式设置 `WEB_ADMIN_HOST=0.0.0.0` 且无前置 Nginx）**：
-  此时客户端可自行提供 `X-Forwarded-For`，伪造限流使用的来源 IP。请使用本机监听加 SSH 隧道，或配置会覆盖来源头的可信反向代理。
+```bash
+ssh -N -L 127.0.0.1:5104:/path/to/quickquip/run/web/web.sock user@server
+```
 
-### 3. 为外层 Nginx `auth_basic` 补充速率限制
+- **清空 `X-Forwarded-Host`**：确保服务端以代理显式转发的 `Host` 为校验依据，防止客户端传入伪造主机头。
+- **传递 `X-Forwarded-Proto $scheme`**：使 `WEB_ADMIN_COOKIE_SECURE=auto` 正确识别外部 HTTPS 请求并下发 `Secure` Cookie（站点固定仅走 HTTPS 时也可直接设置 `WEB_ADMIN_COOKIE_SECURE=true`）。
+- **用 `$remote_addr` 覆盖 `X-Forwarded-For`**：直接写入 Nginx 观测到的连接对端地址，避免 `$proxy_add_x_forwarded_for` 将客户端伪造头保留在链条中。
+
+### 2. 代理头与客户端 IP 解析策略
+
+后端默认采用失败关闭（fail-closed）的代理头解析规则，用于登录防爆破限流与审计日志：
+
+- **TCP 模式**：仅当直连对端 IP 命中 `WEB_ADMIN_TRUSTED_PROXIES`（默认为空）时采信 `X-Forwarded-For`、`X-Real-IP` 与 `X-Forwarded-Proto`；未命中时直接使用归一化后的直连对端 IP。
+- **UDS 模式**：Unix Socket 受文件系统权限保护，默认采信转发头（`WEB_ADMIN_TRUST_PROXY_HEADERS=true`），并按 `WEB_ADMIN_TRUSTED_PROXIES` 跳过可信代理跳点；如需关闭可在环境配置中设为 `false`。
+- **严格校验 `X-Forwarded-For`**：收集全部 `X-Forwarded-For` 头并从右向左逐项做严格 IP 解析（将 IPv4 映射的 IPv6 归一化为 IPv4，拒绝任意非 IP 字符串与 IPv6 `%zone` 后缀），取最右侧第一个未命中 `WEB_ADMIN_TRUSTED_PROXIES` 的合法 IP；遇到非法项即停止解析并回退至直连对端 IP（UDS 模式回退为 `127.0.0.1`）。
+- **`X-Real-IP` 兜底**：仅当未出现非法 `X-Forwarded-For` 且存在单一合法 `X-Real-IP` 头时使用该地址，否则回退至上述默认值。
+
+### 3. 特殊网络拓扑注意（CDN 前置代理与无代理直连）
+
+- **拓扑 A：Nginx 前面还存在 CDN 或公网负载均衡**：若未将 CDN／负载均衡回源网段加入 `WEB_ADMIN_TRUSTED_PROXIES`，解析结果会落在最外层代理的回源 IP，导致经由同一节点的管理员共享登录失败限流计数；请将登录限流配置在最外层公网代理上，或仅将受控代理网段写入 `WEB_ADMIN_TRUSTED_PROXIES`。
+- **拓扑 B：无反向代理直接监听局域网／公网地址（如 `WEB_ADMIN_HOST=0.0.0.0`）**：保持 `WEB_ADMIN_TRUSTED_PROXIES` 为空时，后端忽略客户端伪造的转发头并直接使用 TCP 连接对端 IP；公网访问仍应通过本机监听加 SSH 隧道，或前置 HTTPS 反向代理。
+
+### 4. 为外层 Nginx `auth_basic` 补充速率限制
 
 Nginx 自带的 `auth_basic` 默认没有任何防爆破速率限制。如果你启用了 `auth_basic`，建议在 Nginx 配置中为 `/ops/` 路径加上 `limit_req` 限流：
 

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import time
@@ -23,6 +24,18 @@ from quickquip.llm.config_service import ConfigService
 pytestmark = pytest.mark.skipif(
     os.getenv("QUICKQUIP_DOCKER_SMOKE") != "1", reason="Dedicated Compose smoke job"
 )
+
+_CONTAINER_UID = 10001
+_CONTAINER_GID = 10001
+
+
+def _chown_tree_for_container(path: Path) -> None:
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    for dirpath, dirnames, filenames in os.walk(path):
+        os.chown(dirpath, _CONTAINER_UID, _CONTAINER_GID)
+        for name in dirnames + filenames:
+            os.chown(os.path.join(dirpath, name), _CONTAINER_UID, _CONTAINER_GID)
 
 
 @pytest.mark.parametrize("location", ["local", "cloud"])
@@ -55,8 +68,12 @@ def test_compose_sync_reloads_credentials_and_preserves_service_states(
         "    volumes:\n      - ./data:/app/data\n      - ./config:/app/config\n",
         encoding="utf-8",
     )
+    (remote / "data").mkdir(exist_ok=True)
+    for rel in ("data/config-sync/qqsync/operations", ".config-sync/operations"):
+        (remote / rel).mkdir(parents=True, exist_ok=True, mode=0o700)
     service = ConfigService(remote / "config/managed/config.db")
     service.initialize()
+    _chown_tree_for_container(remote)
     controller = Compose(remote)
     origin = f"http://127.0.0.1:{port}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -151,6 +168,22 @@ receiver.install(body['operation'], environment=body['environment'])
                         "run",
                         "--rm",
                         "-i",
+                        "--network",
+                        "none",
+                        *(
+                            [
+                                "--user",
+                                "0:0",
+                                "-e",
+                                f"QUICKQUIP_SYNC_UID={os.getuid()}",
+                                "-e",
+                                f"QUICKQUIP_SYNC_GID={os.getgid()}",
+                            ]
+                            if hasattr(os, "getuid")
+                            else []
+                        ),
+                        "-e",
+                        "HOME=/tmp",
                         "--entrypoint",
                         "python",
                         "-v",
@@ -210,8 +243,10 @@ def test_hybrid_helper_uses_mounted_code_when_image_lacks_sync_module(tmp_path):
     image = "qqsync-hybrid-" + uuid.uuid4().hex[:12]
     dockerfile = (
         "FROM quickquip-qqsync-smoke\n"
+        "USER root\n"
         'RUN python -c "import pathlib, quickquip, shutil; '
         "shutil.rmtree(pathlib.Path(quickquip.__file__).parent / 'config_sync')\"\n"
+        "USER quickquip\n"
     )
     subprocess.run(
         ["docker", "build", "-t", image, "-"],
@@ -238,6 +273,8 @@ def test_hybrid_helper_uses_mounted_code_when_image_lacks_sync_module(tmp_path):
         )
         assert missing.returncode != 0
         source = Path(__file__).resolve().parents[2] / "src"
+        app_src = tmp_path / "src"
+        shutil.copytree(source, app_src, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         (tmp_path / ".env").write_text(
             "QUICKQUIP_DEPLOY_LOCATION=local\nQUICKQUIP_DEPLOY_RUNTIME=docker\n"
         )
@@ -247,9 +284,11 @@ def test_hybrid_helper_uses_mounted_code_when_image_lacks_sync_module(tmp_path):
             f"  quickquip:\n    image: {image}\n"
             f"  web-admin:\n    image: {image}\n"
             "    environment:\n      PYTHONPATH: /app/src\n"
-            f"    volumes:\n      - {source}:/app/src:ro\n"
+            "    volumes:\n      - ./src:/app/src:ro\n"
         )
+        (tmp_path / "data").mkdir(exist_ok=True)
         ConfigService(tmp_path / "config/managed/config.db").initialize()
+        _chown_tree_for_container(tmp_path)
         controller = Compose(tmp_path)
         before = controller.call("capture", {})
         original = controller.inspect()

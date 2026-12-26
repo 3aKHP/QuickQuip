@@ -11,6 +11,7 @@ Action="${4:?action required}"
 Target="${5:-}"
 ConfigSync=${CONFIG_SYNC:-off}
 SyncOperation=${SYNC_OPERATION:-}
+SyncTargetDigest=${SYNC_TARGET_DIGEST:-}
 ConfigSyncProtocol=${CONFIG_SYNC_PROTOCOL:-1}
 [[ "$ConfigSyncProtocol" =~ ^[12]$ ]] || exit 2
 MigrateStorage=${MIGRATE_STORAGE:-0}
@@ -18,6 +19,7 @@ MigrateStorage=${MIGRATE_STORAGE:-0}
 [[ "$MigrateStorage" = 0 || ( "$ConfigSync" = off && "${SKIP_HEALTH:-0}" = 0 ) ]] || exit 2
 [[ "$ConfigSync" =~ ^(auto|push|pull|off)$ ]] || exit 2
 [[ -z "$SyncOperation" || "$SyncOperation" =~ ^[a-f0-9]{32}$ ]] || exit 2
+[[ -z "$SyncTargetDigest" || "$SyncTargetDigest" =~ ^[a-f0-9]{64}$ ]] || exit 2
 [[ "$Action" = status || "$Action" = rollback || "$ConfigSync" = off || -n "$SyncOperation" ]] || exit 2
 [[ "$Root" =~ ^/[a-zA-Z0-9_./-]+$ && "$Root" != / && "$Root" != *'/../'* ]] || exit 2
 [[ "$Id" =~ ^[0-9]{8}-[0-9]{6}-[a-f0-9]{12}$ ]] || exit 2
@@ -129,8 +131,55 @@ set_link() {
 # skills land in the catalog while existing files (including Web Admin
 # installs and edits) are kept and deletions never propagate. Must run before
 # any compose up, which would auto-create an empty root-owned directory.
-sync_shared_skills() {
-    local release="$1"
+runtime_app_owner() {
+    local candidate_release="${1:-}"
+    if [ -n "${QUICKQUIP_APP_UID:-}" ] && [ -n "${QUICKQUIP_APP_GID:-}" ]; then
+        printf '%s:%s' "$QUICKQUIP_APP_UID" "$QUICKQUIP_APP_GID"
+        return 0
+    fi
+    if [ -n "$candidate_release" ] && [ -f "$Root/releases/$candidate_release/prod/docker-compose.yml" ]; then
+        local compose_user=""
+        compose_user="$(compose "$candidate_release" config --format json 2>/dev/null \
+            | "$Python" -c 'import json, re, sys
+try:
+    data = json.load(sys.stdin)
+    user = str(((data.get("services") or {}).get("web-admin") or {}).get("user") or "").strip()
+    if re.fullmatch(r"[0-9]+:[0-9]+", user):
+        print(user, end="")
+except (ValueError, TypeError, AttributeError):
+    pass' 2>/dev/null || true)"
+        if [[ "$compose_user" =~ ^[0-9]+:[0-9]+$ ]]; then
+            printf '%s' "$compose_user"
+            return 0
+        fi
+    fi
+    if [ -d "$Root/data" ] && [ ! -L "$Root/data" ]; then
+        local data_owner data_uid
+        data_owner="$(stat -c '%u:%g' "$Root/data" 2>/dev/null || true)"
+        data_uid="${data_owner%%:*}"
+        if [ -n "$data_uid" ] && [ "$data_uid" != 0 ] && [[ "$data_owner" =~ ^[0-9]+:[0-9]+$ ]]; then
+            printf '%s' "$data_owner"
+            return 0
+        fi
+    fi
+    printf '%s:%s' "$(id -u)" "$(id -g)"
+}
+compose_mounts_target() {
+    local release="$1" target="$2"
+    compose "$release" config --format json 2>/dev/null \
+        | "$Python" -c 'import json, sys
+target = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+    for svc in (data.get("services") or {}).values():
+        for vol in (svc or {}).get("volumes") or []:
+            if isinstance(vol, dict) and vol.get("target") == target:
+                sys.exit(0)
+except (ValueError, TypeError, AttributeError):
+    pass
+sys.exit(1)' "$target"
+}
+ensure_shared_skills_dir() {
     if [ ! -d "$Root/skills" ]; then
         if [ -n "$OriginalCurrent" ] && [ -d "$Root/releases/$OriginalCurrent/skills" ]; then
             cp -a "$Root/releases/$OriginalCurrent/skills" "$Root/skills"
@@ -140,16 +189,121 @@ sync_shared_skills() {
             step "created empty shared skills/ directory"
         fi
     fi
+}
+prepare_runtime_dirs() {
+    local target_owner="$1" release="$2" deploy_owner data_existed=0
+    deploy_owner="$(id -u):$(id -g)"
+    [ -d "$Root/data" ] && data_existed=1
+    local dirs=("$Root/data" "$Root/data/config-sync" "$Root/data/environment" "$Root/config/managed")
+    local align_dirs=("$Root/data/config-sync" "$Root/data/environment" "$Root/config/managed" "$Root/skills")
+    if [ "$data_existed" = 0 ]; then
+        align_dirs=("$Root/data" "${align_dirs[@]}")
+    fi
+    if compose_mounts_target "$release" "/run/quickquip-web"; then
+        dirs+=("$Root/run/web")
+        align_dirs+=("$Root/run/web")
+    fi
+    local dir
+    for dir in "${dirs[@]}"; do
+        if [ ! -e "$dir" ]; then
+            if mkdir -p "$dir" 2>/dev/null; then
+                :
+            elif [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ] && sudo -n true 2>/dev/null; then
+                sudo -n mkdir -p "$dir" || fail "failed creating runtime directory $dir"
+            else
+                fail "failed creating runtime directory $dir"
+            fi
+        fi
+    done
+    ensure_shared_skills_dir
+    for dir in "$Root/data/config-sync" "$Root/data/environment"; do
+        if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+            if chmod 2770 "$dir" 2>/dev/null; then
+                :
+            elif [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ] && [ "$target_owner" != "$deploy_owner" ]; then
+                sudo -n chmod 2770 "$dir" \
+                    || fail "failed setting mode 2770 on $dir; run: sudo chmod 2770 $dir"
+            fi
+        fi
+    done
+    if [ "$target_owner" != "$deploy_owner" ] && [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
+        local mismatched=() current_owner
+        for dir in "${align_dirs[@]}"; do
+            [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+            current_owner="$(stat -c '%u:%g' "$dir" 2>/dev/null || true)"
+            if [ "$current_owner" != "$target_owner" ]; then
+                mismatched+=("$dir")
+            fi
+        done
+        if [ "${#mismatched[@]}" -gt 0 ]; then
+            sudo -n chown "$target_owner" "${mismatched[@]}" \
+                || fail "runtime directory ownership alignment failed; run: sudo chown $target_owner ${mismatched[*]}"
+            sudo -n chmod 2770 "$Root/data/config-sync" "$Root/data/environment" \
+                || fail "shared coordination directory mode alignment failed; run: sudo chmod 2770 $Root/data/config-sync $Root/data/environment"
+            step "aligned runtime directory ownership to $target_owner"
+        fi
+    fi
+}
+cleanup_root_socket_volumes() {
+    local release="$1" target_owner="$2" deploy_owner project="" vol_suffix vol mp owner_uid
+    deploy_owner="$(id -u):$(id -g)"
+    if [ "$target_owner" = "$deploy_owner" ] || [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" = 1 ]; then
+        return 0
+    fi
+    if [ -f "$Incoming/candidate-compose.json" ]; then
+        project="$("$Python" -c 'import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+    print(data.get("name") or "", end="")
+except (OSError, ValueError, TypeError):
+    pass' "$Incoming/candidate-compose.json" 2>/dev/null || true)"
+    fi
+    [ -n "$project" ] || return 0
+    local root_vols=()
+    for vol_suffix in environment-control environment-write; do
+        vol="${project}_${vol_suffix}"
+        mp="$(docker volume inspect -f '{{.Mountpoint}}' "$vol" 2>/dev/null || true)"
+        [ -n "$mp" ] || continue
+        owner_uid="$(stat -c '%u' "$mp" 2>/dev/null || sudo -n stat -c '%u' "$mp" 2>/dev/null || true)"
+        if [ "$owner_uid" = 0 ]; then
+            root_vols+=("$vol")
+        fi
+    done
+    if [ "${#root_vols[@]}" -gt 0 ]; then
+        if [ -n "$Prev" ]; then
+            compose "$Prev" rm -f -s env-agent quickquip web-admin >/dev/null 2>&1 || true
+        fi
+        for vol in "${root_vols[@]}"; do
+            if docker volume rm "$vol" >/dev/null 2>&1; then
+                step "recreated legacy root-owned ephemeral socket volume $vol"
+            else
+                local fix_image
+                fix_image="$(compose "$release" config --images web-admin 2>/dev/null | head -n 1 || true)"
+                [ -n "$fix_image" ] || fix_image="quickquip-app:$release"
+                docker run --rm --network none --user 0:0 --entrypoint sh \
+                    -v "${vol}:/mnt/sock" \
+                    "$fix_image" \
+                    -c 'rm -f /mnt/sock/control.sock /mnt/sock/control.sock.lock && chown "$1" /mnt/sock && chmod 2770 /mnt/sock' \
+                    _ "$target_owner" >/dev/null 2>&1 \
+                    && step "aligned legacy root-owned ephemeral socket volume $vol to $target_owner" \
+                    || step "could not remove ephemeral socket volume $vol; remove manually if env-agent hits EACCES"
+            fi
+        done
+    fi
+}
+sync_shared_skills() {
+    local release="$1" target_owner
+    target_owner="$(runtime_app_owner "$release")"
+    ensure_shared_skills_dir
     if [ -d "$Root/releases/$release/skills" ]; then
-        # The web-admin container runs as root; skills it installed can be
-        # root-owned and reject the deploy user's cp. Retry with noninteractive
-        # sudo and pull the whole catalog back to the deploy user.
+        # The web-admin container may run as non-root; preserve its runtime
+        # ownership (or deploy user when running root/legacy) across deploys.
         if cp -an "$Root/releases/$release/skills/." "$Root/skills/" 2>/dev/null; then
             step "merged release $release skills/ into shared catalog (existing files kept)"
         elif sudo -n true 2>/dev/null; then
             sudo -n cp -an "$Root/releases/$release/skills/." "$Root/skills/" \
                 || fail "shared skills/ merge failed even with sudo"
-            sudo -n chown -R "$(id -u):$(id -g)" "$Root/skills" \
+            sudo -n chown -R "$target_owner" "$Root/skills" \
                 || fail "shared skills/ ownership restore failed"
             step "merged release $release skills/ with sudo; catalog ownership restored"
         else
@@ -165,14 +319,56 @@ compose() {
 sync_rpc() {
     local release="$1"; shift
     if [ "$ConfigSyncProtocol" = 2 ]; then
-        compose "$release" run --rm --no-deps -T -v "$Root:/qqsync-host" \
-            -e PYTHONDONTWRITEBYTECODE=1 -e QUICKQUIP_SYNC_UID="$(id -u)" -e QUICKQUIP_SYNC_GID="$(id -g)" web-admin \
-            python -m quickquip.config_sync.deployment_worker "$@" \
+        local action="${1:-}" digest_args=() helper_image=""
+        if [ -n "$SyncTargetDigest" ] && [[ "$action" = bind-deployment || "$action" = stage || "$action" = candidate-commit ]]; then
+            digest_args=(--target-digest "$SyncTargetDigest")
+        fi
+        helper_image="$(compose "$release" config --images web-admin 2>/dev/null | head -n 1)" || helper_image=""
+        helper_image="${helper_image:-quickquip-app:$release}"
+        docker run --rm -i --network none --user 0:0 --entrypoint python \
+            -v "$Root:/qqsync-host" \
+            -v "$Root/releases/$release/src:/app/src:ro" \
+            -e PYTHONPATH=/app/src \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e QUICKQUIP_SYNC_UID="$(id -u)" \
+            -e QUICKQUIP_SYNC_GID="$(id -g)" \
+            "$helper_image" \
+            -m quickquip.config_sync.deployment_worker "$@" "${digest_args[@]}" \
             --root /qqsync-host --application-release "$release"
     else
         compose "$release" run --rm --no-deps -T web-admin \
             python -m quickquip.config_sync.rpc "$@"
     fi
+}
+compose_has_service() {
+    local release="$1" svc="$2"
+    compose "$release" config --format json 2>/dev/null \
+        | "$Python" -c 'import json,sys
+try:
+    data = json.load(sys.stdin)
+    sys.exit(0 if sys.argv[1] in (data.get("services") or {}) else 1)
+except (ValueError, TypeError, AttributeError):
+    sys.exit(1)' "$svc"
+}
+compose_service_has_build() {
+    local release="$1" svc="$2"
+    compose "$release" config --format json 2>/dev/null \
+        | "$Python" -c 'import json,sys
+try:
+    data = json.load(sys.stdin)
+    spec = (data.get("services") or {}).get(sys.argv[1])
+    sys.exit(0 if isinstance(spec, dict) and "build" in spec else 1)
+except (ValueError, TypeError, AttributeError):
+    sys.exit(1)' "$svc"
+}
+release_services() {
+    local release="$1" svcs=(quickquip web-admin) svc
+    for svc in env-agent egress-proxy; do
+        if compose_has_service "$release" "$svc"; then
+            svcs+=("$svc")
+        fi
+    done
+    printf '%s\n' "${svcs[@]}"
 }
 verify_release() {
     local release="$1" image images
@@ -185,7 +381,9 @@ verify_release() {
     done <<< "$images"
 }
 up() {
-    compose "$1" up -d --no-build --pull never --force-recreate quickquip web-admin
+    local svcs=()
+    mapfile -t svcs < <(release_services "$1")
+    compose "$1" up -d --no-build --pull never --force-recreate "${svcs[@]}"
 }
 # Copy configuration assets into fresh inodes; existing candidate assets have priority.
 copy_configuration_assets() {
@@ -342,7 +540,71 @@ configuration_health() {
 connection_health() {
     local release="$1" status=UNCONFIGURED check_script="" api_url=""
     if [ -f "$Root/prod/sendkey.env" ]; then
-        api_url="$(bash -c 'source "$1" >/dev/null 2>&1; printf "%s" "${ONEBOT_STATUS_API_URL:-}"' _ "$Root/prod/sendkey.env")" || api_url=""
+        api_url="$("$Python" - "$Root/prod/sendkey.env" ONEBOT_STATUS_API_URL <<'PY'
+import os, sys
+path, wanted = sys.argv[1], sys.argv[2]
+_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
+def parse_value(raw_val, is_literal):
+    v = raw_val.lstrip()
+    if not v:
+        return ""
+    if v[0] == '"':
+        out = []
+        i = 1
+        while i < len(v):
+            ch = v[i]
+            if ch == "\\" and i + 1 < len(v):
+                nxt = v[i + 1]
+                out.append(_ESCAPES.get(nxt, "\\" + nxt))
+                i += 2
+                continue
+            if ch == '"':
+                result = "".join(out)
+                return result.replace("$$", "$") if is_literal else result
+            out.append(ch)
+            i += 1
+        return v
+    if v[0] == "'":
+        end = v.find("'", 1)
+        if end != -1:
+            result = v[1:end]
+            return result.replace("$$", "$") if is_literal else result
+        return v
+    if v.startswith("#"):
+        return ""
+    for i, ch in enumerate(v):
+        if ch == "#" and i > 0 and v[i - 1].isspace():
+            v = v[:i].rstrip()
+            break
+    else:
+        v = v.rstrip()
+    return v.replace("$$", "$") if is_literal else v
+def parse(p, key):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(p, flags)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+        value = ""
+        for raw in fh:
+            line = raw.rstrip("\r\n")
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("export "):
+                stripped = stripped[7:].lstrip()
+            if "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            if k.strip() != key:
+                continue
+            is_literal = "quickquip:literal" in v and "#" in v
+            value = parse_value(v, is_literal)
+        return value
+try:
+    print(parse(path, wanted), end="")
+except OSError:
+    pass
+PY
+)" || api_url=""
     fi
     if [ -n "$api_url" ]; then
         if [ -n "${Incoming:-}" ] && [ -f "$Incoming/shared/scripts/ops/check_bot.sh" ]; then
@@ -364,17 +626,50 @@ connection_health() {
 }
 
 health() {
-    local release="$1" deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT:-150})) bad container service
+    local release="$1" deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT:-150})) bad container service svcs=()
+    mapfile -t svcs < <(release_services "$release")
     while [ "$SECONDS" -lt "$deadline" ]; do
         bad=0
-        for service in quickquip web-admin; do
+        for service in "${svcs[@]}"; do
             container="$(compose "$release" ps -q "$service")" || return 1
             [ -n "$container" ] && [ "$(docker inspect -f '{{.State.Running}}' "$container")" = true ] || bad=1
         done
         if [ "$bad" = 0 ] \
             && connection_health "$release" \
             && compose "$release" exec -T web-admin python -c \
-                'import urllib.request; urllib.request.urlopen("http://127.0.0.1:5104/ops/", timeout=5).close()' >/dev/null 2>&1; then
+                'import http.client, os, socket, urllib.request
+def _probe_host():
+    try:
+        from quickquip.app.web.settings import get_web_admin_allowed_hosts
+        allowed = list(get_web_admin_allowed_hosts())
+    except Exception:
+        return "localhost"
+    if not allowed or "localhost" in allowed or "*" in allowed:
+        return "localhost"
+    first = allowed[0]
+    if first.startswith("*."):
+        return "probe." + first[2:]
+    return first
+probe_host = _probe_host()
+uds = os.getenv("WEB_ADMIN_UDS", "").strip()
+if uds:
+    class _UnixConn(http.client.HTTPConnection):
+        def connect(self):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(self.timeout)
+            sock.connect(uds)
+            self.sock = sock
+    conn = _UnixConn(probe_host, timeout=5)
+    conn.request("GET", "/ops/", headers={"Host": probe_host})
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
+    assert 200 <= resp.status < 400
+else:
+    host = "[::1]" if ":" in os.getenv("WEB_ADMIN_HOST", "") else "127.0.0.1"
+    port = os.getenv("WEB_ADMIN_PORT", "5104")
+    req = urllib.request.Request(f"http://{host}:{port}/ops/", headers={"Host": probe_host})
+    urllib.request.urlopen(req, timeout=5).close()' >/dev/null 2>&1; then
             if ! configuration_health "$release"; then
                 sleep 5
                 continue
@@ -545,9 +840,14 @@ if [ "$Action" = rollback ]; then
     mkdir -p "$Incoming/shared"
     mkdir -m 700 "$Backup"
     printf '[]\n' > "$Backup/index.json"
+    ServicesStopped=1
+    record_transaction
+    compose "$Prev" stop || fail "could not stop current services before rollback"
     Changed=1
+    record_transaction
     set_link current "$Target"
     Activated=1
+    record_transaction
     SkillLayout="$(compose "$Target" config --format json | "$Python" "$StateTool" skill-layout "$Root")" \
         || fail "rollback Skill mount layout could not be resolved"
     if [ "$SkillLayout" = shared ]; then
@@ -595,7 +895,22 @@ LinkDest=()
 rsync -ar --chmod=D755,F644 --exclude=__pycache__ --exclude='*.pyc' \
     --exclude='*.egg-info' --exclude='*.dist-info' --exclude='*.pyo' \
     --exclude=.pytest_cache --exclude=.mypy_cache --exclude=.ruff_cache \
+    --exclude=/config/ --exclude=/llm_about/ \
     "${LinkDest[@]}" "$Incoming/tree/" "$Release/"
+# Copy mutable configuration trees without cross-release hardlinks so edits in release N never mutate N-1.
+MutableChmod="D755,F644"
+if [ -n "${QUICKQUIP_APP_GID:-}" ] && [ "$(id -g)" = "${QUICKQUIP_APP_GID}" ]; then
+    MutableChmod="D775,F664"
+fi
+TargetAppOwner="$(runtime_app_owner "$Id")"
+DeployOwner="$(id -u):$(id -g)"
+for mutable_dir in config llm_about; do
+    if [ -d "$Incoming/tree/$mutable_dir" ]; then
+        rsync -ar --chmod="$MutableChmod" --exclude=__pycache__ --exclude='*.pyc' \
+            --exclude='*.egg-info' --exclude='*.dist-info' --exclude='*.pyo' \
+            "$Incoming/tree/$mutable_dir/" "$Release/$mutable_dir/"
+    fi
+done
 chmod 700 "$Release"
 mkdir -p "$Release/config/managed"
 if [ -n "$SyncOperation" ] && [ "$ConfigSyncProtocol" = 2 ]; then
@@ -621,7 +936,11 @@ if "$Python" -c 'import json,sys; sys.exit("llbot" not in json.load(sys.stdin)["
         [ "$pulled" = 1 ] || fail "LLBot pull failed before activation"
     fi
 fi
-compose "$Id" build quickquip
+BuildServices=(quickquip)
+if compose_service_has_build "$Id" egress-proxy; then
+    BuildServices+=(egress-proxy)
+fi
+compose "$Id" build "${BuildServices[@]}"
 # Version identity: deployed pyproject version + the server-side build
 # timestamp captured when the image build finishes (e.g.
 # 1.15.3-dev.2+build.20260909.065235). It is echoed into the transaction
@@ -630,6 +949,8 @@ compose "$Id" build quickquip
 BuildStamp="$(date +%Y%m%d.%H%M%S)"
 VersionId="${DEPLOY_VERSION:-unknown}+build.$BuildStamp"
 step "image built: quickquip-app:$Id ($VersionId)"
+TargetAppOwner="$(runtime_app_owner "$Id")"
+prepare_runtime_dirs "$TargetAppOwner" "$Id"
 if [ -n "$SyncOperation" ]; then
     if [ "$ConfigSyncProtocol" != 2 ]; then
         sync_rpc "$Id" stage --operation "$SyncOperation" --release "$Id" || fail "configuration stage failed"
@@ -639,12 +960,34 @@ elif [ -n "$Prev" ] && [ -f "$Release/src/quickquip/config_sync/rpc.py" ]; then
         || fail "finish or recover pending configuration synchronization first"
     ServicesStopped=1
     compose "$Prev" stop quickquip web-admin || fail "could not pause configuration writers"
-    compose "$Id" run --rm --no-deps -v "$Root/releases/$Prev:/sync-previous:ro" \
-        web-admin python -m quickquip.config_sync.rpc preserve || fail "server configuration preservation failed"
+    PreserveImage="$(compose "$Id" config --images web-admin 2>/dev/null | head -n 1)" || PreserveImage=""
+    PreserveImage="${PreserveImage:-quickquip-app:$Id}"
+    PreserveDataArgs=()
+    if [ -d "$Root/data" ]; then
+        PreserveDataArgs=(-v "$Root/data:/app/data:ro")
+    fi
+    docker run --rm -i --network none --user 0:0 --entrypoint python \
+        -v "$Root/releases/$Prev:/sync-previous:ro" \
+        -v "$Release/config:/app/config" \
+        -v "$Release/llm_about:/app/llm_about" \
+        -v "$Release/src:/app/src:ro" \
+        "${PreserveDataArgs[@]}" \
+        -e PYTHONPATH=/app/src \
+        -e PYTHONDONTWRITEBYTECODE=1 \
+        "$PreserveImage" \
+        -m quickquip.config_sync.rpc preserve --root /app || fail "server configuration preservation failed"
     if [ -f "$Root/releases/$Prev/docker/searxng/settings.yml" ]; then
         copy_configuration_assets replace "$Root/releases/$Prev/docker/searxng/settings.yml" \
             "$Release/docker/searxng/settings.yml"
     fi
+fi
+if [ "$TargetAppOwner" != "$DeployOwner" ] && [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
+    for mutable_dir in config llm_about; do
+        if [ -d "$Release/$mutable_dir" ]; then
+            sudo -n chown -R "$TargetAppOwner" "$Release/$mutable_dir" 2>/dev/null \
+                || fail "failed to align runtime ownership for $mutable_dir to $TargetAppOwner"
+        fi
+    done
 fi
 if [ "$MigrateStorage" = 1 ]; then
     ServicesStopped=1
@@ -665,15 +1008,17 @@ if [ "$DurableCode" = 3 ]; then
 elif [ "$DurableCode" != 0 ]; then
     fail "candidate persistence failed"
 fi
+if [ -n "$Prev" ] && [ "$ServicesStopped" = 0 ]; then
+    ServicesStopped=1
+    record_transaction
+    compose "$Prev" stop quickquip web-admin || fail "could not stop previous services before updating shared state"
+fi
 snapshot_shared
 Changed=1
 record_transaction
 shared_state apply "$Root" "$Incoming" "$Backup"
 export QUICKQUIP_ENV_FILE="$Root/.env"
 if [ -n "$SyncOperation" ]; then
-    ServicesStopped=1
-    record_transaction
-    compose "$Prev" stop quickquip web-admin || fail "configuration consumers could not stop"
     if [ "$ConfigSyncProtocol" = 2 ]; then
         sync_rpc "$Id" candidate-commit --operation "$SyncOperation" || fail "offline configuration publication failed"
     else
@@ -685,6 +1030,7 @@ record_transaction
 set_link current "$Id"
 # Must run before any compose up; see sync_shared_skills.
 sync_shared_skills "$Id"
+cleanup_root_socket_volumes "$Id" "$TargetAppOwner"
 up "$Id" || fail "deployment startup failed"
 if [ "${SKIP_HEALTH:-0}" = 1 ]; then
     step "health explicitly skipped; release is UNVERIFIED"
@@ -732,6 +1078,6 @@ if [ "${#ValidReleases[@]}" -gt 0 ]; then
         rm -rf -- "$target" \
             || sudo -n rm -rf -- "$target" \
             || { step "cleanup pending: $target"; continue; }
-        docker rmi "quickquip-app:$stale" >/dev/null 2>&1 || true
+        docker rmi "quickquip-app:$stale" "quickquip-egress-proxy:$stale" >/dev/null 2>&1 || true
     done < <(printf '%s\0' "${ValidReleases[@]}" | LC_ALL=C sort -zr)
 fi

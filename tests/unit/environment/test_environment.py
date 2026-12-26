@@ -232,19 +232,23 @@ def test_operation_reclassifies_a_new_key_after_provider_is_saved(store):
 def test_preview_distinguishes_known_startup_parameters_from_unclassified_names(store):
     names = (
         'NEW_PROVIDER_API_KEY', 'WEB_ADMIN_CUSTOM_API_KEY', 'WEB_ADMIN_PORT',
-        'TIEBA_FORUM_KEYWORDS', 'QUICKQUIP_DEPLOY_LOCATION',
+        'TIEBA_FORUM_KEYWORDS',
     )
-    changes = [{'name': name, 'action': 'create',
-                'value': 'local' if name == 'QUICKQUIP_DEPLOY_LOCATION' else 'example'}
-               for name in names]
+    changes = [{'name': name, 'action': 'create', 'value': 'example'} for name in names]
     preview = store.execute('preview', {'expected_version': store.execute('list')['version'],
                                         'changes': changes})
     modes = {row['name']: row['mode'] for row in preview['changes']}
     assert modes == {
         'NEW_PROVIDER_API_KEY': 'unknown', 'WEB_ADMIN_CUSTOM_API_KEY': 'unknown',
         'WEB_ADMIN_PORT': 'restart', 'TIEBA_FORUM_KEYWORDS': 'hot',
-        'QUICKQUIP_DEPLOY_LOCATION': 'unknown',
     }
+    with pytest.raises(EnvironmentError, match='blocked_variable'):
+        store.execute('preview', {
+            'expected_version': store.execute('list')['version'],
+            'changes': [
+                {'name': 'QUICKQUIP_DEPLOY_LOCATION', 'action': 'create', 'value': 'local'},
+            ],
+        })
 
 
 def test_metadata_is_read_as_utf8_in_a_non_utf8_native_process(store):

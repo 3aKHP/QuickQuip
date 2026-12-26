@@ -2,11 +2,14 @@
 
 from copy import deepcopy
 from contextlib import contextmanager, ExitStack
+import hmac
 
 from quickquip.common.config_writes import configuration_write, maintenance_owner
 from quickquip.config_sync import capture
+from quickquip.config_sync.bundle import digest
+from quickquip.config_sync.host_files import restore_runtime_tree
 from quickquip.config_sync.layout import Layout
-from quickquip.config_sync.state import State, identifier
+from quickquip.config_sync.state import State, identifier, scrub_record_secrets
 from quickquip.configuration.activity import stopped_service
 from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.images import write_settings
@@ -37,7 +40,31 @@ class Installation:
     def __init__(self, root, *, release=None):
         self.layout = Layout(root, release=release)
         self.root = self.layout.root
-        self.state = State(self.root / "data")
+        self.state = State(self.root / "data", private=self.root / ".config-sync")
+
+    def _verify_target(self, record, *, expected_digest=None):
+        target = record.get("target")
+        actual_digest = digest(target)
+        stored_digest = record.get("target_digest")
+        if expected_digest is not None:
+            if not isinstance(expected_digest, str) or not hmac.compare_digest(
+                actual_digest, expected_digest
+            ):
+                raise ConfigError("target_tampered", "Configuration target digest mismatch")
+            if not isinstance(stored_digest, str) or not hmac.compare_digest(
+                stored_digest, expected_digest
+            ):
+                raise ConfigError(
+                    "target_tampered", "Prepared configuration target digest mismatch"
+                )
+        elif record.get("deployment") is not None or "target_digest" in record:
+            if not isinstance(stored_digest, str):
+                raise ConfigError(
+                    "target_tampered", "Prepared configuration target digest is missing"
+                )
+            if not hmac.compare_digest(actual_digest, stored_digest):
+                raise ConfigError("target_tampered", "Prepared configuration target was modified")
+        return validate(target)
 
     def _name(self, operation):
         return f"qqsync/operations/{identifier(operation)}.json"
@@ -69,81 +96,92 @@ class Installation:
 
     @contextmanager
     def owned(self, operation):
-        with maintenance_owner(identifier(operation)), configuration_write(self.root / "data"):
-            record = self.read(operation)
-            if not record.get("deployment") and record["application"] != str(
-                self.layout.application
-            ):
-                raise ConfigError(
-                    "deployment_changed", "The application release changed; retry recovery"
-                )
-            yield record
+        try:
+            with maintenance_owner(identifier(operation)), configuration_write(self.root / "data"):
+                record = self.read(operation)
+                if not record.get("deployment") and record["application"] != str(
+                    self.layout.application
+                ):
+                    raise ConfigError(
+                        "deployment_changed", "The application release changed; retry recovery"
+                    )
+                yield record
+        finally:
+            restore_runtime_tree(self.root)
 
     def prepare(self, operation, expected, target, *, publish, prefer=None, retain_draft=True):
         identifier(operation)
-        with maintenance_owner(operation), configuration_write(self.root / "data"):
-            existing = self.state.read(self._name(operation))
-            if existing is not None:
-                if existing["target"] != target or existing["before"] != expected:
-                    raise ConfigError(
-                        "operation_conflict", "Prepared operation has different input"
-                    )
-                if existing["phase"] in ("prepared", "staged"):
-                    marker = self.state.read("maintenance.json")
-                    if (
-                        marker is None
-                        and capture.read(self.layout, "published" if publish else "draft")
-                        != expected
-                    ):
+        try:
+            with maintenance_owner(operation), configuration_write(self.root / "data"):
+                existing = self.state.read(self._name(operation))
+                if existing is not None:
+                    if existing["target"] != target or existing["before"] != expected:
                         raise ConfigError(
-                            "revision_conflict",
-                            "Configuration changed before maintenance ownership",
+                            "operation_conflict", "Prepared operation has different input"
                         )
-                    self._marker(existing, allow_start=True)
-                return self.summary(existing)
-            current = capture.read(self.layout, "published" if publish else "draft")
-            if current != expected:
-                raise ConfigError("revision_conflict", "Configuration changed after preview; retry")
-            if current["pending"]:
-                raise ConfigError("operation_conflict", "Finish the pending configuration apply")
-            target = validate(target)
-            draft = target["document"]
-            if publish and retain_draft:
-                conflicts = []
-                draft = reconcile(
-                    current["published"],
-                    target["document"],
-                    current["draft"],
-                    path="document",
-                    prefer="workspace" if prefer == "source" else "source",
-                    conflicts=conflicts,
-                )
-                if conflicts and prefer is None:
+                    if existing["phase"] in ("prepared", "staged"):
+                        marker = self.state.read("maintenance.json")
+                        if (
+                            marker is None
+                            and capture.read(self.layout, "published" if publish else "draft")
+                            != expected
+                        ):
+                            raise ConfigError(
+                                "revision_conflict",
+                                "Configuration changed before maintenance ownership",
+                            )
+                        self._marker(existing, allow_start=True)
+                    return self.summary(existing)
+                current = capture.read(self.layout, "published" if publish else "draft")
+                if current != expected:
                     raise ConfigError(
-                        "draft_conflict",
-                        "Deployment conflicts with unpublished edits",
-                        details={"conflicts": conflicts},
+                        "revision_conflict", "Configuration changed after preview; retry"
                     )
-                draft = validate({**target, "document": draft})["document"]
-            record = {
-                "id": operation,
-                "phase": "prepared",
-                "before": current,
-                "target": target,
-                "draft": draft,
-                "publish": publish,
-                "retain_draft": retain_draft,
-                "application": str(self.layout.application),
-            }
-            self._marker(record, allow_start=True)
-            self.save(record)
-            return self.summary(record)
+                if current["pending"]:
+                    raise ConfigError(
+                        "operation_conflict", "Finish the pending configuration apply"
+                    )
+                target = validate(target)
+                draft = target["document"]
+                if publish and retain_draft:
+                    conflicts = []
+                    draft = reconcile(
+                        current["published"],
+                        target["document"],
+                        current["draft"],
+                        path="document",
+                        prefer="workspace" if prefer == "source" else "source",
+                        conflicts=conflicts,
+                    )
+                    if conflicts and prefer is None:
+                        raise ConfigError(
+                            "draft_conflict",
+                            "Deployment conflicts with unpublished edits",
+                            details={"conflicts": conflicts},
+                        )
+                    draft = validate({**target, "document": draft})["document"]
+                record = {
+                    "id": operation,
+                    "phase": "prepared",
+                    "before": current,
+                    "target": target,
+                    "target_digest": digest(target),
+                    "draft": draft,
+                    "publish": publish,
+                    "retain_draft": retain_draft,
+                    "application": str(self.layout.application),
+                }
+                self._marker(record, allow_start=True)
+                self.save(record)
+                return self.summary(record)
+        finally:
+            restore_runtime_tree(self.root)
 
     @staticmethod
     def summary(record):
         return {key: record[key] for key in ("id", "phase", "publish", "revision") if key in record}
 
-    def install(self, operation, *, hot=False, environment=None):
+    def install(self, operation, *, hot=False, environment=None, target_digest=None):
         with self.owned(operation) as record:
             if record["phase"] in ("installed", "confirmed"):
                 if record["phase"] == "installed":
@@ -151,7 +189,8 @@ class Installation:
                 return self.summary(record)
             if record["phase"] not in ("prepared", "staged", "writing"):
                 raise ConfigError("operation_conflict", "Operation is being recovered")
-            before, target = record["before"], record["target"]
+            target = self._verify_target(record, expected_digest=target_digest)
+            before = record["before"]
             if hot and any(
                 not same(before["snapshot"][key], target[key])
                 for key in ("files", "scopes", "text_modes")
@@ -247,7 +286,9 @@ class Installation:
 
     def verify(self, operation, *, running=False, timeout=150):
         with self.owned(operation) as record:
-            if record["phase"] not in ("installed", "confirmed"):
+            if record["phase"] == "confirmed":
+                return self.summary(record)
+            if record["phase"] != "installed":
                 raise ConfigError("operation_conflict", "Configuration has not been installed")
             if not (record["publish"] and running):
                 self._assert_verified(record)
@@ -280,6 +321,7 @@ class Installation:
             if record["phase"] not in ("installed", "confirmed"):
                 raise ConfigError("operation_conflict", "Configuration has not been verified")
             record["phase"] = "confirmed"
+            scrub_record_secrets(record)
             self.save(record)
             self.state.clear_maintenance(operation)
             return self.summary(record)
@@ -359,13 +401,17 @@ class Installation:
                 "revision_conflict", "Configuration recovery differs from original"
             )
         record["phase"] = "recovered"
+        scrub_record_secrets(record)
         self.save(record)
         self.state.clear_maintenance(operation)
         return self.summary(record)
 
     def recovered(self, operation, *, running=False):
         with self.owned(operation) as record:
-            if record["phase"] not in ("restored", "recovered"):
+            if record["phase"] == "recovered":
+                self.state.clear_maintenance(operation)
+                return self.summary(record)
+            if record["phase"] != "restored":
                 raise ConfigError("operation_conflict", "Configuration has not been restored")
             if not (running and record["publish"] and "recovery_revision" in record):
                 return self._finalize_recovered(operation, record)

@@ -162,8 +162,10 @@ class Supervisor:
             return 130
         finally:
             try:
-                self._pause()
-                self.state = "stopped"
+                if self.child is not None and self.child.poll() is None:
+                    self._pause()
+                if self.state != "failed":
+                    self.state = "stopped"
                 self._record()
             finally:
                 lease.close()
