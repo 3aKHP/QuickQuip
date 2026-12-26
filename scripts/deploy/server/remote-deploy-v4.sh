@@ -759,10 +759,6 @@ for mutable_dir in config llm_about; do
         rsync -ar --chmod="$MutableChmod" --exclude=__pycache__ --exclude='*.pyc' \
             --exclude='*.egg-info' --exclude='*.dist-info' --exclude='*.pyo' \
             "$Incoming/tree/$mutable_dir/" "$Release/$mutable_dir/"
-        if [ "$TargetAppOwner" != "$DeployOwner" ] && [ -d "$Release/$mutable_dir" ]; then
-            sudo -n chown -R "$TargetAppOwner" "$Release/$mutable_dir" 2>/dev/null \
-                || step "runtime ownership align skipped for $mutable_dir (sudo unavailable)"
-        fi
     fi
 done
 chmod 700 "$Release"
@@ -831,6 +827,14 @@ if [ "$MigrateStorage" = 1 ]; then
     step "storage migration complete; local backup retained"
 fi
 initialize_configuration "$Id"
+if [ "$TargetAppOwner" != "$DeployOwner" ]; then
+    for mutable_dir in config llm_about; do
+        if [ -d "$Release/$mutable_dir" ]; then
+            sudo -n chown -R "$TargetAppOwner" "$Release/$mutable_dir" 2>/dev/null \
+                || step "runtime ownership align skipped for $mutable_dir (sudo unavailable)"
+        fi
+    done
+fi
 DurableCode=0
 "$Python" "$StateTool" durable "$Release" || DurableCode=$?
 if [ "$DurableCode" = 3 ]; then
