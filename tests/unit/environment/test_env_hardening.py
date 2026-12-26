@@ -254,23 +254,31 @@ def test_transport_routes_web_calls_to_write_socket(tmp_path, monkeypatch):
     monkeypatch.setenv("QUICKQUIP_ENV_WRITE_SOCKET", str(rw_sock))
 
     seen = []
+    ready_ro = threading.Event()
+    ready_rw = threading.Event()
 
-    def serve(path, label):
+    def serve(path, label, ready):
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(path))
-        srv.listen(4)
-        for _ in range(2):
-            conn, _ = srv.accept()
-            with conn:
-                data = conn.recv(4096)
-                seen.append((label, json.loads(data.decode())))
-                conn.sendall(b'{"ok":true}\n')
-        srv.close()
+        try:
+            srv.bind(str(path))
+            srv.listen(4)
+            ready.set()
+            for _ in range(2):
+                conn, _ = srv.accept()
+                with conn:
+                    data = conn.recv(4096)
+                    seen.append((label, json.loads(data.decode())))
+                    conn.sendall(b'{"ok":true}\n')
+        finally:
+            ready.set()
+            srv.close()
 
-    t_ro = threading.Thread(target=serve, args=(ro_sock, "ro"), daemon=True)
-    t_rw = threading.Thread(target=serve, args=(rw_sock, "rw"), daemon=True)
+    t_ro = threading.Thread(target=serve, args=(ro_sock, "ro", ready_ro), daemon=True)
+    t_rw = threading.Thread(target=serve, args=(rw_sock, "rw", ready_rw), daemon=True)
     t_ro.start()
     t_rw.start()
+    assert ready_ro.wait(timeout=5)
+    assert ready_rw.wait(timeout=5)
     try:
         transport.call("snapshot", {"role": "bot"})
         transport.call("snapshot")
