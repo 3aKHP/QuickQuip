@@ -168,6 +168,20 @@ receiver.install(body['operation'], environment=body['environment'])
                         "run",
                         "--rm",
                         "-i",
+                        "--network",
+                        "none",
+                        *(
+                            [
+                                "--user",
+                                "0:0",
+                                "-e",
+                                f"QUICKQUIP_SYNC_UID={os.getuid()}",
+                                "-e",
+                                f"QUICKQUIP_SYNC_GID={os.getgid()}",
+                            ]
+                            if hasattr(os, "getuid")
+                            else []
+                        ),
                         "-e",
                         "HOME=/tmp",
                         "--entrypoint",
