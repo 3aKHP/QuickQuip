@@ -25,7 +25,7 @@ _OWNER = ContextVar("configuration_maintenance_owner", default=None)
 
 @lru_cache(maxsize=64)
 def write_lock(directory: Path):
-    return FileLock(str(directory / "write.lock"), timeout=10)
+    return FileLock(str(directory / "write.lock"), timeout=10, mode=0o660)
 
 
 class ConfigurationBusy(ValueError):

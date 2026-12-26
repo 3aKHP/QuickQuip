@@ -271,12 +271,23 @@ except (OSError, ValueError, TypeError):
     done
     if [ "${#root_vols[@]}" -gt 0 ]; then
         if [ -n "$Prev" ]; then
-            compose "$Prev" rm -f >/dev/null 2>&1 || true
+            compose "$Prev" rm -f -s env-agent quickquip web-admin >/dev/null 2>&1 || true
         fi
         for vol in "${root_vols[@]}"; do
-            docker volume rm "$vol" >/dev/null 2>&1 \
-                && step "recreated legacy root-owned ephemeral socket volume $vol" \
-                || step "could not remove ephemeral socket volume $vol; remove manually if env-agent hits EACCES"
+            if docker volume rm "$vol" >/dev/null 2>&1; then
+                step "recreated legacy root-owned ephemeral socket volume $vol"
+            else
+                local fix_image
+                fix_image="$(compose "$release" config --images web-admin 2>/dev/null | head -n 1 || true)"
+                [ -n "$fix_image" ] || fix_image="quickquip-app:$release"
+                docker run --rm --network none --user 0:0 --entrypoint sh \
+                    -v "${vol}:/mnt/sock" \
+                    "$fix_image" \
+                    -c 'rm -f /mnt/sock/control.sock /mnt/sock/control.sock.lock && chown "$1" /mnt/sock && chmod 2770 /mnt/sock' \
+                    _ "$target_owner" >/dev/null 2>&1 \
+                    && step "aligned legacy root-owned ephemeral socket volume $vol to $target_owner" \
+                    || step "could not remove ephemeral socket volume $vol; remove manually if env-agent hits EACCES"
+            fi
         done
     fi
 }
@@ -974,7 +985,7 @@ if [ "$TargetAppOwner" != "$DeployOwner" ] && [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-
     for mutable_dir in config llm_about; do
         if [ -d "$Release/$mutable_dir" ]; then
             sudo -n chown -R "$TargetAppOwner" "$Release/$mutable_dir" 2>/dev/null \
-                || step "runtime ownership align skipped for $mutable_dir (sudo unavailable)"
+                || fail "failed to align runtime ownership for $mutable_dir to $TargetAppOwner"
         fi
     done
 fi

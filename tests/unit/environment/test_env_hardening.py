@@ -456,3 +456,18 @@ def test_policy_read_llm_documents_wal_readonly_fallback(tmp_path, monkeypatch):
         assert policy.provider_references(root) == {"OPENAI_API_KEY": ["openai"]}
     finally:
         conn.close()
+
+
+def test_configuration_write_preserves_write_lock_mode_0660_after_acquire(tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX file modes only")
+    from quickquip.common.config_writes import configuration_write
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    with configuration_write(data_dir):
+        pass
+    lock_path = data_dir / "config-sync" / "write.lock"
+    assert lock_path.is_file()
+    assert (lock_path.stat().st_mode & 0o777) == 0o660
+    assert (lock_path.parent.stat().st_mode & 0o7777) == 0o2770

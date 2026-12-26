@@ -490,7 +490,7 @@ class Store:
                 try:
                     with (
                         maintenance_owner('environment'),
-                        FileLock(str(sync_dir.resolve() / 'write.lock'), timeout=0),
+                        FileLock(str(sync_dir.resolve() / 'write.lock'), timeout=0, mode=0o660),
                     ):
                         check_writable(self.root / 'data')
                         with self._agent_lock():
