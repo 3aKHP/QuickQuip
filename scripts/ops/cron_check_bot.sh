@@ -80,8 +80,8 @@ fi
 
 _send_target() {
     local target_kind="$1" title="$2" desp="$3"
-    python3 - "$SENDKEY_FILE" "$target_kind" "$title" "$desp" <<'PY' | curl --silent --show-error --fail --max-time 15 --config - -o /dev/null || true
-import os, sys
+    python3 - "$SENDKEY_FILE" "$target_kind" "$title" "$desp" <<'PY' || true
+import os, subprocess, sys
 _ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
 def parse_value(raw_val, is_literal):
     v = raw_val.lstrip()
@@ -153,10 +153,18 @@ elif kind == "server3":
 else:
     url = ""
 if url:
-    print(f"url = {q(url)}")
-    print('request = "POST"')
-    print(f"data-urlencode = {q('title=' + title)}")
-    print(f"data-urlencode = {q('desp=' + desp)}")
+    cfg = "\n".join([
+        f"url = {q(url)}",
+        'request = "POST"',
+        f"data-urlencode = {q('title=' + title)}",
+        f"data-urlencode = {q('desp=' + desp)}",
+    ]) + "\n"
+    subprocess.run(
+        ["curl", "--silent", "--show-error", "--fail", "--max-time", "15", "--config", "-", "-o", "/dev/null"],
+        input=cfg,
+        text=True,
+        check=False,
+    )
 PY
 }
 

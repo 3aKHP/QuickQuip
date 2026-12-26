@@ -319,6 +319,8 @@ else:
         ownership = []
         if self.description["uid"] is not None:
             ownership = [
+                "--user",
+                "0:0",
                 "-e",
                 f"QUICKQUIP_SYNC_UID={self.description['uid']}",
                 "-e",

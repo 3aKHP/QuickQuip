@@ -41,7 +41,7 @@ class Layout:
                 {name: value for name, value in after.items() if self.owner(name) == root},
             )
         for name in after:
-            return_ownership(inventory.safe_path(self.owner(name), name))
+            return_ownership(inventory.safe_path(self.owner(name), name), root=self.root)
 
     @property
     def config_dir(self):

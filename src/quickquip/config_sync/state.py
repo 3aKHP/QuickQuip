@@ -14,7 +14,7 @@ import uuid
 
 from filelock import FileLock
 
-from quickquip.config_sync.host_files import return_ownership
+from quickquip.config_sync.host_files import return_ownership, runtime_owner_for, sync_owner
 from quickquip.configuration.inventory import SECRET_FILES
 from quickquip.llm.config_durability import durable_write, sync_directory
 from quickquip.llm.config_errors import ConfigError
@@ -27,15 +27,7 @@ _CLIENT_LOCK_STATE = threading.local()
 
 
 def _sync_owner() -> tuple[int, int] | None:
-    uid, gid = os.getenv("QUICKQUIP_SYNC_UID"), os.getenv("QUICKQUIP_SYNC_GID")
-    if (
-        os.name == "posix"
-        and getattr(os, "geteuid", lambda: 1)() == 0
-        and uid is not None
-        and gid is not None
-    ):
-        return (int(uid), int(gid))
-    return None
+    return sync_owner()
 
 
 def identifier(value: str) -> str:
@@ -76,7 +68,7 @@ def scrub_record_secrets(record):
     return record
 
 
-def _ensure_private_dir(path: Path) -> None:
+def _ensure_private_dir(path: Path, *, root: Path | None = None) -> None:
     missing = []
     cursor = path
     while not cursor.exists() and cursor != cursor.parent:
@@ -88,12 +80,13 @@ def _ensure_private_dir(path: Path) -> None:
     for created in reversed(missing):
         if os.name != "nt":
             created.chmod(0o700)
-        return_ownership(created)
-    return_ownership(path)
+        return_ownership(created, root=root)
+    return_ownership(path, root=root)
 
 
 class State:
     def __init__(self, data: Path, *, private: Path | None = None):
+        self.root = data.parent
         self.directory = data / "config-sync"
         self.private_directory = (
             Path(private) if private is not None else data.parent / ".config-sync"
@@ -205,10 +198,11 @@ class State:
     def write(self, name, value):
         path, is_private = self._resolve(name)
         base = self.private_directory if is_private else self.directory
-        _ensure_private_dir(base)
+        owner_root = None if is_private else self.root
+        _ensure_private_dir(base, root=owner_root)
         if path.parent != base:
-            _ensure_private_dir(path.parent)
-        owner = _sync_owner() if is_private else None
+            _ensure_private_dir(path.parent, root=owner_root)
+        owner = _sync_owner() if is_private else runtime_owner_for(self.root, path)
         durable_write(
             path,
             (json.dumps(value, ensure_ascii=False) + "\n").encode(),

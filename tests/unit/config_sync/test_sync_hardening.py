@@ -421,3 +421,101 @@ def test_inventory_masks_mode_and_deployment_rejects_double_slash_and_symlink(tm
     (sym_root / ".env").symlink_to(tmp_path / ".env")
     with pytest.raises(ConfigError, match="symbolic link"):
         deploy_cfg.read(sym_root)
+
+
+def test_compose_call_passes_root_user_when_sync_uid_present(tmp_path):
+    (tmp_path / ".env").write_text("PORT=5000\n", encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    controller = Compose(tmp_path)
+    controller.description["uid"] = 1000
+    controller.description["gid"] = 1000
+    controller.helper_image = "sha256:helper"
+    captured = []
+
+    def fake_runner(command, environment, cwd, payload):
+        captured.append(command)
+        return json.dumps({"phase": "confirmed"})
+
+    controller.runner = fake_runner
+    assert controller.call("inspect", {"operation": "a" * 32}) == {"phase": "confirmed"}
+    cmd = captured[0]
+    assert "--user" in cmd
+    assert cmd[cmd.index("--user") + 1] == "0:0"
+    assert "QUICKQUIP_SYNC_UID=1000" in cmd
+    assert "QUICKQUIP_SYNC_GID=1000" in cmd
+
+
+def test_two_domain_ownership_preserves_runtime_dirs_and_restores_host_files(tmp_path, monkeypatch):
+    from quickquip.config_sync.host_files import runtime_owner_for
+    from quickquip.config_sync.layout import Layout
+
+    root = tmp_path / "proj"
+    data_dir = root / "data"
+    managed_dir = root / "config/managed"
+    data_dir.mkdir(parents=True)
+    managed_dir.mkdir(parents=True)
+    (root / ".env").write_text("PORT=5000\n", encoding="utf-8")
+    (root / "prod").mkdir()
+    (root / "prod/docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+
+    monkeypatch.setenv("QUICKQUIP_SYNC_UID", "1000")
+    monkeypatch.setenv("QUICKQUIP_SYNC_GID", "1000")
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+
+    real_stat = os.stat
+    data_key = str(data_dir.resolve())
+    managed_key = str(managed_dir.resolve())
+
+    class FakeStat:
+        def __init__(self, base, uid, gid):
+            self._base = base
+            self.st_uid = uid
+            self.st_gid = gid
+
+        def __getattr__(self, name):
+            return getattr(self._base, name)
+
+    def fake_stat(path, *args, **kwargs):
+        res = real_stat(path, *args, **kwargs)
+        p = str(path)
+        if p == data_key:
+            return FakeStat(res, 10001, 10001)
+        if p == managed_key:
+            return FakeStat(res, 10002, 10002)
+        return res
+
+    monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr("pathlib.Path.stat", lambda self, *a, **kw: fake_stat(self, *a, **kw))
+
+    assert runtime_owner_for(root, root / "data/config-sync/maintenance.json") == (10001, 10001)
+    assert runtime_owner_for(root, root / "config/managed/config.db") == (10002, 10002)
+    assert runtime_owner_for(root, root / ".env") == (1000, 1000)
+    assert runtime_owner_for(root, root / ".config-sync/client.json") == (1000, 1000)
+
+    chowns = {}
+    fchowns = []
+    monkeypatch.setattr(
+        os, "chown", lambda p, u, g: chowns.__setitem__(str(p), (u, g)), raising=False
+    )
+    monkeypatch.setattr(os, "fchown", lambda fd, u, g: fchowns.append((u, g)), raising=False)
+
+    state = State(data_dir, private=root / ".config-sync")
+    state.write("maintenance.json", {"token": "t1"})
+    assert fchowns[-1] == (10001, 10001)
+    state.write("qqsync/client.json", {"phase": "confirmed"})
+    assert fchowns[-1] == (1000, 1000)
+
+    layout = Layout(root)
+    before = {
+        ".env": entry(b"PORT=5000\n", mode=(root / ".env").stat().st_mode & 0o777),
+    }
+    after = {
+        ".env": entry(b"PORT=5001\n"),
+        "data/rule_switch.json": entry(b"{}\n", mode=0o644),
+        "config/managed/scheduled_messages.json": entry(b"[]\n", mode=0o644),
+    }
+    layout.install(before, after)
+    assert chowns[str((root / ".env").resolve())] == (1000, 1000)
+    assert chowns[str((root / "data/rule_switch.json").resolve())] == (10001, 10001)
+    managed_sched = str((root / "config/managed/scheduled_messages.json").resolve())
+    assert chowns[managed_sched] == (10002, 10002)

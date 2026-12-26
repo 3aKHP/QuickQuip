@@ -106,6 +106,10 @@ if args[0] == "compose":
         )
     elif "run" in args and os.environ.get("FAIL_CONFIG_INIT") == "1":
         sys.exit(1)
+    elif "run" in args and "candidate-commit" in args and os.environ.get("KILL_COMMIT") == "1":
+        os.kill(os.getppid(), 9)
+    elif "run" in args and "confirm" in args and os.environ.get("FAIL_CONFIRM") == "1":
+        sys.exit(1)
     elif "up" in args:
         if os.environ.get("FAIL_UP") == "all" or (
             os.environ.get("FAIL_UP") == "new" and release == os.environ["TEST_NEW"]
@@ -122,6 +126,20 @@ if args[0] == "compose":
         parser.add_argument("--require-loaded", action="store_true")
         parser.parse_args(args[args.index("status") + 1:])
         print(json.dumps({"bot": {"heartbeat_at": float(os.environ.get("BOT_HEARTBEAT", "2"))}}))
+elif args[0] == "run":
+    if "stage" in args and os.environ.get("STAGED_COMPOSE"):
+        target = (
+            args[args.index("--release") + 1]
+            if "--release" in args
+            else os.environ["TEST_NEW"]
+        )
+        (root / "releases" / target / "prod/docker-compose.yml").write_text(
+            os.environ["STAGED_COMPOSE"]
+        )
+    if "candidate-commit" in args and os.environ.get("KILL_COMMIT") == "1":
+        os.kill(os.getppid(), 9)
+    if "confirm" in args and os.environ.get("FAIL_CONFIRM") == "1":
+        sys.exit(1)
 elif args[0] == "inspect":
     print("1970-01-01T00:00:01Z" if "{{.State.StartedAt}}" in args else "true")
 """
@@ -1047,14 +1065,6 @@ def test_sync_exact_assets_do_not_reinherit_deleted_files(deployment):
 
 def test_interrupted_deployment_recovers_using_durable_journal(deployment):
     root, inbox = _sync_candidate(deployment)
-    docker = Path(deployment[2]['PATH'].split(os.pathsep)[0]) / 'docker'
-    body = docker.read_text().replace(
-        '    elif "up" in args:',
-        '''    elif "candidate-commit" in args and os.environ.get("KILL_COMMIT") == "1":
-        os.kill(os.getppid(), 9)
-    elif "up" in args:''',
-    )
-    docker.write_text(body)
     result = run_deploy(deployment, CONFIG_SYNC='auto', SYNC_OPERATION='a' * 32, KILL_COMMIT='1')
     assert result.returncode == -9
     assert (root / 'current').readlink() == Path('releases') / NEW
@@ -1185,13 +1195,8 @@ def test_retention_failure_keeps_commit_and_finishes_confirmation(deployment):
 
 def test_confirmation_failure_retains_commit_and_recovery_material(deployment):
     root, inbox = _sync_candidate(deployment)
-    docker = Path(deployment[2]['PATH'].split(os.pathsep)[0]) / 'docker'
-    docker.write_text(docker.read_text().replace(
-        '    elif "up" in args:',
-        '    elif "confirm" in args:\n        sys.exit(1)\n    elif "up" in args:',
-    ))
     result = run_deploy(deployment, CONFIG_SYNC='push', CONFIG_SYNC_PROTOCOL='2',
-                        SYNC_OPERATION='a' * 32)
+                        SYNC_OPERATION='a' * 32, FAIL_CONFIRM='1')
     assert result.returncode == 1
     assert (root / 'current').readlink().name == NEW
     assert json.loads((root / '.deploy' / f'{NEW}.transaction.json').read_text())['committed']

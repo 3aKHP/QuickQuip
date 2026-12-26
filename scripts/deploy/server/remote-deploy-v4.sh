@@ -167,13 +167,21 @@ compose() {
 sync_rpc() {
     local release="$1"; shift
     if [ "$ConfigSyncProtocol" = 2 ]; then
-        local action="${1:-}" digest_args=()
+        local action="${1:-}" digest_args=() helper_image=""
         if [ -n "$SyncTargetDigest" ] && [[ "$action" = bind-deployment || "$action" = stage || "$action" = candidate-commit ]]; then
             digest_args=(--target-digest "$SyncTargetDigest")
         fi
-        compose "$release" run --rm --no-deps -T -v "$Root:/qqsync-host" \
-            -e PYTHONDONTWRITEBYTECODE=1 -e QUICKQUIP_SYNC_UID="$(id -u)" -e QUICKQUIP_SYNC_GID="$(id -g)" web-admin \
-            python -m quickquip.config_sync.deployment_worker "$@" "${digest_args[@]}" \
+        helper_image="$(compose "$release" config --images web-admin 2>/dev/null | head -n 1)" || helper_image=""
+        helper_image="${helper_image:-quickquip-app:$release}"
+        docker run --rm -i --user 0:0 --entrypoint python \
+            -v "$Root:/qqsync-host" \
+            -v "$Root/releases/$release/src:/app/src:ro" \
+            -e PYTHONPATH=/app/src \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e QUICKQUIP_SYNC_UID="$(id -u)" \
+            -e QUICKQUIP_SYNC_GID="$(id -g)" \
+            "$helper_image" \
+            -m quickquip.config_sync.deployment_worker "$@" "${digest_args[@]}" \
             --root /qqsync-host --application-release "$release"
     else
         compose "$release" run --rm --no-deps -T web-admin \

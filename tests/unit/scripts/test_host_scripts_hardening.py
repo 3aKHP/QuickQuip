@@ -235,3 +235,38 @@ def test_quote_aware_dotenv_parser_in_check_bot(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout == expected
+
+
+def test_cron_check_bot_skips_curl_for_unset_target(tmp_path):
+    remote = tmp_path / "remote"
+    (remote / "prod").mkdir(parents=True)
+    (remote / "scripts/ops").mkdir(parents=True)
+    (remote / "prod/sendkey.env").write_text("SENDKEY=only-sendkey\n", encoding="utf-8")
+    check = remote / "scripts/ops/check_bot.sh"
+    check.write_text("#!/bin/bash\necho OFFLINE\n", encoding="utf-8")
+    check.chmod(0o700)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl_log = tmp_path / "curl.jsonl"
+    curl = bin_dir / "curl"
+    curl.write_text(
+        f"#!{sys.executable}\n"
+        f"import json, sys\n"
+        f"with open({str(curl_log)!r}, 'a', encoding='utf-8') as log:\n"
+        f"    log.write(json.dumps({{'args': sys.argv[1:], 'stdin': sys.stdin.read()}}) + '\\n')\n"
+    )
+    curl.chmod(0o700)
+
+    result = subprocess.run(
+        ["bash", str(CRON_CHECK)],
+        env=dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", REMOTE_DIR=str(remote)),
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stderr == ""
+    entries = [json.loads(line) for line in curl_log.read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 1
+    assert "only-sendkey" in entries[0]["stdin"]
