@@ -342,7 +342,38 @@ configuration_health() {
 connection_health() {
     local release="$1" status=UNCONFIGURED check_script="" api_url=""
     if [ -f "$Root/prod/sendkey.env" ]; then
-        api_url="$(bash -c 'source "$1" >/dev/null 2>&1; printf "%s" "${ONEBOT_STATUS_API_URL:-}"' _ "$Root/prod/sendkey.env")" || api_url=""
+        api_url="$("$Python" - "$Root/prod/sendkey.env" ONEBOT_STATUS_API_URL <<'PY'
+import os, sys
+path, wanted = sys.argv[1], sys.argv[2]
+def parse(p, key):
+    flags = os.O_RDONLY | (getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(p, flags)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+        value = ""
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() != key:
+                continue
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            elif " #" in v:
+                v = v.split(" #", 1)[0].rstrip()
+            value = v
+        return value
+try:
+    print(parse(path, wanted), end="")
+except OSError:
+    pass
+PY
+)" || api_url=""
     fi
     if [ -n "$api_url" ]; then
         if [ -n "${Incoming:-}" ] && [ -f "$Incoming/shared/scripts/ops/check_bot.sh" ]; then
@@ -374,7 +405,25 @@ health() {
         if [ "$bad" = 0 ] \
             && connection_health "$release" \
             && compose "$release" exec -T web-admin python -c \
-                'import urllib.request; urllib.request.urlopen("http://127.0.0.1:5104/ops/", timeout=5).close()' >/dev/null 2>&1; then
+                'import http.client, os, socket, urllib.request
+uds = os.getenv("WEB_ADMIN_UDS", "").strip()
+if uds:
+    class _UnixConn(http.client.HTTPConnection):
+        def connect(self):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(self.timeout)
+            sock.connect(uds)
+            self.sock = sock
+    conn = _UnixConn("localhost", timeout=5)
+    conn.request("GET", "/ops/")
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
+    assert 200 <= resp.status < 400
+else:
+    host = "[::1]" if ":" in os.getenv("WEB_ADMIN_HOST", "") else "127.0.0.1"
+    port = os.getenv("WEB_ADMIN_PORT", "5104")
+    urllib.request.urlopen(f"http://{host}:{port}/ops/", timeout=5).close()' >/dev/null 2>&1; then
             if ! configuration_health "$release"; then
                 sleep 5
                 continue
@@ -595,7 +644,15 @@ LinkDest=()
 rsync -ar --chmod=D755,F644 --exclude=__pycache__ --exclude='*.pyc' \
     --exclude='*.egg-info' --exclude='*.dist-info' --exclude='*.pyo' \
     --exclude=.pytest_cache --exclude=.mypy_cache --exclude=.ruff_cache \
+    --exclude=/config/ --exclude=/llm_about/ \
     "${LinkDest[@]}" "$Incoming/tree/" "$Release/"
+# Copy mutable configuration trees without cross-release hardlinks so edits in release N never mutate N-1.
+for mutable_dir in config llm_about; do
+    if [ -d "$Incoming/tree/$mutable_dir" ]; then
+        rsync -ar --chmod=D755,F644 --exclude=__pycache__ --exclude='*.pyc' \
+            "$Incoming/tree/$mutable_dir/" "$Release/$mutable_dir/"
+    fi
+done
 chmod 700 "$Release"
 mkdir -p "$Release/config/managed"
 if [ -n "$SyncOperation" ] && [ "$ConfigSyncProtocol" = 2 ]; then
@@ -665,15 +722,17 @@ if [ "$DurableCode" = 3 ]; then
 elif [ "$DurableCode" != 0 ]; then
     fail "candidate persistence failed"
 fi
+if [ -n "$Prev" ] && [ "$ServicesStopped" = 0 ]; then
+    ServicesStopped=1
+    record_transaction
+    compose "$Prev" stop quickquip web-admin || fail "could not stop previous services before updating shared state"
+fi
 snapshot_shared
 Changed=1
 record_transaction
 shared_state apply "$Root" "$Incoming" "$Backup"
 export QUICKQUIP_ENV_FILE="$Root/.env"
 if [ -n "$SyncOperation" ]; then
-    ServicesStopped=1
-    record_transaction
-    compose "$Prev" stop quickquip web-admin || fail "configuration consumers could not stop"
     if [ "$ConfigSyncProtocol" = 2 ]; then
         sync_rpc "$Id" candidate-commit --operation "$SyncOperation" || fail "offline configuration publication failed"
     else

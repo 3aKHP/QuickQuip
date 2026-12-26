@@ -13,6 +13,21 @@ from quickquip.environment.store import Store, EnvironmentError
 LIMIT = 2 * 1024 * 1024
 MAX_CONNECTIONS = 16
 logger = logging.getLogger(__name__)
+_ALLOWED_SOCKET_MODES = {
+    '0600': (0o600, 0o700, 0o177),
+    '600': (0o600, 0o700, 0o177),
+    '0660': (0o660, 0o750, 0o117),
+    '660': (0o660, 0o750, 0o117),
+}
+
+
+def resolve_socket_mode(raw=None):
+    value = (os.environ.get('QUICKQUIP_ENV_SOCKET_MODE', '0600') if raw is None else raw).strip()
+    if value not in _ALLOWED_SOCKET_MODES:
+        raise EnvironmentError(
+            'Invalid QUICKQUIP_ENV_SOCKET_MODE; only 0600 or 0660 are permitted'
+        )
+    return _ALLOWED_SOCKET_MODES[value]
 
 
 if hasattr(socketserver, 'ThreadingUnixStreamServer'):
@@ -81,12 +96,13 @@ def main():
     if BoundedThreadingUnixStreamServer is None:
         raise OSError('Unix domain sockets are not supported on this platform')
     enabled = environment_management_enabled()
+    socket_mode, dir_mode, umask_value = resolve_socket_mode()
     address = Path(os.environ['QUICKQUIP_ENV_SOCKET'])
     store = Store(Path(os.environ['QUICKQUIP_ENV_ROOT'])) if enabled else None
     if store is not None:
         store.execute('initialize')
-    address.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(address.parent, 0o700)
+    address.parent.mkdir(parents=True, exist_ok=True, mode=dir_mode)
+    os.chmod(address.parent, dir_mode)
 
     class Handler(socketserver.StreamRequestHandler):
         writable = False
@@ -131,14 +147,14 @@ def main():
         writable = True
 
     writer = Path(os.environ['QUICKQUIP_ENV_WRITE_SOCKET'])
-    writer.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(writer.parent, 0o700)
+    writer.parent.mkdir(parents=True, exist_ok=True, mode=dir_mode)
+    os.chmod(writer.parent, dir_mode)
     # A process lease prevents unlinking another live agent's listening socket.
     from filelock import FileLock
     with FileLock(str(address) + '.lock', timeout=0):
         address.unlink(missing_ok=True)
         writer.unlink(missing_ok=True)
-        old_umask = os.umask(0o177)
+        old_umask = os.umask(umask_value)
         try:
             server = BoundedThreadingUnixStreamServer(str(address), Handler)
             try:
@@ -149,8 +165,8 @@ def main():
         finally:
             os.umask(old_umask)
         with server, write_server:
-            os.chmod(address, 0o600)
-            os.chmod(writer, 0o600)
+            os.chmod(address, socket_mode)
+            os.chmod(writer, socket_mode)
             threading.Thread(target=write_server.serve_forever, daemon=True).start()
             server.serve_forever()
 

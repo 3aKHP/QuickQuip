@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import stat
 import sys
 import tempfile
 import time
@@ -139,11 +141,62 @@ def main() -> int:
     if temperatures:
         payload["temperatures"] = temperatures
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    if (
+        os.name != "nt"
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+        and os.open in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+    ):
+        parent_fd = os.open(OUTPUT.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        temp_name = None
+        try:
+            try:
+                existing = os.stat(OUTPUT.name, dir_fd=parent_fd, follow_symlinks=False)
+                if stat.S_ISLNK(existing.st_mode):
+                    raise ValueError("host metrics output must not be a symlink")
+            except FileNotFoundError:
+                pass
+            for _ in range(16):
+                candidate = f".host_metrics.{secrets.token_hex(8)}"
+                try:
+                    fd = os.open(
+                        candidate,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o644,
+                        dir_fd=parent_fd,
+                    )
+                    temp_name = candidate
+                    break
+                except FileExistsError:
+                    continue
+            if temp_name is None:
+                raise OSError("failed to allocate unique temporary file")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), 0o644)
+            os.replace(temp_name, OUTPUT.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            temp_name = None
+            os.fsync(parent_fd)
+        finally:
+            if temp_name is not None:
+                try:
+                    os.unlink(temp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            os.close(parent_fd)
+        return 0
+    if OUTPUT.parent.is_symlink() or OUTPUT.is_symlink():
+        raise ValueError("host metrics output must not be a symlink")
     fd, temporary = tempfile.mkstemp(prefix=".host_metrics.", dir=OUTPUT.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temporary, 0o644)

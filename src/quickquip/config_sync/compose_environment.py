@@ -16,8 +16,10 @@ def resolve(description, files):
         # Compose defaults the project name to its directory; preserve that basename.
         staging = Path(directory) / application.name
         # Materialize the Compose inputs; other managed files are irrelevant to interpolation.
-        names = [".env", str(compose.relative_to(application))]
-        names.extend(str(Path(path).relative_to(application)) for path in description["overrides"])
+        names = [".env", compose.relative_to(application).as_posix()]
+        names.extend(
+            Path(path).relative_to(application).as_posix() for path in description["overrides"]
+        )
         for name in names:
             if name not in files:
                 raise ValueError("Candidate is missing its Compose file or root environment")

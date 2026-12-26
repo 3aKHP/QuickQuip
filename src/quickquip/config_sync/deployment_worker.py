@@ -14,7 +14,7 @@ from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.inventory import body
 
 
-def execute(root, application_release, action, operation, release=None):
+def execute(root, application_release, action, operation, release=None, target_digest=None):
     installation = Installation(root, release=application_release)
     if action == "bind-deployment":
         if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{12}", release or ""):
@@ -24,11 +24,12 @@ def execute(root, application_release, action, operation, release=None):
                 raise ConfigError(
                     "deployment_changed", "Configuration belongs to another deployment"
                 )
-            record["deployment"] = release
-            installation.save(record)
-            environment = record["target"]["files"].get(".env")
+            target = installation._verify_target(record, expected_digest=target_digest)
+            environment = target["files"].get(".env")
             if environment is None:
                 raise ConfigError("missing_environment", "Deployment requires root .env")
+            record["deployment"] = release
+            installation.save(record)
             staged = installation.root / ".deploy/incoming" / release / "shared/.env"
             durable_write(staged, body(environment), mode=0o600)
             return_ownership(staged)
@@ -39,6 +40,7 @@ def execute(root, application_release, action, operation, release=None):
                 raise ConfigError("operation_conflict", "Configuration is already installing")
             if record.get("deployment") != release:
                 raise ConfigError("deployment_changed", "Candidate differs from bound deployment")
+            validated = installation._verify_target(record, expected_digest=target_digest)
             candidate = Layout(root, release=release)
             before = {
                 name: value
@@ -47,7 +49,7 @@ def execute(root, application_release, action, operation, release=None):
             }
             target = {
                 name: value
-                for name, value in record["target"]["files"].items()
+                for name, value in validated["files"].items()
                 if candidate.owner(name) == candidate.application
             }
             candidate.install(before, target)
@@ -55,7 +57,7 @@ def execute(root, application_release, action, operation, release=None):
             installation.save(record)
             return installation.summary(record)
     if action == "candidate-commit":
-        return installation.install(operation)
+        return installation.install(operation, target_digest=target_digest)
     if action in ("wait", "verify-committed"):
         return installation.verify(operation, running=True)
     if action == "confirm":
@@ -77,11 +79,17 @@ def main(argv=None):
     parser.add_argument("--application-release", required=True)
     parser.add_argument("--operation", required=True)
     parser.add_argument("--release")
+    parser.add_argument("--target-digest")
     parser.add_argument("--services-stopped", action="store_true")
     args = parser.parse_args(argv)
     try:
         result = execute(
-            args.root, args.application_release, args.action, args.operation, args.release
+            args.root,
+            args.application_release,
+            args.action,
+            args.operation,
+            args.release,
+            target_digest=args.target_digest,
         )
     except (ConfigError, OSError, ValueError, KeyError) as exc:
         error = (

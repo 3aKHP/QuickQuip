@@ -1,0 +1,193 @@
+"""Regression tests for deploy-state.py, remote-deploy-v4.sh, cron_check_bot.sh and host_metrics."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+PROJECT = Path(__file__).resolve().parents[3]
+STATE_PATH = PROJECT / "scripts/deploy/server/deploy-state.py"
+DEPLOY_SH = PROJECT / "scripts/deploy/server/remote-deploy-v4.sh"
+CRON_CHECK = PROJECT / "scripts/ops/cron_check_bot.sh"
+HOST_METRICS = PROJECT / "scripts/ops/host_metrics_collector.py"
+STATE = runpy.run_path(str(STATE_PATH))
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux host script tests")
+
+
+def test_deploy_state_rejects_parent_symlink_escape(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "prod").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="symlink"):
+        STATE["checked_path"](root, "prod/sendkey.env")
+
+    incoming = tmp_path / "incoming"
+    (incoming / "shared/prod").mkdir(parents=True)
+    (incoming / "shared/prod/sendkey.env").write_text("SENDKEY=1\n", encoding="utf-8")
+    (incoming / "candidate-compose.json").write_text(
+        json.dumps({"services": {"quickquip": {}}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="symlink"):
+        STATE["snapshot_shared"](root, incoming, incoming / "backup")
+
+
+def test_remote_deploy_stops_prev_before_snapshot_and_skips_hardlinks_for_config(tmp_path):
+    old = "20260907-010000-aaaaaaaaaaaa"
+    new = "20260907-020000-bbbbbbbbbbbb"
+    root = tmp_path / "server"
+    root.mkdir()
+    (root / ".env").write_text("TOKEN=old\n", encoding="utf-8")
+    (root / "prod").mkdir()
+    (root / "prod/sendkey.env").write_text(
+        f"ONEBOT_STATUS_API_URL=$(touch {tmp_path / 'pwn'})\n",
+        encoding="utf-8",
+    )
+    inbox = root / ".deploy/incoming" / new
+    inbox.mkdir(parents=True)
+    shutil.copyfile(STATE_PATH, inbox / "deploy-state.py")
+    shutil.copyfile(DEPLOY_SH, inbox / "remote-deploy-v4.sh")
+    tree = inbox / "tree"
+    (tree / "prod").mkdir(parents=True)
+    (tree / "prod/docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (tree / "config").mkdir()
+    (tree / "config/admins.toml").write_text("global_admins=[]\n", encoding="utf-8")
+    (tree / "llm_about").mkdir()
+    (tree / "llm_about/vocab.yaml").write_text("terms: []\n", encoding="utf-8")
+    shared = inbox / "shared"
+    shared.mkdir()
+    (shared / ".env").write_text("TOKEN=new\n", encoding="utf-8")
+
+    old_dir = root / "releases" / old
+    (old_dir / "prod").mkdir(parents=True)
+    (old_dir / "prod/docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    for rel, content in (
+        ("config/admins.toml", "global_admins=[]\n"),
+        ("llm_about/vocab.yaml", "terms: []\n"),
+    ):
+        p = old_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        p.chmod(0o644)
+        src = tree / rel
+        src.chmod(0o644)
+        st = p.stat()
+        os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns))
+    (root / "current").symlink_to(f"releases/{old}")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text(
+        f"#!{sys.executable}\n"
+        """
+import json, os, pathlib, sys
+args = sys.argv[1:]
+root = pathlib.Path(os.environ["TEST_ROOT"])
+with (root / "calls").open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+if args[0] == "compose":
+    if "config" in args:
+        if "--images" in args:
+            print("quickquip-app:test")
+        elif "--format" in args:
+            print(json.dumps({"services": {"quickquip": {"environment": {}}}}))
+    elif "ps" in args:
+        print("cid")
+    elif "logs" in args:
+        print("Bot 123456 connected")
+elif args[0] == "inspect":
+    print("true")
+"""
+    )
+    docker.chmod(0o700)
+    result = subprocess.run(
+        ["bash", str(inbox / "remote-deploy-v4.sh"), str(root), new, "4", "deploy"],
+        env=dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", TEST_ROOT=str(root)),
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (tmp_path / "pwn").exists()
+    # config/ and llm_about/ must NOT share inodes across releases.
+    for rel in ("config/admins.toml", "llm_about/vocab.yaml"):
+        assert (root / "releases" / new / rel).stat().st_ino != (
+            root / "releases" / old / rel
+        ).stat().st_ino
+    # Stop of previous release must happen before applying new release.
+    calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+    stop_idx = next(i for i, c in enumerate(calls) if "stop" in c and old in " ".join(c))
+    up_idx = next(i for i, c in enumerate(calls) if "up" in c and new in " ".join(c))
+    assert stop_idx < up_idx
+
+
+def test_cron_check_bot_uses_pure_parser_curl_config_and_private_flag(tmp_path):
+    remote = tmp_path / "remote"
+    (remote / "prod").mkdir(parents=True)
+    (remote / "scripts/ops").mkdir(parents=True)
+    pwned = tmp_path / "pwned"
+    (remote / "prod/sendkey.env").write_text(
+        f"SENDKEY=secret-key-xyz\nSERVER3_URL=$(touch {pwned})\n", encoding="utf-8"
+    )
+    check = remote / "scripts/ops/check_bot.sh"
+    check.write_text("#!/bin/bash\necho OFFLINE\n", encoding="utf-8")
+    check.chmod(0o700)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl_log = tmp_path / "curl.jsonl"
+    curl = bin_dir / "curl"
+    curl.write_text(
+        f"#!{sys.executable}\n"
+        f"import json, sys\n"
+        f"with open({str(curl_log)!r}, 'a', encoding='utf-8') as log:\n"
+        f"    log.write(json.dumps({{'args': sys.argv[1:], 'stdin': sys.stdin.read()}}) + '\\n')\n"
+    )
+    curl.chmod(0o700)
+
+    result = subprocess.run(
+        ["bash", str(CRON_CHECK)],
+        env=dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", REMOTE_DIR=str(remote)),
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not pwned.exists()
+    assert (remote / ".deploy/bot-offline.flag").is_file()
+    entries = [json.loads(line) for line in curl_log.read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 2
+    for recorded in entries:
+        assert "--config" in recorded["args"]
+        assert "--fail" in recorded["args"]
+        assert "--max-time" in recorded["args"]
+        assert "secret-key-xyz" not in " ".join(recorded["args"])
+    assert "secret-key-xyz" in entries[0]["stdin"]
+
+
+def test_host_metrics_collector_refuses_symlink_dir(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "data").symlink_to(outside, target_is_directory=True)
+    result = subprocess.run(
+        [sys.executable, str(HOST_METRICS)],
+        env=dict(os.environ, QUICKQUIP_ROOT=str(root)),
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+    assert not (outside / "host_metrics.json").exists()

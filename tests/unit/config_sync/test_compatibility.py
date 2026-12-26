@@ -96,7 +96,7 @@ def test_legacy_pause_failure_restores_and_persists_original_states(tmp_path, mo
 def test_legacy_resume_respects_qqsync_client_lock(tmp_path):
     from filelock import FileLock, Timeout
 
-    lock_dir = tmp_path / "data" / "config-sync"
+    lock_dir = tmp_path / ".config-sync"
     lock_dir.mkdir(parents=True)
     with FileLock(str(lock_dir / "qqsync-client.lock"), timeout=0):
         with pytest.raises(Timeout):

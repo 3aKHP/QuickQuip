@@ -9,9 +9,8 @@ import subprocess
 import time
 import uuid
 
-from filelock import FileLock
-
 from quickquip.common.env import PROJECT_ROOT
+from quickquip.config_sync.bundle import digest as bundle_digest
 from quickquip.config_sync.session import INDETERMINATE_ERRORS, Session, public_preview
 from quickquip.configuration.deployment import Deployment
 from quickquip.configuration.errors import ConfigError
@@ -23,8 +22,7 @@ def prepare(session, direction):
         raise ConfigError(
             "deployment_mode_mismatch", "deploy-v4 requires cloud/docker in root .env"
         )
-    session.state.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with FileLock(str(session.state.directory / "qqsync-client.lock"), timeout=1):
+    with session.state.client_lock(timeout=1):
         pending = session.pending()
         if pending:
             session._continue(pending)
@@ -47,6 +45,7 @@ def prepare(session, direction):
             "prefer": None,
             "remote_before": before,
             "remote_target": target,
+            "target_digest": bundle_digest(target),
             "remote_original": remote.controller.inspect(),
         }
         if direction == "pull":
@@ -123,6 +122,11 @@ def _cleanup(remote, release):
 
 
 def finish(session, record=None, *, timeout=240):
+    with session.state.client_lock(timeout=1):
+        return _finish_locked(session, record=record, timeout=timeout)
+
+
+def _finish_locked(session, record=None, *, timeout=240):
     record = record or session.pending()
     if record is None:
         latest = session.state.read("qqsync/client.json")
@@ -226,8 +230,7 @@ def main(argv=None):
         if args.action == "plan":
             result = public_preview(session.preview(args.mode))
         else:
-            session.state.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with FileLock(str(session.state.directory / "qqsync-client.lock"), timeout=1):
+            with session.state.client_lock(timeout=1):
                 pending = session.pending()
                 if pending and args.operation not in (None, pending["id"]):
                     raise ConfigError(

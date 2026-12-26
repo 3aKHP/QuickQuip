@@ -134,12 +134,12 @@ def test_defined_internal_variables_keep_the_edit_contract(tmp_path):
     rows = directory(Store(tmp_path))
     pythonpath = row(rows, 'PYTHONPATH')
     assert pythonpath['definition']['present'] is True
-    assert pythonpath['allowed_actions'] == ['replace', 'empty', 'delete']
     store = Store(tmp_path)
-    store.execute('changes', {
-        'expected_version': store.execute('list')['version'], 'request_id': 'internal',
-        'changes': [{'name': 'PYTHONPATH', 'action': 'replace', 'value': '/other'}]})
-    assert 'PYTHONPATH="/other"' in store.path.read_text()
+    with pytest.raises(Exception, match='blocked_variable'):
+        store.execute('changes', {
+            'expected_version': store.execute('list')['version'], 'request_id': 'internal',
+            'changes': [{'name': 'PYTHONPATH', 'action': 'replace', 'value': '/other'}]})
+    assert 'PYTHONPATH=/custom' in store.path.read_text()
 
 
 def test_example_only_entries_are_flagged_and_cleared_by_real_references(tmp_path):

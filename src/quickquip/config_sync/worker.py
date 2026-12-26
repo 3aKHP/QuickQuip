@@ -54,6 +54,8 @@ def execute(root, action, body):
         options = {"environment": body.get("environment")}
         if action == "install":
             options["hot"] = body.get("hot", False)
+            if "target_digest" in body:
+                options["target_digest"] = body.get("target_digest")
         return getattr(installation, action)(body["operation"], **options)
     if action in ("verify", "recovered"):
         return getattr(installation, action)(body["operation"], running=body.get("running", False))

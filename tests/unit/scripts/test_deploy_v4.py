@@ -433,7 +433,7 @@ def test_migration_build_failure_keeps_flat_files_and_no_current(deployment):
 def test_sudo_atomic_write_assigns_new_owner_and_preserves_existing(tmp_path, monkeypatch):
     owners = []
     monkeypatch.setattr(os, "geteuid", lambda: 0)
-    monkeypatch.setattr(os, "chown", lambda path, uid, gid: owners.append((uid, gid)))
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: owners.append((uid, gid)))
     path = tmp_path / "new/ops/sendkey.env"
     STATE["atomic_write"](path, b"synthetic", 0o600, (1234, 5678))
     assert owners == [(1234, 5678)] * 3
@@ -457,7 +457,7 @@ def test_sudo_new_shared_file_uses_invoking_user(tmp_path, monkeypatch):
     monkeypatch.setenv("SUDO_UID", "1234")
     monkeypatch.setenv("SUDO_GID", "5678")
     monkeypatch.setattr(os, "geteuid", lambda: 0)
-    monkeypatch.setattr(os, "chown", lambda path, uid, gid: owners.append((uid, gid)))
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: owners.append((uid, gid)))
     STATE["apply_shared"](root, incoming, backup)
     assert owners == [(1234, 5678)]
 
@@ -941,7 +941,8 @@ def test_configuration_asset_sudo_copy_keeps_candidate_and_old_release(deploymen
         assert path.stat().st_mode & 0o777 == 0o600
     assert (copied / "personas" / original.name).read_bytes() == original.read_bytes()
     assert (copied / generation.name).read_bytes() == generation.read_bytes()
-    assert (copied / "personas" / kept.name).stat().st_ino == kept.stat().st_ino
+    assert (copied / "personas" / kept.name).stat().st_ino != kept.stat().st_ino
+    assert (copied / "personas" / kept.name).read_bytes() == kept.read_bytes()
     assert len((root / "asset-sudo").read_text().splitlines()) == 2
     owners = (root / "asset-owners").read_text().splitlines()
     assert len(owners) == 2

@@ -2,11 +2,13 @@
 
 from copy import deepcopy
 from contextlib import contextmanager, ExitStack
+import hmac
 
 from quickquip.common.config_writes import configuration_write, maintenance_owner
 from quickquip.config_sync import capture
+from quickquip.config_sync.bundle import digest
 from quickquip.config_sync.layout import Layout
-from quickquip.config_sync.state import State, identifier
+from quickquip.config_sync.state import State, identifier, scrub_record_secrets
 from quickquip.configuration.activity import stopped_service
 from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.images import write_settings
@@ -37,7 +39,28 @@ class Installation:
     def __init__(self, root, *, release=None):
         self.layout = Layout(root, release=release)
         self.root = self.layout.root
-        self.state = State(self.root / "data")
+        self.state = State(self.root / "data", private=self.root / ".config-sync")
+
+    def _verify_target(self, record, *, expected_digest=None):
+        target = record.get("target")
+        actual_digest = digest(target)
+        stored_digest = record.get("target_digest")
+        if expected_digest is not None:
+            if not isinstance(expected_digest, str) or not hmac.compare_digest(
+                actual_digest, expected_digest
+            ):
+                raise ConfigError("target_tampered", "Configuration target digest mismatch")
+            if isinstance(stored_digest, str) and not hmac.compare_digest(
+                stored_digest, expected_digest
+            ):
+                raise ConfigError(
+                    "target_tampered", "Prepared configuration target digest mismatch"
+                )
+        if isinstance(stored_digest, str) and not hmac.compare_digest(
+            actual_digest, stored_digest
+        ):
+            raise ConfigError("target_tampered", "Prepared configuration target was modified")
+        return validate(target)
 
     def _name(self, operation):
         return f"qqsync/operations/{identifier(operation)}.json"
@@ -130,6 +153,7 @@ class Installation:
                 "phase": "prepared",
                 "before": current,
                 "target": target,
+                "target_digest": digest(target),
                 "draft": draft,
                 "publish": publish,
                 "retain_draft": retain_draft,
@@ -143,7 +167,7 @@ class Installation:
     def summary(record):
         return {key: record[key] for key in ("id", "phase", "publish", "revision") if key in record}
 
-    def install(self, operation, *, hot=False, environment=None):
+    def install(self, operation, *, hot=False, environment=None, target_digest=None):
         with self.owned(operation) as record:
             if record["phase"] in ("installed", "confirmed"):
                 if record["phase"] == "installed":
@@ -151,7 +175,8 @@ class Installation:
                 return self.summary(record)
             if record["phase"] not in ("prepared", "staged", "writing"):
                 raise ConfigError("operation_conflict", "Operation is being recovered")
-            before, target = record["before"], record["target"]
+            target = self._verify_target(record, expected_digest=target_digest)
+            before = record["before"]
             if hot and any(
                 not same(before["snapshot"][key], target[key])
                 for key in ("files", "scopes", "text_modes")
@@ -280,6 +305,7 @@ class Installation:
             if record["phase"] not in ("installed", "confirmed"):
                 raise ConfigError("operation_conflict", "Configuration has not been verified")
             record["phase"] = "confirmed"
+            scrub_record_secrets(record)
             self.save(record)
             self.state.clear_maintenance(operation)
             return self.summary(record)
@@ -359,6 +385,7 @@ class Installation:
                 "revision_conflict", "Configuration recovery differs from original"
             )
         record["phase"] = "recovered"
+        scrub_record_secrets(record)
         self.save(record)
         self.state.clear_maintenance(operation)
         return self.summary(record)

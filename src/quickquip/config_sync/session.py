@@ -6,11 +6,10 @@ from pathlib import Path
 import shutil
 import uuid
 
-from filelock import FileLock
-
 from quickquip.config_sync import reconciliation, compatibility
+from quickquip.config_sync.bundle import digest as bundle_digest
 from quickquip.config_sync.peers import Local, Remote
-from quickquip.config_sync.state import State
+from quickquip.config_sync.state import State, scrub_record_secrets
 from quickquip.configuration import snapshot
 from quickquip.configuration.deployment import Deployment, read as deployment_mode
 from quickquip.configuration.errors import ConfigError
@@ -29,7 +28,7 @@ INDETERMINATE_ERRORS = (
 class Session:
     def __init__(self, root, *, remote_factory=Remote, host=None, remote_dir=None):
         self.root = Path(root).resolve()
-        self.state = State(self.root / "data")
+        self.state = State(self.root / "data", private=self.root / ".config-sync")
         self.remote_factory = remote_factory
         self.host, self.remote_dir = host, remote_dir
 
@@ -169,8 +168,7 @@ class Session:
         if self.pending() is None and deployment_mode(self.root).location == "local":
             if direction == "pull" or not (self.root / ".config-staging").exists():
                 return self.preview(direction, required=direction == "push")
-        self.state.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with FileLock(str(self.state.directory / "qqsync-client.lock"), timeout=1):
+        with self.state.client_lock(timeout=1):
             record = self.pending()
             if record is not None:
                 if record["direction"] != direction:
@@ -206,6 +204,7 @@ class Session:
             receiver = remote if mode.location == "cloud" and direction == "push" else local
             record["publish"] = mode.location == "local" or direction == "push"
             record["original"] = receiver.controller.inspect()
+            record["target_digest"] = bundle_digest(record["target"])
             record["hot"] = (
                 record["publish"]
                 and record["original"]["bot"]["running"]
@@ -219,6 +218,8 @@ class Session:
 
     def _save(self, record, phase):
         record["phase"] = phase
+        if phase in ("confirmed", "recovered"):
+            scrub_record_secrets(record)
         self.state.write("qqsync/client.json", record)
 
     def _continue(self, record):
@@ -259,9 +260,14 @@ class Session:
                 if not record["hot"]:
                     receiver.controller.pause(record["original"])
                 self._save(record, "installing")
-                receiver.call(
-                    "install", {**operation, "hot": record["hot"], "environment": environment}
-                )
+                install_body = {
+                    **operation,
+                    "hot": record["hot"],
+                    "environment": environment,
+                }
+                if "target_digest" in record:
+                    install_body["target_digest"] = record["target_digest"]
+                receiver.call("install", install_body)
                 self._save(record, "installed")
             if record["phase"] == "installed":
                 if not record["hot"]:

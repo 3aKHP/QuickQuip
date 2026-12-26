@@ -4,10 +4,9 @@ from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
 
-from filelock import FileLock
-
 from quickquip.config_sync.bundle import in_scope as legacy_scope
 from quickquip.config_sync.native import Native
+from quickquip.config_sync.state import State
 from quickquip.configuration.activity import stopped_service
 from quickquip.configuration.errors import ConfigError
 
@@ -43,9 +42,8 @@ def resume(root, record):
     from quickquip.config_sync.endpoint import Endpoint
     from quickquip.config_sync.transport import SSHRemote
 
-    state_dir = Path(root).resolve() / "data" / "config-sync"
-    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with FileLock(str(state_dir / "qqsync-client.lock"), timeout=1):
+    state = State(Path(root).resolve() / "data", private=Path(root).resolve() / ".config-sync")
+    with state.client_lock(timeout=1):
         destination = record["destination"]
         remote = SSHRemote(destination["host"], destination["root"])
         sync = Synchronizer(Endpoint(root), remote)
