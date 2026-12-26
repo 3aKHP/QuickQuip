@@ -156,3 +156,14 @@ class TestUdsMode:
     def test_uds_strips_ipv6_brackets_and_maps_v4(self):
         assert get_client_ip(_request(None, xff="[2001:db8::1]")) == "2001:db8::1"
         assert get_client_ip(_request(None, xff="::ffff:203.0.113.9")) == "203.0.113.9"
+
+    def test_uds_rejects_ipv6_scope_id_in_forwarded_headers(self):
+        assert get_client_ip(_request(None, xff="2001:db8::1%evil")) == "127.0.0.1"
+        assert get_client_ip(_request(None, xff="fe80::1%eth0")) == "127.0.0.1"
+        assert (
+            get_client_ip(_request(None, headers=[("x-real-ip", "2001:db8::1%evil")]))
+            == "127.0.0.1"
+        )
+
+    def test_direct_tcp_link_local_strips_scope_id(self):
+        assert get_client_ip(_request("fe80::1%eth0")) == "fe80::1"

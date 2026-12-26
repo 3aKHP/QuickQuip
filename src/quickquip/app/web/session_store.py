@@ -56,7 +56,14 @@ def load_or_create_session_secret(
 
     env_secret = get_web_admin_session_secret_env()
     if env_secret:
-        return env_secret.encode("utf-8")
+        encoded = env_secret.encode("utf-8")
+        if len(encoded) < 16 or env_secret.lower() in {"true", "false", "0", "1", "yes", "no"}:
+            logger.warning(
+                "WEB_ADMIN_SESSION_SECRET looks weak or boolean-like (length=%d); "
+                "use a high-entropy secret of at least 16 bytes",
+                len(encoded),
+            )
+        return encoded
 
     key_path = state_dir / _HMAC_KEY_FILENAME
     lock_path = state_dir / f".{_HMAC_KEY_FILENAME}.lock"

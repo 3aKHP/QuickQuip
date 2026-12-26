@@ -46,8 +46,14 @@ class TestSecurityHeaders:
     def test_headers_on_root_redirect(self, created_client):
         response = created_client.get("/", follow_redirects=False)
         assert response.status_code == 307
+        assert response.headers.get("location") == "/ops/"
         for name, value in self.EXPECTED.items():
             assert response.headers.get(name) == value
+
+    def test_ops_without_slash_returns_relative_redirect(self, created_client):
+        response = created_client.get("/ops", follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers.get("location") == "/ops/"
 
     def test_headers_registered_on_bare_app(self):
         bare = FastAPI()

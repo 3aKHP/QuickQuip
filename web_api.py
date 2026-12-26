@@ -94,20 +94,35 @@ def _run_uvicorn(
     import uvicorn
 
     if uds_path:
+        uds_file = Path(uds_path)
         sock = _bind_uds_socket(uds_path, uds_mode)
         logger.info("Uvicorn running on unix socket %s (mode %04o)", uds_path, uds_mode)
-        config = uvicorn.Config(app, timeout_graceful_shutdown=timeout_graceful_shutdown)
-        server = uvicorn.Server(config)
+
+        class _UdsCleanupServer(uvicorn.Server):
+            async def shutdown(self, sockets=None) -> None:
+                try:
+                    await super().shutdown(sockets=sockets)
+                finally:
+                    # Uvicorn re-raises SIGTERM with SIG_DFL before returning to Python finally:.
+                    _cleanup_uds_socket(sock, uds_file)
+
+        config = uvicorn.Config(
+            app,
+            proxy_headers=False,
+            timeout_graceful_shutdown=timeout_graceful_shutdown,
+        )
+        server = _UdsCleanupServer(config)
         try:
             server.run(sockets=[sock])
         finally:
-            _cleanup_uds_socket(sock, Path(uds_path))
+            _cleanup_uds_socket(sock, uds_file)
         return
 
     uvicorn.run(
         app,
         host=host,
         port=port,
+        proxy_headers=False,
         timeout_graceful_shutdown=timeout_graceful_shutdown,
     )
 

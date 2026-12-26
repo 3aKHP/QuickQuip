@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Request
+from filelock import FileLock
 
 from quickquip.app.web.client_ip import get_client_ip
 from quickquip.app.web.settings import get_web_admin_audit_db_path
@@ -41,30 +42,38 @@ def _migrate_legacy_audit_db(legacy_path: Path, target_path: Path) -> None:
         return
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=target_path.parent,
-        prefix=f".{target_path.name}.migrate.",
-        suffix=".tmp",
-    )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        timeout_s = _BUSY_TIMEOUT_MS / 1000
-        with (
-            contextlib.closing(sqlite3.connect(str(legacy_path), timeout=timeout_s)) as src_conn,
-            contextlib.closing(sqlite3.connect(str(tmp_path), timeout=timeout_s)) as dst_conn,
-        ):
-            src_conn.backup(dst_conn)
-        if not target_path.exists():
-            os.replace(tmp_path, target_path)
-            sync_directory(target_path.parent)
-            logger.info(
-                "audit_logger: migrated existing audit database from %s to %s",
-                legacy_path,
-                target_path,
-            )
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    lock_path = target_path.parent / f".{target_path.name}.migrate.lock"
+    with FileLock(str(lock_path)):
+        if target_path.exists():
+            return
+        fd, tmp_name = tempfile.mkstemp(
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.migrate.",
+            suffix=".tmp",
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            timeout_s = _BUSY_TIMEOUT_MS / 1000
+            with (
+                contextlib.closing(
+                    sqlite3.connect(str(legacy_path), timeout=timeout_s)
+                ) as src_conn,
+                contextlib.closing(
+                    sqlite3.connect(str(tmp_path), timeout=timeout_s)
+                ) as dst_conn,
+            ):
+                src_conn.backup(dst_conn)
+            if not target_path.exists():
+                os.replace(tmp_path, target_path)
+                sync_directory(target_path.parent)
+                logger.info(
+                    "audit_logger: migrated existing audit database from %s to %s",
+                    legacy_path,
+                    target_path,
+                )
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
 
 class AuditLogger:
@@ -169,9 +178,15 @@ class AuditLogger:
                 self._initialized = False
                 self._init_retry.mark_available()
             if self._init_retry.unavailable:
-                if self._init_retry.maybe_retry(
-                    lambda: self._init_database(target), label="AuditLogger"
-                ):
+                try:
+                    recovered = self._init_retry.maybe_retry(
+                        lambda: self._init_database(target), label="AuditLogger"
+                    )
+                except Exception:
+                    logger.exception("audit_logger: retry initialisation failed (%s)", target)
+                    self._init_retry.mark_unavailable()
+                    return None
+                if recovered:
                     return target
                 return None
             try:
@@ -193,10 +208,10 @@ class AuditLogger:
         summary_after: dict[str, Any] | None = None,
     ) -> None:
         """Record an audit entry. Failures are caught and logged — never raised."""
-        target = self._ensure_init()
-        if target is None:
-            return
         try:
+            target = self._ensure_init()
+            if target is None:
+                return
             operator = get_client_ip(request) or "unknown"
             timestamp = datetime.now(timezone.utc).isoformat()
             before_json = json.dumps(summary_before, ensure_ascii=False) if summary_before else None
@@ -243,10 +258,10 @@ class AuditLogger:
         Returns (items: list[dict], total: int). Items are ordered by
         timestamp DESC.
         """
-        target = self._ensure_init()
-        if target is None:
-            return [], 0
         try:
+            target = self._ensure_init()
+            if target is None:
+                return [], 0
             where_clauses: list[str] = []
             params: list[Any] = []
 

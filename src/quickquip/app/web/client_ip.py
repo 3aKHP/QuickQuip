@@ -37,23 +37,28 @@ IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 _UDS_FALLBACK_IP = "127.0.0.1"
 
 
-def _parse_ip(raw: str) -> IPAddress | None:
+def _parse_ip(raw: str, *, allow_scope_id: bool = False) -> IPAddress | None:
     candidate = raw.strip()
     if not candidate or "\r" in candidate or "\n" in candidate or "\x00" in candidate:
         return None
     if candidate.startswith("[") and candidate.endswith("]"):
         candidate = candidate[1:-1]
+    if not allow_scope_id and "%" in candidate:
+        return None
     try:
         address = ipaddress.ip_address(candidate)
     except ValueError:
         return None
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        return address.ipv4_mapped
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return address.ipv4_mapped
+        if address.scope_id is not None:
+            return ipaddress.IPv6Address(int(address))
     return address
 
 
-def _normalize_ip(raw: str) -> str | None:
-    parsed = _parse_ip(raw)
+def _normalize_ip(raw: str, *, allow_scope_id: bool = False) -> str | None:
+    parsed = _parse_ip(raw, allow_scope_id=allow_scope_id)
     return str(parsed) if parsed is not None else None
 
 
@@ -93,7 +98,7 @@ def is_trusted_proxy_request(request: Request) -> bool:
     """Return True if forwarded headers from this request peer may be trusted."""
     if _is_uds_client(request):
         return should_trust_proxy_headers_on_uds()
-    parsed_peer = _parse_ip(getattr(request.client, "host", "") or "")
+    parsed_peer = _parse_ip(getattr(request.client, "host", "") or "", allow_scope_id=True)
     if parsed_peer is None:
         return False
     trusted_proxies = get_web_admin_trusted_proxies()
@@ -108,7 +113,7 @@ def get_client_ip(request: Request) -> str:
         fallback = _UDS_FALLBACK_IP
     else:
         raw_host = (getattr(request.client, "host", "") or "").strip()
-        fallback = _normalize_ip(raw_host) or raw_host
+        fallback = _normalize_ip(raw_host, allow_scope_id=True) or raw_host
 
     if not is_trusted_proxy_request(request):
         return fallback

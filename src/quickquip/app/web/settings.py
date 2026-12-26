@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import re
 from pathlib import Path
 
 from quickquip.common.env import load_project_env_files
@@ -26,6 +27,81 @@ DEFAULT_WEB_ADMIN_ALLOWED_HOSTS: tuple[str, ...] = (
 )
 _FALSEY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_HOST_CHARS_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+
+
+def parse_host_header(raw_host: str) -> str | None:
+    """Validate and extract a normalized lowercased hostname (without port) from HTTP Host."""
+    value = raw_host.strip(" \t")
+    if not value or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in value):
+        return None
+    if value.startswith("["):
+        end = value.find("]")
+        if end <= 1:
+            return None
+        inner = value[1:end]
+        if "%" in inner:
+            return None
+        try:
+            addr = ipaddress.IPv6Address(inner)
+        except ValueError:
+            return None
+        rest = value[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port_text = rest[1:]
+            if not port_text or not port_text.isascii() or not port_text.isdigit():
+                return None
+            port = int(port_text)
+            if port < 1 or port > 65535:
+                return None
+        return f"[{addr.compressed}]"
+    if ":" in value:
+        parts = value.split(":")
+        if len(parts) != 2:
+            return None
+        hostname, port_text = parts
+        if not port_text or not port_text.isascii() or not port_text.isdigit():
+            return None
+        port = int(port_text)
+        if port < 1 or port > 65535:
+            return None
+    else:
+        hostname = value
+    if not hostname or not _HOST_CHARS_RE.match(hostname):
+        return None
+    if hostname.startswith(".") or hostname.endswith(".") or ".." in hostname:
+        return None
+    labels = hostname.split(".")
+    if any(not label or label.startswith("-") or label.endswith("-") for label in labels):
+        return None
+    return hostname.lower()
+
+
+def normalize_allowed_host_entry(raw: str) -> str | None:
+    """Normalize a WEB_ADMIN_ALLOWED_HOSTS entry (allows *, *.domain, IPv6, host[:port])."""
+    entry = raw.strip(" \t").lower()
+    if not entry:
+        return None
+    if entry == "*":
+        return "*"
+    if entry.startswith("*."):
+        domain = entry[2:]
+        if not domain or ":" in domain or "*" in domain:
+            return None
+        normalized = parse_host_header(domain)
+        if normalized is None or normalized.startswith("["):
+            return None
+        return f"*.{normalized}"
+    if ":" in entry and not entry.startswith("["):
+        if "%" not in entry:
+            try:
+                addr = ipaddress.IPv6Address(entry)
+                return f"[{addr.compressed}]"
+            except ValueError:
+                pass
+    return parse_host_header(entry)
 
 
 def get_web_admin_host() -> str:
@@ -168,9 +244,14 @@ def get_web_admin_allowed_hosts() -> tuple[str, ...]:
     raw = os.environ.get("WEB_ADMIN_ALLOWED_HOSTS", "").strip()
     if not raw:
         return DEFAULT_WEB_ADMIN_ALLOWED_HOSTS
-    entries = tuple(
-        token.strip().lower()
-        for token in raw.split(",")
-        if token.strip()
-    )
-    return entries or DEFAULT_WEB_ADMIN_ALLOWED_HOSTS
+    entries: list[str] = []
+    for token in raw.split(","):
+        stripped = token.strip(" \t")
+        if not stripped:
+            continue
+        normalized = normalize_allowed_host_entry(stripped)
+        if normalized is None:
+            logger.warning("Ignoring invalid WEB_ADMIN_ALLOWED_HOSTS entry: %r", stripped)
+            continue
+        entries.append(normalized)
+    return tuple(entries) or DEFAULT_WEB_ADMIN_ALLOWED_HOSTS

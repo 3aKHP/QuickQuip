@@ -19,6 +19,7 @@ from quickquip.app.web.settings import (
     get_web_admin_password,
     get_web_admin_session_db_path,
     get_web_admin_session_max_age_hours,
+    get_web_admin_session_secret_env,
     get_web_admin_session_ttl_hours,
     load_web_env,
 )
@@ -109,9 +110,19 @@ class LoginBody(BaseModel):
     password: str = Field(max_length=4096)
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
+def _get_session_store_cached(db_path: str, secret_env: str) -> WebAdminSessionStore:
+    return WebAdminSessionStore(db_path)
+
+
 def _session_store() -> WebAdminSessionStore:
-    return WebAdminSessionStore(get_web_admin_session_db_path())
+    return _get_session_store_cached(
+        str(get_web_admin_session_db_path()),
+        get_web_admin_session_secret_env(),
+    )
+
+
+_session_store.cache_clear = _get_session_store_cached.cache_clear  # type: ignore[attr-defined]
 
 
 def _utc_now() -> datetime:

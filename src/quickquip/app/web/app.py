@@ -39,7 +39,12 @@ from quickquip.app.web.routes import (
     llm_configuration,
     environment,
 )
-from quickquip.app.web.settings import get_web_admin_allowed_hosts, load_web_env
+from quickquip.app.web.settings import (
+    get_web_admin_allowed_hosts,
+    load_web_env,
+    normalize_allowed_host_entry,
+    parse_host_header,
+)
 from quickquip.common.env import PROJECT_ROOT
 
 _DIST = PROJECT_ROOT / "frontend" / "dist"
@@ -48,9 +53,14 @@ _OPS_PREFIX = "/ops"
 
 def _register_root_redirect(app: FastAPI) -> None:
     # 管理台挂在 _OPS_PREFIX 下，直接访问根路径此前得到 404（v1.12.2 验收发现）；
-    # 重定向到控制台入口，无斜杠前缀由 Starlette mount 自动 307 补全。
+    # 同时显式注册无斜杠 _OPS_PREFIX 相对重定向，避免 Starlette Mount 在 UDS/HTTPS
+    # 反代下发出带 http:// scheme 的绝对跳转 Location。
     @app.get("/", include_in_schema=False)
     async def _root() -> RedirectResponse:
+        return RedirectResponse(f"{_OPS_PREFIX}/")
+
+    @app.get(_OPS_PREFIX, include_in_schema=False)
+    async def _ops_root() -> RedirectResponse:
         return RedirectResponse(f"{_OPS_PREFIX}/")
 
 
@@ -107,46 +117,15 @@ async def _send_json_error(send, status_code: int, detail: str) -> None:
 
 def _parse_host_header(raw_host: str) -> str | None:
     """Validate and extract a lowercased hostname (without port) from HTTP Host."""
-    value = raw_host.strip()
-    forbidden = (" ", "\t", "\r", "\n", "\x00", "/", "\\", "?", "#", "@")
-    if not value or any(ch in value for ch in forbidden):
-        return None
-    if value.startswith("["):
-        end = value.find("]")
-        if end <= 1:
-            return None
-        hostname = value[: end + 1].lower()
-        rest = value[end + 1 :]
-        if rest:
-            if not rest.startswith(":"):
-                return None
-            port_text = rest[1:]
-            if not port_text or not port_text.isascii() or not port_text.isdigit():
-                return None
-            port = int(port_text)
-            if port < 1 or port > 65535:
-                return None
-        return hostname
-    if ":" in value:
-        parts = value.split(":")
-        if len(parts) != 2:
-            return None
-        hostname, port_text = parts
-        if not hostname or not port_text or not port_text.isascii() or not port_text.isdigit():
-            return None
-        port = int(port_text)
-        if port < 1 or port > 65535:
-            return None
-        return hostname.lower()
-    return value.lower()
+    return parse_host_header(raw_host)
 
 
 def _is_host_allowed(hostname: str, allowed_hosts: tuple[str, ...]) -> bool:
     is_bracketed = hostname.startswith("[") and hostname.endswith("]")
     unbracketed = hostname[1:-1] if is_bracketed else hostname
     for raw_pattern in allowed_hosts:
-        pattern = raw_pattern.strip().lower()
-        if not pattern:
+        pattern = normalize_allowed_host_entry(raw_pattern)
+        if pattern is None:
             continue
         if pattern == "*":
             return True
@@ -155,9 +134,8 @@ def _is_host_allowed(hostname: str, allowed_hosts: tuple[str, ...]) -> bool:
             if hostname.endswith(suffix) and len(hostname) > len(suffix):
                 return True
             continue
-        pattern_unbracketed = (
-            pattern[1:-1] if pattern.startswith("[") and pattern.endswith("]") else pattern
-        )
+        pattern_bracketed = pattern.startswith("[") and pattern.endswith("]")
+        pattern_unbracketed = pattern[1:-1] if pattern_bracketed else pattern
         if hostname == pattern or unbracketed == pattern_unbracketed:
             return True
     return False

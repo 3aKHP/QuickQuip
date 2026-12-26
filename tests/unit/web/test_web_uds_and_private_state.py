@@ -112,6 +112,35 @@ class TestPrivateStateDirAndHmacSessions:
             b"env-override-secret", created["session_id"].encode("utf-8"), hashlib.sha256
         ).hexdigest()
 
+    def test_weak_env_session_secret_logs_warning(self, monkeypatch, tmp_path, caplog):
+        import logging
+
+        for weak in ("true", "short-key"):
+            caplog.clear()
+            monkeypatch.setenv("WEB_ADMIN_SESSION_SECRET", weak)
+            with caplog.at_level(logging.WARNING, logger="quickquip.app.web.session_store"):
+                WebAdminSessionStore(tmp_path / f"weak-{weak}.db")
+            assert any("weak or boolean-like" in rec.message for rec in caplog.records)
+
+    def test_auth_session_store_cache_keys_on_state_dir_and_secret(self, monkeypatch, tmp_path):
+        auth._session_store.cache_clear()
+        dir_a = tmp_path / "dir_a"
+        dir_b = tmp_path / "dir_b"
+        monkeypatch.setenv("QUICKQUIP_WEB_ADMIN_STATE_DIR", str(dir_a))
+        store_a1 = auth._session_store()
+        assert store_a1.path == dir_a / "web_admin_sessions.db"
+
+        monkeypatch.setenv("QUICKQUIP_WEB_ADMIN_STATE_DIR", str(dir_b))
+        store_b = auth._session_store()
+        assert store_b.path == dir_b / "web_admin_sessions.db"
+        assert store_b is not store_a1
+
+        monkeypatch.setenv("WEB_ADMIN_SESSION_SECRET", "a-new-strong-secret-value-1234")
+        store_b_secret = auth._session_store()
+        assert store_b_secret is not store_b
+        assert store_b_secret._secret == b"a-new-strong-secret-value-1234"
+        auth._session_store.cache_clear()
+
 
 class TestAuditLoggerMigrationAndConcurrency:
     def test_one_time_legacy_audit_db_migration(self, monkeypatch, tmp_path):
@@ -199,6 +228,42 @@ class TestAuditLoggerMigrationAndConcurrency:
         assert total == 40
         assert len(items) == 40
 
+    def test_audit_logger_handles_transient_oserror_on_retry_and_recovers(
+        self, monkeypatch, tmp_path
+    ):
+        db_path = tmp_path / "audit_oserr.db"
+        logger = audit_mod.AuditLogger(db_path)
+        calls = 0
+        real_init = logger._init_database
+
+        def _flaky_init(target):
+            nonlocal calls
+            calls += 1
+            if calls in {1, 2}:
+                raise OSError("temporary permission denied")
+            return real_init(target)
+
+        monkeypatch.setattr(logger, "_init_database", _flaky_init)
+        req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers=Headers())
+
+        # First call fails with OSError (contained)
+        logger.log(req, "create", "rule", "r1")
+        assert logger._init_retry.unavailable is True
+
+        # Second call during retry also raises OSError (must NOT escape query/log)
+        logger._init_retry._retry_after = 0.0
+        items, total = logger.query()
+        assert (items, total) == ([], 0)
+        assert logger._init_retry.unavailable is True
+
+        # Third call succeeds and recovers cleanly
+        logger._init_retry._retry_after = 0.0
+        logger.log(req, "create", "rule", "r2")
+        assert logger._init_retry.unavailable is False
+        items, total = logger.query()
+        assert total == 1
+        assert items[0]["target_id"] == "r2"
+
 
 @pytest.mark.skipif(os.name != "posix", reason="Unix domain sockets require POSIX")
 class TestUdsEntrypoint:
@@ -283,6 +348,46 @@ class TestUdsEntrypoint:
         with pytest.raises(RuntimeError, match="POSIX"):
             web_api._validate_and_prepare_uds_path(str(tmp_path / "web.sock"))
 
+    def test_run_uvicorn_disables_proxy_headers_and_cleans_up_in_shutdown(
+        self, monkeypatch, tmp_path
+    ):
+        import asyncio
+        import web_api
+
+        # 1. TCP mode passes proxy_headers=False
+        tcp_calls: list[dict] = []
+        monkeypatch.setattr(uvicorn, "run", lambda app, **kw: tcp_calls.append(kw))
+        web_api._run_uvicorn(
+            FastAPI(), uds_path="", uds_mode=0o660, host="127.0.0.1", port=5104
+        )
+        assert len(tcp_calls) == 1
+        assert tcp_calls[0]["proxy_headers"] is False
+        assert tcp_calls[0]["timeout_graceful_shutdown"] == 15
+
+        # 2. UDS mode passes proxy_headers=False and unlinks socket inside Server.shutdown()
+        sock_path = tmp_path / "shutdown_cleanup.sock"
+        captured: dict = {}
+
+        async def _fake_super_shutdown(self, sockets=None):
+            captured["existed_before_cleanup"] = sock_path.exists()
+
+        def _fake_server_run(self, sockets=None):
+            captured["proxy_headers"] = self.config.proxy_headers
+            captured["timeout_graceful_shutdown"] = self.config.timeout_graceful_shutdown
+            asyncio.run(self.shutdown(sockets=sockets))
+            captured["existed_after_shutdown"] = sock_path.exists()
+
+        monkeypatch.setattr(uvicorn.Server, "shutdown", _fake_super_shutdown)
+        monkeypatch.setattr(uvicorn.Server, "run", _fake_server_run)
+
+        web_api._run_uvicorn(
+            FastAPI(), uds_path=str(sock_path), uds_mode=0o660, host="127.0.0.1", port=5104
+        )
+        assert captured["proxy_headers"] is False
+        assert captured["timeout_graceful_shutdown"] == 15
+        assert captured["existed_before_cleanup"] is True
+        assert captured["existed_after_shutdown"] is False
+
 
 class TestProxyHeadersAndHostAllowlist:
     def _req(self, host: str | None, headers: list[tuple[str, str]], scheme: str = "http"):
@@ -361,6 +466,96 @@ class TestProxyHeadersAndHostAllowlist:
             assert client.get("/ops/api/auth/me").status_code == 401
         with TestClient(app, base_url="http://localhost:5104") as client:
             assert client.get("/ops/api/auth/me").status_code == 400
+
+    def test_allowed_host_edge_cases_and_websocket_rejection(self, monkeypatch):
+        import asyncio
+        import json
+
+        assert settings.normalize_allowed_host_entry("admin.example.com:8443") == (
+            "admin.example.com"
+        )
+        assert settings.normalize_allowed_host_entry("*.") is None
+        assert settings.normalize_allowed_host_entry("*..evil.com") is None
+        assert settings.normalize_allowed_host_entry("[not-ipv6]") is None
+        assert settings.normalize_allowed_host_entry("evil.com,sub.ops.example.com") is None
+
+        # Bare "*." is ignored and does not match arbitrary hosts
+        monkeypatch.setenv("WEB_ADMIN_ALLOWED_HOSTS", "*.,admin.example.com:8443")
+        assert settings.get_web_admin_allowed_hosts() == ("admin.example.com",)
+
+        app = FastAPI()
+        web_app._register_allowed_hosts(app)
+
+        @app.get("/ops/api/ok")
+        def _ok():
+            return {"ok": True}
+
+        async def _call_http(headers: list[tuple[bytes, bytes]]) -> tuple[int, dict]:
+            messages: list[dict] = []
+
+            async def _recv():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def _send(msg):
+                messages.append(msg)
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/ops/api/ok",
+                "raw_path": b"/ops/api/ok",
+                "query_string": b"",
+                "headers": headers,
+            }
+            await app(scope, _recv, _send)
+            start = next(m for m in messages if m["type"] == "http.response.start")
+            body = b"".join(
+                m.get("body", b"") for m in messages if m["type"] == "http.response.body"
+            )
+            return start["status"], json.loads(body.decode("utf-8"))
+
+        for bad_headers in (
+            [],
+            [(b"host", b"admin.example.com"), (b"host", b"admin.example.com")],
+            [(b"host", b"evil.com,sub.ops.example.com")],
+            [(b"host", b"[not-ipv6]")],
+            [(b"host", b"anything.example")],
+        ):
+            status, payload = asyncio.run(_call_http(bad_headers))
+            assert status == 400
+            assert payload == {"detail": "Invalid Host header"}
+
+        status, payload = asyncio.run(_call_http([(b"host", b"admin.example.com:9443")]))
+        assert status == 200
+        assert payload == {"ok": True}
+
+        # WebSocket with disallowed Host closes with policy violation code 1008
+        async def _call_ws_evil() -> list[dict]:
+            messages: list[dict] = []
+
+            async def _recv():
+                return {"type": "websocket.connect"}
+
+            async def _send(msg):
+                messages.append(msg)
+
+            scope = {
+                "type": "websocket",
+                "asgi": {"version": "3.0"},
+                "scheme": "ws",
+                "path": "/ops/api/ws",
+                "raw_path": b"/ops/api/ws",
+                "query_string": b"",
+                "headers": [(b"host", b"evil.example")],
+            }
+            await app(scope, _recv, _send)
+            return messages
+
+        ws_messages = asyncio.run(_call_ws_evil())
+        assert ws_messages == [{"type": "websocket.close", "code": 1008}]
 
 
 class TestLoginRateLimiterThreadSafety:
