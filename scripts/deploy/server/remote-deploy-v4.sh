@@ -278,7 +278,7 @@ except (OSError, ValueError, TypeError):
                 step "recreated legacy root-owned ephemeral socket volume $vol"
             else
                 local fix_image
-                fix_image="$(compose "$release" config --images web-admin 2>/dev/null | head -n 1 || true)"
+                fix_image="$(compose_service_image "$release" web-admin)"
                 [ -n "$fix_image" ] || fix_image="quickquip-app:$release"
                 docker run --rm --network none --user 0:0 --entrypoint sh \
                     -v "${vol}:/mnt/sock" \
@@ -323,7 +323,7 @@ sync_rpc() {
         if [ -n "$SyncTargetDigest" ] && [[ "$action" = bind-deployment || "$action" = stage || "$action" = candidate-commit ]]; then
             digest_args=(--target-digest "$SyncTargetDigest")
         fi
-        helper_image="$(compose "$release" config --images web-admin 2>/dev/null | head -n 1)" || helper_image=""
+        helper_image="$(compose_service_image "$release" web-admin)"
         helper_image="${helper_image:-quickquip-app:$release}"
         docker run --rm -i --network none --user 0:0 --entrypoint python \
             -v "$Root:/qqsync-host" \
@@ -339,6 +339,19 @@ sync_rpc() {
         compose "$release" run --rm --no-deps -T web-admin \
             python -m quickquip.config_sync.rpc "$@"
     fi
+}
+compose_service_image() {
+    local release="$1" svc="$2"
+    compose "$release" config --format json 2>/dev/null \
+        | "$Python" -c 'import json, sys
+try:
+    data = json.load(sys.stdin)
+    spec = (data.get("services") or {}).get(sys.argv[1])
+    image = spec.get("image") if isinstance(spec, dict) else ""
+    if isinstance(image, str) and image.strip():
+        print(image.strip(), end="")
+except (ValueError, TypeError, AttributeError):
+    pass' "$svc" 2>/dev/null || true
 }
 compose_has_service() {
     local release="$1" svc="$2"
@@ -478,6 +491,18 @@ PY
         fail "configuration asset copy failed; activation stopped"
     fi
 }
+align_mutable_release_ownership() {
+    local release="$1" target_owner="$2" deploy_owner mutable_dir
+    deploy_owner="$(id -u):$(id -g)"
+    if [ "$target_owner" != "$deploy_owner" ] && [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
+        for mutable_dir in config llm_about; do
+            if [ -d "$Root/releases/$release/$mutable_dir" ]; then
+                sudo -n chown -R "$target_owner" "$Root/releases/$release/$mutable_dir" 2>/dev/null \
+                    || fail "failed to align runtime ownership for $mutable_dir to $target_owner"
+            fi
+        done
+    fi
+}
 # Candidate code owns initialization; existing DB is kept across releases.
 initialize_configuration() {
     local release="$1" source=""
@@ -495,13 +520,19 @@ initialize_configuration() {
             source_config="$(dirname "$source")"
             candidate_config="$Root/releases/$release/config"
             if [ -d "$candidate_config/personas" ]; then
-                mv "$candidate_config/personas" "$candidate_config/.llm-upgrade-personas"
+                mv "$candidate_config/personas" "$candidate_config/.llm-upgrade-personas" 2>/dev/null \
+                    || { [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ] \
+                        && sudo -n mv "$candidate_config/personas" "$candidate_config/.llm-upgrade-personas"; } \
+                    || fail "failed moving candidate personas aside for first migration"
             fi
             if [ -d "$source_config/personas" ]; then
                 copy_configuration_assets personas "$source_config/personas" "$candidate_config/personas"
             fi
             if [ -f "$candidate_config/generation.toml" ]; then
-                mv "$candidate_config/generation.toml" "$candidate_config/.llm-upgrade-generation.toml"
+                mv "$candidate_config/generation.toml" "$candidate_config/.llm-upgrade-generation.toml" 2>/dev/null \
+                    || { [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ] \
+                        && sudo -n mv "$candidate_config/generation.toml" "$candidate_config/.llm-upgrade-generation.toml"; } \
+                    || fail "failed moving candidate generation.toml aside for first migration"
             fi
             if [ -f "$source_config/generation.toml" ]; then
                 copy_configuration_assets file "$source_config/generation.toml" "$candidate_config/generation.toml"
@@ -521,6 +552,7 @@ initialize_configuration() {
             copy_configuration_assets file "$previous_config/generation.toml" "$candidate_config/generation.toml"
         fi
     fi
+    align_mutable_release_ownership "$release" "${TargetAppOwner:-$(runtime_app_owner "$release")}"
     compose "$release" run --rm --no-deps web-admin python -m quickquip.llm.config_cli init \
         >/dev/null || fail "configuration initialization failed; inspect migration report in data/"
     step "configuration schema initialized; production database retained"
@@ -902,8 +934,6 @@ MutableChmod="D755,F644"
 if [ -n "${QUICKQUIP_APP_GID:-}" ] && [ "$(id -g)" = "${QUICKQUIP_APP_GID}" ]; then
     MutableChmod="D775,F664"
 fi
-TargetAppOwner="$(runtime_app_owner "$Id")"
-DeployOwner="$(id -u):$(id -g)"
 for mutable_dir in config llm_about; do
     if [ -d "$Incoming/tree/$mutable_dir" ]; then
         rsync -ar --chmod="$MutableChmod" --exclude=__pycache__ --exclude='*.pyc' \
@@ -926,8 +956,8 @@ compose "$Id" config --quiet
 # Resolved values stay within the private transaction and never enter the release.
 compose "$Id" config --format json > "$Incoming/candidate-compose.json"
 if "$Python" -c 'import json,sys; sys.exit("llbot" not in json.load(sys.stdin)["services"])' < "$Incoming/candidate-compose.json"; then
-    llbot_image="$(compose "$Id" config --images llbot)"
-    if ! docker image inspect "$llbot_image" >/dev/null 2>&1; then
+    llbot_image="$(compose_service_image "$Id" llbot)"
+    if [ -n "$llbot_image" ] && ! docker image inspect "$llbot_image" >/dev/null 2>&1; then
         pulled=0
         for attempt in 1 2 3; do
             if compose "$Id" pull llbot; then pulled=1; break; fi
@@ -960,7 +990,7 @@ elif [ -n "$Prev" ] && [ -f "$Release/src/quickquip/config_sync/rpc.py" ]; then
         || fail "finish or recover pending configuration synchronization first"
     ServicesStopped=1
     compose "$Prev" stop quickquip web-admin || fail "could not pause configuration writers"
-    PreserveImage="$(compose "$Id" config --images web-admin 2>/dev/null | head -n 1)" || PreserveImage=""
+    PreserveImage="$(compose_service_image "$Id" web-admin)"
     PreserveImage="${PreserveImage:-quickquip-app:$Id}"
     PreserveDataArgs=()
     if [ -d "$Root/data" ]; then
@@ -981,13 +1011,8 @@ elif [ -n "$Prev" ] && [ -f "$Release/src/quickquip/config_sync/rpc.py" ]; then
             "$Release/docker/searxng/settings.yml"
     fi
 fi
-if [ "$TargetAppOwner" != "$DeployOwner" ] && [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
-    for mutable_dir in config llm_about; do
-        if [ -d "$Release/$mutable_dir" ]; then
-            sudo -n chown -R "$TargetAppOwner" "$Release/$mutable_dir" 2>/dev/null \
-                || fail "failed to align runtime ownership for $mutable_dir to $TargetAppOwner"
-        fi
-    done
+if [ "$MigrateStorage" = 1 ] || [ ! -f "$Release/src/quickquip/llm/config_cli.py" ]; then
+    align_mutable_release_ownership "$Id" "$TargetAppOwner"
 fi
 if [ "$MigrateStorage" = 1 ]; then
     ServicesStopped=1

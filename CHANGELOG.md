@@ -6,6 +6,21 @@
 
 （暂无）
 
+## [1.17.6] - 2026-12-26
+
+本版为 **v1.17「分层工坊／能力编排更新」** 第六个累积维护版本（紧急修复），修复 `1.17.5` 引入 `egress-proxy` 服务后，服务端发布事务脚本在 Docker Compose v2 环境下误取镜像导致升级中断的问题。
+
+> [!NOTE]
+> **从 `1.17.5` 升级至 `1.17.6` 无数据库 Schema 变更与 Compose／卷契约变更**，支持原地升级与无损回退；直接从 `1.17.4` 升级的部署请一并遵循下方 `1.17.5` 升级说明。
+
+### 修复
+
+- **修复多服务 Compose 下服务端部署脚本按服务解析镜像错误**：`scripts/deploy/server/remote-deploy-v4.sh` 改为从 `docker compose config --format json` 按服务名精确读取 `services.<name>.image`（替换原先依赖 `config --images <service> | head -n 1` 的做法），避免在存在 `egress-proxy` 等按字母序靠前的侧车服务时将 `egress-proxy` 镜像误用于 `config_sync`、`rpc preserve` 与临时套接字卷清理等一次性维护容器；同时在 `initialize_configuration()` 拷贝存量配置后同步归还候选版本 `config/` 与 `llm_about/` 的非 root 运行态属主。
+
+### 预置 Skill 变动
+
+`self-docs` 同步 `CHANGELOG.md` 快照及索引。已安装副本可通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py` 检查，再加 `--apply` 更新；操作见 [Skill 管理](docs/admin/skills.md)。
+
 ## [1.17.5] - 2026-12-26
 
 本版为 **v1.17「分层工坊／能力编排更新」** 第五个累积维护版本，聚焦 **非 root 容器底座与独立命名卷隔离、Web Admin Unix Socket 与反代头／Host 白名单加固、生产级容器出站代理（Egress Proxy）、`env-agent`／`config_sync`／宿主机脚本边界收口、CI 与发行供应链固定，以及引用纯文字转发占位修复**。
@@ -1434,7 +1449,8 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
 - 初始化项目骨架：NoneBot2 + OneBot V11，规则驱动回复
 - 时区猜测、复读检测、好姐姐接龙、文字 meme 回复
 
-[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.5...HEAD
+[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.6...HEAD
+[1.17.6]: https://github.com/3aKHP/QuickQuip/compare/v1.17.5...v1.17.6
 [1.17.5]: https://github.com/3aKHP/QuickQuip/compare/v1.17.4...v1.17.5
 [1.17.4]: https://github.com/3aKHP/QuickQuip/compare/v1.17.3...v1.17.4
 [1.17.3]: https://github.com/3aKHP/QuickQuip/compare/v1.17.2...v1.17.3

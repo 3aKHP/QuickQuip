@@ -1428,3 +1428,171 @@ sudo() {{ return 1; }}
     assert not (releases / names[1]).exists()  # stale valid release removed
     assert evil.exists()  # skipped invalid name
     assert sym.is_symlink() and real_target.exists()  # skipped symlink
+
+
+def test_service_image_selects_web_admin_over_alphabetically_earlier_egress_proxy(deployment):
+    root, inbox, env = deployment
+    marker = inbox / "tree/src/quickquip/config_sync/rpc.py"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("# rpc preserve marker\n")
+
+    bin_dir = Path(env["PATH"].split(os.pathsep)[0])
+    docker = bin_dir / "docker"
+    # Simulate Docker Compose v2 behavior: `config --images <service>` ignores
+    # the service filter and lists all service images sorted alphabetically,
+    # putting `egress-proxy` ahead of `web-admin`.
+    docker.write_text(
+        f"#!{sys.executable}\n"
+        + """
+import json, os, pathlib, sys
+args = sys.argv[1:]
+root = pathlib.Path(os.environ["TEST_ROOT"])
+with (root / "calls").open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+if args[0] == "compose":
+    release = pathlib.Path(args[args.index("-f") + 1]).parents[1].name
+    if "config" in args:
+        if "--images" in args:
+            print("quickquip-egress-proxy:" + release)
+            print("quickquip-app:" + release)
+        elif "--format" in args:
+            print(json.dumps({"services": {
+                "egress-proxy": {"image": "quickquip-egress-proxy:" + release},
+                "quickquip": {"image": "quickquip-app:" + release},
+                "web-admin": {"image": "quickquip-app:" + release},
+            }}))
+    elif "ps" in args:
+        print("test-container")
+    elif "logs" in args:
+        print("Bot 123456 connected")
+elif args[0] == "run":
+    if any(arg.startswith("quickquip-egress-proxy:") for arg in args):
+        sys.exit("egress-proxy image does not contain python")
+elif args[0] == "inspect":
+    print("1970-01-01T00:00:01Z" if "{{.State.StartedAt}}" in args else "true")
+"""
+    )
+    docker.chmod(0o700)
+
+    result = run_deploy(deployment, CONFIG_SYNC="off")
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+    preserve_calls = [
+        call for call in calls
+        if call and call[0] == "run" and "preserve" in call
+    ]
+    assert len(preserve_calls) == 1
+    assert f"quickquip-app:{NEW}" in preserve_calls[0]
+    assert not any("quickquip-egress-proxy:" in arg for arg in preserve_calls[0])
+
+
+def test_service_image_protocol2_sync_rpc_ignores_egress_proxy_image(deployment):
+    root, inbox, env = deployment
+    bin_dir = Path(env["PATH"].split(os.pathsep)[0])
+    docker = bin_dir / "docker"
+    docker.write_text(
+        f"#!{sys.executable}\n"
+        + """
+import json, os, pathlib, sys
+args = sys.argv[1:]
+root = pathlib.Path(os.environ["TEST_ROOT"])
+with (root / "calls").open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+if args[0] == "compose":
+    release = pathlib.Path(args[args.index("-f") + 1]).parents[1].name
+    if "config" in args:
+        if "--images" in args:
+            print("quickquip-egress-proxy:" + release)
+            print("custom-web-admin:" + release)
+        elif "--format" in args:
+            print(json.dumps({"services": {
+                "egress-proxy": {"image": "quickquip-egress-proxy:" + release},
+                "web-admin": {"image": "custom-web-admin:" + release},
+                "quickquip": {"image": "custom-web-admin:" + release},
+            }}))
+    elif "ps" in args:
+        print("test-container")
+    elif "logs" in args:
+        print("Bot 123456 connected")
+elif args[0] == "run":
+    if any(arg.startswith("quickquip-egress-proxy:") for arg in args):
+        sys.exit("egress-proxy image selected for sync_rpc")
+elif args[0] == "inspect":
+    print("1970-01-01T00:00:01Z" if "{{.State.StartedAt}}" in args else "true")
+"""
+    )
+    docker.chmod(0o700)
+
+    result = run_deploy(
+        deployment,
+        CONFIG_SYNC="push",
+        SYNC_OPERATION="a" * 32,
+        CONFIG_SYNC_PROTOCOL="2",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+    worker_calls = [
+        call for call in calls
+        if call and call[0] == "run" and "quickquip.config_sync.deployment_worker" in call
+    ]
+    assert worker_calls
+    assert all(
+        f"custom-web-admin:{OLD}" in call or f"custom-web-admin:{NEW}" in call
+        for call in worker_calls
+    )
+
+
+def test_nonroot_initialize_configuration_aligns_release_config_before_init(deployment):
+    root, inbox, env = deployment
+    old, candidate = _add_config_initializer(deployment)
+    (candidate / "generation.toml").write_text("[image]\nenabled = false\n")
+    (candidate / "personas").mkdir()
+    (candidate / "personas/local.toml").write_text('id="local"\n')
+    (inbox / "tree/llm_about").mkdir()
+    (inbox / "tree/llm_about/vocab.yaml").write_text("entries: []\n")
+
+    bin_dir = Path(env["PATH"].split(os.pathsep)[0])
+    _write_fake_sudo(bin_dir, available=True)
+    docker = bin_dir / "docker"
+    docker.write_text(
+        f"#!{sys.executable}\n"
+        + """
+import json, os, pathlib, sys
+args = sys.argv[1:]
+root = pathlib.Path(os.environ["TEST_ROOT"])
+with (root / "calls").open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+if args[0] == "compose":
+    release = pathlib.Path(args[args.index("-f") + 1]).parents[1].name
+    if "config" in args:
+        if "--images" in args:
+            print("quickquip-app:" + release)
+        elif "--format" in args:
+            print(json.dumps({"services": {
+                "quickquip": {"image": "quickquip-app:" + release, "user": "10001:10001"},
+                "web-admin": {"image": "quickquip-app:" + release, "user": "10001:10001"},
+            }}))
+    elif "ps" in args:
+        print("test-container")
+    elif "logs" in args:
+        print("Bot 123456 connected")
+    elif "exec" in args and "quickquip.llm.config_cli" in args and "status" in args:
+        print(json.dumps({"bot": {"heartbeat_at": 2.0}}))
+elif args[0] == "inspect":
+    print("1970-01-01T00:00:01Z" if "{{.State.StartedAt}}" in args else "true")
+"""
+    )
+    docker.chmod(0o700)
+
+    result = run_deploy(deployment, CONFIG_SYNC="off")
+    assert result.returncode == 0, result.stdout + result.stderr
+    release_config = root / "releases" / NEW / "config"
+    assert (release_config / "llm.toml").read_bytes() == (old / "llm.toml").read_bytes()
+    assert (release_config / ".llm-upgrade-generation.toml").exists()
+    assert (release_config / ".llm-upgrade-personas/local.toml").exists()
+    sudo_calls = (root / "sudo-calls").read_text().splitlines()
+    real_release = os.path.realpath(root / "releases" / NEW)
+    assert f"chown -R 10001:10001 {real_release}/config" in sudo_calls
+    assert f"chown -R 10001:10001 {real_release}/llm_about" in sudo_calls
+
+
