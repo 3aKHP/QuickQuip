@@ -25,6 +25,18 @@ pytestmark = pytest.mark.skipif(
     os.getenv("QUICKQUIP_DOCKER_SMOKE") != "1", reason="Dedicated Compose smoke job"
 )
 
+_CONTAINER_UID = 10001
+_CONTAINER_GID = 10001
+
+
+def _chown_tree_for_container(path: Path) -> None:
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    for dirpath, dirnames, filenames in os.walk(path):
+        os.chown(dirpath, _CONTAINER_UID, _CONTAINER_GID)
+        for name in dirnames + filenames:
+            os.chown(os.path.join(dirpath, name), _CONTAINER_UID, _CONTAINER_GID)
+
 
 @pytest.mark.parametrize("location", ["local", "cloud"])
 @pytest.mark.parametrize("bot_running", [False, True])
@@ -56,8 +68,12 @@ def test_compose_sync_reloads_credentials_and_preserves_service_states(
         "    volumes:\n      - ./data:/app/data\n      - ./config:/app/config\n",
         encoding="utf-8",
     )
+    (remote / "data").mkdir(exist_ok=True)
+    for rel in ("data/config-sync/qqsync/operations", ".config-sync/operations"):
+        (remote / rel).mkdir(parents=True, exist_ok=True, mode=0o700)
     service = ConfigService(remote / "config/managed/config.db")
     service.initialize()
+    _chown_tree_for_container(remote)
     controller = Compose(remote)
     origin = f"http://127.0.0.1:{port}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -152,6 +168,22 @@ receiver.install(body['operation'], environment=body['environment'])
                         "run",
                         "--rm",
                         "-i",
+                        "--network",
+                        "none",
+                        *(
+                            [
+                                "--user",
+                                "0:0",
+                                "-e",
+                                f"QUICKQUIP_SYNC_UID={os.getuid()}",
+                                "-e",
+                                f"QUICKQUIP_SYNC_GID={os.getgid()}",
+                            ]
+                            if hasattr(os, "getuid")
+                            else []
+                        ),
+                        "-e",
+                        "HOME=/tmp",
                         "--entrypoint",
                         "python",
                         "-v",
@@ -211,8 +243,10 @@ def test_hybrid_helper_uses_mounted_code_when_image_lacks_sync_module(tmp_path):
     image = "qqsync-hybrid-" + uuid.uuid4().hex[:12]
     dockerfile = (
         "FROM quickquip-qqsync-smoke\n"
+        "USER root\n"
         'RUN python -c "import pathlib, quickquip, shutil; '
         "shutil.rmtree(pathlib.Path(quickquip.__file__).parent / 'config_sync')\"\n"
+        "USER quickquip\n"
     )
     subprocess.run(
         ["docker", "build", "-t", image, "-"],
@@ -252,7 +286,9 @@ def test_hybrid_helper_uses_mounted_code_when_image_lacks_sync_module(tmp_path):
             "    environment:\n      PYTHONPATH: /app/src\n"
             "    volumes:\n      - ./src:/app/src:ro\n"
         )
+        (tmp_path / "data").mkdir(exist_ok=True)
         ConfigService(tmp_path / "config/managed/config.db").initialize()
+        _chown_tree_for_container(tmp_path)
         controller = Compose(tmp_path)
         before = controller.call("capture", {})
         original = controller.inspect()

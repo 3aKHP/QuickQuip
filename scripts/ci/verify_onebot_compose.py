@@ -10,8 +10,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATES = {
-    "docker-compose.example.yml": {"quickquip", "web-admin", "env-agent", "config-init", "searxng"},
-    "prod.example/docker-compose.yml": {"quickquip", "web-admin", "env-agent"},
+    "docker-compose.example.yml": {
+        "egress-proxy", "quickquip", "web-admin", "env-agent", "config-init", "searxng"
+    },
+    "prod.example/docker-compose.yml": {"egress-proxy", "quickquip", "web-admin", "env-agent"},
 }
 TOKEN = "synthetic-onebot"
 ENVIRONMENT = {

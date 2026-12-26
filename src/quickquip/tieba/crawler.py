@@ -4,14 +4,16 @@ import asyncio
 from datetime import datetime
 import json
 import logging
+import os
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 from filelock import FileLock, Timeout
 
 from quickquip.chat.config import BEIJING_TIMEZONE
+from quickquip.common.http_client import UnsafeUrlError, get_egress_proxy_url, validate_proxy_url
 from quickquip.tieba.store import TiebaThread
 from quickquip.tieba.config import (
     TiebaConfig,
@@ -54,6 +56,50 @@ def _is_allowed_baidu_host(host: str) -> bool:
         normalized == suffix or normalized.endswith("." + suffix)
         for suffix in _ALLOWED_BAIDU_HOST_SUFFIXES
     )
+
+
+def _build_playwright_proxy() -> dict[str, str] | None:
+    """Build Playwright ``proxy`` dict from explicit egress or standard proxy env vars."""
+    explicit = os.environ.get("QUICKQUIP_EGRESS_PROXY", "").strip()
+    if explicit:
+        try:
+            proxy_url = get_egress_proxy_url()
+        except UnsafeUrlError as exc:
+            raise TiebaServiceError(f"贴吧代理配置不受支持：{exc}") from exc
+    else:
+        raw = (
+            os.environ.get("HTTPS_PROXY", "").strip()
+            or os.environ.get("https_proxy", "").strip()
+            or os.environ.get("HTTP_PROXY", "").strip()
+            or os.environ.get("http_proxy", "").strip()
+        )
+        if not raw:
+            return None
+        try:
+            proxy_url = validate_proxy_url(raw).url
+        except UnsafeUrlError as exc:
+            raise TiebaServiceError(f"贴吧代理配置不受支持：{exc}") from exc
+    if not proxy_url:
+        return None
+    parsed = urlsplit(proxy_url)
+    scheme = parsed.scheme.lower()
+    if scheme == "socks5h":
+        scheme = "socks5"
+    host = parsed.hostname or ""
+    formatted_host = f"[{host}]" if ":" in host else host
+    server_netloc = f"{formatted_host}:{parsed.port}" if parsed.port is not None else formatted_host
+    proxy_cfg: dict[str, str] = {"server": f"{scheme}://{server_netloc}"}
+    if parsed.username is not None or parsed.password is not None:
+        if scheme == "socks5":
+            raise TiebaServiceError("贴吧代理配置不受支持：Chromium 不支持带认证的 SOCKS5 代理")
+        if parsed.username is not None:
+            proxy_cfg["username"] = unquote(parsed.username)
+        if parsed.password is not None:
+            proxy_cfg["password"] = unquote(parsed.password)
+    bypass = os.environ.get("NO_PROXY", "").strip() or os.environ.get("no_proxy", "").strip()
+    if bypass:
+        proxy_cfg["bypass"] = bypass
+    return proxy_cfg
 
 
 class TiebaCrawler:
@@ -414,6 +460,9 @@ class TiebaCrawler:
                     }
                     if self.config.browser_channel:
                         launch_kwargs["channel"] = self.config.browser_channel
+                    proxy_cfg = _build_playwright_proxy()
+                    if proxy_cfg is not None:
+                        launch_kwargs["proxy"] = proxy_cfg
                     context = await playwright.chromium.launch_persistent_context(**launch_kwargs)
                     # launch_persistent_context does not accept storage_state; inject
                     # the login cookies from storage_state.json into the context instead.
@@ -525,6 +574,9 @@ class TiebaCrawler:
             }
             if self.config.browser_channel:
                 launch_kwargs["channel"] = self.config.browser_channel
+            proxy_cfg = _build_playwright_proxy()
+            if proxy_cfg is not None:
+                launch_kwargs["proxy"] = proxy_cfg
             context = await playwright.chromium.launch_persistent_context(**launch_kwargs)
             try:
                 page = context.pages[0] if context.pages else await context.new_page()

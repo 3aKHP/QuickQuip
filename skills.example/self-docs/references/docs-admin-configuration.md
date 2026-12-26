@@ -133,19 +133,33 @@
 | `WEB_ADMIN_SESSION_TTL_HOURS` | 会话空闲滑动续期有效期（小时） | `168` |
 | `WEB_ADMIN_SESSION_MAX_AGE_HOURS` | 会话绝对寿命上限（小时），自创建起超过该时长后必须重新登录 | `168` |
 | `WEB_ADMIN_COOKIE_SECURE` | 是否为会话 Cookie 附加 `Secure` 属性：`auto` / `true` / `false` | `auto` |
+| `WEB_ADMIN_UDS` | Web Admin Unix Domain Socket 监听路径（如 `/run/quickquip-web/web.sock`）；设置后通过 UDS 监听 | — |
+| `WEB_ADMIN_UDS_MODE` | UDS 文件权限模式 | `0660` |
+| `WEB_ADMIN_ALLOWED_HOSTS` | 反向代理场景下允许的 `Host` 列表（逗号分隔） | — |
+| `WEB_ADMIN_TRUSTED_PROXIES` | 可信反向代理地址列表（逗号分隔） | — |
 | `QUICKQUIP_ENV_MANAGEMENT_ENABLED` | 是否启用 Web Admin“环境变量”在线管理功能；在进程启动时固定读取，公开 Docker Compose 模板已在服务 `environment` 中将其显式固定为 `"true"`（详见[管理环境变量](environment.md)） | `false` |
 
-> **容器环境代理通信变量**：Docker 部署启用环境变量管理时，Compose 模板会通过服务 `environment` 自动注入 `QUICKQUIP_ENV_SOCKET`（只读快照 Unix Socket 路径）、`QUICKQUIP_ENV_WRITE_SOCKET`（管理写入 Unix Socket 路径）、`QUICKQUIP_ENV_ROOT`（`env-agent` 挂载的部署根路径）与 `QUICKQUIP_MANAGED_CONTAINER`（受管容器运行标记），这些内部通信参数无需在根 `.env` 中配置。
+### 容器出站代理与非 root 运行参数
+
+| 变量 | 说明 | 默认值 |
+|------|------|--------|
+| `QUICKQUIP_EGRESS_PROXY` | 显式 HTTP(S) 出站代理地址（如 `http://egress-proxy:3128`）；启用后应用出站请求经由代理转发，并由代理执行 DNS 级私网/IMDS 封禁。未设置时沿用本地 DNS 固定策略 | — |
+| `EGRESS_ALLOW_INTERNAL_TARGETS` | `egress-proxy` 显式放行的内部 `host:port` 白名单（逗号分隔，仅放行精确主机名或 IPv4 与端口组合；拒绝通配符、空白与云元数据地址） | — |
+| `QUICKQUIP_APP_UID` | `quickquip` 与 `web-admin` 容器运行 UID | `10001` |
+| `QUICKQUIP_APP_GID` | `quickquip`、`web-admin` 与 `env-agent` 容器运行 GID | `10001` |
+| `QUICKQUIP_HOST_UID` | `env-agent` 容器运行 UID（与宿主机部署目录所有者对齐以读写 `.env`） | `1000` |
+
+> **容器环境代理通信变量**：Docker 部署启用环境变量管理时，Compose 模板会通过服务 `environment` 自动注入 `QUICKQUIP_ENV_SOCKET`（只读快照 Unix Socket 路径）、`QUICKQUIP_ENV_WRITE_SOCKET`（管理写入 Unix Socket 路径）、`QUICKQUIP_ENV_STATE_DIR` 与 `QUICKQUIP_WEB_ADMIN_STATE_DIR`（私有命名卷状态目录）、`QUICKQUIP_ENV_ROOT`（`env-agent` 挂载的部署根路径）与 `QUICKQUIP_MANAGED_CONTAINER`（受管容器运行标记），这些内部通信参数无需在根 `.env` 中配置。
 
 ### Docker 镜像构建相关
 
 | 变量 | 说明 |
 |------|------|
-| `PIP_INDEX_URL` | 构建镜像时的 pip 安装源（用于配置国内镜像源加速） |
-| `PIP_TRUSTED_HOST` | pip 信任的镜像源主机名 |
-| `PLAYWRIGHT_BASE_IMAGE` | 自定义 Playwright 基础镜像名称（可包含国内镜像代理前缀） |
+| `PIP_INDEX_URL` | 构建镜像时的 pip 安装源（通过 `docker build --build-arg` 传入） |
+| `PIP_TRUSTED_HOST` | pip 信任的镜像源主机名（通过 `docker build --build-arg` 传入） |
+| `PLAYWRIGHT_BASE_IMAGE` | 自定义 Playwright 基础镜像名称（通过 `docker build --build-arg` 传入） |
 
-> **关于 Docker CLI 与 Socket 挂载**：官方 GHCR 分发镜像和 `docker/Dockerfile.prod` 均基于 Playwright Python 镜像构建，并在镜像内预装了 Docker CLI，以便支持贴吧采集和可选的 MCP `docker` transport。如果你需要使用 MCP 的 `docker` transport，必须在 Compose 中自行将宿主机的 Docker Socket（`/var/run/docker.sock`）挂载进容器（默认 Compose 模板出于安全考虑保持未挂载状态）。
+> **关于镜像运行权限与 MCP 接入**：官方分发镜像与 `docker/Dockerfile.prod` 均以非 root 用户 `quickquip`（默认 UID/GID `10001`）运行且不包含 Docker CLI。外部 MCP 工具通过 SSE 或 Streamable HTTP sidecar 接入，示例见 `docker/mcp-example.Dockerfile.example`。
 
 ---
 

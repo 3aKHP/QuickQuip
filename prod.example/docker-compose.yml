@@ -1,40 +1,100 @@
 name: quickquip
 
 services:
+  # 生产出口代理：应用容器仅接入 internal 网络，所有公网出站均经由本服务并执行私网/IMDS 封禁。
+  # 如需放行受控内部目标（如独立 SearXNG），在根 .env 设置 EGRESS_ALLOW_INTERNAL_TARGETS="host:port"。
+  egress-proxy:
+    image: quickquip-egress-proxy:${QUICKQUIP_RELEASE:-latest}
+    build:
+      context: ../docker/egress-proxy
+      dockerfile: Dockerfile
+    container_name: quickquip-egress-proxy
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m
+    stop_grace_period: 10s
+    pids_limit: 128
+    environment:
+      EGRESS_ALLOW_INTERNAL_TARGETS: "${EGRESS_ALLOW_INTERNAL_TARGETS:-}"
+    networks:
+      - app-internal
+      - egress-external
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
   env-agent:
     image: quickquip-app:${QUICKQUIP_RELEASE:-latest}
     command: ["python", "-m", "quickquip.environment.transport"]
+    init: true
+    network_mode: none
+    user: "${QUICKQUIP_HOST_UID:-1000}:${QUICKQUIP_APP_GID:-10001}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
     healthcheck:
-      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.connect('/run/quickquip-environment/control.sock'); s.close()"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket\nfor p in ('/run/quickquip-environment/control.sock', '/run/quickquip-environment-write/control.sock'):\n    s = socket.socket(socket.AF_UNIX)\n    s.connect(p)\n    s.close()",
+        ]
       interval: 5s
       timeout: 3s
       retries: 12
     environment:
       QUICKQUIP_ENV_ROOT: /host/project
       QUICKQUIP_ENV_MANAGEMENT_ENABLED: "true"
+      QUICKQUIP_ENV_STATE_DIR: /var/lib/quickquip-env-agent
       QUICKQUIP_ENV_SOCKET: /run/quickquip-environment/control.sock
       QUICKQUIP_ENV_WRITE_SOCKET: /run/quickquip-environment-write/control.sock
+      QUICKQUIP_ENV_SOCKET_MODE: "0660"
     volumes:
+      - env-agent-state:/var/lib/quickquip-env-agent
       - environment-write:/run/quickquip-environment-write
       - ${QUICKQUIP_ROOT:-..}:/host/project
       - environment-control:/run/quickquip-environment
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
-  # 生产模板连接外部独立的 SearXNG 服务，请在根目录 .env 中设置 QUICKQUIP_SEARXNG_BASE_URL。
+  # 生产模板连接外部独立的 SearXNG 服务，请在根目录 .env 中设置 QUICKQUIP_SEARXNG_BASE_URL，
+  # 并在 EGRESS_ALLOW_INTERNAL_TARGETS 中显式放行内网 SearXNG 目标（如 searxng:8080）。
   # 如需开箱即用的内置 searxng 容器示例，请参考仓库根目录的 docker-compose.example.yml。
 
   quickquip:
     init: true
     image: quickquip-app:${QUICKQUIP_RELEASE:-latest}
+    # 构建参数与 .env 解耦，如需覆盖镜像源请在命令行显式传入 --build-arg：
+    #   docker compose build --build-arg PIP_INDEX_URL=... --build-arg PLAYWRIGHT_BASE_IMAGE=... quickquip
     build:
       context: ..
       dockerfile: docker/Dockerfile.prod
-      args:
-        PIP_INDEX_URL: "${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
-        PIP_TRUSTED_HOST: "${PIP_TRUSTED_HOST:-pypi.tuna.tsinghua.edu.cn}"
-        PLAYWRIGHT_BASE_IMAGE: "${PLAYWRIGHT_BASE_IMAGE:-m.daocloud.io/mcr.microsoft.com/playwright/python:v1.58.0-noble}"
     container_name: quickquip
+    user: "${QUICKQUIP_APP_UID:-10001}:${QUICKQUIP_APP_GID:-10001}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 35s
+    pids_limit: 512
     depends_on:
+      egress-proxy:
+        condition: service_healthy
       env-agent:
         condition: service_healthy
     env_file:
@@ -42,6 +102,7 @@ services:
     environment:
       QUICKQUIP_ENV_MANAGEMENT_ENABLED: "true"
       QUICKQUIP_ENV_SOCKET: /run/quickquip-environment/control.sock
+      WEB_ADMIN_PASSWORD: ""
       TZ: "${TZ:-Asia/Shanghai}"
       DRIVER: "${DRIVER:-~fastapi+~websockets}"
       HOST: "0.0.0.0"
@@ -50,9 +111,15 @@ services:
       ONEBOT_WS_URLS: '${ONEBOT_WS_URLS:-[]}'
       ONEBOT_ACCESS_TOKEN: "${ONEBOT_ACCESS_TOKEN:-}"
       SEARXNG_BASE_URL: "${QUICKQUIP_SEARXNG_BASE_URL:?请在 ../.env 设置外部 searxng 地址}"
+      QUICKQUIP_EGRESS_PROXY: "http://egress-proxy:3128"
+      HTTP_PROXY: "http://egress-proxy:3128"
+      HTTPS_PROXY: "http://egress-proxy:3128"
+      NO_PROXY: "${QUICKQUIP_NO_PROXY:-localhost,127.0.0.1,::1}"
       PYTHONPATH: "/app/src"
       QUICKQUIP_MANAGED_CONTAINER: "1"
     shm_size: "1gb"
+    networks:
+      - app-internal
     volumes:
       - environment-control:/run/quickquip-environment
       - ${QUICKQUIP_ROOT:-..}/data:/app/data
@@ -66,33 +133,57 @@ services:
       - ${QUICKQUIP_ROOT:-..}/skills:/app/skills:ro
       # 可选宿主机指标视图（供 host-healthcheck Skill 读取）：取消下一行注释以只读挂载 /proc。
       # - /proc:/host/proc:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   web-admin:
     init: true
     image: quickquip-app:${QUICKQUIP_RELEASE:-latest}
     container_name: quickquip-web-admin
+    user: "${QUICKQUIP_APP_UID:-10001}:${QUICKQUIP_APP_GID:-10001}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 35s
+    pids_limit: 512
     command: ["python", "-u", "web_api.py"]
     env_file:
       - ${QUICKQUIP_ENV_FILE:-../.env}
     depends_on:
+      egress-proxy:
+        condition: service_healthy
       env-agent:
         condition: service_healthy
     environment:
       QUICKQUIP_ENV_MANAGEMENT_ENABLED: "true"
       QUICKQUIP_ENV_SOCKET: /run/quickquip-environment/control.sock
       QUICKQUIP_ENV_WRITE_SOCKET: /run/quickquip-environment-write/control.sock
+      QUICKQUIP_WEB_ADMIN_STATE_DIR: /var/lib/quickquip-web
       TZ: "${TZ:-Asia/Shanghai}"
-      WEB_ADMIN_HOST: "0.0.0.0"
-      WEB_ADMIN_PORT: "5104"
+      WEB_ADMIN_UDS: /run/quickquip-web/web.sock
+      WEB_ADMIN_UDS_MODE: "0660"
       SEARXNG_BASE_URL: "${QUICKQUIP_SEARXNG_BASE_URL:?请在 ../.env 设置外部 searxng 地址}"
+      QUICKQUIP_EGRESS_PROXY: "http://egress-proxy:3128"
+      HTTP_PROXY: "http://egress-proxy:3128"
+      HTTPS_PROXY: "http://egress-proxy:3128"
+      NO_PROXY: "${QUICKQUIP_NO_PROXY:-localhost,127.0.0.1,::1}"
       PYTHONPATH: "/app/src"
       QUICKQUIP_MANAGED_CONTAINER: "1"
-    ports:
-      - "127.0.0.1:5104:5104"
+    # 默认经由 Unix Domain Socket 暴露（配合 Nginx 或 SSH 隧道）；
+    # 若需回退至回环 TCP 端口，移除 WEB_ADMIN_UDS/WEB_ADMIN_UDS_MODE，设置 WEB_ADMIN_HOST=0.0.0.0、
+    # WEB_ADMIN_PORT=5104，接入独立非 internal 网络并添加 ports: ["127.0.0.1:5104:5104"]。
+    networks:
+      - app-internal
     volumes:
+      - web-admin-state:/var/lib/quickquip-web
       - environment-write:/run/quickquip-environment-write
       - environment-control:/run/quickquip-environment
+      - ${QUICKQUIP_ROOT:-..}/run/web:/run/quickquip-web
       - ${QUICKQUIP_ROOT:-..}/data:/app/data
       - ../config:/app/config
       - ${QUICKQUIP_ROOT:-..}/config/managed:/app/config/managed
@@ -102,8 +193,20 @@ services:
       - ../src:/app/src:ro
       # 部署根共享 Skill 目录：Skill 页在线安装/编辑/预置同步在此落盘。
       - ${QUICKQUIP_ROOT:-..}/skills:/app/skills
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
+networks:
+  app-internal:
+    internal: true
+  egress-external:
+
 volumes:
+  env-agent-state:
+  web-admin-state:
   environment-write:
   environment-control:
