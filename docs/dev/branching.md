@@ -80,7 +80,7 @@ hotfix/* (仅生产阻断) ─────────────────�
 
 ### Hot-Fix
 
-仅用于 `main` 或已发布 tag 的阻断回归，例如机器人不能启动、provider 请求全面失败、跨群/敏感数据泄漏、持久化损坏、工具重复副作用或 Web Admin 失去基本可用性。流程：从 `main` 建分支 → 修复最小失败路径 → 可行时增加回归测试 → 更新 CHANGELOG 和相关文档 → 本地验证与独立 CR → PR 到 `main` → 打 patch tag → 回灌 `dev`。日常紧急修复仍走 `dev`。
+仅用于 `main` 或已发布 tag 的阻断回归，例如机器人不能启动、provider 请求全面失败、跨群/敏感数据泄漏、持久化损坏、工具重复副作用或 Web Admin 失去基本可用性。流程：从 `main` 建分支 → 修复最小失败路径 → 可行时增加回归测试 → 更新 CHANGELOG 和相关文档 → 本地验证与独立 CR → PR 到 `main` → 打 patch tag → 回灌 `dev`。同时授予 `LAND + DEPLOY` 时，在 PR 满足合入条件后先从 `hotfix/*` 完成生产部署与实机验收，再合入 `main` 与打 tag（详见 [`workflow.md`](workflow.md#release-与-hot-fix-的先部署后合并顺序)）。日常紧急修复仍走 `dev`。
 
 ### Release
 
@@ -160,7 +160,7 @@ GitHub PR 侧自动评审（KHPilot Bot Review）定位为**非阻塞的外部�
 
 1. 按 [`versioning.md`](versioning.md) 确定本次目标版本，在 `dev` 或用于额外收束的 `release/*` 冻结候选 SHA、`pyproject.toml` 版本、CHANGELOG、公开文档和配置模板；需要预发布验收时使用 `X.Y.Z-rc.N`，正式发布前定为 `X.Y.Z`。
 2. 汇总本地 changelog 草稿与已合并历史，将 `Unreleased` 形成新版本段并更新比较链接；确认草稿在 release 成功后再清理。
-3. 为 `dev → main`（使用发布准备分支时为 `release/* → main`）开 release PR，标题为 `release: vX.Y.Z — <摘要>`；完成发布专项 CR、常规检查和已确定的专项清单。确认候选合并批准（人工审核或显式 Release `LAND` 授权）后，保留 merge 历史合并。
+3. 为 `dev → main`（使用发布准备分支时为 `release/* → main`）开 release PR，标题为 `release: vX.Y.Z — <摘要>`；完成发布专项 CR、常规检查和已确定的专项清单。若本次同时授予 `LAND + DEPLOY` 且包含服务端生产改动，在 PR 满足合入条件后按 [`workflow.md`](workflow.md#release-与-hot-fix-的先部署后合并顺序) 先完成 Pre-Deploy CR、候选分支生产部署与实机验收；确认获批（人工审核或显式 Release `LAND` 授权）后，保留 merge 历史合并至 `main` 并核对代码树与已验收候选 SHA 一致。
 4. 合并后核对 `main` 上的已接受提交及 CI；确认无未解决的依赖审计飘红或过期豁免（见 [`workflow.md`](workflow.md#ci-依赖审计飘红处置audit-drift)）与 tag 批准（人工单独审核或显式 Release `LAND` 授权）后，创建并推送 `vX.Y.Z`。
 5. tag 触发 `release.yml`：完整测试、Windows 懒人包、Docker 镜像与 GitHub Release。核对 tag、版本、ZIP、镜像 revision/digest 和 Release notes 一致。
 6. 把 `main` 回灌 `dev`：若能快进则 `git merge --ff-only main`；否则开 `chore/back-merge-vX.Y.Z` PR。确认 post-merge CI 后清理已发布的本地草稿与短分支。
