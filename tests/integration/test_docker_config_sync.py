@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import time
@@ -238,6 +239,8 @@ def test_hybrid_helper_uses_mounted_code_when_image_lacks_sync_module(tmp_path):
         )
         assert missing.returncode != 0
         source = Path(__file__).resolve().parents[2] / "src"
+        app_src = tmp_path / "src"
+        shutil.copytree(source, app_src, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         (tmp_path / ".env").write_text(
             "QUICKQUIP_DEPLOY_LOCATION=local\nQUICKQUIP_DEPLOY_RUNTIME=docker\n"
         )
@@ -247,7 +250,7 @@ def test_hybrid_helper_uses_mounted_code_when_image_lacks_sync_module(tmp_path):
             f"  quickquip:\n    image: {image}\n"
             f"  web-admin:\n    image: {image}\n"
             "    environment:\n      PYTHONPATH: /app/src\n"
-            f"    volumes:\n      - {source}:/app/src:ro\n"
+            "    volumes:\n      - ./src:/app/src:ro\n"
         )
         ConfigService(tmp_path / "config/managed/config.db").initialize()
         controller = Compose(tmp_path)
