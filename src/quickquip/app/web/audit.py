@@ -1,16 +1,79 @@
+import contextlib
 import json
 import logging
+import os
 import sqlite3
+import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fastapi import Request
+from filelock import FileLock
 
 from quickquip.app.web.client_ip import get_client_ip
+from quickquip.app.web.settings import get_web_admin_audit_db_path
+from quickquip.common.fs_durability import sync_directory
 from quickquip.common.paths import DATA_DIR
+from quickquip.common.sqlite_utils import (
+    SqliteInitRetry,
+    configure_connection,
+    enable_wal,
+)
 
 logger = logging.getLogger(__name__)
+
+_BUSY_TIMEOUT_MS = 10_000
+
+
+def _migrate_legacy_audit_db(legacy_path: Path, target_path: Path) -> None:
+    """Safely copy an existing legacy audit.db into the private state dir once.
+
+    Uses SQLite's online backup API into a temporary file followed by atomic
+    ``os.replace``. Leaves the legacy file intact for safe rollback.
+    """
+    if target_path.exists() or not legacy_path.exists():
+        return
+    try:
+        if legacy_path.resolve() == target_path.resolve():
+            return
+    except OSError:
+        return
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target_path.parent / f".{target_path.name}.migrate.lock"
+    with FileLock(str(lock_path)):
+        if target_path.exists():
+            return
+        fd, tmp_name = tempfile.mkstemp(
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.migrate.",
+            suffix=".tmp",
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            timeout_s = _BUSY_TIMEOUT_MS / 1000
+            with (
+                contextlib.closing(
+                    sqlite3.connect(str(legacy_path), timeout=timeout_s)
+                ) as src_conn,
+                contextlib.closing(
+                    sqlite3.connect(str(tmp_path), timeout=timeout_s)
+                ) as dst_conn,
+            ):
+                src_conn.backup(dst_conn)
+            if not target_path.exists():
+                os.replace(tmp_path, target_path)
+                sync_directory(target_path.parent)
+                logger.info(
+                    "audit_logger: migrated existing audit database from %s to %s",
+                    legacy_path,
+                    target_path,
+                )
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
 
 class AuditLogger:
@@ -20,31 +83,53 @@ class AuditLogger:
     the main operation.
     """
 
-    def __init__(self, db_path: str | Path) -> None:
-        self._db_path = Path(db_path)
-        self._init_attempted = False
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self._explicit_db_path = Path(db_path) if db_path is not None else None
+        self._resolved_db_path: Path | None = self._explicit_db_path
+        self._init_lock = threading.Lock()
+        self._init_retry = SqliteInitRetry(cooldown_seconds=60.0)
+        self._initialized = False
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._db_path))
+    @property
+    def _db_path(self) -> Path:
+        if self._explicit_db_path is not None:
+            return self._explicit_db_path
+        return get_web_admin_audit_db_path()
+
+    def _raw_connect(self, db_path: Path) -> sqlite3.Connection:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), timeout=_BUSY_TIMEOUT_MS / 1000)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=OFF")
         return conn
 
-    def _ensure_init(self) -> None:
-        """Create the data directory and schema if not already done.
-
-        Idempotent and concurrency-safe: the guard flag prevents repeated
-        attempts after a failure, and CREATE TABLE IF NOT EXISTS / mkdir
-        with exist_ok=True are safe to run from multiple threads
-        simultaneously on the first call.
-        """
-        if self._init_attempted:
-            return
-        self._init_attempted = True
+    def _connect(self, db_path: Path | None = None) -> sqlite3.Connection:
+        target = db_path if db_path is not None else self._db_path
+        conn = self._raw_connect(target)
         try:
-            self._db_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._connect() as conn:
+            configure_connection(conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
+            conn.execute("PRAGMA foreign_keys=OFF")
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+    def _init_database(self, db_path: Path) -> None:
+        if self._explicit_db_path is None:
+            legacy_path = DATA_DIR / "audit.db"
+            try:
+                _migrate_legacy_audit_db(legacy_path, db_path)
+            except Exception:
+                logger.exception(
+                    "audit_logger: legacy migration from %s to %s failed; continuing",
+                    legacy_path,
+                    db_path,
+                )
+
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(self._raw_connect(db_path)) as conn:
+            enable_wal(conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
+            conn.execute("PRAGMA foreign_keys=OFF")
+            with conn:
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS audit_log (
@@ -68,8 +153,50 @@ class AuditLogger:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_audit_target_type ON audit_log(target_type)"
                 )
-        except Exception:
-            logger.exception("audit_logger: failed to initialise database")
+        self._resolved_db_path = db_path
+        self._initialized = True
+
+    def _ensure_init(self) -> Path | None:
+        """Create/migrate directory and schema with locking and cooldown retry."""
+        target = self._db_path
+        if (
+            self._initialized
+            and self._resolved_db_path == target
+            and not self._init_retry.unavailable
+        ):
+            return target
+
+        with self._init_lock:
+            target = self._db_path
+            if (
+                self._initialized
+                and self._resolved_db_path == target
+                and not self._init_retry.unavailable
+            ):
+                return target
+            if self._resolved_db_path != target:
+                self._initialized = False
+                self._init_retry.mark_available()
+            if self._init_retry.unavailable:
+                try:
+                    recovered = self._init_retry.maybe_retry(
+                        lambda: self._init_database(target), label="AuditLogger"
+                    )
+                except Exception:
+                    logger.exception("audit_logger: retry initialisation failed (%s)", target)
+                    self._init_retry.mark_unavailable()
+                    return None
+                if recovered:
+                    return target
+                return None
+            try:
+                self._init_database(target)
+            except Exception:
+                logger.exception("audit_logger: failed to initialise database (%s)", target)
+                self._init_retry.mark_unavailable()
+                return None
+            self._init_retry.mark_available()
+            return target
 
     def log(
         self,
@@ -81,22 +208,33 @@ class AuditLogger:
         summary_after: dict[str, Any] | None = None,
     ) -> None:
         """Record an audit entry. Failures are caught and logged — never raised."""
-        self._ensure_init()
         try:
+            target = self._ensure_init()
+            if target is None:
+                return
             operator = get_client_ip(request) or "unknown"
             timestamp = datetime.now(timezone.utc).isoformat()
             before_json = json.dumps(summary_before, ensure_ascii=False) if summary_before else None
             after_json = json.dumps(summary_after, ensure_ascii=False) if summary_after else None
 
-            with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO audit_log (timestamp, operator, action, target_type, target_id,
-                                           summary_before, summary_after)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (timestamp, operator, action, target_type, target_id, before_json, after_json),
-                )
+            with contextlib.closing(self._connect(target)) as conn:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO audit_log (timestamp, operator, action, target_type, target_id,
+                                               summary_before, summary_after)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            timestamp,
+                            operator,
+                            action,
+                            target_type,
+                            target_id,
+                            before_json,
+                            after_json,
+                        ),
+                    )
         except Exception:
             logger.exception(
                 "audit_logger: failed to record entry action=%s target_type=%s target_id=%s",
@@ -120,8 +258,10 @@ class AuditLogger:
         Returns (items: list[dict], total: int). Items are ordered by
         timestamp DESC.
         """
-        self._ensure_init()
         try:
+            target = self._ensure_init()
+            if target is None:
+                return [], 0
             where_clauses: list[str] = []
             params: list[Any] = []
 
@@ -149,7 +289,7 @@ class AuditLogger:
             if where_clauses:
                 where_sql = "WHERE " + " AND ".join(where_clauses)
 
-            with self._connect() as conn:
+            with contextlib.closing(self._connect(target)) as conn:
                 total_row = conn.execute(
                     f"SELECT COUNT(*) FROM audit_log {where_sql}", params
                 ).fetchone()
@@ -189,5 +329,5 @@ class AuditLogger:
             return [], 0
 
 
-# Module-level singleton
-audit_logger = AuditLogger(DATA_DIR / "audit.db")
+# Module-level singleton (resolves dynamically via QUICKQUIP_WEB_ADMIN_STATE_DIR)
+audit_logger = AuditLogger()

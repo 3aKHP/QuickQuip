@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from quickquip.common.env import PROJECT_ROOT
@@ -51,3 +52,17 @@ LLM_USAGE_DB_PATH = DATA_DIR / "llm_usage.db"
 
 LLM_VOCAB_YAML_PATH = LLM_ABOUT_DIR / "vocab.yaml"
 LLM_IDENTITIES_YAML_PATH = LLM_ABOUT_DIR / "identities.yaml"
+
+
+def get_web_admin_state_dir() -> Path:
+    """Return the private state directory for web-admin-exclusive files.
+
+    When ``QUICKQUIP_WEB_ADMIN_STATE_DIR`` is set and non-empty, web-admin
+    stores its private state (sessions DB, HMAC key, audit DB, skill import
+    staging) in that directory so it can be isolated from the bot container.
+    Otherwise falls back to ``DATA_DIR`` for full backward compatibility.
+    """
+    raw = os.environ.get("QUICKQUIP_WEB_ADMIN_STATE_DIR", "").strip()
+    if raw:
+        return Path(raw)
+    return DATA_DIR

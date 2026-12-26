@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +11,9 @@ import sqlite3
 import threading
 import time
 
+from filelock import FileLock
+
+from quickquip.common.fs_durability import durable_write
 from quickquip.common.sqlite_utils import (
     SqliteInitRetry,
     configure_connection,
@@ -20,21 +24,69 @@ logger = logging.getLogger(__name__)
 
 _BUSY_TIMEOUT_MS = 10_000
 _PURGE_INTERVAL_SECONDS = 300.0
+_HMAC_KEY_FILENAME = "session_hmac.key"
+_HMAC_KEY_LOCK = threading.Lock()
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _hash_session_id(session_id: str) -> str:
-    """落库主键只存会话 id 的 SHA-256；明文 id 仅存在于 cookie 与内存中。"""
-    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+def _hash_session_id(session_id: str, secret: bytes) -> str:
+    """落库主键只存会话 id 的 HMAC-SHA256；明文 id 仅存在于 cookie 与内存中。"""
+    return hmac.new(secret, session_id.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def load_or_create_session_secret(
+    state_dir: Path,
+    *,
+    explicit_secret: str | bytes | None = None,
+) -> bytes:
+    """Resolve HMAC key: explicit override, env secret, or state_dir/session_hmac.key."""
+    if explicit_secret is not None:
+        secret = (
+            explicit_secret.encode("utf-8")
+            if isinstance(explicit_secret, str)
+            else bytes(explicit_secret)
+        )
+        if secret:
+            return secret
+
+    from quickquip.app.web.settings import get_web_admin_session_secret_env
+
+    env_secret = get_web_admin_session_secret_env()
+    if env_secret:
+        encoded = env_secret.encode("utf-8")
+        if len(encoded) < 16 or env_secret.lower() in {"true", "false", "0", "1", "yes", "no"}:
+            logger.warning(
+                "WEB_ADMIN_SESSION_SECRET looks weak or boolean-like (length=%d); "
+                "use a high-entropy secret of at least 16 bytes",
+                len(encoded),
+            )
+        return encoded
+
+    key_path = state_dir / _HMAC_KEY_FILENAME
+    lock_path = state_dir / f".{_HMAC_KEY_FILENAME}.lock"
+    with _HMAC_KEY_LOCK:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(lock_path)):
+            if key_path.exists():
+                existing = key_path.read_bytes()
+                if existing:
+                    return existing
+            generated = secrets.token_bytes(32)
+            durable_write(key_path, generated, mode=0o600)
+            return generated
 
 
 class WebAdminSessionStore:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, secret: str | bytes | None = None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._explicit_secret = secret
+        self._secret = load_or_create_session_secret(
+            self.path.parent, explicit_secret=secret
+        )
         self._init_retry = SqliteInitRetry(cooldown_seconds=60.0)
         self._purge_lock = threading.Lock()
         self._last_purge_monotonic = 0.0
@@ -43,6 +95,9 @@ class WebAdminSessionStore:
         except sqlite3.Error as exc:
             logger.error("WebAdminSessionStore 数据库初始化失败 (%s)：%s", self.path, exc)
             self._init_retry.mark_unavailable()
+
+    def _hash_session_id(self, session_id: str) -> str:
+        return _hash_session_id(session_id, self._secret)
 
     @property
     def _unavailable(self) -> bool:
@@ -162,7 +217,7 @@ class WebAdminSessionStore:
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    _hash_session_id(session_id),
+                    self._hash_session_id(session_id),
                     now,
                     expires_at,
                     now,
@@ -197,7 +252,7 @@ class WebAdminSessionStore:
                 FROM admin_sessions
                 WHERE session_id = ?
                 """,
-                (_hash_session_id(session_id),),
+                (self._hash_session_id(session_id),),
             ).fetchone()
         if row is None:
             return None
@@ -236,7 +291,7 @@ class WebAdminSessionStore:
                 SET expires_at = ?, last_seen_at = ?
                 WHERE session_id = ?
                 """,
-                (expires_at, now, _hash_session_id(session_id)),
+                (expires_at, now, self._hash_session_id(session_id)),
             )
             conn.commit()
             return int(cursor.rowcount) > 0
@@ -247,7 +302,7 @@ class WebAdminSessionStore:
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.execute(
                 "DELETE FROM admin_sessions WHERE session_id = ?",
-                (_hash_session_id(session_id),),
+                (self._hash_session_id(session_id),),
             )
             conn.commit()
             return int(cursor.rowcount) > 0

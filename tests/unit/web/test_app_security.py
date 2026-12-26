@@ -16,7 +16,7 @@ def created_client(monkeypatch):
     from quickquip.app import message_pipeline
 
     monkeypatch.setattr(message_pipeline.tieba_service, "load", lambda: None)
-    with TestClient(web_app.create_app()) as client:
+    with TestClient(web_app.create_app(), base_url="http://localhost") as client:
         yield client
 
 
@@ -41,12 +41,19 @@ class TestSecurityHeaders:
         assert response.status_code == 401
         for name, value in self.EXPECTED.items():
             assert response.headers.get(name) == value
+        assert response.headers.get("cache-control") == "no-store"
 
     def test_headers_on_root_redirect(self, created_client):
         response = created_client.get("/", follow_redirects=False)
         assert response.status_code == 307
+        assert response.headers.get("location") == "/ops/"
         for name, value in self.EXPECTED.items():
             assert response.headers.get(name) == value
+
+    def test_ops_without_slash_returns_relative_redirect(self, created_client):
+        response = created_client.get("/ops", follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers.get("location") == "/ops/"
 
     def test_headers_registered_on_bare_app(self):
         bare = FastAPI()

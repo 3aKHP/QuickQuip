@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from quickquip.app.web import skill_import, skill_import_github, skill_import_stash
 from quickquip.app.web.audit import audit_logger
-from quickquip.common.paths import DATA_DIR, SKILLS_EXAMPLE_DIR, LLM_CONFIG_DB_PATH
+from quickquip.common.paths import SKILLS_EXAMPLE_DIR, LLM_CONFIG_DB_PATH
 from quickquip.llm.skills import preset_sync
 from quickquip.llm.skills.catalog import (
     SKILL_FILE_NAME,
@@ -46,8 +46,16 @@ logger = logging.getLogger(__name__)
 # 模块级常量作测试 patch 点（personas 先例）；生效目录随请求现算，
 # patch ``_effective_catalog_dir`` 即可整体重定向。
 _EXAMPLE_DIR = SKILLS_EXAMPLE_DIR
-_STASH_DIR = DATA_DIR / "tmp" / "skill-import"
+_STASH_DIR: Path | None = None
 _LLM_CONFIG_PATH = LLM_CONFIG_DB_PATH
+
+
+def _effective_stash_dir() -> Path:
+    if _STASH_DIR is not None:
+        return _STASH_DIR
+    from quickquip.app.web.settings import get_web_admin_skill_stash_dir
+
+    return get_web_admin_skill_stash_dir()
 
 # zip 安装包以 base64 字符串承载：pydantic 按字符数卡上限，换算为恰好放行
 # 16MiB 解码字节的 b64 长度；解码后的字节数在路由里再显式校验一次。
@@ -383,7 +391,7 @@ def _inspect_and_stash(
         return {"token": "", "candidates": []}
     manifest = skill_import.build_candidates_manifest(entries, candidates)
     token = skill_import_stash.stash_payload(
-        _STASH_DIR,
+        _effective_stash_dir(),
         entries,
         kind=kind,
         source_url=source_url,
@@ -451,7 +459,7 @@ def inspect_github_import(body: GithubInspectBody):
 @router.post("/skills/import/confirm")
 def confirm_import(body: ImportConfirmBody, request: Request):
     name, backup = skill_import.install_from_stash(
-        _STASH_DIR,
+        _effective_stash_dir(),
         body.token,
         body.root,
         _effective_catalog_dir(),
