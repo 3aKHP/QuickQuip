@@ -17,7 +17,12 @@ import time
 from filelock import FileLock
 
 from quickquip.common.dotenv import DELETED, markers, read_environment
-from quickquip.common.config_writes import configuration_write, write_lock
+from quickquip.common.config_writes import (
+    configuration_write,
+    ensure_shared_dir,
+    ensure_shared_file_mode,
+    write_lock,
+)
 from quickquip.common.fs_durability import durable_write, sync_directory
 from quickquip.common.runtime_environment import HOT, STARTUP
 from quickquip.configuration.errors import ConfigError
@@ -188,7 +193,8 @@ class Store:
         if marker == self.directory / 'active.json':
             return
         _assert_no_symlink(marker, base=self.root, label='Environment pending marker')
-        durable_write(marker, b'{"pending": true}\n', mode=0o600)
+        ensure_shared_dir(marker.parent, 0o2770)
+        durable_write(marker, b'{"pending": true}\n', mode=0o660)
 
     def _clear_pending_marker(self):
         marker = self._pending_marker_path()
@@ -301,11 +307,25 @@ class Store:
         if (self.root / 'data/qqconf/active.json').exists():
             raise EnvironmentError('Recover the interrupted configuration write first')
 
+    def _ensure_state_dir(self):
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name != 'nt' and hasattr(os, 'geteuid'):
+            euid = os.geteuid()
+            st = os.lstat(self.directory)
+            if st.st_uid == euid or euid == 0:
+                if (st.st_mode & 0o7777) != 0o700:
+                    os.chmod(self.directory, 0o700)
+            elif not os.access(self.directory, os.R_OK | os.W_OK | os.X_OK):
+                raise PermissionError(
+                    f'Environment state directory {self.directory} is not accessible '
+                    f'(mode {oct(st.st_mode & 0o7777)}, uid {st.st_uid}, euid {euid})'
+                )
+        self._own(self.directory)
+
     @contextmanager
     def _agent_lock(self):
         self._check_paths('agent.lock')
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._own(self.directory)
+        self._ensure_state_dir()
         with self._local_lock, FileLock(str(self.directory / 'agent.lock'), timeout=10):
             yield
 
@@ -326,7 +346,8 @@ class Store:
                 yield
             return
         directory = self.root / 'data/config-sync'
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ensure_shared_dir(directory, 0o2770)
+        ensure_shared_file_mode(directory / 'write.lock', 0o660, create=True)
         with write_lock(directory.resolve()):
             self._check_maintenance_markers()
             with self._agent_lock():
@@ -440,7 +461,8 @@ class Store:
                 # Release agent.lock before write.lock to keep ordering strictly
                 # write.lock -> agent.lock.
                 directory = self.root / 'data/config-sync'
-                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                ensure_shared_dir(directory, 0o2770)
+                ensure_shared_file_mode(directory / 'write.lock', 0o660, create=True)
                 with write_lock(directory.resolve()):
                     self._check_maintenance_markers()
                     with self._agent_lock():
@@ -463,7 +485,8 @@ class Store:
                     maintenance_owner,
                 )
                 sync_dir = self.root / 'data/config-sync'
-                sync_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                ensure_shared_dir(sync_dir, 0o2770)
+                ensure_shared_file_mode(sync_dir / 'write.lock', 0o660, create=True)
                 try:
                     with (
                         maintenance_owner('environment'),
@@ -483,8 +506,7 @@ class Store:
                     )
             return {'initialized': True}
         with self._guard(action):
-            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            self._own(self.directory)
+            self._ensure_state_dir()
             self._recover()
             state, raw = self._state()
             if action == 'list':

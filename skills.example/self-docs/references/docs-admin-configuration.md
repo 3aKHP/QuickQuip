@@ -135,8 +135,9 @@
 | `WEB_ADMIN_COOKIE_SECURE` | 是否为会话 Cookie 附加 `Secure` 属性：`auto` / `true` / `false` | `auto` |
 | `WEB_ADMIN_UDS` | Web Admin Unix Domain Socket 监听路径（如 `/run/quickquip-web/web.sock`）；设置后通过 UDS 监听 | — |
 | `WEB_ADMIN_UDS_MODE` | UDS 文件权限模式 | `0660` |
-| `WEB_ADMIN_ALLOWED_HOSTS` | 反向代理场景下允许的 `Host` 列表（逗号分隔） | — |
-| `WEB_ADMIN_TRUSTED_PROXIES` | 可信反向代理地址列表（逗号分隔） | — |
+| `WEB_ADMIN_ALLOWED_HOSTS` | 允许的 `Host` 列表（逗号分隔）；公网反代部署须显式包含公网域名 | `localhost, 127.0.0.1, [::1]` |
+| `WEB_ADMIN_TRUSTED_PROXIES` | 可信反向代理 IP／CIDR 列表（逗号分隔）；TCP 模式下仅在直连对端命中时采信转发头 | — |
+| `WEB_ADMIN_TRUST_PROXY_HEADERS` | Unix Domain Socket 模式下是否采信 `X-Forwarded-For`／`X-Forwarded-Proto` 转发头 | `true` |
 | `QUICKQUIP_ENV_MANAGEMENT_ENABLED` | 是否启用 Web Admin“环境变量”在线管理功能；在进程启动时固定读取，公开 Docker Compose 模板已在服务 `environment` 中将其显式固定为 `"true"`（详见[管理环境变量](environment.md)） | `false` |
 
 ### 容器出站代理与非 root 运行参数

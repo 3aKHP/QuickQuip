@@ -598,3 +598,144 @@ def test_restore_runtime_tree_chowns_locks_and_wal_without_following_symlinks(
     assert chowns[str(root / "config/managed/config.db-wal")] == (10002, 10002, False)
     assert str(root / "data/config-sync/identity.json") not in chowns
     assert str(outside) not in chowns
+
+
+def test_runtime_owner_for_application_config_and_llm_about_and_shared_modes(tmp_path, monkeypatch):
+    from quickquip.config_sync.host_files import restore_runtime_tree, runtime_owner_for
+
+    root = tmp_path / "proj"
+    data_dir = root / "data"
+    env_dir = data_dir / "environment"
+    sync_dir = data_dir / "config-sync"
+    private_dir = root / ".config-sync"
+    app_dir = root / "releases/20261226-000000-aaaaaaaaaaaa"
+    (app_dir / "config").mkdir(parents=True)
+    (app_dir / "llm_about").mkdir(parents=True)
+    env_dir.mkdir(parents=True)
+    sync_dir.mkdir(parents=True)
+    private_dir.mkdir(parents=True)
+    (sync_dir / "write.lock").write_bytes(b"")
+    (sync_dir / "maintenance.json").write_bytes(b"{}")
+    (env_dir / "active.json").write_bytes(b"{}")
+    (private_dir / "client.json").write_bytes(b"{}")
+    if os.name != "nt":
+        os.chmod(private_dir, 0o700)
+        os.chmod(private_dir / "client.json", 0o600)
+
+    real_stat = os.stat
+    data_key = str(data_dir.resolve())
+
+    class FakeStat:
+        def __init__(self, base, uid, gid):
+            self._base = base
+            self.st_uid = uid
+            self.st_gid = gid
+
+        def __getattr__(self, name):
+            return getattr(self._base, name)
+
+    def fake_stat(path, *args, **kwargs):
+        res = real_stat(path, *args, **kwargs)
+        if str(path) == data_key:
+            return FakeStat(res, 10001, 10001)
+        return res
+
+    monkeypatch.setenv("QUICKQUIP_SYNC_UID", "1000")
+    monkeypatch.setenv("QUICKQUIP_SYNC_GID", "1000")
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr("pathlib.Path.stat", lambda self, *a, **kw: fake_stat(self, *a, **kw))
+
+    assert runtime_owner_for(root, app_dir / "config/llm.toml", application=app_dir) == (
+        10001,
+        10001,
+    )
+    assert runtime_owner_for(root, app_dir / "llm_about/persona.toml", application=app_dir) == (
+        10001,
+        10001,
+    )
+    assert runtime_owner_for(root, root / "config/tieba.toml") == (10001, 10001)
+    assert runtime_owner_for(root, root / "llm_about/note.md") == (10001, 10001)
+    assert runtime_owner_for(root, private_dir / "client.json", application=app_dir) == (
+        1000,
+        1000,
+    )
+
+    chmods = {}
+    monkeypatch.setattr(os, "chown", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(
+        os, "chmod", lambda p, m: chmods.__setitem__(str(p), m), raising=False
+    )
+    restore_runtime_tree(root)
+    assert chmods[str(sync_dir)] == 0o2770
+    assert chmods[str(env_dir)] == 0o2770
+    assert chmods[str(sync_dir / "write.lock")] == 0o660
+    assert chmods[str(sync_dir / "maintenance.json")] == 0o660
+    assert chmods[str(env_dir / "active.json")] == 0o660
+    assert str(private_dir) not in chmods
+    assert str(private_dir / "client.json") not in chmods
+
+
+def test_compose_web_ready_derives_dynamic_probe_host(tmp_path, monkeypatch):
+    import http.client
+    import socket
+    import urllib.request
+
+    (tmp_path / ".env").write_text("PORT=5000\n", encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    controller = Compose(tmp_path)
+    scripts = []
+    controller.run = lambda args, *a, **kw: scripts.append(args[-1]) or "ready\n"
+    assert controller.web_ready() is True
+    probe = scripts[0]
+
+    # Exercise the generated probe script for bot.example.com and *.ops.example.com.
+    seen_hosts = []
+
+    class FakeResp:
+        status = 401
+
+        def read(self):
+            return b""
+
+    class FakeConn:
+        def __init__(self, host, timeout=1):
+            self.host = host
+            self.timeout = timeout
+
+        def request(self, method, path, headers=None):
+            seen_hosts.append(("uds", self.host, (headers or {}).get("Host")))
+
+        def getresponse(self):
+            return FakeResp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPConnection", FakeConn)
+    monkeypatch.setattr(socket, "socket", lambda *a, **kw: None)
+
+    for allowed, expected in (
+        ("bot.example.com", "bot.example.com"),
+        ("*.ops.example.com", "probe.ops.example.com"),
+        ("bot.example.com,localhost", "localhost"),
+    ):
+        monkeypatch.setenv("WEB_ADMIN_ALLOWED_HOSTS", allowed)
+        monkeypatch.setenv("WEB_ADMIN_UDS", "/run/quickquip-web/web.sock")
+        seen_hosts.clear()
+        ns = {}
+        exec(probe, ns)
+        assert seen_hosts == [("uds", expected, expected)]
+
+    monkeypatch.setenv("WEB_ADMIN_UDS", "")
+    monkeypatch.setenv("WEB_ADMIN_ALLOWED_HOSTS", "bot.example.com")
+    seen_req = []
+
+    class FakeOpener:
+        def open(self, req, timeout=1):
+            seen_req.append(req.get_header("Host"))
+            raise urllib.request.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a: FakeOpener())
+    exec(probe, {})
+    assert seen_req == ["bot.example.com"]

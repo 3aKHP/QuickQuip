@@ -4,9 +4,34 @@ import json
 import logging
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import tempfile
 
 logger = logging.getLogger(__name__)
+
+
+def _connect_ro(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5.0)
+
+
+def _query_ro(path: Path, query: str) -> list[tuple]:
+    try:
+        with closing(_connect_ro(path)) as connection:
+            connection.execute('PRAGMA busy_timeout = 5000')
+            return connection.execute(query).fetchall()
+    except sqlite3.OperationalError:
+        # Cross-UID readers cannot create WAL -shm files in another UID's directory.
+        with tempfile.TemporaryDirectory(prefix='qq-env-ro-') as tmp_dir:
+            tmp_db = Path(tmp_dir) / path.name
+            shutil.copyfile(path, tmp_db)
+            wal_path = Path(str(path) + '-wal')
+            if wal_path.exists():
+                shutil.copyfile(wal_path, Path(str(tmp_db) + '-wal'))
+            with closing(sqlite3.connect(tmp_db, timeout=5.0)) as connection:
+                connection.execute('PRAGMA busy_timeout = 5000')
+                connection.execute('PRAGMA query_only = ON')
+                return connection.execute(query).fetchall()
 
 
 def read_llm_documents(root, errors: list | None = None):
@@ -21,13 +46,8 @@ def read_llm_documents(root, errors: list | None = None):
         if not path.exists():
             continue
         try:
-            with closing(
-                sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5.0)
-            ) as connection:
-                connection.execute('PRAGMA busy_timeout = 5000')
-                documents.extend(
-                    (scope, json.loads(row[0])) for row in connection.execute(query)
-                )
+            rows = _query_ro(path, query)
+            documents.extend((scope, json.loads(row[0])) for row in rows)
         except (sqlite3.Error, json.JSONDecodeError, OSError, ValueError) as exc:
             logger.warning(
                 'Unable to read %s LLM configuration document (%s)',

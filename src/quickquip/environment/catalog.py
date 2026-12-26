@@ -246,10 +246,12 @@ CATALOG = {
                delivery='container_env_fixed')],
         internal=True),
     'EGRESS_ALLOW_INTERNAL_TARGETS': _entry(
-        '是否允许出站请求访问内网地址；进程启动时固定',
-        'bool', ['runtime.framework'],
-        [_code('common.http_client', path='src/quickquip/common/http_client.py',
-               delivery='container_env_fixed')],
+        '出站代理显式放行的内部 host:port 列表（逗号分隔）；代理容器启动时固定',
+        'list', ['runtime.framework'],
+        [_code('egress-proxy', path='docker/egress-proxy/entrypoint.sh',
+               target_service='egress-proxy',
+               delivery='container_env_fixed',
+               action='edit_compose_then_recreate')],
         internal=True),
     # 运行与内置功能 — 贴吧
     'TIEBA_FORUM_KEYWORD': _tieba_entry('贴吧论坛关键词', 'string', hot=True),

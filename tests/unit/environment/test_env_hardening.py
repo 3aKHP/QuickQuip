@@ -357,3 +357,102 @@ def test_catalog_skips_escaped_double_dollar_and_syncs_startup():
     ):
         assert required in STARTUP
         assert required in catalog.CATALOG
+
+
+def test_transport_ensure_socket_parent_skips_chmod_for_non_owner(tmp_path, monkeypatch):
+    if os.name == "nt" or not hasattr(os, "geteuid"):
+        pytest.skip("POSIX ownership checks only")
+    sock_dir = tmp_path / "env-sock"
+    sock_dir.mkdir(mode=0o750)
+    sock_path = sock_dir / "control.sock"
+
+    real_lstat = os.lstat
+
+    class FakeStat:
+        def __init__(self, base, uid):
+            self._base = base
+            self.st_uid = uid
+
+        def __getattr__(self, name):
+            return getattr(self._base, name)
+
+    chmod_calls = []
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(os, "lstat", lambda p: FakeStat(real_lstat(p), 10001))
+    monkeypatch.setattr(os, "chmod", lambda p, m: chmod_calls.append((str(p), m)))
+    monkeypatch.setattr(os, "access", lambda p, mode: True)
+
+    transport._ensure_socket_parent(sock_path, 0o750)
+    assert chmod_calls == []
+
+    monkeypatch.setattr(os, "access", lambda p, mode: False)
+    with pytest.raises(PermissionError, match="not accessible"):
+        transport._ensure_socket_parent(sock_path, 0o750)
+
+
+def test_store_state_dir_and_pending_marker_cross_uid_modes(tmp_path, monkeypatch):
+    if os.name == "nt" or not hasattr(os, "geteuid"):
+        pytest.skip("POSIX ownership checks only")
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / ".env").write_text("API_KEY=old\n", encoding="utf-8")
+    state_dir = tmp_path / "env-state"
+    state_dir.mkdir(mode=0o770)
+
+    real_lstat = os.lstat
+
+    class FakeStat:
+        def __init__(self, base, uid):
+            self._base = base
+            self.st_uid = uid
+
+        def __getattr__(self, name):
+            return getattr(self._base, name)
+
+    chmod_calls = []
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda p: FakeStat(real_lstat(p), 10001 if str(p) == str(state_dir) else 1000),
+    )
+    monkeypatch.setattr(os, "chmod", lambda p, m: chmod_calls.append((str(p), m)))
+    monkeypatch.setattr(os, "access", lambda p, mode: True)
+
+    store = Store(root, state_dir=state_dir)
+    store._ensure_state_dir()
+    assert not any(path == str(state_dir) for path, _ in chmod_calls)
+
+    store._set_pending_marker()
+    marker = root / "data/environment/active.json"
+    assert marker.is_file()
+    assert (marker.parent.stat().st_mode & 0o7777) == 0o2770 or any(
+        path == str(marker.parent) and mode == 0o2770 for path, mode in chmod_calls
+    )
+    assert (marker.stat().st_mode & 0o7777) == 0o660
+
+
+def test_policy_read_llm_documents_wal_readonly_fallback(tmp_path, monkeypatch):
+    import sqlite3
+    from quickquip.environment import policy
+
+    root = tmp_path / "project"
+    db_path = root / "config/managed/config.db"
+    db_path.parent.mkdir(parents=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE config_meta (document TEXT)")
+    doc = {"providers": [{"id": "openai", "api_key_env": "OPENAI_API_KEY"}]}
+    conn.execute("INSERT INTO config_meta VALUES (?)", (json.dumps(doc),))
+    conn.commit()
+    # Keep connection open so WAL holds the committed row cleanly.
+    try:
+        def fail_connect_ro(path):
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+
+        monkeypatch.setattr(policy, "_connect_ro", fail_connect_ro)
+        docs = policy.read_llm_documents(root)
+        assert docs == [("draft", doc)]
+        assert policy.provider_references(root) == {"OPENAI_API_KEY": ["openai"]}
+    finally:
+        conn.close()

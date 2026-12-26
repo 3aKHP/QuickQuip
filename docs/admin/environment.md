@@ -20,8 +20,9 @@
 需要启用在线管理时，按部署方式配置：
 
 - **源码运行与 Windows 懒人包**：启用后由进程直接读写本机项目根目录下的 `.env`。在根 `.env` 中设置 `QUICKQUIP_ENV_MANAGEMENT_ENABLED=true`，然后重启 Bot 和 Web Admin。该开关在进程启动时固定读取，运行期间修改开关本身后需再次重启进程。
-- **Docker Compose 部署**：公开模板 [`docker-compose.example.yml`](../../docker-compose.example.yml) 与 [`prod.example/docker-compose.yml`](../../prod.example/docker-compose.yml) 已默认启用环境管理。维护私有 `prod/docker-compose.yml` 的部署可对照生产模板接入 `env-agent` 服务、`depends_on` 健康依赖、通信环境变量以及两个私有通信卷，随后重新创建 `env-agent`、`quickquip` 和 `web-admin` 容器：
-  - `env-agent` 单独挂载部署根目录（`/host/project`），不开放网络端口，也不挂载 Docker Socket，仅通过私有 Unix Socket 分发环境快照与提交文件修改；
+- **Docker Compose 部署**：公开模板 [`docker-compose.example.yml`](../../docker-compose.example.yml) 与 [`prod.example/docker-compose.yml`](../../prod.example/docker-compose.yml) 已默认启用环境管理。维护私有 `prod/docker-compose.yml` 的部署可对照生产模板接入 `env-agent` 服务、`depends_on` 健康依赖、通信环境变量以及私有通信与状态卷，随后重新创建 `env-agent`、`quickquip` 和 `web-admin` 容器：
+  - `env-agent` 以 `network_mode: none` 和非 root 用户（默认 `1000:10001`，与宿主机 `.env` 属主及共享应用组对齐）单独挂载部署根目录（`/host/project`），不开放网络端口，也不挂载 Docker Socket，仅通过私有 Unix Socket（`QUICKQUIP_ENV_SOCKET_MODE: "0660"`）分发环境快照与提交文件修改；
+  - `env-agent-state` 命名卷（`QUICKQUIP_ENV_STATE_DIR=/var/lib/quickquip-env-agent`）独立保存 `env-agent` 的事务日志、候选文件、操作历史与消费者确认状态；
   - `environment-control` 卷同时挂载给 `env-agent`、`quickquip` 和 `web-admin` 用于只读同步快照，`environment-write` 卷仅挂载给 `env-agent` 和 `web-admin` 以隔离管理写入权限；
   - 公开模板在这三个服务的 `environment` 中显式声明了 `QUICKQUIP_ENV_MANAGEMENT_ENABLED: "true"`，其优先级高于根 `.env` 中的同名配置。开启状态下若 `env-agent` 未就绪，Bot 与 Web 进程启动会报错，页面也会提示环境代理不可用；接入完成后，日常轮换 API Key 等凭据无需再重建容器。
 
@@ -61,6 +62,6 @@
 
 ## 故障恢复与配置回流
 
-若修改环境变量期间进程意外中断，重新打开“环境变量”页面时会自动恢复未完成的文件事务。在环境事务恢复完毕前，`qqsync` 等其他配置写入工具会拒绝覆盖文件；请完整保留 `data/environment/` 目录下的恢复资料，待恢复完成后再运行同步命令。
+若修改环境变量期间进程意外中断，重新打开“环境变量”页面时会自动恢复未完成的文件事务。在环境事务恢复完毕前，`qqsync` 等其他配置写入工具会拒绝覆盖文件；容器部署下请保留 `env-agent-state` 命名卷（源码部署下保留 `data/environment/`）及 `data/environment/active.json` 待恢复标记，待恢复完成后再运行同步命令。
 
 在线上面板中修改并保存的环境变量可通过 `qqsync pull` 拉回本地真实配置目录，随后运行 `qqconf unpack` 合入本地工作副本。回流内容包含私有 `.env` 的实际配置值、`# quickquip:literal` 字面值标记与 `# quickquip:deleted` 删除标记，具体流程见[配置同步](config-sync.md)。

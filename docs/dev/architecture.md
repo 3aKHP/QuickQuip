@@ -225,15 +225,15 @@ data/
 ├── daily_briefing_groups.json      # 已启用每日播报的群列表
 ├── weekly_report_groups.json       # 已启用周报的群列表
 ├── monthly_report_groups.json      # 已启用月报的群列表
-├── web_admin_sessions.db           # Web Admin 会话记录（SQLite）
+├── web_admin_sessions.db           # Web Admin 会话记录（源码回退路径；Docker 部署位于 QUICKQUIP_WEB_ADMIN_STATE_DIR=/var/lib/quickquip-web）
 ├── web_admin_actions.db            # Web Admin 到 Bot 进程的通用动作队列（SQLite）
-├── audit.db                        # Web Admin 操作审计日志（SQLite）
+├── audit.db                        # Web Admin 操作审计日志（源码回退路径；Docker 部署位于 QUICKQUIP_WEB_ADMIN_STATE_DIR=/var/lib/quickquip-web）
 ├── llm_trace.db                    # LLM HTTP 调用索引与请求/响应报文（SQLite，保留 14 天）
 ├── trace_blobs/                    # LLM Trace 剥离的内联 base64 媒体内容寻址存储
 ├── config_runtime.db               # 发布指针、控制任务固定输入、执行状态与 Bot 心跳（SQLite）
 ├── qqconf/                         # qqconf 事务日志与原生进程监管控制文件（services/）
-├── config-sync/                    # qqsync 同步会话、接收端事务记录与跨端共同基线（qqsync/）
-├── environment/                    # env-agent 只写环境变量版本、待删除标记与进程快照
+├── config-sync/                    # 非涉密跨进程协调文件（write.lock、maintenance.json、identity.json）；qqsync 事务日志位于宿主机 .config-sync/
+├── environment/                    # 共享待恢复标记（active.json）；Docker 部署的事务日志位于 QUICKQUIP_ENV_STATE_DIR=/var/lib/quickquip-env-agent
 ├── llm_usage.db                    # LLM Token 用量与成本统计（SQLite）
 ├── mcp_status.json                 # MCP 服务装载状态快照
 ├── cron_jobs.json                  # Cron 定时任务调度状态快照（Bot 写，Web Admin 读）

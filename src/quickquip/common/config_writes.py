@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import json
 import os
+import stat
 from functools import lru_cache
 from pathlib import Path
 
@@ -93,11 +94,57 @@ def check_writable(data_dir: Path = DATA_DIR) -> None:
             )
 
 
+def ensure_shared_dir(directory: Path, mode: int = 0o2770) -> None:
+    """Create a group-writable coordination directory and chmod only when owner."""
+    directory.mkdir(parents=True, exist_ok=True, mode=mode)
+    if os.name == "nt" or not hasattr(os, "geteuid"):
+        return
+    try:
+        st = os.lstat(directory)
+    except OSError:
+        return
+    euid = os.geteuid()
+    if (st.st_uid == euid or euid == 0) and (st.st_mode & 0o7777) != mode:
+        os.chmod(directory, mode)
+
+
+def ensure_shared_file_mode(path: Path, mode: int = 0o660, *, create: bool = False) -> None:
+    """Ensure a shared non-secret coordination file is group-writable when owner."""
+    if os.name == "nt" or not hasattr(os, "geteuid"):
+        return
+    euid = os.geteuid()
+    if not path.exists():
+        if not create:
+            return
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags, mode)
+        except OSError:
+            return
+        try:
+            st = os.fstat(fd)
+            if (st.st_uid == euid or euid == 0) and (st.st_mode & 0o7777) != mode:
+                os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+        return
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        return
+    if (st.st_uid == euid or euid == 0) and (st.st_mode & 0o7777) != mode:
+        os.chmod(path, mode)
+
+
 @contextmanager
 def configuration_write(data_dir: Path = DATA_DIR):
     directory = Path(data_dir) / "config-sync"
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if os.name != "nt":
+    existed = directory.exists()
+    ensure_shared_dir(directory, 0o2770)
+    ensure_shared_file_mode(directory / "write.lock", 0o660, create=True)
+    if not existed and os.name != "nt":
         descriptor = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(descriptor)

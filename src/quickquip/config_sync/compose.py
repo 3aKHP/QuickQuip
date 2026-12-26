@@ -276,6 +276,19 @@ finally:
 
     def web_ready(self):
         program = """import http.client, os, socket, urllib.request, urllib.error
+def _probe_host():
+    try:
+        from quickquip.app.web.settings import get_web_admin_allowed_hosts
+        allowed = list(get_web_admin_allowed_hosts())
+    except Exception:
+        return 'localhost'
+    if not allowed or 'localhost' in allowed or '*' in allowed:
+        return 'localhost'
+    first = allowed[0]
+    if first.startswith('*.'):
+        return 'probe.' + first[2:]
+    return first
+probe_host = _probe_host()
 uds = os.getenv('WEB_ADMIN_UDS', '').strip()
 if uds:
     class _UnixConn(http.client.HTTPConnection):
@@ -285,8 +298,8 @@ if uds:
             sock.connect(uds)
             self.sock = sock
     try:
-        conn = _UnixConn('localhost', timeout=1)
-        conn.request('GET', '/ops/api/auth/me')
+        conn = _UnixConn(probe_host, timeout=1)
+        conn.request('GET', '/ops/api/auth/me', headers={'Host': probe_host})
         resp = conn.getresponse()
         resp.read()
         print('ready' if resp.status in (200, 401) else 'waiting')
@@ -297,8 +310,9 @@ else:
     host = '[::1]' if ':' in os.getenv('WEB_ADMIN_HOST', '') else '127.0.0.1'
     url = 'http://' + host + ':' + os.getenv('WEB_ADMIN_PORT', '5104') + '/ops/api/auth/me'
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={'Host': probe_host})
     try:
-        with opener.open(url, timeout=1) as response:
+        with opener.open(req, timeout=1) as response:
             print('ready' if response.status == 200 else 'waiting')
     except urllib.error.HTTPError as error:
         print('ready' if error.code == 401 else 'waiting')

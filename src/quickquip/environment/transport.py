@@ -93,6 +93,22 @@ def call(action, body=None):
     return result
 
 
+def _ensure_socket_parent(path: Path, dir_mode: int) -> None:
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=dir_mode)
+    if os.name == 'nt' or not hasattr(os, 'geteuid'):
+        return
+    st = os.lstat(parent)
+    euid = os.geteuid()
+    if st.st_uid == euid or euid == 0:
+        os.chmod(parent, dir_mode)
+    elif not os.access(parent, os.R_OK | os.W_OK | os.X_OK):
+        raise PermissionError(
+            f'Socket directory {parent} is not accessible '
+            f'(mode {oct(st.st_mode & 0o7777)}, uid {st.st_uid}, euid {euid})'
+        )
+
+
 def main():
     if BoundedThreadingUnixStreamServer is None:
         raise OSError('Unix domain sockets are not supported on this platform')
@@ -102,8 +118,7 @@ def main():
     store = Store(Path(os.environ['QUICKQUIP_ENV_ROOT'])) if enabled else None
     if store is not None:
         store.execute('initialize')
-    address.parent.mkdir(parents=True, exist_ok=True, mode=dir_mode)
-    os.chmod(address.parent, dir_mode)
+    _ensure_socket_parent(address, dir_mode)
 
     class Handler(socketserver.StreamRequestHandler):
         writable = False
@@ -153,8 +168,7 @@ def main():
         writable = True
 
     writer = Path(os.environ['QUICKQUIP_ENV_WRITE_SOCKET'])
-    writer.parent.mkdir(parents=True, exist_ok=True, mode=dir_mode)
-    os.chmod(writer.parent, dir_mode)
+    _ensure_socket_parent(writer, dir_mode)
     # A process lease prevents unlinking another live agent's listening socket.
     from filelock import FileLock
     with FileLock(str(address) + '.lock', timeout=0):

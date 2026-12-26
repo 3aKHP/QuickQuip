@@ -68,20 +68,34 @@ def scrub_record_secrets(record):
     return record
 
 
-def _ensure_private_dir(path: Path, *, root: Path | None = None) -> None:
+def _ensure_dir_mode(path: Path, mode: int, *, root: Path | None = None) -> None:
     missing = []
     cursor = path
     while not cursor.exists() and cursor != cursor.parent:
         missing.append(cursor)
         cursor = cursor.parent
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if os.name != "nt":
-        path.chmod(0o700)
+    path.mkdir(parents=True, exist_ok=True, mode=mode)
+    if os.name != "nt" and hasattr(os, "geteuid"):
+        euid = os.geteuid()
+        st = os.lstat(path)
+        if (st.st_uid == euid or euid == 0) and (st.st_mode & 0o7777) != mode:
+            os.chmod(path, mode)
     for created in reversed(missing):
-        if os.name != "nt":
-            created.chmod(0o700)
+        if os.name != "nt" and hasattr(os, "geteuid"):
+            euid = os.geteuid()
+            st = os.lstat(created)
+            if (st.st_uid == euid or euid == 0) and (st.st_mode & 0o7777) != mode:
+                os.chmod(created, mode)
         return_ownership(created, root=root)
     return_ownership(path, root=root)
+
+
+def _ensure_private_dir(path: Path, *, root: Path | None = None) -> None:
+    _ensure_dir_mode(path, 0o700, root=root)
+
+
+def _ensure_shared_dir(path: Path, *, root: Path | None = None) -> None:
+    _ensure_dir_mode(path, 0o2770, root=root)
 
 
 class State:
@@ -199,14 +213,16 @@ class State:
         path, is_private = self._resolve(name)
         base = self.private_directory if is_private else self.directory
         owner_root = None if is_private else self.root
-        _ensure_private_dir(base, root=owner_root)
+        ensure_dir = _ensure_private_dir if is_private else _ensure_shared_dir
+        file_mode = 0o600 if is_private else 0o660
+        ensure_dir(base, root=owner_root)
         if path.parent != base:
-            _ensure_private_dir(path.parent, root=owner_root)
+            ensure_dir(path.parent, root=owner_root)
         owner = _sync_owner() if is_private else runtime_owner_for(self.root, path)
         durable_write(
             path,
             (json.dumps(value, ensure_ascii=False) + "\n").encode(),
-            mode=0o600,
+            mode=file_mode,
             owner=owner,
         )
 

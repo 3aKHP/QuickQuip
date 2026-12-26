@@ -78,4 +78,4 @@
 
 无论采用纯 LLM 热应用还是停服全量安装，若安装或校验失败触发回滚，接收端均会在 Bot 与 Web 停服锁保护下按前像还原原有文件与作用域配置、取消本次未完成的热应用控制任务并离线发布原版本快照；历史配置快照、无关控制任务及各业务数据库均保持原样。
 
-发送端会话记录保存在 `data/config-sync/qqsync/client.json`，接收端事务记录保存在 `data/config-sync/qqsync/operations/`，跨端共同基线保存在 `data/config-sync/qqsync/peers.json`；中断后重跑相同命令会直接读取持久化记录中的路由、目标快照与原服务状态继续收尾。生产部署脚本的分阶段钩子与独立 `qqsync` 命令共用同一套接收端安装实现：代码升级流程在构建新镜像前先暂存候选配置，停服完成离线发布与版本软链切换，待健康检查通过后最终确认同步事务。方向设计与恢复契约见 [ADR-0024](adr/0024-directional-configuration-deployment.md)。
+`qqsync` 将含配置内容的同步记录保存在宿主机独占目录 `.config-sync/`（权限 `0700`／`0600`）：发送端会话记录位于 `.config-sync/client.json`，接收端事务记录位于 `.config-sync/operations/`，跨端共同基线位于 `.config-sync/peers.json`，事务进入终态后会自动剥离涉密文件明文并保留 redacted 摘要元数据。容器与宿主机共享的 `data/config-sync/`（权限 `2770`）仅保存非涉密协调文件 `write.lock`、`maintenance.json` 与 `identity.json`。中断后重跑相同命令会直接读取持久化记录中的路由、目标快照与原服务状态继续收尾。生产部署脚本的分阶段钩子与独立 `qqsync` 命令共用同一套接收端安装实现：代码升级流程在构建新镜像前先暂存候选配置，停服完成离线发布与版本软链切换，待健康检查通过后最终确认同步事务。方向设计与恢复契约见 [ADR-0024](adr/0024-directional-configuration-deployment.md)。
