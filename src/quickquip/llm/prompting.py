@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 MAX_RECENT_CONTEXT_IMAGES = 5
 MAX_IMAGE_DESCRIPTION_CHARS = 4000
 MAX_TOTAL_IMAGE_DESCRIPTION_CHARS = 12000
+CURRENT_IMAGE_CONTEXT_PREFIX = "当前消息图片"
+QUOTED_IMAGE_CONTEXT_PREFIX = "引用消息图片"
 
 # 两条联网检索引导路径（provider 内置 grounding / SearXNG search_web）共用
 # 的触发场景短语，单点维护避免两处文案漂移。
@@ -902,6 +904,52 @@ def _build_scene_from_recent_buffer(
     )
 
 
+def _resolve_current_speaker_text(
+    *,
+    prompt: str,
+    image_urls: list[str],
+    quoted_text: str,
+    quoted_image_urls: list[str] | None,
+    forward_text: str,
+    forward_image_urls: list[str] | None,
+    successful_descriptions: list[object],
+) -> str:
+    """Resolve the current speaker's rendered text when ``prompt`` may be empty.
+
+    Only emit ``[图片消息]`` when the current message itself carries an image
+    (either raw URL or a pre-processed description for the current message);
+    quoted/forwarded turns without current-message text fall back to accurate
+    non-image placeholders so the model never hallucinates a missing image.
+    """
+    if prompt.strip():
+        return prompt
+    has_current_image = any(url.strip() for url in image_urls) or any(
+        str(getattr(desc, "context_label", "")).strip().startswith(CURRENT_IMAGE_CONTEXT_PREFIX)
+        for desc in successful_descriptions
+    )
+    if has_current_image:
+        return "[图片消息]"
+    has_quote = bool(
+        quoted_text.strip()
+        or any(url.strip() for url in (quoted_image_urls or []))
+        or any(
+            str(getattr(desc, "context_label", "")).strip().startswith(QUOTED_IMAGE_CONTEXT_PREFIX)
+            for desc in successful_descriptions
+        )
+    )
+    has_forward = bool(
+        forward_text.strip()
+        or any(url.strip() for url in (forward_image_urls or []))
+    )
+    if has_quote and has_forward:
+        return "[引用转发消息]"
+    if has_forward:
+        return "[转发消息]"
+    if has_quote:
+        return "[引用消息]"
+    return "[空消息]"
+
+
 def _build_scene_from_current_message(
     *,
     prompt: str,
@@ -966,8 +1014,9 @@ def _build_scene_from_current_message(
         all_images.extend(forward_image_urls or [])
 
     # Image pre-processing results as context lines
+    successful_descriptions: list[object] = []
     if image_descriptions:
-        successful = [
+        successful_descriptions = [
             desc
             for desc in image_descriptions
             if getattr(desc, "success", False) and str(
@@ -976,9 +1025,9 @@ def _build_scene_from_current_message(
         ]
         per_description_budget = min(
             MAX_IMAGE_DESCRIPTION_CHARS,
-            MAX_TOTAL_IMAGE_DESCRIPTION_CHARS // max(1, len(successful)),
+            MAX_TOTAL_IMAGE_DESCRIPTION_CHARS // max(1, len(successful_descriptions)),
         )
-        for index, desc in enumerate(successful, 1):
+        for index, desc in enumerate(successful_descriptions, 1):
             description = str(desc.text_description).strip()
             if len(description) > per_description_budget:
                 description = description[:per_description_budget].rstrip() + "\n[转述内容已截断]"
@@ -992,13 +1041,22 @@ def _build_scene_from_current_message(
 
     # Current speaker (always last in the scene so the model knows who to answer)
     current_canonical = _resolve_canonical_name(identities, user_id, sender_name, "")
+    current_text = _resolve_current_speaker_text(
+        prompt=prompt,
+        image_urls=list(image_urls or []),
+        quoted_text=quoted_text,
+        quoted_image_urls=quoted_image_urls,
+        forward_text=forward_text,
+        forward_image_urls=forward_image_urls,
+        successful_descriptions=successful_descriptions,
+    )
     speakers.append({
         "user_id": user_id,
         "sender_name": sender_name,
         "canonical_name": current_canonical,
         "sender_role": sender_role,
         "message_id": message_id,
-        "text": prompt or "[图片消息]",
+        "text": current_text,
     })
 
     seen: set[str] = set()

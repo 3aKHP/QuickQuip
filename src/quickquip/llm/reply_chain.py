@@ -49,6 +49,7 @@ BUDGET_EXCEEDED_REPLY = (
 
 _EMPTY_IMAGE_PROMPT = "请描述这张图片，并优先回答群友最可能想知道的内容。"
 _EMPTY_QUOTED_TEXT_PROMPT = "请回应这条引用消息，并优先回答群友最可能想知道的内容。"
+_EMPTY_FORWARD_TEXT_PROMPT = "请回应这条转发消息，并优先回答群友最可能想知道的内容。"
 
 
 def reply_result(
@@ -132,7 +133,8 @@ def build_raw_turn_text(
         caption_count, caption_blob = image_caption_blob(image_descriptions)
         if caption_count:
             raw_turn_parts.append(f"[图片 {caption_count} 张：{caption_blob}]")
-    raw_turn_parts.append(stored_prompt)
+    if stored_prompt:
+        raw_turn_parts.append(stored_prompt)
     return "\n".join(raw_turn_parts)
 
 
@@ -158,7 +160,7 @@ def normalize_turn_input(
     *,
     max_prompt_chars: int,
 ) -> NormalizedTurnInput:
-    """入口输入的规范化（strip / 语音并入 / 纯图与纯文字引用默认问句 / 截断派生）。"""
+    """入口输入的规范化（strip / 语音并入 / 纯图与纯文字引用或转发默认问句 / 截断派生）。"""
     prompt = request.prompt.strip()
     normalized_raw_user_text = (
         None if request.raw_user_text is None else request.raw_user_text.strip()
@@ -171,24 +173,30 @@ def normalize_turn_input(
     normalized_voice_text = request.voice_text.strip()
     if normalized_voice_text:
         prompt = "\n".join(item for item in [prompt, normalized_voice_text] if item).strip()
-    if (
-        not prompt
-        and image_urls
-        and not quoted_text
-        and not quoted_image_urls
-        and not forward_text
-        and not forward_image_urls
-    ):
-        prompt = _EMPTY_IMAGE_PROMPT
-    elif (
-        not prompt
-        and quoted_text
-        and not image_urls
-        and not quoted_image_urls
-        and not forward_text
-        and not forward_image_urls
-    ):
-        prompt = _EMPTY_QUOTED_TEXT_PROMPT
+    if not prompt:
+        if (
+            image_urls
+            and not quoted_text
+            and not quoted_image_urls
+            and not forward_text
+            and not forward_image_urls
+        ):
+            prompt = _EMPTY_IMAGE_PROMPT
+        elif (
+            quoted_text
+            and not image_urls
+            and not quoted_image_urls
+            and not forward_text
+            and not forward_image_urls
+        ):
+            prompt = _EMPTY_QUOTED_TEXT_PROMPT
+        elif (
+            forward_text
+            and not image_urls
+            and not quoted_image_urls
+            and not forward_image_urls
+        ):
+            prompt = _EMPTY_FORWARD_TEXT_PROMPT
     stored_prompt = (
         normalized_raw_user_text if normalized_raw_user_text is not None else prompt
     )[:max_prompt_chars]
