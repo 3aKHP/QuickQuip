@@ -106,12 +106,11 @@ if [ -n "$RAW_TARGETS" ]; then
         if printf '%s' "$host" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
             is_valid_ipv4 "$host" || fail "invalid or blocked IPv4 target: $entry"
             {
-                # Bind both literal Host/CONNECT target and resolved destination IP so an
-                # attacker domain cannot DNS-rebind onto an allowlisted internal IPv4.
-                printf 'acl allow_internal_dom_%s dstdomain -n %s\n' "$idx" "$host"
-                printf 'acl allow_internal_host_%s dst %s/32\n' "$idx" "$host"
+                # `dst -n` matches literal IPv4 request targets directly and disables forward
+                # DNS lookup on domain requests, preventing DNS-rebinding onto internal IPv4s.
+                printf 'acl allow_internal_host_%s dst -n %s/32\n' "$idx" "$host"
                 printf 'acl allow_internal_port_%s port %s\n' "$idx" "$port"
-                printf 'http_access allow localnet allow_internal_dom_%s allow_internal_host_%s allow_internal_port_%s\n' "$idx" "$idx" "$idx"
+                printf 'http_access allow localnet allow_internal_host_%s allow_internal_port_%s\n' "$idx" "$idx"
             } >> "$RULES_FILE"
         else
             is_valid_hostname "$host" || fail "invalid hostname target: $entry"

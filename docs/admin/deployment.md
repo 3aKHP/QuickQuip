@@ -132,8 +132,8 @@ cp prod.example/docker-compose.yml prod/docker-compose.yml
 
 ```bash
 cd /path/to/QuickQuip
-mkdir -p data config/managed skills run/web
-sudo chown -R 10001:10001 data config/managed skills run/web
+mkdir -p data config/managed llm_about skills run/web
+sudo chown -R 10001:10001 data config config/managed llm_about skills run/web
 ```
 
 随后进入 `prod/` 目录，依次执行构建镜像、初始化配置库、后台启动服务：

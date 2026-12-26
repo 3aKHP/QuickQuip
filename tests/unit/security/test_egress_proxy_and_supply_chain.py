@@ -582,12 +582,9 @@ class TestEgressProxyEntrypoint:
         assert "acl allow_internal_host_0 dstdomain searxng" in rendered
         assert "acl allow_internal_port_0 port 8080" in rendered
         assert "http_access allow localnet allow_internal_host_0 allow_internal_port_0" in rendered
-        assert "acl allow_internal_dom_1 dstdomain -n 172.20.0.5" in rendered
-        assert "acl allow_internal_host_1 dst 172.20.0.5/32" in rendered
-        assert (
-            "http_access allow localnet allow_internal_dom_1 allow_internal_host_1 "
-            "allow_internal_port_1"
-        ) in rendered
+        assert "acl allow_internal_host_1 dst -n 172.20.0.5/32" in rendered
+        assert "acl allow_internal_port_1 port 443" in rendered
+        assert "http_access allow localnet allow_internal_host_1 allow_internal_port_1" in rendered
         assert "acl allow_internal_host_2 dstdomain my_svc" in rendered
         assert rendered.index("http_access deny deny_metadata_ip") < rendered.index(
             "allow_internal_host_0"

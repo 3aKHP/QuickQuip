@@ -71,8 +71,7 @@ def test_compose_sync_reloads_credentials_and_preserves_service_states(
     (remote / "data").mkdir(exist_ok=True)
     service = ConfigService(remote / "config/managed/config.db")
     service.initialize()
-    _chown_tree_for_container(remote / "data")
-    _chown_tree_for_container(remote / "config")
+    _chown_tree_for_container(remote)
     controller = Compose(remote)
     origin = f"http://127.0.0.1:{port}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -167,11 +166,8 @@ receiver.install(body['operation'], environment=body['environment'])
                         "run",
                         "--rm",
                         "-i",
-                        *(
-                            ["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
-                            if hasattr(os, "getuid")
-                            else []
-                        ),
+                        "-e",
+                        "HOME=/tmp",
                         "--entrypoint",
                         "python",
                         "-v",
@@ -276,8 +272,7 @@ def test_hybrid_helper_uses_mounted_code_when_image_lacks_sync_module(tmp_path):
         )
         (tmp_path / "data").mkdir(exist_ok=True)
         ConfigService(tmp_path / "config/managed/config.db").initialize()
-        _chown_tree_for_container(tmp_path / "data")
-        _chown_tree_for_container(tmp_path / "config")
+        _chown_tree_for_container(tmp_path)
         controller = Compose(tmp_path)
         before = controller.call("capture", {})
         original = controller.inspect()
