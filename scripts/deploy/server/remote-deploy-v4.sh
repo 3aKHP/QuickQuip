@@ -131,8 +131,25 @@ set_link() {
 # skills land in the catalog while existing files (including Web Admin
 # installs and edits) are kept and deletions never propagate. Must run before
 # any compose up, which would auto-create an empty root-owned directory.
+runtime_app_owner() {
+    if [ -n "${QUICKQUIP_APP_UID:-}" ] && [ -n "${QUICKQUIP_APP_GID:-}" ]; then
+        printf '%s:%s' "$QUICKQUIP_APP_UID" "$QUICKQUIP_APP_GID"
+        return 0
+    fi
+    if [ -d "$Root/data" ] && [ ! -L "$Root/data" ]; then
+        local data_owner data_uid
+        data_owner="$(stat -c '%u:%g' "$Root/data" 2>/dev/null || true)"
+        data_uid="${data_owner%%:*}"
+        if [ -n "$data_uid" ] && [ "$data_uid" != 0 ] && [[ "$data_owner" =~ ^[0-9]+:[0-9]+$ ]]; then
+            printf '%s' "$data_owner"
+            return 0
+        fi
+    fi
+    printf '%s:%s' "$(id -u)" "$(id -g)"
+}
 sync_shared_skills() {
-    local release="$1"
+    local release="$1" target_owner
+    target_owner="$(runtime_app_owner)"
     if [ ! -d "$Root/skills" ]; then
         if [ -n "$OriginalCurrent" ] && [ -d "$Root/releases/$OriginalCurrent/skills" ]; then
             cp -a "$Root/releases/$OriginalCurrent/skills" "$Root/skills"
@@ -143,15 +160,14 @@ sync_shared_skills() {
         fi
     fi
     if [ -d "$Root/releases/$release/skills" ]; then
-        # The web-admin container runs as root; skills it installed can be
-        # root-owned and reject the deploy user's cp. Retry with noninteractive
-        # sudo and pull the whole catalog back to the deploy user.
+        # The web-admin container may run as non-root; preserve its runtime
+        # ownership (or deploy user when running root/legacy) across deploys.
         if cp -an "$Root/releases/$release/skills/." "$Root/skills/" 2>/dev/null; then
             step "merged release $release skills/ into shared catalog (existing files kept)"
         elif sudo -n true 2>/dev/null; then
             sudo -n cp -an "$Root/releases/$release/skills/." "$Root/skills/" \
                 || fail "shared skills/ merge failed even with sudo"
-            sudo -n chown -R "$(id -u):$(id -g)" "$Root/skills" \
+            sudo -n chown -R "$target_owner" "$Root/skills" \
                 || fail "shared skills/ ownership restore failed"
             step "merged release $release skills/ with sudo; catalog ownership restored"
         else
@@ -173,7 +189,7 @@ sync_rpc() {
         fi
         helper_image="$(compose "$release" config --images web-admin 2>/dev/null | head -n 1)" || helper_image=""
         helper_image="${helper_image:-quickquip-app:$release}"
-        docker run --rm -i --user 0:0 --entrypoint python \
+        docker run --rm -i --network none --user 0:0 --entrypoint python \
             -v "$Root:/qqsync-host" \
             -v "$Root/releases/$release/src:/app/src:ro" \
             -e PYTHONPATH=/app/src \
@@ -736,11 +752,17 @@ MutableChmod="D755,F644"
 if [ -n "${QUICKQUIP_APP_GID:-}" ] && [ "$(id -g)" = "${QUICKQUIP_APP_GID}" ]; then
     MutableChmod="D775,F664"
 fi
+TargetAppOwner="$(runtime_app_owner)"
+DeployOwner="$(id -u):$(id -g)"
 for mutable_dir in config llm_about; do
     if [ -d "$Incoming/tree/$mutable_dir" ]; then
         rsync -ar --chmod="$MutableChmod" --exclude=__pycache__ --exclude='*.pyc' \
             --exclude='*.egg-info' --exclude='*.dist-info' --exclude='*.pyo' \
             "$Incoming/tree/$mutable_dir/" "$Release/$mutable_dir/"
+        if [ "$TargetAppOwner" != "$DeployOwner" ] && [ -d "$Release/$mutable_dir" ]; then
+            sudo -n chown -R "$TargetAppOwner" "$Release/$mutable_dir" 2>/dev/null \
+                || step "runtime ownership align skipped for $mutable_dir (sudo unavailable)"
+        fi
     fi
 done
 chmod 700 "$Release"

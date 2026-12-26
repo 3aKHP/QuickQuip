@@ -7,6 +7,7 @@ import hmac
 from quickquip.common.config_writes import configuration_write, maintenance_owner
 from quickquip.config_sync import capture
 from quickquip.config_sync.bundle import digest
+from quickquip.config_sync.host_files import restore_runtime_tree
 from quickquip.config_sync.layout import Layout
 from quickquip.config_sync.state import State, identifier, scrub_record_secrets
 from quickquip.configuration.activity import stopped_service
@@ -95,76 +96,86 @@ class Installation:
 
     @contextmanager
     def owned(self, operation):
-        with maintenance_owner(identifier(operation)), configuration_write(self.root / "data"):
-            record = self.read(operation)
-            if not record.get("deployment") and record["application"] != str(
-                self.layout.application
-            ):
-                raise ConfigError(
-                    "deployment_changed", "The application release changed; retry recovery"
-                )
-            yield record
+        try:
+            with maintenance_owner(identifier(operation)), configuration_write(self.root / "data"):
+                record = self.read(operation)
+                if not record.get("deployment") and record["application"] != str(
+                    self.layout.application
+                ):
+                    raise ConfigError(
+                        "deployment_changed", "The application release changed; retry recovery"
+                    )
+                yield record
+        finally:
+            restore_runtime_tree(self.root)
 
     def prepare(self, operation, expected, target, *, publish, prefer=None, retain_draft=True):
         identifier(operation)
-        with maintenance_owner(operation), configuration_write(self.root / "data"):
-            existing = self.state.read(self._name(operation))
-            if existing is not None:
-                if existing["target"] != target or existing["before"] != expected:
-                    raise ConfigError(
-                        "operation_conflict", "Prepared operation has different input"
-                    )
-                if existing["phase"] in ("prepared", "staged"):
-                    marker = self.state.read("maintenance.json")
-                    if (
-                        marker is None
-                        and capture.read(self.layout, "published" if publish else "draft")
-                        != expected
-                    ):
+        try:
+            with maintenance_owner(operation), configuration_write(self.root / "data"):
+                existing = self.state.read(self._name(operation))
+                if existing is not None:
+                    if existing["target"] != target or existing["before"] != expected:
                         raise ConfigError(
-                            "revision_conflict",
-                            "Configuration changed before maintenance ownership",
+                            "operation_conflict", "Prepared operation has different input"
                         )
-                    self._marker(existing, allow_start=True)
-                return self.summary(existing)
-            current = capture.read(self.layout, "published" if publish else "draft")
-            if current != expected:
-                raise ConfigError("revision_conflict", "Configuration changed after preview; retry")
-            if current["pending"]:
-                raise ConfigError("operation_conflict", "Finish the pending configuration apply")
-            target = validate(target)
-            draft = target["document"]
-            if publish and retain_draft:
-                conflicts = []
-                draft = reconcile(
-                    current["published"],
-                    target["document"],
-                    current["draft"],
-                    path="document",
-                    prefer="workspace" if prefer == "source" else "source",
-                    conflicts=conflicts,
-                )
-                if conflicts and prefer is None:
+                    if existing["phase"] in ("prepared", "staged"):
+                        marker = self.state.read("maintenance.json")
+                        if (
+                            marker is None
+                            and capture.read(self.layout, "published" if publish else "draft")
+                            != expected
+                        ):
+                            raise ConfigError(
+                                "revision_conflict",
+                                "Configuration changed before maintenance ownership",
+                            )
+                        self._marker(existing, allow_start=True)
+                    return self.summary(existing)
+                current = capture.read(self.layout, "published" if publish else "draft")
+                if current != expected:
                     raise ConfigError(
-                        "draft_conflict",
-                        "Deployment conflicts with unpublished edits",
-                        details={"conflicts": conflicts},
+                        "revision_conflict", "Configuration changed after preview; retry"
                     )
-                draft = validate({**target, "document": draft})["document"]
-            record = {
-                "id": operation,
-                "phase": "prepared",
-                "before": current,
-                "target": target,
-                "target_digest": digest(target),
-                "draft": draft,
-                "publish": publish,
-                "retain_draft": retain_draft,
-                "application": str(self.layout.application),
-            }
-            self._marker(record, allow_start=True)
-            self.save(record)
-            return self.summary(record)
+                if current["pending"]:
+                    raise ConfigError(
+                        "operation_conflict", "Finish the pending configuration apply"
+                    )
+                target = validate(target)
+                draft = target["document"]
+                if publish and retain_draft:
+                    conflicts = []
+                    draft = reconcile(
+                        current["published"],
+                        target["document"],
+                        current["draft"],
+                        path="document",
+                        prefer="workspace" if prefer == "source" else "source",
+                        conflicts=conflicts,
+                    )
+                    if conflicts and prefer is None:
+                        raise ConfigError(
+                            "draft_conflict",
+                            "Deployment conflicts with unpublished edits",
+                            details={"conflicts": conflicts},
+                        )
+                    draft = validate({**target, "document": draft})["document"]
+                record = {
+                    "id": operation,
+                    "phase": "prepared",
+                    "before": current,
+                    "target": target,
+                    "target_digest": digest(target),
+                    "draft": draft,
+                    "publish": publish,
+                    "retain_draft": retain_draft,
+                    "application": str(self.layout.application),
+                }
+                self._marker(record, allow_start=True)
+                self.save(record)
+                return self.summary(record)
+        finally:
+            restore_runtime_tree(self.root)
 
     @staticmethod
     def summary(record):

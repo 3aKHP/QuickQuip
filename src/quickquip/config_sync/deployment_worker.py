@@ -8,7 +8,7 @@ import sys
 
 from quickquip.common.fs_durability import durable_write
 from quickquip.config_sync.installation import Installation
-from quickquip.config_sync.host_files import return_ownership
+from quickquip.config_sync.host_files import restore_runtime_tree, return_ownership
 from quickquip.config_sync.layout import Layout
 from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.inventory import body
@@ -16,6 +16,13 @@ from quickquip.configuration.inventory import body
 
 def execute(root, application_release, action, operation, release=None, target_digest=None):
     installation = Installation(root, release=application_release)
+    try:
+        return _execute_stage(installation, root, action, operation, release, target_digest)
+    finally:
+        restore_runtime_tree(installation.root)
+
+
+def _execute_stage(installation, root, action, operation, release=None, target_digest=None):
     if action == "bind-deployment":
         if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{12}", release or ""):
             raise ConfigError("invalid_field", "Invalid deployment release")

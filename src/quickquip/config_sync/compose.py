@@ -338,6 +338,8 @@ else:
                 "run",
                 "--rm",
                 "-i",
+                "--network",
+                "none",
                 "--entrypoint",
                 "python",
                 "-e",

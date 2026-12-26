@@ -439,6 +439,8 @@ def test_compose_call_passes_root_user_when_sync_uid_present(tmp_path):
     controller.runner = fake_runner
     assert controller.call("inspect", {"operation": "a" * 32}) == {"phase": "confirmed"}
     cmd = captured[0]
+    assert "--network" in cmd
+    assert cmd[cmd.index("--network") + 1] == "none"
     assert "--user" in cmd
     assert cmd[cmd.index("--user") + 1] == "0:0"
     assert "QUICKQUIP_SYNC_UID=1000" in cmd
@@ -519,3 +521,80 @@ def test_two_domain_ownership_preserves_runtime_dirs_and_restores_host_files(tmp
     assert chowns[str((root / "data/rule_switch.json").resolve())] == (10001, 10001)
     managed_sched = str((root / "config/managed/scheduled_messages.json").resolve())
     assert chowns[managed_sched] == (10002, 10002)
+
+
+def test_restore_runtime_tree_chowns_locks_and_wal_without_following_symlinks(
+    tmp_path, monkeypatch
+):
+    from quickquip.config_sync.host_files import restore_runtime_tree
+
+    root = tmp_path / "proj"
+    data_dir = root / "data"
+    managed_dir = root / "config/managed"
+    sync_dir = data_dir / "config-sync"
+    svc_dir = data_dir / "qqconf/services"
+    sync_dir.mkdir(parents=True)
+    svc_dir.mkdir(parents=True)
+    managed_dir.mkdir(parents=True)
+
+    for rel in (
+        "data/config-sync/write.lock",
+        "data/config-sync/maintenance.json",
+        "data/qqconf/services/bot.lock",
+        "data/qqconf/services/web.lock",
+        "data/config_runtime.db-wal",
+        "config/managed/config.db-wal",
+    ):
+        (root / rel).write_bytes(b"x")
+
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"secret")
+    (data_dir / "config-sync/identity.json").symlink_to(outside)
+
+    real_stat = os.stat
+    data_key = str(data_dir.resolve())
+    managed_key = str(managed_dir.resolve())
+
+    class FakeStat:
+        def __init__(self, base, uid, gid):
+            self._base = base
+            self.st_uid = uid
+            self.st_gid = gid
+
+        def __getattr__(self, name):
+            return getattr(self._base, name)
+
+    def fake_stat(path, *args, **kwargs):
+        res = real_stat(path, *args, **kwargs)
+        p = str(path)
+        if p == data_key:
+            return FakeStat(res, 10001, 10001)
+        if p == managed_key:
+            return FakeStat(res, 10002, 10002)
+        return res
+
+    monkeypatch.setenv("QUICKQUIP_SYNC_UID", "1000")
+    monkeypatch.setenv("QUICKQUIP_SYNC_GID", "1000")
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr("pathlib.Path.stat", lambda self, *a, **kw: fake_stat(self, *a, **kw))
+
+    chowns = {}
+
+    def record_chown(path, uid, gid, **kwargs):
+        chowns[str(path)] = (uid, gid, kwargs.get("follow_symlinks"))
+
+    monkeypatch.setattr(os, "chown", record_chown, raising=False)
+    restore_runtime_tree(root)
+
+    for rel in (
+        "data/config-sync/write.lock",
+        "data/config-sync/maintenance.json",
+        "data/qqconf/services/bot.lock",
+        "data/qqconf/services/web.lock",
+        "data/config_runtime.db-wal",
+    ):
+        assert chowns[str(root / rel)] == (10001, 10001, False)
+    assert chowns[str(root / "config/managed/config.db-wal")] == (10002, 10002, False)
+    assert str(root / "data/config-sync/identity.json") not in chowns
+    assert str(outside) not in chowns

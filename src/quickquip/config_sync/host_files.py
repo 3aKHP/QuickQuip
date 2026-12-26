@@ -50,6 +50,43 @@ def runtime_owner_for(root: Path, path: Path) -> tuple[int, int] | None:
 def return_ownership(path, *, root: Path | None = None):
     if os.name != "posix" or getattr(os, "geteuid", lambda: 1)() != 0:
         return
-    owner = runtime_owner_for(root, Path(path)) if root is not None else sync_owner()
-    if owner is not None:
-        os.chown(path, owner[0], owner[1])
+    target = Path(path)
+    if target.is_symlink() or not target.exists():
+        return
+    owner = runtime_owner_for(root, target) if root is not None else sync_owner()
+    if owner is None:
+        return
+    try:
+        os.chown(target, owner[0], owner[1], follow_symlinks=False)
+    except TypeError:
+        os.chown(target, owner[0], owner[1])
+
+
+def restore_runtime_tree(root: Path) -> None:
+    """Restore runtime ownership on locks, markers, and SQLite WAL/SHM/journal files.
+
+    Runs as a no-op outside root POSIX contexts and never follows symlinks.
+    """
+    if os.name != "posix" or getattr(os, "geteuid", lambda: 1)() != 0:
+        return
+    root_path = Path(root)
+    db_suffixes = ("", "-wal", "-shm", "-journal")
+    targets = [
+        root_path / "data/config-sync",
+        root_path / "data/config-sync/write.lock",
+        root_path / "data/config-sync/maintenance.json",
+        root_path / "data/config-sync/identity.json",
+        root_path / "data/qqconf",
+        root_path / "data/qqconf/services",
+        root_path / "config/managed/scheduled_messages.json.lock",
+    ]
+    for role in ("bot", "web"):
+        for suffix in ("lock", "json"):
+            targets.append(root_path / f"data/qqconf/services/{role}.{suffix}")
+    for base in (root_path / "data/config_runtime.db", root_path / "config/managed/config.db"):
+        for ext in db_suffixes:
+            targets.append(Path(str(base) + ext))
+    for target in targets:
+        if target.is_symlink() or not target.exists():
+            continue
+        return_ownership(target, root=root_path)
