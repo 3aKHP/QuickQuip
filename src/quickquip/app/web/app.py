@@ -39,7 +39,7 @@ from quickquip.app.web.routes import (
     llm_configuration,
     environment,
 )
-from quickquip.app.web.settings import load_web_env
+from quickquip.app.web.settings import get_web_admin_allowed_hosts, load_web_env
 from quickquip.common.env import PROJECT_ROOT
 
 _DIST = PROJECT_ROOT / "frontend" / "dist"
@@ -95,6 +95,7 @@ async def _send_json_error(send, status_code: int, detail: str) -> None:
         (b"content-type", b"application/json; charset=utf-8"),
         (b"content-length", str(len(body)).encode("ascii")),
         (b"connection", b"close"),
+        (b"cache-control", b"no-store"),
         *(
             (name.lower().encode("ascii"), value.encode("ascii"))
             for name, value in _SECURITY_HEADERS.items()
@@ -102,6 +103,108 @@ async def _send_json_error(send, status_code: int, detail: str) -> None:
     ]
     await send({"type": "http.response.start", "status": status_code, "headers": headers})
     await send({"type": "http.response.body", "body": body})
+
+
+def _parse_host_header(raw_host: str) -> str | None:
+    """Validate and extract a lowercased hostname (without port) from HTTP Host."""
+    value = raw_host.strip()
+    forbidden = (" ", "\t", "\r", "\n", "\x00", "/", "\\", "?", "#", "@")
+    if not value or any(ch in value for ch in forbidden):
+        return None
+    if value.startswith("["):
+        end = value.find("]")
+        if end <= 1:
+            return None
+        hostname = value[: end + 1].lower()
+        rest = value[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port_text = rest[1:]
+            if not port_text or not port_text.isascii() or not port_text.isdigit():
+                return None
+            port = int(port_text)
+            if port < 1 or port > 65535:
+                return None
+        return hostname
+    if ":" in value:
+        parts = value.split(":")
+        if len(parts) != 2:
+            return None
+        hostname, port_text = parts
+        if not hostname or not port_text or not port_text.isascii() or not port_text.isdigit():
+            return None
+        port = int(port_text)
+        if port < 1 or port > 65535:
+            return None
+        return hostname.lower()
+    return value.lower()
+
+
+def _is_host_allowed(hostname: str, allowed_hosts: tuple[str, ...]) -> bool:
+    is_bracketed = hostname.startswith("[") and hostname.endswith("]")
+    unbracketed = hostname[1:-1] if is_bracketed else hostname
+    for raw_pattern in allowed_hosts:
+        pattern = raw_pattern.strip().lower()
+        if not pattern:
+            continue
+        if pattern == "*":
+            return True
+        if pattern.startswith("*."):
+            suffix = pattern[1:]
+            if hostname.endswith(suffix) and len(hostname) > len(suffix):
+                return True
+            continue
+        pattern_unbracketed = (
+            pattern[1:-1] if pattern.startswith("[") and pattern.endswith("]") else pattern
+        )
+        if hostname == pattern or unbracketed == pattern_unbracketed:
+            return True
+    return False
+
+
+class AllowedHostMiddleware:
+    """Pure ASGI middleware rejecting invalid or untrusted Host headers (DNS rebinding defense)."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        scope_type = scope.get("type")
+        if scope_type not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+
+        host_headers = [
+            value for key, value in (scope.get("headers") or ()) if key.lower() == b"host"
+        ]
+        if len(host_headers) != 1:
+            await self._reject(scope_type, send)
+            return
+
+        try:
+            raw_host = host_headers[0].decode("latin-1")
+        except UnicodeDecodeError:
+            await self._reject(scope_type, send)
+            return
+
+        hostname = _parse_host_header(raw_host)
+        if hostname is None or not _is_host_allowed(hostname, get_web_admin_allowed_hosts()):
+            await self._reject(scope_type, send)
+            return
+
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _reject(scope_type: str, send) -> None:
+        if scope_type == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        await _send_json_error(send, 400, "Invalid Host header")
+
+
+def _register_allowed_hosts(app: FastAPI) -> None:
+    app.add_middleware(AllowedHostMiddleware)
 
 
 class RequestBodyLimitMiddleware:
@@ -199,6 +302,9 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
+        path = scope.get("path", "")
+        is_api = path == "/ops/api" or path.startswith("/ops/api/")
+
         async def send_wrapper(message):
             if message.get("type") == "http.response.start":
                 headers = list(message.get("headers") or ())
@@ -207,6 +313,8 @@ class SecurityHeadersMiddleware:
                     key = name.lower().encode("ascii")
                     if key not in existing:
                         headers.append((key, value.encode("ascii")))
+                if is_api and b"cache-control" not in existing:
+                    headers.append((b"cache-control", b"no-store"))
                 message = {**message, "headers": headers}
             await send(message)
 
@@ -247,6 +355,7 @@ def create_app() -> FastAPI:
 
     _register_security_headers(app)
     app.add_middleware(RequestBodyLimitMiddleware)
+    _register_allowed_hosts(app)
 
     app.include_router(auth.router, prefix="/ops/api")
     app.include_router(

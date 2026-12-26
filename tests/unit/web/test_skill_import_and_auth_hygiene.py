@@ -583,6 +583,9 @@ def test_password_rotation_and_legacy_empty_fingerprint_invalidate_session(auth_
 
 def test_session_store_migrates_legacy_table_and_readonly_skips_writes(tmp_path):
     db_path = tmp_path / "legacy.db"
+    import hmac
+
+    session_secret = b"fixed-test-hmac-secret"
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """
@@ -603,7 +606,7 @@ def test_session_store_migrates_legacy_table_and_readonly_skips_writes(tmp_path)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
-                hashlib.sha256(b"expired-id").hexdigest(),
+                hmac.new(session_secret, b"expired-id", hashlib.sha256).hexdigest(),
                 "2020-01-01T00:00:00+00:00",
                 "2020-01-01T01:00:00+00:00",
                 "2020-01-01T00:00:00+00:00",
@@ -611,7 +614,7 @@ def test_session_store_migrates_legacy_table_and_readonly_skips_writes(tmp_path)
                 "pytest",
             ),
         )
-    store = WebAdminSessionStore(db_path)
+    store = WebAdminSessionStore(db_path, secret=session_secret)
     # Expired row is still present after readonly query (no purge_expired_sessions!)
     row = store.get_session_readonly("expired-id")
     assert row is not None
@@ -942,7 +945,7 @@ def full_app(monkeypatch):
 
 
 def test_body_limit_login_and_default_api_content_length(full_app):
-    with TestClient(full_app) as client:
+    with TestClient(full_app, base_url="http://localhost") as client:
         # /ops/api/auth/login > 64 KiB -> 413
         big_login = b"a" * (64 * 1024 + 1)
         res = client.post(
@@ -982,7 +985,7 @@ def test_body_limit_login_and_default_api_content_length(full_app):
         res_med = client.post(
             "/ops/api/skills/import/inspect",
             content=medium_inspect,
-            headers={"content-type": "application/json", "origin": "http://testserver"},
+            headers={"content-type": "application/json", "origin": "http://localhost"},
         )
         assert res_med.status_code == 401
 
@@ -1030,11 +1033,11 @@ def test_body_limit_chunked_stream_without_content_length(full_app):
         "headers": [
             (b"content-type", b"application/json"),
             (b"transfer-encoding", b"chunked"),
-            (b"origin", b"http://testserver"),
-            (b"host", b"testserver"),
+            (b"origin", b"http://localhost"),
+            (b"host", b"localhost"),
         ],
         "client": ("127.0.0.1", 12345),
-        "server": ("testserver", 80),
+        "server": ("localhost", 80),
     }
 
     asyncio.run(full_app(scope, receive, send))
@@ -1048,9 +1051,9 @@ def test_body_limit_chunked_stream_without_content_length(full_app):
 
     # Non-ASCII latin-1 Content-Length, duplicate CL, and CL+TE conflict -> 400 + Connection: close
     for bad_headers in (
-        [(b"content-length", b"\xb2")],
-        [(b"content-length", b"2"), (b"content-length", b"2")],
-        [(b"content-length", b"2"), (b"transfer-encoding", b"chunked")],
+        [(b"host", b"localhost"), (b"content-length", b"\xb2")],
+        [(b"host", b"localhost"), (b"content-length", b"2"), (b"content-length", b"2")],
+        [(b"host", b"localhost"), (b"content-length", b"2"), (b"transfer-encoding", b"chunked")],
     ):
         err_msgs = []
 

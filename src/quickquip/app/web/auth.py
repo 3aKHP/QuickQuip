@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from quickquip.app.web.client_ip import get_client_ip, is_trusted_proxy_request
 from quickquip.app.web.session_store import WebAdminSessionStore
 from quickquip.app.web.settings import (
     get_web_admin_cookie_secure_mode,
@@ -130,15 +131,28 @@ def _format_dt(value: datetime) -> str:
 
 
 def _get_client_ip(request: Request) -> str:
-    from quickquip.app.web.client_ip import get_client_ip
     return get_client_ip(request)
 
 
 def _request_scheme(request: Request) -> str:
-    forwarded_proto = request.headers.get("x-forwarded-proto", "")
-    if forwarded_proto:
-        return forwarded_proto.split(",")[0].strip()
-    return request.url.scheme
+    if is_trusted_proxy_request(request):
+        headers = request.headers
+        if hasattr(headers, "getlist"):
+            values = headers.getlist("x-forwarded-proto")
+        else:
+            single = headers.get("x-forwarded-proto", "")
+            values = [single] if single else []
+        tokens = [
+            part.strip().lower()
+            for raw in values
+            for part in str(raw).split(",")
+            if part.strip()
+        ]
+        if tokens:
+            candidate = tokens[-1]
+            if candidate in {"http", "https"}:
+                return candidate
+    return request.url.scheme.lower()
 
 
 def _cookie_secure(request: Request) -> bool:
@@ -176,7 +190,7 @@ def _clear_session_cookie(response: Response, request: Request) -> None:
 
 def _expected_origin(request: Request) -> tuple[str, str]:
     scheme = _request_scheme(request)
-    host = request.headers.get("x-forwarded-host", "") or request.headers.get("host", "")
+    host = request.headers.get("host", "").strip()
     if not host:
         host = request.url.netloc
     return scheme, host
@@ -187,7 +201,10 @@ def _origin_matches_request(request: Request, value: str) -> bool:
     if not parsed.scheme or not parsed.netloc:
         return False
     expected_scheme, expected_host = _expected_origin(request)
-    return parsed.scheme == expected_scheme and parsed.netloc == expected_host
+    return (
+        parsed.scheme.lower() == expected_scheme.lower()
+        and parsed.netloc.lower() == expected_host.lower()
+    )
 
 
 def _enforce_same_origin(request: Request) -> None:
