@@ -520,13 +520,19 @@ initialize_configuration() {
             source_config="$(dirname "$source")"
             candidate_config="$Root/releases/$release/config"
             if [ -d "$candidate_config/personas" ]; then
-                mv "$candidate_config/personas" "$candidate_config/.llm-upgrade-personas"
+                mv "$candidate_config/personas" "$candidate_config/.llm-upgrade-personas" 2>/dev/null \
+                    || { [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ] \
+                        && sudo -n mv "$candidate_config/personas" "$candidate_config/.llm-upgrade-personas"; } \
+                    || fail "failed moving candidate personas aside for first migration"
             fi
             if [ -d "$source_config/personas" ]; then
                 copy_configuration_assets personas "$source_config/personas" "$candidate_config/personas"
             fi
             if [ -f "$candidate_config/generation.toml" ]; then
-                mv "$candidate_config/generation.toml" "$candidate_config/.llm-upgrade-generation.toml"
+                mv "$candidate_config/generation.toml" "$candidate_config/.llm-upgrade-generation.toml" 2>/dev/null \
+                    || { [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ] \
+                        && sudo -n mv "$candidate_config/generation.toml" "$candidate_config/.llm-upgrade-generation.toml"; } \
+                    || fail "failed moving candidate generation.toml aside for first migration"
             fi
             if [ -f "$source_config/generation.toml" ]; then
                 copy_configuration_assets file "$source_config/generation.toml" "$candidate_config/generation.toml"
@@ -928,8 +934,6 @@ MutableChmod="D755,F644"
 if [ -n "${QUICKQUIP_APP_GID:-}" ] && [ "$(id -g)" = "${QUICKQUIP_APP_GID}" ]; then
     MutableChmod="D775,F664"
 fi
-TargetAppOwner="$(runtime_app_owner "$Id")"
-DeployOwner="$(id -u):$(id -g)"
 for mutable_dir in config llm_about; do
     if [ -d "$Incoming/tree/$mutable_dir" ]; then
         rsync -ar --chmod="$MutableChmod" --exclude=__pycache__ --exclude='*.pyc' \
@@ -1007,7 +1011,9 @@ elif [ -n "$Prev" ] && [ -f "$Release/src/quickquip/config_sync/rpc.py" ]; then
             "$Release/docker/searxng/settings.yml"
     fi
 fi
-align_mutable_release_ownership "$Id" "$TargetAppOwner"
+if [ "$MigrateStorage" = 1 ] || [ ! -f "$Release/src/quickquip/llm/config_cli.py" ]; then
+    align_mutable_release_ownership "$Id" "$TargetAppOwner"
+fi
 if [ "$MigrateStorage" = 1 ]; then
     ServicesStopped=1
     if [ -n "$Prev" ]; then

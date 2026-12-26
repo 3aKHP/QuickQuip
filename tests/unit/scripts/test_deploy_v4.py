@@ -1541,3 +1541,58 @@ elif args[0] == "inspect":
         for call in worker_calls
     )
 
+
+def test_nonroot_initialize_configuration_aligns_release_config_before_init(deployment):
+    root, inbox, env = deployment
+    old, candidate = _add_config_initializer(deployment)
+    (candidate / "generation.toml").write_text("[image]\nenabled = false\n")
+    (candidate / "personas").mkdir()
+    (candidate / "personas/local.toml").write_text('id="local"\n')
+    (inbox / "tree/llm_about").mkdir()
+    (inbox / "tree/llm_about/vocab.yaml").write_text("entries: []\n")
+
+    bin_dir = Path(env["PATH"].split(os.pathsep)[0])
+    _write_fake_sudo(bin_dir, available=True)
+    docker = bin_dir / "docker"
+    docker.write_text(
+        f"#!{sys.executable}\n"
+        + """
+import json, os, pathlib, sys
+args = sys.argv[1:]
+root = pathlib.Path(os.environ["TEST_ROOT"])
+with (root / "calls").open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+if args[0] == "compose":
+    release = pathlib.Path(args[args.index("-f") + 1]).parents[1].name
+    if "config" in args:
+        if "--images" in args:
+            print("quickquip-app:" + release)
+        elif "--format" in args:
+            print(json.dumps({"services": {
+                "quickquip": {"image": "quickquip-app:" + release, "user": "10001:10001"},
+                "web-admin": {"image": "quickquip-app:" + release, "user": "10001:10001"},
+            }}))
+    elif "ps" in args:
+        print("test-container")
+    elif "logs" in args:
+        print("Bot 123456 connected")
+    elif "exec" in args and "quickquip.llm.config_cli" in args and "status" in args:
+        print(json.dumps({"bot": {"heartbeat_at": 2.0}}))
+elif args[0] == "inspect":
+    print("1970-01-01T00:00:01Z" if "{{.State.StartedAt}}" in args else "true")
+"""
+    )
+    docker.chmod(0o700)
+
+    result = run_deploy(deployment, CONFIG_SYNC="off")
+    assert result.returncode == 0, result.stdout + result.stderr
+    release_config = root / "releases" / NEW / "config"
+    assert (release_config / "llm.toml").read_bytes() == (old / "llm.toml").read_bytes()
+    assert (release_config / ".llm-upgrade-generation.toml").exists()
+    assert (release_config / ".llm-upgrade-personas/local.toml").exists()
+    sudo_calls = (root / "sudo-calls").read_text().splitlines()
+    real_release = os.path.realpath(root / "releases" / NEW)
+    assert f"chown -R 10001:10001 {real_release}/config" in sudo_calls
+    assert f"chown -R 10001:10001 {real_release}/llm_about" in sudo_calls
+
+
