@@ -105,6 +105,41 @@ def clear_traces():
     return {"cleared": count}
 
 
+# ── Chat archive health ──────────────────────────────────────────────────────
+
+
+@router.get("/diagnostics/chat-archive")
+def get_chat_archive_diagnostics():
+    """Report chat archive storage stats merged with cross-process bot write health."""
+    from quickquip.app.message_pipeline import chat_archive
+    from quickquip.chat.archive import read_archive_status_file
+    from quickquip.common.paths import CHAT_ARCHIVE_STATUS_JSON_PATH
+
+    db_stats = chat_archive.stats()
+    runtime = read_archive_status_file(CHAT_ARCHIVE_STATUS_JSON_PATH)
+    if runtime is not None:
+        return {
+            **db_stats,
+            "runtime_status_available": True,
+            "write_degraded": (not db_stats.get("available", False))
+            or bool(runtime["write_degraded"]),
+            "write_failures": int(runtime.get("write_failures", 0)),
+            "consecutive_write_failures": int(runtime.get("consecutive_write_failures", 0)),
+            "recall_write_failures": int(runtime.get("recall_write_failures", 0)),
+            "last_write_error": runtime.get("last_write_error"),
+            "last_write_error_at": runtime.get("last_write_error_at"),
+            "last_write_ok_at": runtime.get("last_write_ok_at"),
+            "runtime_updated_at": runtime.get("updated_at"),
+            "runtime_pid": runtime.get("pid"),
+        }
+    return {
+        **db_stats,
+        "runtime_status_available": False,
+        "runtime_updated_at": None,
+        "runtime_pid": None,
+    }
+
+
 # ── Sample request ───────────────────────────────────────────────────────────
 
 

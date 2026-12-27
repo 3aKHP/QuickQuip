@@ -75,6 +75,7 @@ from quickquip.chat.group_quotes import GroupQuoteStore
 from quickquip.common import sensitive_filter as _sensitive_filter
 from quickquip.common.message_deduper import RecentMessageDeduper
 from quickquip.common.paths import (
+    CHAT_ARCHIVE_STATUS_JSON_PATH,
     CONFIG_GAMES_TOML,
     DATA_DIR,
     OFFLINE_MESSAGES_DB_PATH,
@@ -139,7 +140,7 @@ awakening_state = _get_awakening_state()
 
 # 聊天归档（1.15.2 A 线）：唯一消息归档源，日报/词云/简报/周月报共用；
 # 全群 always-on，永不删除（详见 quickquip.chat.archive 模块契约）。
-chat_archive = ChatArchive()
+chat_archive = ChatArchive(status_path=CHAT_ARCHIVE_STATUS_JSON_PATH)
 # #72：归档之上的同群只读查询门面，LLM 群历史工具经此访问（默认关闭，
 # 群级开关存 llm.db group_history_flags）。
 group_history_service = HistoryQueryService(chat_archive)
