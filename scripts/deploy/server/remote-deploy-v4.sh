@@ -194,7 +194,7 @@ prepare_runtime_dirs() {
     local target_owner="$1" release="$2" deploy_owner data_existed=0
     deploy_owner="$(id -u):$(id -g)"
     [ -d "$Root/data" ] && data_existed=1
-    local dirs=("$Root/data" "$Root/data/config-sync" "$Root/data/environment" "$Root/config/managed")
+    local dirs=("$Root/data" "$Root/data/config-sync" "$Root/data/environment" "$Root/data/host_metrics" "$Root/config/managed")
     local align_dirs=("$Root/data/config-sync" "$Root/data/environment" "$Root/config/managed" "$Root/skills")
     if [ "$data_existed" = 0 ]; then
         align_dirs=("$Root/data" "${align_dirs[@]}")
@@ -215,6 +215,20 @@ prepare_runtime_dirs() {
             fi
         fi
     done
+    if [ -d "$Root/data/host_metrics" ] && [ ! -L "$Root/data/host_metrics" ]; then
+        local hm_owner
+        hm_owner="$(stat -c '%u:%g' "$Root/data/host_metrics" 2>/dev/null || true)"
+        if [ "$hm_owner" != "$deploy_owner" ] && [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
+            sudo -n chown "$deploy_owner" "$Root/data/host_metrics" \
+                || fail "host_metrics directory ownership alignment failed; run: sudo chown $deploy_owner $Root/data/host_metrics"
+        fi
+        if chmod 0755 "$Root/data/host_metrics" 2>/dev/null; then
+            :
+        elif [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ] && sudo -n true 2>/dev/null; then
+            sudo -n chmod 0755 "$Root/data/host_metrics" \
+                || fail "failed setting mode 0755 on $Root/data/host_metrics; run: sudo chmod 0755 $Root/data/host_metrics"
+        fi
+    fi
     ensure_shared_skills_dir
     for dir in "$Root/data/config-sync" "$Root/data/environment"; do
         if [ -d "$dir" ] && [ ! -L "$dir" ]; then
@@ -241,6 +255,20 @@ prepare_runtime_dirs() {
             sudo -n chmod 2770 "$Root/data/config-sync" "$Root/data/environment" \
                 || fail "shared coordination directory mode alignment failed; run: sudo chmod 2770 $Root/data/config-sync $Root/data/environment"
             step "aligned runtime directory ownership to $target_owner"
+        fi
+        local target_uid="${target_owner%%:*}" tightened=() dir_uid dir_mode
+        for dir in "$Root/data" "$Root/config/managed"; do
+            [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+            dir_uid="$(stat -c '%u' "$dir" 2>/dev/null || true)"
+            dir_mode="$(stat -c '%a' "$dir" 2>/dev/null || true)"
+            if [ "$dir_uid" = "$target_uid" ] && [ -n "$dir_mode" ] && (( (8#$dir_mode & 8#022) != 0 )); then
+                sudo -n chmod go-w "$dir" \
+                    || fail "failed tightening SQLite directory mode on $dir; run: sudo chmod go-w $dir"
+                tightened+=("$dir")
+            fi
+        done
+        if [ "${#tightened[@]}" -gt 0 ]; then
+            step "tightened SQLite directory permissions (go-w): ${tightened[*]}"
         fi
     fi
 }

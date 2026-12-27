@@ -120,6 +120,9 @@ elif args[0] == "inspect":
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert not (tmp_path / "pwn").exists()
+    hm_dir = root / "data" / "host_metrics"
+    assert hm_dir.is_dir()
+    assert (hm_dir.stat().st_mode & 0o777) == 0o755
     # config/ and llm_about/ must NOT share inodes across releases.
     for rel in ("config/admins.toml", "llm_about/vocab.yaml"):
         assert (root / "releases" / new / rel).stat().st_ino != (
@@ -190,6 +193,41 @@ def test_host_metrics_collector_refuses_symlink_dir(tmp_path):
         timeout=10,
     )
     assert result.returncode != 0
+    assert not (outside / "host_metrics.json").exists()
+    assert not (outside / "host_metrics" / "host_metrics.json").exists()
+
+
+def test_host_metrics_collector_writes_isolated_subdir_and_refuses_subdir_symlink(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    result = subprocess.run(
+        [sys.executable, str(HOST_METRICS)],
+        env=dict(os.environ, QUICKQUIP_ROOT=str(root)),
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    target = root / "data" / "host_metrics" / "host_metrics.json"
+    assert target.is_file()
+    assert not (root / "data" / "host_metrics.json").exists()
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    assert payload["schema"] == "quickquip.host-metrics/1"
+
+    # Symlink on host_metrics subdir must also be rejected.
+    outside = tmp_path / "outside2"
+    outside.mkdir()
+    root2 = tmp_path / "root2"
+    (root2 / "data").mkdir(parents=True)
+    (root2 / "data" / "host_metrics").symlink_to(outside, target_is_directory=True)
+    bad = subprocess.run(
+        [sys.executable, str(HOST_METRICS)],
+        env=dict(os.environ, QUICKQUIP_ROOT=str(root2)),
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert bad.returncode != 0
     assert not (outside / "host_metrics.json").exists()
 
 
@@ -270,3 +308,65 @@ def test_cron_check_bot_skips_curl_for_unset_target(tmp_path):
     entries = [json.loads(line) for line in curl_log.read_text(encoding="utf-8").splitlines()]
     assert len(entries) == 1
     assert "only-sendkey" in entries[0]["stdin"]
+
+
+def test_cron_check_bot_notifies_and_recovers_on_storage_degradation(tmp_path):
+    remote = tmp_path / "remote"
+    (remote / "prod").mkdir(parents=True)
+    (remote / "scripts/ops").mkdir(parents=True)
+    (remote / "prod/sendkey.env").write_text("SENDKEY=storage-key\n", encoding="utf-8")
+    state_file = tmp_path / "storage_state"
+    state_file.write_text(
+        "DEGRADED: WAL parent dir data allows group/other write (mode 2775)\n",
+        encoding="utf-8",
+    )
+    check = remote / "scripts/ops/check_bot.sh"
+    check.write_text(
+        "#!/bin/bash\n"
+        'if [ "${1:-status}" = storage ]; then\n'
+        f'    cat "{state_file}"\n'
+        "else\n"
+        "    echo ONLINE\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    check.chmod(0o700)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl_log = tmp_path / "curl.jsonl"
+    curl = bin_dir / "curl"
+    curl.write_text(
+        f"#!{sys.executable}\n"
+        f"import json, sys\n"
+        f"with open({str(curl_log)!r}, 'a', encoding='utf-8') as log:\n"
+        f"    log.write(json.dumps({{'args': sys.argv[1:], 'stdin': sys.stdin.read()}}) + '\\n')\n"
+    )
+    curl.chmod(0o700)
+
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", REMOTE_DIR=str(remote))
+    # First degraded run alerts and creates storage-degraded.flag.
+    r1 = subprocess.run(
+        ["bash", str(CRON_CHECK)], env=env, text=True, capture_output=True, timeout=10
+    )
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    assert (remote / ".deploy/storage-degraded.flag").is_file()
+    entries = [json.loads(line) for line in curl_log.read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 1
+    assert "QuickQuip storage degraded" in entries[0]["stdin"]
+
+    # Second degraded run is deduplicated (no second notification).
+    r2 = subprocess.run(
+        ["bash", str(CRON_CHECK)], env=env, text=True, capture_output=True, timeout=10
+    )
+    assert r2.returncode == 0
+    entries = [json.loads(line) for line in curl_log.read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 1
+
+    # Recovery clears storage-degraded.flag.
+    state_file.write_text("OK\n", encoding="utf-8")
+    r3 = subprocess.run(
+        ["bash", str(CRON_CHECK)], env=env, text=True, capture_output=True, timeout=10
+    )
+    assert r3.returncode == 0
+    assert not (remote / ".deploy/storage-degraded.flag").exists()

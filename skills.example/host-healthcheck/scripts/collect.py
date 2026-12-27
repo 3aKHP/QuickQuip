@@ -2,7 +2,8 @@
 
 L0（零配置默认）：/proc 直读负载/内存/开机时长/CPU（Linux 容器内这些文件
 即宿主机整机值）、cgroup 自身限额用量、data 卷磁盘用量。
-L1：宿主机 cron 采集器写入的 data/host_metrics.json，存在即并入并标注新鲜度。
+L1：宿主机 cron 采集器写入的 data/host_metrics/host_metrics.json（兼容旧位置
+data/host_metrics.json），存在即并入并标注新鲜度。
 L2：部署者只读挂载 /host/proc 时，优先作为 host-proc 视图来源。
 
 文件缺失或非 Linux 平台时对应指标组标 unavailable，其余组不受影响，退出码
@@ -38,7 +39,7 @@ VIEWS = {
     ),
     VIEW_CGROUP: "容器自身的资源限额与用量，仅约束本容器进程，不反映宿主机整机水位。",
     VIEW_HOST_METRICS_FILE: (
-        "宿主机 cron 采集器写入 data/host_metrics.json 的实测数据；status 为 stale "
+        "宿主机 cron 采集器写入 data/host_metrics/host_metrics.json 的实测数据；status 为 stale "
         "或 age_seconds 偏大说明采集器可能已停止。"
     ),
     VIEW_HOST_MOUNT: (
@@ -365,6 +366,16 @@ def _default_data_dir() -> Path:
     return cwd
 
 
+def _default_host_metrics_file(data_dir: Path) -> Path:
+    preferred = data_dir / "host_metrics" / "host_metrics.json"
+    if preferred.is_file():
+        return preferred
+    legacy = data_dir / "host_metrics.json"
+    if legacy.is_file():
+        return legacy
+    return preferred
+
+
 def resolve_config(env: Mapping[str, str]) -> dict:
     data_dir = _default_data_dir()
     return {
@@ -372,7 +383,7 @@ def resolve_config(env: Mapping[str, str]) -> dict:
         "cgroup_root": Path(env.get("QQ_HC_CGROUP_ROOT", DEFAULT_CGROUP_ROOT)),
         "host_proc_root": Path(env.get("QQ_HC_HOST_PROC_ROOT", DEFAULT_HOST_PROC_ROOT)),
         "host_metrics_file": Path(
-            env.get("QQ_HC_HOST_METRICS_FILE", str(data_dir / "host_metrics.json"))
+            env.get("QQ_HC_HOST_METRICS_FILE", str(_default_host_metrics_file(data_dir)))
         ),
         "disk_path": Path(env.get("QQ_HC_DISK_PATH", str(data_dir))),
         "stale_after_seconds": int(

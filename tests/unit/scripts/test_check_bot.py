@@ -308,3 +308,132 @@ def test_sendkey_env_is_never_shell_evaluated(tmp_path):
     ])
     assert status == "UNCONFIGURED"
     assert not pwned.exists()
+
+
+def _run_storage(
+    remote_dir: Path,
+    *,
+    app_uid: int | None = None,
+    app_gid: int | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> str:
+    uid = os.getuid() if app_uid is None else app_uid
+    gid = os.getgid() if app_gid is None else app_gid
+    env = dict(
+        os.environ,
+        REMOTE_DIR=str(remote_dir),
+        QUICKQUIP_STORAGE_APP_UID=str(uid),
+        QUICKQUIP_STORAGE_APP_GID=str(gid),
+    )
+    if extra_env:
+        env.update(extra_env)
+    result = subprocess.run(
+        ["bash", str(CHECK_BOT), "storage"],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout.strip()
+
+
+def _create_sqlite_db(path: Path, *, wal: bool) -> None:
+    import sqlite3
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(f"PRAGMA journal_mode={'WAL' if wal else 'DELETE'}")
+        conn.execute("CREATE TABLE t (x INT)")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_storage_check_ok_and_detects_wal_dir_group_write(tmp_path):
+    remote = tmp_path / "remote"
+    data_dir = remote / "data"
+    _create_sqlite_db(data_dir / "chat_archive.db", wal=True)
+    data_dir.chmod(0o755)
+    assert _run_storage(remote) == "OK"
+
+    # Enabling group-write on WAL parent dir must immediately report DEGRADED.
+    data_dir.chmod(0o775)
+    out = _run_storage(remote)
+    assert out.startswith("DEGRADED:")
+    assert "WAL parent dir data" in out
+
+    # Non-WAL DB (header 01 01) in a g+w dir must not falsely trigger WAL parent dir error.
+    remote_nonwal = tmp_path / "remote_nonwal"
+    nonwal_dir = remote_nonwal / "data"
+    _create_sqlite_db(nonwal_dir / "config_runtime.db", wal=False)
+    nonwal_dir.chmod(0o775)
+    assert _run_storage(remote_nonwal) == "OK"
+
+
+def test_storage_check_detects_cross_uid_sidecars_and_readonly_files(tmp_path):
+    remote = tmp_path / "remote"
+    data_dir = remote / "data"
+    db = data_dir / "chat_archive.db"
+    _create_sqlite_db(db, wal=True)
+    data_dir.chmod(0o755)
+    db.chmod(0o644)
+
+    # Simulate sidecar owned by current UID (e.g. 1000) while expected app UID is 10001.
+    wal = data_dir / "chat_archive.db-wal"
+    wal.write_bytes(b"")
+    wal.chmod(0o644)
+    out = _run_storage(remote, app_uid=10001, app_gid=10001)
+    assert out.startswith("DEGRADED:")
+    assert "chat_archive.db-wal" in out
+
+
+def test_storage_check_detects_archive_status_and_recent_readonly_logs(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    remote = tmp_path / "remote"
+    data_dir = remote / "data"
+    _create_sqlite_db(data_dir / "chat_archive.db", wal=True)
+    data_dir.chmod(0o755)
+
+    # 1) Cross-process chat_archive_status.json degraded
+    status_file = data_dir / "chat_archive_status.json"
+    status_file.write_text(
+        json.dumps(
+            {
+                "schema": "quickquip.chat-archive-status/1",
+                "updated_at": datetime.now(tz=timezone.utc).isoformat(timespec="seconds"),
+                "write_degraded": True,
+                "consecutive_write_failures": 4,
+                "last_write_error": "attempt to write a readonly database",
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = _run_storage(remote)
+    assert out.startswith("DEGRADED:")
+    assert "chat_archive write_degraded" in out
+    status_file.unlink()
+
+    # 2) Recent readonly error in logs (within window) triggers DEGRADED; old log does not.
+    logs_dir = data_dir / "logs"
+    logs_dir.mkdir()
+    now_local = datetime.now()
+    old_local = now_local - timedelta(hours=2)
+    log_file = logs_dir / f"quickquip_{now_local.strftime('%Y-%m-%d')}.log"
+    log_file.write_text(
+        f"{old_local.strftime('%m-%d %H:%M:%S')} [WARNING] logging | chat_archive: "
+        "failed to write message: attempt to write a readonly database\n",
+        encoding="utf-8",
+    )
+    assert _run_storage(remote) == "OK"
+
+    log_file.write_text(
+        f"{now_local.strftime('%m-%d %H:%M:%S')} [WARNING] logging | chat_archive: "
+        "failed to write message: attempt to write a readonly database\n",
+        encoding="utf-8",
+    )
+    out_log = _run_storage(remote)
+    assert out_log.startswith("DEGRADED:")
+    assert "recent readonly SQLite errors" in out_log

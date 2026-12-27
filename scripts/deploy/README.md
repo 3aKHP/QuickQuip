@@ -73,7 +73,7 @@ Host quickquip-prod
 
 每次构建生成的发行版都会携带唯一版本标识，格式为 `pyproject.toml` 版本号加服务端镜像构建完成时的 UTC 时间戳（例如 `1.15.3-dev.2+build.20260909.065235`），并打印在事务日志的 `image built` 与 `release complete` 行中；若你维护有私有运维台账，可在 `remote-deploy-v4.sh` 标注的 `$VersionId` 位置接入记录。
 
-QQ 账号首次登录在外部 OneBot 协议端完成；配置在线状态探针及从本地或服务器 `cron` 执行巡检见[Bot 巡检指南](../ops/README.md)。如需为 `host-healthcheck` Skill 补充宿主机进程数、全盘容量与硬件温度，可按 `scripts/ops/host_metrics_collector.py` 文件头注释配置宿主机定时任务，每分钟原子更新 `<root>/data/host_metrics.json` 供容器通过 `data/` 挂载读取。
+QQ 账号首次登录在外部 OneBot 协议端完成；配置在线状态探针及从本地或服务器 `cron` 执行巡检见[Bot 巡检指南](../ops/README.md)。如需为 `host-healthcheck` Skill 补充宿主机进程数、全盘容量与硬件温度，可按 `scripts/ops/host_metrics_collector.py` 文件头注释配置宿主机定时任务，每分钟原子更新 `<root>/data/host_metrics/host_metrics.json`（独立子目录归宿主机运维用户所有，`<root>/data/` 与 `<root>/config/managed/` 根目录保持无组写权限）供容器通过 `data/` 挂载读取。
 
 ### 共享 Skill 目录
 
