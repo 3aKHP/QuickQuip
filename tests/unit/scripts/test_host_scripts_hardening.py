@@ -123,6 +123,10 @@ elif args[0] == "inspect":
     hm_dir = root / "data" / "host_metrics"
     assert hm_dir.is_dir()
     assert (hm_dir.stat().st_mode & 0o777) == 0o755
+    # Freshly created data/, config/, and config/managed/ must be 0755 (not 0700 under umask 077).
+    assert ((root / "data").stat().st_mode & 0o777) == 0o755
+    assert ((root / "config").stat().st_mode & 0o777) == 0o755
+    assert ((root / "config" / "managed").stat().st_mode & 0o777) == 0o755
     # config/ and llm_about/ must NOT share inodes across releases.
     for rel in ("config/admins.toml", "llm_about/vocab.yaml"):
         assert (root / "releases" / new / rel).stat().st_ino != (
@@ -133,6 +137,38 @@ elif args[0] == "inspect":
     stop_idx = next(i for i, c in enumerate(calls) if "stop" in c and old in " ".join(c))
     up_idx = next(i for i, c in enumerate(calls) if "up" in c and new in " ".join(c))
     assert stop_idx < up_idx
+
+
+def test_remote_deploy_tightens_existing_group_writable_sqlite_dirs(tmp_path):
+    """Pre-existing 0775 data/ and config/managed/ must lose group/other write even on same-UID."""
+    root = tmp_path / "server"
+    (root / "data").mkdir(parents=True)
+    (root / "config" / "managed").mkdir(parents=True)
+    (root / "data").chmod(0o775)
+    (root / "config" / "managed").chmod(0o775)
+    (root / "skills").mkdir()
+    uid, gid = os.getuid(), os.getgid()
+    script_text = DEPLOY_SH.read_text(encoding="utf-8")
+    body = script_text.split("prepare_runtime_dirs() {", 1)[1].split(
+        "\ncleanup_root_socket_volumes() {", 1
+    )[0]
+    harness = (
+        "set -euo pipefail\n"
+        "umask 077\n"
+        f"Root={str(root)!r}\n"
+        "OriginalCurrent=''\n"
+        "step() { echo \"$*\"; }\n"
+        "fail() { echo \"FAIL: $*\" >&2; exit 1; }\n"
+        "compose_mounts_target() { return 1; }\n"
+        "ensure_shared_skills_dir() { mkdir -p \"$Root/skills\"; }\n"
+        f"prepare_runtime_dirs() {{{body}\n"
+        f"prepare_runtime_dirs '{uid}:{gid}' 'rel1'\n"
+    )
+    proc = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ((root / "data").stat().st_mode & 0o022) == 0
+    assert ((root / "config" / "managed").stat().st_mode & 0o022) == 0
+    assert ((root / "data" / "host_metrics").stat().st_mode & 0o777) == 0o755
 
 
 def test_cron_check_bot_uses_pure_parser_curl_config_and_private_flag(tmp_path):
