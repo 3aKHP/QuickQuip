@@ -177,6 +177,7 @@ _notify() {
 STATE_DIR="$REMOTE_DIR/.deploy"
 if mkdir -p -m 700 "$STATE_DIR" 2>/dev/null && [ -w "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ]; then
     FLAG_FILE="$STATE_DIR/bot-offline.flag"
+    STORAGE_FLAG_FILE="$STATE_DIR/storage-degraded.flag"
     LOG_FILE="$STATE_DIR/bot-check.log"
 else
     RUNTIME_FALLBACK="${XDG_RUNTIME_DIR:-${HOME:-/tmp}/.cache/quickquip-ops-$(id -u)}"
@@ -186,6 +187,7 @@ else
         exit 1
     fi
     FLAG_FILE="$RUNTIME_FALLBACK/quickquip_bot_offline_flag"
+    STORAGE_FLAG_FILE="$RUNTIME_FALLBACK/quickquip_storage_degraded_flag"
     LOG_FILE="$RUNTIME_FALLBACK/quickquip_bot_check.log"
 fi
 
@@ -213,5 +215,28 @@ case "$STATUS" in
         ;;
     *)
         log "Status check inconclusive: $STATUS"
+        ;;
+esac
+
+STORAGE_STATUS=$(REMOTE_DIR="$REMOTE_DIR" bash "$REMOTE_DIR/scripts/ops/check_bot.sh" storage 2>/dev/null || echo UNKNOWN)
+log "storage=$STORAGE_STATUS"
+
+case "$STORAGE_STATUS" in
+    OK)
+        if [ -f "$STORAGE_FLAG_FILE" ]; then
+            rm -f "$STORAGE_FLAG_FILE"
+            log "Storage health recovered"
+        fi
+        ;;
+    DEGRADED*)
+        if [ ! -f "$STORAGE_FLAG_FILE" ]; then
+            _notify "QuickQuip storage degraded" "$STORAGE_STATUS ($(date '+%Y-%m-%d %H:%M:%S'))"
+            : > "$STORAGE_FLAG_FILE"
+            chmod 600 "$STORAGE_FLAG_FILE" 2>/dev/null || true
+            log "Storage degraded, notification sent"
+        fi
+        ;;
+    *)
+        log "Storage check inconclusive: $STORAGE_STATUS"
         ;;
 esac

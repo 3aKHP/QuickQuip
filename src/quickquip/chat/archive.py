@@ -23,7 +23,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sqlite3
+import threading
 import uuid
 from collections.abc import Iterable
 from datetime import datetime, timezone
@@ -31,9 +33,35 @@ from enum import Enum
 from pathlib import Path
 from time import monotonic, time
 
-from quickquip.common.paths import CHAT_ARCHIVE_DB_PATH
+from quickquip.common.fs_durability import durable_write
+from quickquip.common.paths import CHAT_ARCHIVE_DB_PATH, CHAT_ARCHIVE_STATUS_JSON_PATH
 
 logger = logging.getLogger(__name__)
+
+CHAT_ARCHIVE_STATUS_SCHEMA = "quickquip.chat-archive-status/1"
+_FAILURE_STATUS_FLUSH_INTERVAL_S = 5.0
+_HEALTHY_STATUS_FLUSH_INTERVAL_S = 60.0
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(tz=timezone.utc).isoformat(timespec="seconds")
+
+
+def read_archive_status_file(
+    status_path: str | Path = CHAT_ARCHIVE_STATUS_JSON_PATH,
+) -> dict | None:
+    """读取 Bot 进程落盘的归档写入健康快照；缺失或损坏时返回 None。"""
+    path = Path(status_path)
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not isinstance(data.get("write_degraded"), bool):
+        return None
+    return data
 
 
 class RecordResult(str, Enum):
@@ -70,20 +98,108 @@ class ChatArchive:
     Bot 与 Web Admin 并发首启动无迁移竞态。
     """
 
-    def __init__(self, db_path: str | Path = CHAT_ARCHIVE_DB_PATH):
+    def __init__(
+        self,
+        db_path: str | Path = CHAT_ARCHIVE_DB_PATH,
+        *,
+        status_path: str | Path | None = None,
+    ):
         self.db_path = Path(db_path)
+        self.status_path = Path(status_path) if status_path is not None else None
+        self._status_lock = threading.Lock()
         self._unavailable = False
         self._retry_init_after: float = 0.0
         self._dropped_since_unavailable = 0
+        self._write_failures = 0
+        self._consecutive_write_failures = 0
         # 撤回旁表写失败计数（#72 KHPilot NIT）：撤回屏蔽失效是隐私相关
         # 降级，静默不可观测不行——stats() 暴露给巡检。
         self._recall_write_failures = 0
+        self._last_write_error: str | None = None
+        self._last_write_error_at: str | None = None
+        self._last_write_ok_at: str | None = None
+        self._last_status_flush_monotonic: float = 0.0
+        self._has_written_status = False
+        self._status_write_warned = False
         self._archive_uuid: str = ""
         try:
             self._init_db()
         except sqlite3.Error as exc:
             logger.error("ChatArchive 数据库初始化失败 (%s)：%s", self.db_path, exc)
             self._unavailable = True
+            self._last_write_error = str(exc)
+            self._last_write_error_at = _utc_now_iso()
+
+    def _build_runtime_status_locked(self) -> dict:
+        return {
+            "schema": CHAT_ARCHIVE_STATUS_SCHEMA,
+            "updated_at": _utc_now_iso(),
+            "pid": os.getpid(),
+            "db_path": str(self.db_path),
+            "unavailable": self._unavailable,
+            "write_degraded": self._unavailable or self._consecutive_write_failures > 0,
+            "write_failures": self._write_failures,
+            "consecutive_write_failures": self._consecutive_write_failures,
+            "recall_write_failures": self._recall_write_failures,
+            "dropped_since_unavailable": self._dropped_since_unavailable,
+            "last_write_error": self._last_write_error,
+            "last_write_error_at": self._last_write_error_at,
+            "last_write_ok_at": self._last_write_ok_at,
+        }
+
+    def _flush_status_locked(self, now: float) -> None:
+        if self.status_path is None:
+            return
+        payload = self._build_runtime_status_locked()
+        encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        try:
+            durable_write(self.status_path, encoded, mode=0o644)
+            self._last_status_flush_monotonic = now
+            self._has_written_status = True
+            self._status_write_warned = False
+        except OSError as exc:
+            if not self._status_write_warned:
+                self._status_write_warned = True
+                logger.warning(
+                    "chat_archive: failed to write status file %s: %s",
+                    self.status_path,
+                    exc,
+                )
+
+    def _record_write_success(self) -> None:
+        now = monotonic()
+        with self._status_lock:
+            was_degraded = self._consecutive_write_failures > 0
+            self._consecutive_write_failures = 0
+            self._last_write_ok_at = _utc_now_iso()
+            should_flush = (
+                was_degraded
+                or not self._has_written_status
+                or (now - self._last_status_flush_monotonic) >= _HEALTHY_STATUS_FLUSH_INTERVAL_S
+            )
+            if should_flush:
+                self._flush_status_locked(now)
+
+    def _record_write_failure(self, error_text: str, *, is_recall: bool = False) -> None:
+        now = monotonic()
+        with self._status_lock:
+            was_healthy = self._consecutive_write_failures == 0
+            error_changed = self._last_write_error != error_text
+            if is_recall:
+                self._recall_write_failures += 1
+            else:
+                self._write_failures += 1
+            self._consecutive_write_failures += 1
+            self._last_write_error = error_text
+            self._last_write_error_at = _utc_now_iso()
+            should_flush = (
+                was_healthy
+                or error_changed
+                or not self._has_written_status
+                or (now - self._last_status_flush_monotonic) >= _FAILURE_STATUS_FLUSH_INTERVAL_S
+            )
+            if should_flush:
+                self._flush_status_locked(now)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
@@ -195,7 +311,10 @@ class ChatArchive:
         if self._unavailable:
             self._maybe_retry_init()
             if self._unavailable:
-                self._recall_write_failures += 1
+                self._record_write_failure(
+                    self._last_write_error or "archive database unavailable",
+                    is_recall=True,
+                )
                 return False
         try:
             conn = self._connect()
@@ -209,11 +328,12 @@ class ChatArchive:
                     (gid, mid, time()),
                 )
                 conn.commit()
+                self._record_write_success()
                 return cursor.rowcount > 0
             finally:
                 conn.close()
         except sqlite3.Error as exc:
-            self._recall_write_failures += 1
+            self._record_write_failure(str(exc), is_recall=True)
             logger.warning(
                 "chat_archive: failed to record recall for group %s: %s", gid, exc
             )
@@ -276,6 +396,10 @@ class ChatArchive:
             self._maybe_retry_init()
             if self._unavailable:
                 self._dropped_since_unavailable += 1
+                self._record_write_failure(
+                    self._last_write_error or "archive database unavailable",
+                    is_recall=False,
+                )
                 return RecordResult.FAILED
         gid = _safe_group_id(group_id)
         ts_val = ts if ts is not None else time()
@@ -324,6 +448,7 @@ class ChatArchive:
                     )
                     backfilled = update_cursor.rowcount > 0
                 conn.commit()
+                self._record_write_success()
                 if inserted:
                     return RecordResult.INSERTED
                 if backfilled:
@@ -332,6 +457,7 @@ class ChatArchive:
             finally:
                 conn.close()
         except sqlite3.Error as exc:
+            self._record_write_failure(str(exc), is_recall=False)
             logger.warning(
                 "chat_archive: failed to write message for group %s: %s", gid, exc
             )
@@ -463,9 +589,19 @@ class ChatArchive:
             conn.close()
 
     def stats(self) -> dict:
-        """归档规模概览（Admin/巡检用）：总条数、群数、字节量。"""
+        """归档规模与写入健康概览（Admin/巡检用）。"""
+        with self._status_lock:
+            write_health = {
+                "write_degraded": self._unavailable or self._consecutive_write_failures > 0,
+                "write_failures": self._write_failures,
+                "consecutive_write_failures": self._consecutive_write_failures,
+                "recall_write_failures": self._recall_write_failures,
+                "last_write_error": self._last_write_error,
+                "last_write_error_at": self._last_write_error_at,
+                "last_write_ok_at": self._last_write_ok_at,
+            }
         if self._unavailable:
-            return {"available": False}
+            return {"available": False, **write_health}
         conn = self._connect()
         try:
             total = conn.execute("SELECT COUNT(*) AS n FROM archive_messages").fetchone()["n"]
@@ -476,9 +612,9 @@ class ChatArchive:
                 "available": True,
                 "messages": total,
                 "groups": groups,
-                "recall_write_failures": self._recall_write_failures,
+                **write_health,
             }
         except sqlite3.Error:
-            return {"available": False}
+            return {"available": False, **{**write_health, "write_degraded": True}}
         finally:
             conn.close()

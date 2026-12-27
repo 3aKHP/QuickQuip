@@ -2,11 +2,13 @@
 from contextlib import closing
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
 import sqlite3
 import tempfile
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -15,23 +17,74 @@ def _connect_ro(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5.0)
 
 
+def _same_owner_uid(path: Path) -> bool:
+    if not hasattr(os, 'geteuid'):
+        return True
+    try:
+        return os.geteuid() == path.stat().st_uid
+    except OSError:
+        return False
+
+
+def _query_ro_snapshot(path: Path, query: str) -> list[tuple]:
+    """Read a consistent SQLite/WAL snapshot in a temp dir without touching source sidecars."""
+    sources = (path, Path(str(path) + '-wal'), Path(str(path) + '-journal'))
+
+    def versions() -> list[tuple[int, int, int] | None]:
+        state: list[tuple[int, int, int] | None] = []
+        for source in sources:
+            try:
+                info = source.lstat()
+            except FileNotFoundError:
+                state.append(None)
+                continue
+            if source.is_symlink():
+                raise sqlite3.OperationalError(f'symlink not allowed: {source}')
+            state.append((info.st_ino, info.st_size, info.st_mtime_ns))
+        return state
+
+    with tempfile.TemporaryDirectory(prefix='qq-env-ro-') as tmp_dir:
+        tmp_db = Path(tmp_dir) / path.name
+        copied = False
+        for attempt in range(3):
+            before = versions()
+            if before[0] is None:
+                raise FileNotFoundError(path)
+            try:
+                for source, suffix, entry in zip(sources, ('', '-wal', '-journal'), before):
+                    destination = Path(str(tmp_db) + suffix)
+                    if entry is not None:
+                        shutil.copyfile(source, destination)
+                    else:
+                        destination.unlink(missing_ok=True)
+            except FileNotFoundError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.02)
+                continue
+            if versions() == before:
+                copied = True
+                break
+            time.sleep(0.02)
+        if not copied:
+            raise sqlite3.OperationalError('database changed during snapshot copy')
+        with closing(sqlite3.connect(tmp_db, timeout=5.0)) as connection:
+            connection.execute('PRAGMA busy_timeout = 5000')
+            connection.execute('PRAGMA query_only = ON')
+            return connection.execute(query).fetchall()
+
+
 def _query_ro(path: Path, query: str) -> list[tuple]:
+    # Never open another UID's WAL database directly: a writable parent dir would
+    # let SQLite create orphaned cross-UID -wal/-shm sidecars on close.
+    if not _same_owner_uid(path):
+        return _query_ro_snapshot(path, query)
     try:
         with closing(_connect_ro(path)) as connection:
             connection.execute('PRAGMA busy_timeout = 5000')
             return connection.execute(query).fetchall()
     except sqlite3.OperationalError:
-        # Cross-UID readers cannot create WAL -shm files in another UID's directory.
-        with tempfile.TemporaryDirectory(prefix='qq-env-ro-') as tmp_dir:
-            tmp_db = Path(tmp_dir) / path.name
-            shutil.copyfile(path, tmp_db)
-            wal_path = Path(str(path) + '-wal')
-            if wal_path.exists():
-                shutil.copyfile(wal_path, Path(str(tmp_db) + '-wal'))
-            with closing(sqlite3.connect(tmp_db, timeout=5.0)) as connection:
-                connection.execute('PRAGMA busy_timeout = 5000')
-                connection.execute('PRAGMA query_only = ON')
-                return connection.execute(query).fetchall()
+        return _query_ro_snapshot(path, query)
 
 
 def read_llm_documents(root, errors: list | None = None):

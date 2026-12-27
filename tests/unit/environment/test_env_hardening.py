@@ -458,6 +458,35 @@ def test_policy_read_llm_documents_wal_readonly_fallback(tmp_path, monkeypatch):
         conn.close()
 
 
+def test_policy_cross_uid_reads_snapshot_without_opening_live_db(tmp_path, monkeypatch):
+    import sqlite3
+    from quickquip.environment import policy
+
+    root = tmp_path / "project"
+    db_path = root / "config/managed/config.db"
+    db_path.parent.mkdir(parents=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE config_meta (document TEXT)")
+    doc = {"providers": [{"id": "openai", "api_key_env": "OPENAI_API_KEY"}]}
+    conn.execute("INSERT INTO config_meta VALUES (?)", (json.dumps(doc),))
+    conn.commit()
+    conn.close()
+    # Idle WAL DB has no sidecars; cross-UID reader must NOT open live DB directly.
+    assert not (db_path.parent / "config.db-wal").exists()
+    assert not (db_path.parent / "config.db-shm").exists()
+
+    def forbid_direct_connect(path):
+        raise AssertionError("_connect_ro must not be called for cross-UID database")
+
+    monkeypatch.setattr(policy, "_same_owner_uid", lambda p: False)
+    monkeypatch.setattr(policy, "_connect_ro", forbid_direct_connect)
+    docs = policy.read_llm_documents(root)
+    assert docs == [("draft", doc)]
+    assert not (db_path.parent / "config.db-wal").exists()
+    assert not (db_path.parent / "config.db-shm").exists()
+
+
 def test_configuration_write_preserves_write_lock_mode_0660_after_acquire(tmp_path):
     if os.name == "nt":
         pytest.skip("POSIX file modes only")

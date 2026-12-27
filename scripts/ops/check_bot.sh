@@ -3,8 +3,9 @@
 # Never passes secrets into the bot container; API calls run strictly on the host.
 set -o pipefail
 
-if [ "${1:-status}" != status ] || [ "$#" -gt 1 ]; then
-    echo "Usage: $0 [status]" >&2
+ACTION="${1:-status}"
+if { [ "$ACTION" != status ] && [ "$ACTION" != storage ]; } || [ "$#" -gt 1 ]; then
+    echo "Usage: $0 [status|storage]" >&2
     exit 2
 fi
 
@@ -80,11 +81,6 @@ PY
 }
 
 command -v python3 >/dev/null 2>&1 || { echo UNKNOWN; exit 0; }
-ONEBOT_STATUS_API_URL="$(read_env_key "$REMOTE_DIR/prod/sendkey.env" ONEBOT_STATUS_API_URL)"
-if [ -z "${ONEBOT_STATUS_API_URL:-}" ]; then
-    echo UNCONFIGURED
-    exit 0
-fi
 
 export QUICKQUIP_ROOT="$REMOTE_DIR"
 export QUICKQUIP_ENV_FILE="$REMOTE_DIR/.env"
@@ -97,6 +93,307 @@ elif [ -L "$REMOTE_DIR/current" ]; then
     compose_file="$REMOTE_DIR/current/prod/docker-compose.yml"
 else
     compose_file="$REMOTE_DIR/prod/docker-compose.yml"
+fi
+
+if [ "$ACTION" = storage ]; then
+    container_user=""
+    container_started_at=""
+    if command -v docker >/dev/null 2>&1 && [ -f "$compose_file" ]; then
+        container=$(docker compose --env-file "$QUICKQUIP_ENV_FILE" -f "$compose_file" ps --all -q quickquip 2>/dev/null || true)
+        if [ -n "$container" ]; then
+            container_user=$(docker inspect --format '{{.Config.User}}' "$container" 2>/dev/null || true)
+            container_started_at=$(docker inspect --format '{{.State.StartedAt}}' "$container" 2>/dev/null || true)
+        fi
+    fi
+    app_uid="${QUICKQUIP_STORAGE_APP_UID:-}"
+    app_gid="${QUICKQUIP_STORAGE_APP_GID:-}"
+    if [ -z "$app_uid" ] && [[ "$container_user" =~ ^([0-9]+):([0-9]+)$ ]]; then
+        app_uid="${BASH_REMATCH[1]}"
+        app_gid="${BASH_REMATCH[2]}"
+    elif [ -z "$app_uid" ] && [[ "$container_user" =~ ^([0-9]+)$ ]]; then
+        app_uid="${BASH_REMATCH[1]}"
+    fi
+    if [ -z "$app_uid" ]; then
+        app_uid="$(read_env_key "$REMOTE_DIR/.env" QUICKQUIP_APP_UID)"
+    fi
+    if [ -z "$app_gid" ]; then
+        app_gid="$(read_env_key "$REMOTE_DIR/.env" QUICKQUIP_APP_GID)"
+    fi
+    app_uid="${app_uid:-10001}"
+    app_gid="${app_gid:-$app_uid}"
+    python3 - "$REMOTE_DIR" "$app_uid" "$app_gid" "$container_started_at" <<'PY'
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import time
+
+root = Path(sys.argv[1])
+try:
+    app_uid = int(sys.argv[2])
+    app_gid = int(sys.argv[3])
+except ValueError:
+    print("UNKNOWN")
+    sys.exit(0)
+started_at_raw = sys.argv[4].strip() if len(sys.argv) > 4 else ""
+try:
+    window_minutes = max(1, int(os.environ.get("QUICKQUIP_STORAGE_LOG_WINDOW_MINUTES", "15")))
+except ValueError:
+    window_minutes = 15
+
+SQLITE_MAGIC = b"SQLite format 3\x00"
+LOG_FILE_RE = re.compile(r"^quickquip_(\d{4})-(\d{2})-(\d{2})\.log$")
+FULL_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
+SHORT_TS_RE = re.compile(r"^(\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+READONLY_MARKER = "attempt to write a readonly database"
+
+
+def parse_iso_epoch(value: str) -> float | None:
+    if not value:
+        return None
+    normalized = value.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    # Truncate sub-microsecond Docker timestamps (nanoseconds) for Python 3.11+
+    normalized = re.sub(r"(\.\d{6})\d+", r"\1", normalized)
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def can_access(st_obj, uid: int, gid: int, *, r: bool = False, w: bool = False, x: bool = False) -> bool:
+    if uid == 0:
+        return True
+    mode = stat.S_IMODE(st_obj.st_mode)
+    if st_obj.st_uid == uid:
+        shift = 6
+    elif st_obj.st_gid == gid:
+        shift = 3
+    else:
+        shift = 0
+    bits = (mode >> shift) & 0o7
+    if r and not (bits & 0o4):
+        return False
+    if w and not (bits & 0o2):
+        return False
+    if x and not (bits & 0o1):
+        return False
+    return True
+
+
+def read_header_nofollow(path: Path) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        return os.read(fd, 20)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def read_tail_nofollow(path: Path, max_bytes: int = 262144) -> str | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st_obj = os.fstat(fd)
+        if not stat.S_ISREG(st_obj.st_mode):
+            return None
+        if st_obj.st_size > max_bytes:
+            os.lseek(fd, st_obj.st_size - max_bytes, os.SEEK_SET)
+        data = os.read(fd, max_bytes)
+        return data.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def rel(path: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
+
+
+issues: list[str] = []
+checked_wal_dirs: set[Path] = set()
+checked_unwritable_dirs: set[Path] = set()
+
+for scan_dir in (root / "data", root / "data" / "tieba", root / "config" / "managed"):
+    if not scan_dir.is_dir() or scan_dir.is_symlink():
+        continue
+    try:
+        parent_st = scan_dir.lstat()
+    except OSError:
+        continue
+    try:
+        entries = sorted(scan_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        continue
+    for entry in entries:
+        if not entry.name.endswith(".db"):
+            continue
+        try:
+            db_st = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(db_st.st_mode):
+            issues.append(f"symlink db {rel(entry)}")
+            continue
+        if not stat.S_ISREG(db_st.st_mode):
+            continue
+        header = read_header_nofollow(entry)
+        has_sidecars = any(
+            Path(str(entry) + suffix).exists() or Path(str(entry) + suffix).is_symlink()
+            for suffix in ("-wal", "-shm", "-journal")
+        )
+        if header is not None:
+            if len(header) < 20 or header[:16] != SQLITE_MAGIC:
+                continue
+            is_wal = header[18:20] == b"\x02\x02"
+        elif has_sidecars:
+            is_wal = (
+                Path(str(entry) + "-wal").exists()
+                or Path(str(entry) + "-shm").exists()
+            )
+        else:
+            is_wal = False
+        if scan_dir not in checked_unwritable_dirs and not can_access(
+            parent_st, app_uid, app_gid, w=True, x=True
+        ):
+            checked_unwritable_dirs.add(scan_dir)
+            issues.append(
+                f"dir {rel(scan_dir)} not writable by {app_uid}:{app_gid} "
+                f"(owner {parent_st.st_uid}:{parent_st.st_gid} mode {stat.S_IMODE(parent_st.st_mode):04o})"
+            )
+        if not can_access(db_st, app_uid, app_gid, r=True, w=True):
+            issues.append(
+                f"{rel(entry)} not writable by {app_uid}:{app_gid} "
+                f"(owner {db_st.st_uid}:{db_st.st_gid} mode {stat.S_IMODE(db_st.st_mode):04o})"
+            )
+        if is_wal and app_uid != 0 and scan_dir not in checked_wal_dirs:
+            checked_wal_dirs.add(scan_dir)
+            parent_mode = stat.S_IMODE(parent_st.st_mode)
+            if parent_mode & 0o022:
+                issues.append(
+                    f"WAL parent dir {rel(scan_dir)} allows group/other write "
+                    f"(mode {parent_mode:04o})"
+                )
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(entry) + suffix)
+            try:
+                sc_st = sidecar.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+            if stat.S_ISLNK(sc_st.st_mode):
+                issues.append(f"symlink sidecar {rel(sidecar)}")
+                continue
+            if not can_access(sc_st, app_uid, app_gid, r=True, w=True):
+                issues.append(
+                    f"sidecar {rel(sidecar)} not writable by {app_uid}:{app_gid} "
+                    f"(owner {sc_st.st_uid}:{sc_st.st_gid} mode {stat.S_IMODE(sc_st.st_mode):04o})"
+                )
+            elif app_uid != 0 and sc_st.st_uid != app_uid:
+                issues.append(
+                    f"cross-UID sidecar {rel(sidecar)} "
+                    f"(owner {sc_st.st_uid}:{sc_st.st_gid}, expected uid {app_uid})"
+                )
+
+started_epoch = parse_iso_epoch(started_at_raw)
+status_file = root / "data" / "chat_archive_status.json"
+if status_file.exists() and not status_file.is_symlink():
+    raw_status = read_tail_nofollow(status_file, max_bytes=65536)
+    if raw_status:
+        try:
+            archive_status = json.loads(raw_status)
+        except json.JSONDecodeError:
+            archive_status = None
+        if isinstance(archive_status, dict) and archive_status.get("write_degraded") is True:
+            updated_epoch = parse_iso_epoch(str(archive_status.get("updated_at") or ""))
+            stale_before_restart = (
+                started_epoch is not None
+                and updated_epoch is not None
+                and updated_epoch < started_epoch
+            )
+            if not stale_before_restart:
+                consec = archive_status.get("consecutive_write_failures", 0)
+                err = str(archive_status.get("last_write_error") or "unknown").replace("\n", " ")[:120]
+                issues.append(
+                    f"chat_archive write_degraded (consecutive={consec}, error={err})"
+                )
+
+logs_dir = root / "data" / "logs"
+if logs_dir.is_dir() and not logs_dir.is_symlink():
+    now_epoch = time.time()
+    cutoff = now_epoch - window_minutes * 60
+    log_files = []
+    try:
+        for child in logs_dir.iterdir():
+            m = LOG_FILE_RE.match(child.name)
+            if m and not child.is_symlink():
+                log_files.append((child.name, int(m.group(1)), child))
+    except OSError:
+        log_files = []
+    log_files.sort(key=lambda item: item[0], reverse=True)
+    readonly_hits = 0
+    for _, file_year, log_path in log_files[:2]:
+        tail = read_tail_nofollow(log_path)
+        if not tail:
+            continue
+        for line in tail.splitlines():
+            if READONLY_MARKER not in line.lower():
+                continue
+            line_epoch = None
+            m_full = FULL_TS_RE.match(line)
+            if m_full:
+                try:
+                    dt = datetime.strptime(m_full.group(1).replace("T", " "), "%Y-%m-%d %H:%M:%S")
+                    line_epoch = dt.timestamp()
+                except ValueError:
+                    line_epoch = None
+            else:
+                m_short = SHORT_TS_RE.match(line)
+                if m_short:
+                    try:
+                        dt = datetime.strptime(f"{file_year}-{m_short.group(1)}", "%Y-%m-%d %H:%M:%S")
+                        line_epoch = dt.timestamp()
+                    except ValueError:
+                        line_epoch = None
+            if line_epoch is not None and line_epoch >= cutoff:
+                readonly_hits += 1
+    if readonly_hits > 0:
+        issues.append(
+            f"recent readonly SQLite errors in logs ({readonly_hits} hits in last {window_minutes}m)"
+        )
+
+if issues:
+    print("DEGRADED: " + "; ".join(issues[:6]))
+else:
+    print("OK")
+PY
+    exit 0
+fi
+
+ONEBOT_STATUS_API_URL="$(read_env_key "$REMOTE_DIR/prod/sendkey.env" ONEBOT_STATUS_API_URL)"
+if [ -z "${ONEBOT_STATUS_API_URL:-}" ]; then
+    echo UNCONFIGURED
+    exit 0
 fi
 
 container=$(docker compose --env-file "$QUICKQUIP_ENV_FILE" -f "$compose_file" ps --all -q quickquip 2>/dev/null) ||

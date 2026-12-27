@@ -138,6 +138,6 @@
 - `prod.example/README.md` → `references/prod.example-readme.md` — 生产配置模板 ｜ 关键词：prod/、prod/docker-compose.yml、.env、sendkey.env.example、prod/sendkey.env、dockerfile: prod/Dockerfile、docker/Dockerfile.prod、docker compose build、prod.example/docker-compose.yml、prod.example/sendkey.env.example
 - `scripts/deploy/README.md` → `references/scripts-deploy-readme.md` — 云端发布与回滚工具（deploy-v4） ｜ 关键词：scripts/deploy/、rsync、flock、root、sudo、tar、pnpm、PATH、deploy-state.py、tarfile
 - `scripts/maintenance/README.md` → `references/scripts-maintenance-readme.md` — 数据与资产维护脚本 ｜ 关键词：python\python.exe、backfill_chat_archive.py、data/daily_msgs/、data/wordcloud_msgs/、data/chat_archive.db、backfill_record_identities.py、sync_preset_skills.py、skills/、skills.example/、--apply
-- `scripts/ops/README.md` → `references/scripts-ops-readme.md` — Bot 巡检 ｜ 关键词：prod/sendkey.env、prod.example/sendkey.env.example、.env、check_bot_local.sh、check_bot.ps1、check_bot.sh、cron_check_bot.sh、host_metrics_collector.py、data/host_metrics.json、ONEBOT_STATUS_API_URL
+- `scripts/ops/README.md` → `references/scripts-ops-readme.md` — Bot 巡检 ｜ 关键词：prod/sendkey.env、prod.example/sendkey.env.example、.env、check_bot_local.sh、check_bot.ps1、check_bot.sh、status、storage、cron_check_bot.sh、host_metrics_collector.py
 - `scripts/README.md` → `references/scripts-readme.md` — 项目脚本 ｜ 关键词：prod/、bash scripts/deploy/deploy-v4.sh、scripts/deploy/deploy-v4.ps1、bash scripts/ops/check_bot_local.sh、ci/、check/、bash scripts/check/deep-cr-trigger.sh dev、git-hooks/、deploy/server/、deploy/legacy/
 
