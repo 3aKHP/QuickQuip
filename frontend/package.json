@@ -13,13 +13,13 @@
   "dependencies": {
     "@fontsource-variable/google-sans-flex": "^5.3.5",
     "@fontsource-variable/noto-sans-sc": "^5.3.2",
-    "@lucide/vue": "^1.91.0",
+    "@lucide/vue": "^1.94.0",
     "@vuepic/vue-datepicker": "^14.1.0",
     "date-fns": "^4.4.0",
-    "dompurify": "^3.5.1",
+    "dompurify": "^3.5.2",
     "echarts": "^6.1.0",
-    "marked": "^18.4.1",
-    "vue": "^3.5.47",
+    "marked": "^18.4.2",
+    "vue": "^3.5.48",
     "vue-router": "^4.6.5"
   },
   "devDependencies": {
