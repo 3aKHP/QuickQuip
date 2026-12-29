@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BASE, request, setUnauthorizedHandler } from '@/api/index'
+import {
+  BASE,
+  request,
+  setStepUpUnavailableHandler,
+  setSudoRequiredHandler,
+  setUnauthorizedHandler,
+} from '@/api/index'
 
 function fakeResponse(status: number, body: unknown, statusText = ''): Response {
   const ok = status >= 200 && status < 300
@@ -15,6 +21,8 @@ beforeEach(() => {
 
 afterEach(() => {
   setUnauthorizedHandler(null)
+  setSudoRequiredHandler(null)
+  setStepUpUnavailableHandler(null)
   vi.unstubAllGlobals()
   fetchMock.mockReset()
 })
@@ -98,5 +106,77 @@ describe('request', () => {
     expect(err).toBe(networkError)
     expect((err as { status?: number }).status).toBeUndefined()
     expect(onUnauthorized).not.toHaveBeenCalled()
+  })
+
+  it('on 401 invalid_totp or invalid_password does not invoke unauthorizedHandler', async () => {
+    const onUnauthorized = vi.fn()
+    setUnauthorizedHandler(onUnauthorized)
+    fetchMock.mockResolvedValueOnce(fakeResponse(401, {
+      code: 'invalid_totp',
+      message: 'TOTP verification failed',
+    }))
+
+    const err = await request('/api/auth/sudo', { method: 'POST', body: '{}' }).catch((e: unknown) => e) as {
+      status: number
+      code?: string
+      _isUnauthorized?: boolean
+    }
+    expect(err.status).toBe(401)
+    expect(err.code).toBe('invalid_totp')
+    expect(err._isUnauthorized).toBeUndefined()
+    expect(onUnauthorized).not.toHaveBeenCalled()
+  })
+
+  it('on 403 sudo_required invokes handler and replays the exact request at most once', async () => {
+    const sudoHandler = vi.fn(async () => true)
+    setSudoRequiredHandler(sudoHandler)
+    fetchMock
+      .mockResolvedValueOnce(fakeResponse(403, { code: 'sudo_required', message: 'Sudo required' }))
+      .mockResolvedValueOnce(fakeResponse(200, { saved: true }))
+
+    const payload = JSON.stringify({ expected_draft_revision: 3, request_id: 'req-1' })
+    const result = await request<{ saved: boolean }>('/api/llm-configuration/apply', {
+      method: 'POST',
+      body: payload,
+    })
+
+    expect(result).toEqual({ saved: true })
+    expect(sudoHandler).toHaveBeenCalledOnce()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect((fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1].body).toBe(payload)
+  })
+
+  it('does not loop when the replayed request still returns 403 sudo_required', async () => {
+    const sudoHandler = vi.fn(async () => true)
+    setSudoRequiredHandler(sudoHandler)
+    fetchMock
+      .mockResolvedValueOnce(fakeResponse(403, { code: 'sudo_required', message: 'Sudo required' }))
+      .mockResolvedValueOnce(fakeResponse(403, { code: 'sudo_required', message: 'Still required' }))
+
+    const err = await request('/api/logs/trace/calls/c1').catch((e: unknown) => e) as {
+      status: number
+      code?: string
+    }
+    expect(err.status).toBe(403)
+    expect(err.code).toBe('sudo_required')
+    expect(sudoHandler).toHaveBeenCalledOnce()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('notifies stepUpUnavailableHandler on 503 step_up_unavailable', async () => {
+    const onUnavailable = vi.fn()
+    setStepUpUnavailableHandler(onUnavailable)
+    fetchMock.mockResolvedValueOnce(fakeResponse(503, {
+      code: 'step_up_unavailable',
+      message: 'Step-up credentials unavailable',
+    }))
+
+    const err = await request('/api/diagnostics/trace-status', { method: 'POST', body: '{}' }).catch((e: unknown) => e) as {
+      status: number
+      code?: string
+    }
+    expect(err.status).toBe(503)
+    expect(err.code).toBe('step_up_unavailable')
+    expect(onUnavailable).toHaveBeenCalledOnce()
   })
 })

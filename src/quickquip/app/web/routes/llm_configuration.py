@@ -154,7 +154,7 @@ class BatchBody(RevisionBody):
     changes: list[dict[str, Any]] = Field(min_length=1, max_length=100)
 
 
-def _source(source):
+def parse_config_source(source):
     if source in ("draft", "published") or isinstance(source, int):
         return source
     try:
@@ -167,15 +167,15 @@ def _source(source):
         ) from None
 
 
+_source = parse_config_source
+
+
 def _audit(request, action, target="draft"):
     audit_logger.log(request, action=action, target_type="llm_configuration", target_id=target)
 
 
 def _web_auth_ctx(request: Request) -> AuthorizationContext:
-    return AuthorizationContext(
-        sudo_active=auth.is_request_sudo_active(request),
-        on_sudo_required=lambda: auth.ensure_sudo_or_raise(request),
-    )
+    return auth.web_authorization_context(request)
 
 
 @router.get("/metadata")

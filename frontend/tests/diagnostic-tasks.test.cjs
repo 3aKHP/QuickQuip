@@ -4,7 +4,7 @@ const path = require('node:path')
 const vm = require('node:vm')
 const { test } = require('node:test')
 const ts = require('typescript')
-const { ref, shallowRef, computed } = require('vue')
+const { ref, shallowRef, computed, watch } = require('vue')
 
 function compile(source) {
   const parsed = ts.createSourceFile('diagnostics.ts', source, ts.ScriptTarget.Latest, true)
@@ -19,8 +19,11 @@ function load(filename, bindings = {}, exported) {
   let source = readFileSync(path.join(__dirname, '../src', filename), 'utf8')
   if (filename.endsWith('.vue')) source = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
   return vm.runInNewContext(`${compile(source)};${exported ? `({${exported}})` : 'exports'}`, {
-    exports: {}, ref, shallowRef, computed, setTimeout, Date, AbortSignal,
-    crypto: { randomUUID: () => `diagnostic-id-${++requestSequence}` }, onMounted() {}, onUnmounted() {}, ...bindings,
+    exports: {}, ref, shallowRef, computed, watch, setTimeout, Date, AbortSignal,
+    crypto: { randomUUID: () => `diagnostic-id-${++requestSequence}` },
+    onMounted() {}, onBeforeUnmount() {}, onUnmounted() {},
+    onSensitiveCacheClear: () => () => {},
+    ...bindings,
   })
 }
 function operation(status, result = null, error = null, id = 'operation-1') {
@@ -46,7 +49,7 @@ test('diagnostics API submits explicit targets and returns 202 operations for la
   assert.deepEqual(JSON.parse(calls[1][1].body), { ...body, user_prompt: 'test' })
   assert.equal(calls[2][0], '/api/llm-configuration/operations/operation-1')
   assert.equal(calls[2][1].method, undefined)
-  assert.ok(calls.every(([, options]) => options.signal))
+  assert.ok(calls.every(([, options]) => options.signal || options.timeoutMs === 10_000))
 })
 
 test('queued and running tasks never expose final output before succeeded', async () => {

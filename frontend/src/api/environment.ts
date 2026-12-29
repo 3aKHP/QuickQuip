@@ -106,9 +106,24 @@ export const previewEnvironment = (expected_version: string, changes: Edit[]) =>
   request<Operation>('/api/environment/preview', {
     method: 'POST', body: JSON.stringify({ expected_version, changes }),
   })
-export const saveEnvironment = (expected_version: string, changes: Edit[], password: string, request_id: string) =>
-  request<Operation>('/api/environment/changes', {
-    method: 'POST', body: JSON.stringify({ expected_version, changes, password, request_id }),
+export const saveEnvironment = (
+  expected_version: string,
+  changes: Edit[],
+  password: string | undefined,
+  request_id: string,
+) => {
+  const payload: {
+    expected_version: string
+    changes: Edit[]
+    password?: string
+    request_id: string
+  } = { expected_version, changes, request_id }
+  if (password !== undefined) {
+    payload.password = password
+  }
+  return request<Operation>('/api/environment/changes', {
+    method: 'POST', body: JSON.stringify(payload),
   })
+}
 export const getEnvironmentOperation = (id: string) =>
   request<Operation>(`/api/environment/operations/${encodeURIComponent(id)}`)

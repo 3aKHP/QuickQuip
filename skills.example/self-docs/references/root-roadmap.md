@@ -28,7 +28,7 @@
   - 优化 STS“xxx了”被动匹配的模型调用成本与时延（[#189](https://github.com/3aKHP/QuickQuip/issues/189)）。
 - **内容安全、鉴权与配置演进**
   - 评估内容安全过滤在模型推理过程（reasoning）以及独立报告输入／存档正文阶段的剩余策略（[#360](https://github.com/3aKHP/QuickQuip/issues/360)）。
-  - 评估为 Web Admin 增加 TOTP 登录与敏感操作二次验证（[#346](https://github.com/3aKHP/QuickQuip/issues/346)）。
+  - 在 Web Admin TOTP Sudo 会话基础上，后续视需求评估浏览器 Passkey（WebAuthn）步进鉴权与统一宿主机运维 CLI 收纳。
   - 结合 `qqconf` 工作副本的实际使用反馈，评估其余独立配置文件是否进一步迁入 SQLite（[#316](https://github.com/3aKHP/QuickQuip/issues/316)）。
 - **互动体验与运行效率**
   - 重做 `/tts` 语音合成交互，提供更简短的命令形态与音色库浏览（[#261](https://github.com/3aKHP/QuickQuip/issues/261)）。

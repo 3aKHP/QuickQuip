@@ -691,6 +691,16 @@ def require_sudo_session(request: Request) -> None:
     ensure_sudo_or_raise(request)
 
 
+def web_authorization_context(request: Request) -> Any:
+    """Build a ConfigService AuthorizationContext bound to the current web request."""
+    from quickquip.llm.config_service import AuthorizationContext
+
+    return AuthorizationContext(
+        sudo_active=is_request_sudo_active(request),
+        on_sudo_required=lambda: ensure_sudo_or_raise(request),
+    )
+
+
 protected_dependencies = [Depends(require_admin_session)]
 sudo_dependencies = [Depends(require_sudo_session)]
 
