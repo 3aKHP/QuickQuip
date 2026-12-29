@@ -456,6 +456,7 @@ _PROVIDER_CREDENTIAL_FIELDS = (
     "fallback_urls",
     "proxy",
     "auth_method",
+    "client_fingerprint",
 )
 
 
@@ -464,19 +465,20 @@ def _check_no_control_chars(value: str, path: str) -> None:
         reject(path, "字段包含非法控制字符")
 
 
-def _extract_env_ref_names(value: Any) -> set[str]:
-    """Collect all ${VAR} and ${VAR:-default} variable names referenced inside value."""
-    refs: set[str] = set()
+def _extract_env_ref_occurrences(value: Any, prefix: str = "") -> list[tuple[str, str]]:
+    """Collect location-aware (field_path, raw_expression) pairs for ${VAR}/${VAR:-default}."""
+    occurrences: list[tuple[str, str]] = []
     if isinstance(value, str):
         for match in _OCCURRENCE_REFERENCE.finditer(value):
-            refs.add(match.group(1))
+            occurrences.append((prefix, match.group(0)))
     elif isinstance(value, list):
-        for elem in value:
-            refs.update(_extract_env_ref_names(elem))
+        for idx, elem in enumerate(value):
+            occurrences.extend(_extract_env_ref_occurrences(elem, f"{prefix}[{idx}]"))
     elif isinstance(value, dict):
-        for v in value.values():
-            refs.update(_extract_env_ref_names(v))
-    return refs
+        for key in sorted(value.keys(), key=str):
+            child_prefix = f"{prefix}.{key}" if prefix else str(key)
+            occurrences.extend(_extract_env_ref_occurrences(value[key], child_prefix))
+    return occurrences
 
 
 def _check_no_blocked_env_refs(value: Any, path: str) -> None:
@@ -505,43 +507,98 @@ def _expand_mcp_server_for_runtime(server: dict) -> dict:
     return expanded
 
 
-def provider_credential_delivery_fingerprint(provider: dict | None) -> dict | None:
+def _effective_provider_style_env_refs(provider: dict, doc: dict | None) -> list[tuple[str, str]]:
+    """Collect location-aware env refs bound to this provider or its models via style_profiles."""
+    if not isinstance(doc, dict):
+        return []
+    styles = doc.get("style_profiles")
+    if not isinstance(styles, dict):
+        return []
+    refs: list[tuple[str, str]] = []
+    params = provider.get("parameters")
+    if isinstance(params, dict):
+        p_style = str(params.get("style_profile") or "").strip()
+        if p_style and p_style in styles:
+            refs.extend(
+                _extract_env_ref_occurrences(
+                    styles[p_style], f"style_profile[{p_style}]"
+                )
+            )
+    for model_entry in provider.get("models") or []:
+        if not isinstance(model_entry, dict):
+            continue
+        model_id = str(model_entry.get("model") or "")
+        m_params = model_entry.get("parameters")
+        if isinstance(m_params, dict):
+            m_style = str(m_params.get("style_profile") or "").strip()
+            if m_style and m_style in styles:
+                refs.extend(
+                    _extract_env_ref_occurrences(
+                        styles[m_style], f"models[{model_id}].style_profile[{m_style}]"
+                    )
+                )
+    return sorted(refs)
+
+
+def provider_credential_delivery_fingerprint(
+    provider: dict | None, doc: dict | None = None
+) -> dict | None:
     if not isinstance(provider, dict):
         return None
-    fp = {k: provider.get(k) for k in _PROVIDER_CREDENTIAL_FIELDS}
-    # Also capture any ${VAR} / ${VAR:-default} refs embedded in parameters/models
+    fp: dict[str, Any] = {k: provider.get(k) for k in _PROVIDER_CREDENTIAL_FIELDS}
+    # Normalize default client_fingerprint so omitted vs explicit "default" match.
+    fp["client_fingerprint"] = (
+        str(provider.get("client_fingerprint") or "default").strip() or "default"
+    )
+    # Resolve effective auth transport (e.g. Gemini header vs URL query).
+    try:
+        profile = resolve_profile(
+            fp["client_fingerprint"],
+            str(provider.get("protocol") or ""),
+            None,
+        )
+        proto_fp = profile.for_protocol(str(provider.get("protocol") or ""))
+        fp["_api_key_transport"] = getattr(proto_fp, "api_key_transport", None)
+    except Exception:
+        fp["_api_key_transport"] = None
+    # Capture location-aware ${VAR}/${VAR:-default} refs across parameters, models, style_profiles.
     fp["_param_env_refs"] = sorted(
-        _extract_env_ref_names(provider.get("parameters"))
-        | _extract_env_ref_names(provider.get("models"))
+        _extract_env_ref_occurrences(provider.get("parameters"), "parameters")
+        + _extract_env_ref_occurrences(provider.get("models"), "models")
+        + _effective_provider_style_env_refs(provider, doc)
     )
     return fp
 
 
 def provider_touches_credential_delivery(
-    before_provider: dict | None, after_provider: dict | None
+    before_provider: dict | None,
+    after_provider: dict | None,
+    *,
+    before_doc: dict | None = None,
+    after_doc: dict | None = None,
 ) -> bool:
     return provider_credential_delivery_fingerprint(
-        before_provider
-    ) != provider_credential_delivery_fingerprint(after_provider)
+        before_provider, before_doc
+    ) != provider_credential_delivery_fingerprint(after_provider, after_doc)
 
 
 def document_touches_sensitive_diff(before_doc: dict, after_doc: dict) -> bool:
-    """Return True if changes alter MCP, provider credentials, or embedded ${ENV} refs."""
+    """Return True if changes alter MCP, provider credentials, or location-aware ${ENV} refs."""
     before_mcp = (before_doc.get("settings") or {}).get("mcp")
     after_mcp = (after_doc.get("settings") or {}).get("mcp")
     if before_mcp != after_mcp:
         return True
-    if _extract_env_ref_names(before_doc.get("style_profiles")) != _extract_env_ref_names(
-        after_doc.get("style_profiles")
-    ):
+    if _extract_env_ref_occurrences(
+        before_doc.get("style_profiles"), "style_profiles"
+    ) != _extract_env_ref_occurrences(after_doc.get("style_profiles"), "style_profiles"):
         return True
     before_providers = {
-        p["id"]: provider_credential_delivery_fingerprint(p)
+        p["id"]: provider_credential_delivery_fingerprint(p, before_doc)
         for p in before_doc.get("providers", [])
         if isinstance(p, dict) and "id" in p
     }
     after_providers = {
-        p["id"]: provider_credential_delivery_fingerprint(p)
+        p["id"]: provider_credential_delivery_fingerprint(p, after_doc)
         for p in after_doc.get("providers", [])
         if isinstance(p, dict) and "id" in p
     }
@@ -589,12 +646,15 @@ def _validate_mcp(raw: dict) -> dict:
                         reject(f"{path}.env.{k}", "MCP 环境变量名格式无效")
                     if k.upper() in _MCP_BLOCKED_ENV_KEYS:
                         reject(f"{path}.env.{k}", f"MCP 禁止覆盖受保护运行变量 {k}")
-        for no_expand_key in _MCP_NO_ENV_EXPAND_FIELDS:
-            val = item.get(no_expand_key)
-            if isinstance(val, str) and _OCCURRENCE_REFERENCE.search(val):
-                reject(f"{path}.{no_expand_key}", f"字段 {no_expand_key} 不支持环境变量展开")
         _check_no_blocked_env_refs(item, path)
         if result["enabled"] and item["enabled"]:
+            for no_expand_key in _MCP_NO_ENV_EXPAND_FIELDS:
+                val = item.get(no_expand_key)
+                if isinstance(val, str) and _OCCURRENCE_REFERENCE.search(val):
+                    reject(
+                        f"{path}.{no_expand_key}",
+                        f"字段 {no_expand_key} 不支持环境变量展开",
+                    )
             if item["transport"] == "stdio" and not item["command"].strip():
                 reject(f"{path}.command", "启用 stdio MCP 时 command 不能为空")
             if item["transport"] == "docker":

@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import secrets
 import sqlite3
@@ -123,7 +124,14 @@ def load_or_create_session_secret(
 def peek_step_up_state_readonly(
     db_path: Path, principal_id: str = DEFAULT_PRINCIPAL_ID
 ) -> dict[str, Any] | None:
-    """Zero-side-effect read of auth_step_up_state without creating DB or directory.
+    """Zero-side-effect read of auth_step_up_state without creating DB or sidecar files.
+
+    Guarantees no WAL/SHM sidecars are created in the target directory even when the
+    database is in WAL mode and the directory is writable:
+    - If a non-empty `-wal` exists, copies the DB + `-wal` into a private temporary
+      directory so live uncheckpointed WAL frames remain visible without writing to
+      the state directory.
+    - Otherwise opens with `mode=ro&immutable=1` so SQLite never creates `-shm`.
 
     Returns None only if the DB file, table, or principal row does not exist.
     Raises sqlite3.Error on corruption, permission failure, or I/O errors so
@@ -132,27 +140,61 @@ def peek_step_up_state_readonly(
     path = Path(db_path)
     if not path.exists():
         return None
-    uri = f"{path.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-    conn.row_factory = sqlite3.Row
+    resolved = path.resolve()
+    wal_path = Path(f"{resolved}-wal")
     try:
+        use_snapshot = wal_path.stat().st_size > 0
+    except FileNotFoundError:
+        use_snapshot = False
+    except OSError as exc:
+        raise sqlite3.OperationalError(f"Cannot inspect WAL sidecar: {exc}") from exc
+
+    query = """
+        SELECT
+            principal_id,
+            initialized_ever,
+            known_generation,
+            last_known_enabled,
+            last_used_step,
+            last_used_generation,
+            failed_attempts_json,
+            locked_until
+        FROM auth_step_up_state
+        WHERE principal_id = ?
+    """
+    try:
+        if use_snapshot:
+            import shutil
+            import tempfile
+
+            try:
+                with tempfile.TemporaryDirectory(prefix="qq-stepup-ro-") as tmp_dir:
+                    tmp_db = Path(tmp_dir) / resolved.name
+                    shutil.copyfile(resolved, tmp_db)
+                    if os.name == "posix":
+                        os.chmod(tmp_db, 0o600)
+                    try:
+                        tmp_wal = Path(f"{tmp_db}-wal")
+                        shutil.copyfile(wal_path, tmp_wal)
+                        if os.name == "posix":
+                            os.chmod(tmp_wal, 0o600)
+                    except FileNotFoundError:
+                        # Concurrent checkpoint cleared -wal; main DB snapshot is self-consistent.
+                        pass
+                    conn = sqlite3.connect(str(tmp_db), timeout=2.0)
+                    conn.row_factory = sqlite3.Row
+                    with contextlib.closing(conn):
+                        row = conn.execute(query, (principal_id,)).fetchone()
+                        if row is None:
+                            return None
+                        return {key: row[key] for key in row.keys()}
+            except OSError as exc:
+                raise sqlite3.OperationalError(f"Read-only snapshot copy failed: {exc}") from exc
+        uri = f"{resolved.as_uri()}?mode=ro&immutable=1"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
         with contextlib.closing(conn):
-            row = conn.execute(
-                """
-                SELECT
-                    principal_id,
-                    initialized_ever,
-                    known_generation,
-                    last_known_enabled,
-                    last_used_step,
-                    last_used_generation,
-                    failed_attempts_json,
-                    locked_until
-                FROM auth_step_up_state
-                WHERE principal_id = ?
-                """,
-                (principal_id,),
-            ).fetchone()
+            row = conn.execute(query, (principal_id,)).fetchone()
             if row is None:
                 return None
             return {key: row[key] for key in row.keys()}

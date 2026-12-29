@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import logging
 import math
+import sqlite3
 import threading
 import time
 from typing import Any, Literal
@@ -245,7 +246,7 @@ class LoginBody(BaseModel):
 
 class SudoBody(BaseModel):
     method: Literal["totp"] = "totp"
-    code: str = Field(max_length=64)
+    code: str = Field(default="", max_length=64)
 
 
 @lru_cache(maxsize=4)
@@ -562,13 +563,24 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
         raise WebAdminAuthError(401, "unauthorized", "admin login required")
 
     store = _session_store()
-    store.maybe_purge_expired(interval_seconds=300.0)
-    session = store.get_session_readonly(session_id)
+    try:
+        store.maybe_purge_expired(interval_seconds=300.0)
+        session = store.get_session_readonly(session_id)
+    except sqlite3.Error as exc:
+        logger.warning("Session store contention during session lookup: %s", exc)
+        raise WebAdminAuthError(
+            503,
+            "step_up_unavailable",
+            "Session store temporarily unavailable; please retry",
+        ) from None
     if session is None:
         raise WebAdminAuthError(401, "unauthorized", "admin login required")
 
     if not _session_fingerprint_matches(session):
-        store.delete_session(session_id)
+        try:
+            store.delete_session(session_id)
+        except sqlite3.Error:
+            pass
         raise WebAdminAuthError(401, "unauthorized", "session invalid, please login again")
 
     now = _utc_now()
@@ -576,25 +588,42 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
         created_at = _parse_iso_utc(str(session["created_at"]))
         stored_expires_at = _parse_iso_utc(str(session["expires_at"]))
     except (KeyError, ValueError):
-        store.delete_session(session_id)
+        try:
+            store.delete_session(session_id)
+        except sqlite3.Error:
+            pass
         raise WebAdminAuthError(
             401, "unauthorized", "session invalid, please login again"
         ) from None
     if stored_expires_at <= now:
-        store.delete_session(session_id)
+        try:
+            store.delete_session(session_id)
+        except sqlite3.Error:
+            pass
         raise WebAdminAuthError(401, "unauthorized", "session expired, please login again")
     absolute_deadline = created_at + _session_max_age()
     if absolute_deadline <= now:
-        store.delete_session(session_id)
+        try:
+            store.delete_session(session_id)
+        except sqlite3.Error:
+            pass
         raise WebAdminAuthError(401, "unauthorized", "session expired, please login again")
 
     expires_at = min(now + _session_ttl(), absolute_deadline)
-    store.touch_session(
-        session_id,
-        expires_at=_format_dt(expires_at),
-        min_interval_seconds=60.0,
-        last_seen_at=session.get("last_seen_at"),
-    )
+    try:
+        store.touch_session(
+            session_id,
+            expires_at=_format_dt(expires_at),
+            min_interval_seconds=60.0,
+            last_seen_at=session.get("last_seen_at"),
+        )
+    except sqlite3.Error as exc:
+        logger.warning("Session store contention during session touch: %s", exc)
+        raise WebAdminAuthError(
+            503,
+            "step_up_unavailable",
+            "Session store temporarily unavailable; please retry",
+        ) from None
     _set_session_cookie(
         response,
         request,
@@ -613,33 +642,81 @@ def require_admin_session(request: Request, response: Response) -> dict[str, Any
     return session
 
 
-def ensure_sudo_or_raise(request: Request, session: dict[str, Any] | None = None) -> None:
+def _reload_live_session_for_sudo(
+    request: Request,
+) -> tuple[dict[str, Any], datetime | None]:
+    """Re-read the active session from SQLite so lock waits cannot reuse revoked/expired sudo."""
+    session_id = getattr(request.state, "admin_session_id", None)
+    if not session_id:
+        active_session = getattr(request.state, "admin_session", None)
+        if active_session is None:
+            raise WebAdminAuthError(401, "unauthorized", "admin login required")
+        return active_session, getattr(request.state, "admin_session_expires_at", None)
+    store = _session_store()
+    try:
+        live = store.get_session_readonly(str(session_id))
+    except sqlite3.Error as exc:
+        logger.warning("Session store contention during live sudo check: %s", exc)
+        raise WebAdminAuthError(
+            503,
+            "step_up_unavailable",
+            "Session store temporarily unavailable; please retry",
+        ) from None
+    if live is None or not _session_fingerprint_matches(live):
+        raise WebAdminAuthError(401, "unauthorized", "session invalid, please login again")
+    now = _utc_now()
+    try:
+        created_at = _parse_iso_utc(str(live["created_at"]))
+        stored_expires_at = _parse_iso_utc(str(live["expires_at"]))
+    except (KeyError, ValueError):
+        raise WebAdminAuthError(
+            401, "unauthorized", "session invalid, please login again"
+        ) from None
+    absolute_deadline = created_at + _session_max_age()
+    if stored_expires_at <= now or absolute_deadline <= now:
+        raise WebAdminAuthError(401, "unauthorized", "session expired, please login again")
+    expires_at = min(stored_expires_at, absolute_deadline)
+    request.state.admin_session = live
+    request.state.admin_session_expires_at = expires_at
+    return live, expires_at
+
+
+def ensure_sudo_or_raise(
+    request: Request,
+    session: dict[str, Any] | None = None,
+    *,
+    status: StepUpStatus | None = None,
+    fresh: bool = False,
+) -> None:
     """Enforce Sudo elevation when step-up is enabled; fail closed when unavailable."""
-    status = get_step_up_status()
-    if status.state in {"uninitialized", "disabled"}:
+    resolved_status = status if status is not None else get_step_up_status()
+    if resolved_status.state in {"uninitialized", "disabled"}:
         return
-    if status.state == "unavailable":
+    if resolved_status.state == "unavailable":
         _audit_auth_event(
             request,
             "step_up_unavailable",
-            reason=status.reason or "unavailable",
-            generation=status.generation,
+            reason=resolved_status.reason or "unavailable",
+            generation=resolved_status.generation,
         )
         raise WebAdminAuthError(
             503,
             "step_up_unavailable",
             "Step-up authentication credentials are unavailable; check host configuration",
-            step_up=status.to_public_dict(),
+            step_up=resolved_status.to_public_dict(),
         )
-    active_session = (
-        session if session is not None else getattr(request.state, "admin_session", None)
-    )
-    if active_session is None:
-        raise WebAdminAuthError(401, "unauthorized", "admin login required")
-    expires_at = getattr(request.state, "admin_session_expires_at", None)
+    if fresh and session is None:
+        active_session, expires_at = _reload_live_session_for_sudo(request)
+    else:
+        active_session = (
+            session if session is not None else getattr(request.state, "admin_session", None)
+        )
+        if active_session is None:
+            raise WebAdminAuthError(401, "unauthorized", "admin login required")
+        expires_at = getattr(request.state, "admin_session_expires_at", None)
     sudo_state = evaluate_session_sudo(
         active_session,
-        status=status,
+        status=resolved_status,
         now=_utc_now(),
         session_expires_at=expires_at,
     )
@@ -648,7 +725,7 @@ def ensure_sudo_or_raise(request: Request, session: dict[str, Any] | None = None
             403,
             "sudo_required",
             "Sudo elevation required",
-            step_up=status.to_public_dict(),
+            step_up=resolved_status.to_public_dict(),
         )
 
 
@@ -692,12 +769,14 @@ def require_sudo_session(request: Request) -> None:
 
 
 def web_authorization_context(request: Request) -> Any:
-    """Build a ConfigService AuthorizationContext bound to the current web request."""
+    """Build a ConfigService AuthorizationContext that revalidates live Sudo under the lock."""
     from quickquip.llm.config_service import AuthorizationContext
 
+    # Always evaluate sensitive diffs under ConfigService's write/enqueue lock and
+    # re-read live session + credential generation right before persisting or enqueuing.
     return AuthorizationContext(
-        sudo_active=is_request_sudo_active(request),
-        on_sudo_required=lambda: ensure_sudo_or_raise(request),
+        sudo_active=False,
+        on_sudo_required=lambda: ensure_sudo_or_raise(request, fresh=True),
     )
 
 
@@ -1124,7 +1203,15 @@ def revoke_sudo(
 ):
     session_id = str(getattr(request.state, "admin_session_id", "") or "")
     if session_id:
-        _session_store().revoke_session_sudo(session_id)
+        try:
+            _session_store().revoke_session_sudo(session_id)
+        except sqlite3.Error as exc:
+            logger.warning("Session store contention during sudo revoke: %s", exc)
+            raise WebAdminAuthError(
+                503,
+                "step_up_unavailable",
+                "Session store temporarily unavailable; please retry",
+            ) from None
     updated_session = {
         **session,
         "sudo_until": None,

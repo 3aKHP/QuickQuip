@@ -1,4 +1,4 @@
-import { BASE, request } from './index'
+import { BASE, request, requestBlob, type BinaryResponse } from './index'
 
 export interface TraceCallSummary {
   id: number
@@ -57,7 +57,15 @@ export async function fetchTraceCalls(limit: number = 50, beforeId?: number) {
 
 export async function fetchTraceCall(callId: string, restore: boolean = false) {
   const q = restore ? '?restore=true' : ''
-  return request(`/api/logs/trace/calls/${encodeURIComponent(callId)}${q}`)
+  return request(`/api/logs/trace/calls/${encodeURIComponent(callId)}${q}`, {
+    requireSensitiveAuth: true,
+  })
+}
+
+export async function fetchTraceBlob(sha256: string): Promise<BinaryResponse> {
+  return requestBlob(`/api/logs/trace/blobs/${encodeURIComponent(sha256)}`, {
+    requireSensitiveAuth: true,
+  })
 }
 
 export function buildTraceStreamUrl(afterEventId: number = 0) {

@@ -156,7 +156,7 @@ Web Admin 左侧边栏按 **7 个工作域**组织全部 **30 个功能页面**�
 ### 4. “运维诊断”页：探活 Provider 与样本请求机制
 - **探活 Provider**：点击后会对当前**已发布配置中所有已启用的 Provider 的默认模型**分别提交探测任务。每个目标最多发送一次 `max_tokens=16` 的真实 API 请求（按渠道规则计费），专供管理员主动全量巡检（群内发送 `/llm reload` 仅探活当前会话实际生效的那一个 `provider/model`）。
 - **防重发保护**：页面实时展示任务的排队与执行状态，并以 Bot 回报的最终结果为准。如果提交探测时网络响应丢失，页面会凭原任务请求标识继续查询进度，请先确认原任务是否已完成，再决定是否重新发起探测。
-- **样本请求**：同样复用这套异步任务机制，执行完成后直接在页面展示模型回复正文、Token 用量、耗时及关联的脱敏 Trace 摘要；需要核对完整 HTTP 请求与响应正文时，可在卡片中按需加载（启用 TOTP 时需 Sudo 授权）。当全局 Trace 采集关闭时，样例请求仅在内存中保留该次报文，不会静默写入 `data/llm_trace.db`。
+- **样本请求**：同样复用这套异步任务机制，执行完成后直接在页面展示模型回复正文、Token 用量、耗时及关联的脱敏 Trace 摘要；需要核对完整 HTTP 请求与响应正文时，可在卡片中按需加载（启用 TOTP 时需 Sudo 授权）。当全局 Trace 采集关闭时，样例请求不会写入 `data/llm_trace.db`，但其脱敏后的任务结果（受 64 KiB 体积上限约束）仍会作为诊断任务记录保存在 `data/config_runtime.db` 中并随操作历史滚动留存，仅在 Sudo 态通过按需详情接口展开原始正文与提示词。
 
 ### 5. “LLM Trace”页：协议重建、高敏警告与存储索引
 - **分组与按需加载**：以**单次 HTTP 尝试**为一条基础记录，并将同一轮 Agent Tool Loop（工具调用循环）、故障切换（Fallback）和重试产生的多次 HTTP 请求自动归入同一个可视化分组（通过 `Agent Loop ID` 与组内序号关联）。主列表与实时流仅传输轻量元数据，只有当你点击某条记录时才会按需读取庞大的请求/响应正文与 Header。
@@ -190,7 +190,7 @@ Web Admin 支持基于 RFC 6238 的可选 TOTP 步进鉴权（默认处于未初
 
 - **明文排障与 Trace 控制**：查看单条原始 HTTP Trace 正文与媒体附件、按需加载诊断样例的完整 HTTP 报文、开关全局 Trace 采集、清空 Trace 库、发送外部样本请求。
 - **环境变量写入**：提交根目录 `.env` 变更与重试环境操作（启用 TOTP 时由 Sudo 会话直接授权，无需重复输入管理员口令）。
-- **外部连接、凭据投递与进程执行**：修改 `settings.mcp`、变更渠道凭据投递与认证相关字段（`protocol`、`base_url`、`api_key_env`、`headers`、`fallback_urls`、`proxy`、`auth_method` 以及 `parameters`、`models`、`style_profiles` 中的内嵌 `${ENV}` 引用）或将其发布／探测、触发 LLM／MCP 运行时重载、增删改可执行脚本 Skill，以及修改 `config/generation.toml`。
+- **外部连接、凭据投递与进程执行**：修改 `settings.mcp`、变更渠道凭据投递与认证相关字段（`protocol`、`base_url`、`api_key_env`、`headers`、`fallback_urls`、`proxy`、`auth_method`、`client_fingerprint` 以及 `parameters`、`models`、`style_profiles` 中的内嵌 `${ENV}` 引用）或将其发布／探测、触发 LLM／MCP 运行时重载、增删改可执行脚本 Skill，以及修改 `config/generation.toml`。
 
 ### 2. 登录与日常使用
 
@@ -241,7 +241,7 @@ QUICKQUIP_ENV_MANAGEMENT_ENABLED=false
 | `WEB_ADMIN_PASSWORD` | （必填） | 应用层后台登录密码 |
 | `WEB_ADMIN_SESSION_TTL_HOURS` | `168`（7 天） | 会话空闲滑动续期窗口（小时） |
 | `WEB_ADMIN_SESSION_MAX_AGE_HOURS` | `168`（7 天） | 会话绝对寿命上限（小时），自创建起超过该时长必须重新登录 |
-| `WEB_ADMIN_SUDO_TTL_MINUTES` | `120`（2 小时，范围 `1`–`10080`） | TOTP Sudo 固定有效窗口（分钟，不滑动续期，并受会话绝对寿命封顶；超范围按边界钳位，非法值回退默认值；由宿主机管理，不可在 Web 环境变量页修改） |
+| `WEB_ADMIN_SUDO_TTL_MINUTES` | `120`（2 小时，范围 `1`–`10080`） | TOTP Sudo 固定有效窗口（分钟，不滑动续期，并受会话绝对寿命封顶；超范围或非法值均记录告警并回退默认 `120`；由宿主机管理，不可在 Web 环境变量页修改） |
 | `WEB_ADMIN_STEP_UP_REQUIRED` | `false`（可选 `true` / `false`） | 强制要求已启用 TOTP；设为 `true` 时若凭据未初始化或异常，所有受保护高危入口均失败关闭返回 `503`（由宿主机管理，不可在 Web 环境变量页修改） |
 | `WEB_ADMIN_COOKIE_SECURE` | `auto`（可选 `auto` / `true` / `false`） | 控制是否给 Cookie 打上 `Secure` 标记（仅允许通过 HTTPS 传输） |
 | `WEB_ADMIN_UDS` | 空（未启用） | Unix Domain Socket 监听路径（如 `/run/quickquip-web/web.sock`）；生产模板默认启用 |

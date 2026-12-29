@@ -13,7 +13,8 @@ from quickquip.configuration.errors import ConfigError
 
 _CONTROL_CHARS = ("\x00", "\r", "\n")
 _SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_SAFE_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,255}$")
+_SAFE_RELEASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_SAFE_IMAGE_ID_RE = re.compile(r"^sha256:[A-Za-z0-9_.-]{4,128}$")
 
 
 def _validate_mount_target(target) -> str:
@@ -59,12 +60,40 @@ class Compose:
         self.helper_image = None
         self.helper_pythonpath = None
         self.helper_mounts = []
+        self.helper_release = None
         self.target_project = None
 
-    def _validate_helper_mounts(self, raw_mounts, pythonpath_entries):
+    def _allowed_application_roots(self):
+        """Return authorized application roots (current release + recorded sibling release)."""
+        roots = [self.application]
+        releases_dir = self.root / "releases"
+        if self.helper_release is not None and _SAFE_RELEASE_RE.fullmatch(self.helper_release):
+            candidate_app = releases_dir / self.helper_release
+            if candidate_app not in roots:
+                roots.append(candidate_app)
+        return roots
+
+    def _infer_release_from_mount(self, source: str) -> str | None:
+        """If source lies inside <root>/releases/<release_id>/..., return <release_id>."""
+        releases_norm = PurePosixPath(posixpath.normpath(str(self.root / "releases")))
+        src_norm = PurePosixPath(posixpath.normpath(str(source)))
+        if not src_norm.is_absolute() or not src_norm.is_relative_to(releases_norm):
+            return None
+        rel_parts = src_norm.relative_to(releases_norm).parts
+        if not rel_parts:
+            return None
+        release_id = rel_parts[0]
+        if release_id == "data" or not _SAFE_RELEASE_RE.fullmatch(release_id):
+            return None
+        return release_id
+
+    def _validate_helper_mounts(
+        self, raw_mounts, pythonpath_entries, *, allow_release_sibling: bool = False
+    ):
         if not isinstance(raw_mounts, list):
             raise ConfigError("invalid_compose", "Recorded helper_mounts must be a list")
         validated_mounts = []
+        inferred_sibling: str | None = None
         for mount in raw_mounts:
             if not isinstance(mount, dict) or set(mount) != {"source", "target"}:
                 raise ConfigError(
@@ -79,7 +108,20 @@ class Compose:
                 or (not self.remote and os.name == "posix" and ":" in src)
             ):
                 raise ConfigError("invalid_compose", "Recorded helper_mount source is invalid")
-            validated_src = self._validate_helper_mount(src)
+            if allow_release_sibling:
+                candidate_release = self._infer_release_from_mount(src)
+                if candidate_release is not None and candidate_release != self.application.name:
+                    if inferred_sibling is None:
+                        inferred_sibling = candidate_release
+                    elif inferred_sibling != candidate_release:
+                        raise ConfigError(
+                            "invalid_compose",
+                            "Recorded helper_mounts span multiple sibling releases",
+                        )
+            validated_src = self._validate_helper_mount(
+                src,
+                allowed_sibling_release=inferred_sibling if allow_release_sibling else None,
+            )
             validated_tgt = _validate_mount_target(mount.get("target"))
             if not pythonpath_entries or not any(
                 p == validated_tgt or p.startswith(validated_tgt.rstrip("/") + "/")
@@ -99,19 +141,44 @@ class Compose:
         if image is not None:
             if (
                 not isinstance(image, str)
-                or not _SAFE_IMAGE_RE.fullmatch(image)
+                or not _SAFE_IMAGE_ID_RE.fullmatch(image)
                 or any(ch in image for ch in _CONTROL_CHARS)
             ):
                 raise ConfigError("invalid_compose", "Recorded helper_image is invalid")
+        recorded_release = original.get("release")
+        if recorded_release is not None:
+            if (
+                self.application == self.root
+                or not isinstance(recorded_release, str)
+                or recorded_release == "data"
+                or not _SAFE_RELEASE_RE.fullmatch(recorded_release)
+            ):
+                raise ConfigError("invalid_compose", "Recorded release is invalid")
         pythonpath = original.get("helper_pythonpath")
         pythonpath_entries = _validate_pythonpath_entries(pythonpath)
-        validated_mounts = self._validate_helper_mounts(
-            original.get("helper_mounts", []), pythonpath_entries
-        )
+        prev_release = self.helper_release
+        self.helper_release = recorded_release
+        try:
+            allow_sibling = self.application != self.root and self.helper_release is None
+            validated_mounts = self._validate_helper_mounts(
+                original.get("helper_mounts", []),
+                pythonpath_entries,
+                allow_release_sibling=allow_sibling,
+            )
+            if allow_sibling:
+                for m in validated_mounts:
+                    inferred = self._infer_release_from_mount(m["source"])
+                    if inferred is not None and inferred != self.application.name:
+                        self.helper_release = inferred
+                        break
+        except Exception:
+            self.helper_release = prev_release
+            raise
         if target_project is not None:
             if not isinstance(target_project, str) or not _SAFE_PROJECT_RE.fullmatch(
                 target_project
             ):
+                self.helper_release = prev_release
                 raise ConfigError("invalid_compose", "Recorded target_project is invalid")
         self.helper_image = image
         self.helper_pythonpath = pythonpath
@@ -122,15 +189,28 @@ class Compose:
         if not self.remote or not mounts:
             return
         sources = [m["source"] for m in mounts]
+        allowed_apps = [str(p) for p in self._allowed_application_roots()]
+        releases_dir = str(self.root / "releases")
         probe = (
             "import json, os, sys; "
-            "app = os.path.realpath(sys.argv[1]); "
-            "root = os.path.realpath(sys.argv[2]); "
-            "out = [os.path.realpath(p) for p in sys.argv[3:]]; "
-            "print(json.dumps({'app': app, 'root': root, 'sources': out}))"
+            "n_apps = int(sys.argv[1]); "
+            "apps = [os.path.realpath(p) for p in sys.argv[2:2+n_apps]]; "
+            "root = os.path.realpath(sys.argv[2+n_apps]); "
+            "releases = os.path.realpath(sys.argv[3+n_apps]); "
+            "out = [os.path.realpath(p) for p in sys.argv[4+n_apps:]]; "
+            "print(json.dumps({'apps': apps, 'root': root, 'releases': releases, 'sources': out}))"
         )
         raw = self.runner(
-            ["python3", "-c", probe, str(self.application), str(self.root), *sources],
+            [
+                "python3",
+                "-c",
+                probe,
+                str(len(allowed_apps)),
+                *allowed_apps,
+                str(self.root),
+                releases_dir,
+                *sources,
+            ],
             {},
             str(self.root),
             None,
@@ -141,10 +221,14 @@ class Compose:
             raise ConfigError(
                 "invalid_compose", "Remote realpath verification returned invalid JSON"
             ) from exc
+        raw_apps = data.get("apps") if isinstance(data, dict) else None
+        if isinstance(data, dict) and raw_apps is None and isinstance(data.get("app"), str):
+            raw_apps = [data["app"]]
         if (
             not isinstance(data, dict)
-            or not isinstance(data.get("app"), str)
-            or not data["app"]
+            or not isinstance(raw_apps, list)
+            or not raw_apps
+            or not all(isinstance(item, str) and item for item in raw_apps)
             or not isinstance(data.get("root"), str)
             or not data["root"]
             or not isinstance(data.get("sources"), list)
@@ -154,11 +238,26 @@ class Compose:
             raise ConfigError(
                 "invalid_compose", "Remote realpath verification payload is malformed"
             )
-        app_real = PurePosixPath(posixpath.normpath(data["app"]))
+        app_reals = [PurePosixPath(posixpath.normpath(a)) for a in raw_apps]
         root_real = PurePosixPath(posixpath.normpath(data["root"]))
+        raw_releases = data.get("releases")
+        releases_real = (
+            PurePosixPath(posixpath.normpath(raw_releases))
+            if isinstance(raw_releases, str) and raw_releases
+            else root_real / "releases"
+        )
+        if self.application != self.root:
+            for app_real in app_reals:
+                if app_real.parent != releases_real:
+                    raise ConfigError(
+                        "invalid_compose",
+                        "Remote application directory escapes releases root",
+                    )
         for resolved in data["sources"]:
             src_real = PurePosixPath(posixpath.normpath(resolved))
-            if not src_real.is_absolute() or not src_real.is_relative_to(app_real):
+            if not src_real.is_absolute() or not any(
+                src_real.is_relative_to(app_real) for app_real in app_reals
+            ):
                 raise ConfigError(
                     "invalid_compose",
                     "Remote PYTHONPATH bind mount resolves outside application directory",
@@ -168,20 +267,31 @@ class Compose:
                     "invalid_compose",
                     "Remote PYTHONPATH bind mount resolves to deployment root",
                 )
-            if src_real.is_relative_to(app_real / "data") or src_real.is_relative_to(
-                root_real / "data"
+            if src_real.is_relative_to(root_real / "data") or any(
+                src_real.is_relative_to(app_real / "data") for app_real in app_reals
             ):
                 raise ConfigError(
                     "invalid_compose",
                     "Remote PYTHONPATH bind mount resolves into data directory",
                 )
 
-    def _validate_helper_mount(self, source):
+    def _validate_helper_mount(self, source, *, allowed_sibling_release: str | None = None):
         if self.remote:
-            app_norm = PurePosixPath(posixpath.normpath(str(self.application)))
+            allowed_norms = [
+                PurePosixPath(posixpath.normpath(str(p)))
+                for p in self._allowed_application_roots()
+            ]
             src_norm = PurePosixPath(posixpath.normpath(str(source)))
             root_norm = PurePosixPath(posixpath.normpath(str(self.root)))
-            if not src_norm.is_absolute() or not src_norm.is_relative_to(app_norm):
+            if allowed_sibling_release is not None:
+                sibling = PurePosixPath(
+                    posixpath.normpath(str(self.root / "releases" / allowed_sibling_release))
+                )
+                if sibling not in allowed_norms:
+                    allowed_norms.append(sibling)
+            if not src_norm.is_absolute() or not any(
+                src_norm.is_relative_to(app_norm) for app_norm in allowed_norms
+            ):
                 raise ConfigError(
                     "invalid_compose", "PYTHONPATH bind mount must reside inside application"
                 )
@@ -189,17 +299,30 @@ class Compose:
                 raise ConfigError(
                     "invalid_compose", "PYTHONPATH bind mount must not mount deployment root"
                 )
-            if src_norm.is_relative_to(app_norm / "data") or src_norm.is_relative_to(
-                root_norm / "data"
+            if src_norm.is_relative_to(root_norm / "data") or any(
+                src_norm.is_relative_to(app_norm / "data") for app_norm in allowed_norms
             ):
                 raise ConfigError(
                     "invalid_compose", "PYTHONPATH bind mount must not reference data directory"
                 )
             return str(src_norm)
-        app_resolved = Path(self.application).resolve()
-        src_resolved = Path(source).resolve()
         root_resolved = Path(self.root).resolve()
-        if not src_resolved.is_relative_to(app_resolved):
+        releases_resolved = (Path(self.root) / "releases").resolve()
+        candidate_roots = list(self._allowed_application_roots())
+        if allowed_sibling_release is not None:
+            sibling_path = Path(self.root) / "releases" / allowed_sibling_release
+            if sibling_path not in candidate_roots:
+                candidate_roots.append(sibling_path)
+        allowed_resolved: list[Path] = []
+        for app_root in candidate_roots:
+            app_res = Path(app_root).resolve()
+            if self.application != self.root and app_res.parent != releases_resolved:
+                raise ConfigError(
+                    "invalid_compose", "Release application directory escapes releases root"
+                )
+            allowed_resolved.append(app_res)
+        src_resolved = Path(source).resolve()
+        if not any(src_resolved.is_relative_to(app_res) for app_res in allowed_resolved):
             raise ConfigError(
                 "invalid_compose", "PYTHONPATH bind mount must reside inside application"
             )
@@ -207,8 +330,8 @@ class Compose:
             raise ConfigError(
                 "invalid_compose", "PYTHONPATH bind mount must not mount deployment root"
             )
-        if src_resolved.is_relative_to(app_resolved / "data") or src_resolved.is_relative_to(
-            root_resolved / "data"
+        if src_resolved.is_relative_to(root_resolved / "data") or any(
+            src_resolved.is_relative_to(app_res / "data") for app_res in allowed_resolved
         ):
             raise ConfigError(
                 "invalid_compose", "PYTHONPATH bind mount must not reference data directory"
@@ -306,6 +429,7 @@ class Compose:
             "web": services.get("web-admin", {"running": False}),
             "services": services,
             "project": definition["name"],
+            "release": self.application.name if self.application != self.root else None,
             "helper_image": self.image(definition),
             "helper_pythonpath": self.helper_pythonpath,
             "helper_mounts": self.helper_mounts,
@@ -487,7 +611,9 @@ else:
         image = self.image()
         pythonpath_entries = _validate_pythonpath_entries(self.helper_pythonpath)
         validated_mounts = self._validate_helper_mounts(
-            self.helper_mounts, pythonpath_entries
+            self.helper_mounts,
+            pythonpath_entries,
+            allow_release_sibling=False,
         )
         self._verify_remote_mount_realpaths(validated_mounts)
         sources = []

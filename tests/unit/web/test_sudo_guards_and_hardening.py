@@ -607,8 +607,8 @@ def test_qq_c06_compose_bind_validates_helper_metadata_and_remote_realpaths(tmp_
     # Rejects option-injected helper_image or malformed target_project
     with pytest.raises(SyncConfigError):
         ctrl.bind({"helper_image": "--privileged"})
-    with pytest.raises(SyncConfigError):
-        ctrl.bind({"helper_image": "sha256:abc"}, target_project="../evil")
+    with pytest.raises(SyncConfigError, match="target_project"):
+        ctrl.bind({"helper_image": "sha256:abcdef"}, target_project="../evil")
 
     # Remote symlink escape detected by _verify_remote_mount_realpaths
     def fake_remote_runner(cmd, env, cwd, payload):
@@ -786,3 +786,218 @@ def test_pr2_review_regressions_default_env_syntax_snapshot_probe_skill_delete_a
 
     # 7. summarize_trace_error never leaks raw upstream error_message fallback
     assert summarize_trace_error(None, "raw upstream secret sk-12345", None) == "request_error"
+
+
+def test_aggregation_hardening_b1_to_b6_and_s1_s2_s13(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression coverage for Astra B1-B6, S1, S2, and S13."""
+    from quickquip.app.web.routes import environment as env_route
+    from quickquip.common.sanitize import sanitize_operation_for_response
+    from quickquip.config_sync.compose import Compose
+    from quickquip.configuration.errors import ConfigError
+    from quickquip.llm.config_document import (
+        document_touches_sensitive_diff,
+        provider_touches_credential_delivery,
+        validate_document,
+    )
+    from quickquip.llm.config_runtime import _cap_trace_calls
+
+    # B1 + S2: interrupted A->B release recovery accepts prior release mount & rejects mutable tags
+    rel_root = tmp_path / "srv"
+    rel_a = rel_root / "releases" / "20260907-010000-aaaaaaaaaaaa"
+    rel_b = rel_root / "releases" / "20260907-020000-bbbbbbbbbbbb"
+    (rel_a / "src").mkdir(parents=True)
+    (rel_b / "src").mkdir(parents=True)
+    (rel_b / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    desc_b = {
+        "root": str(rel_root),
+        "application": str(rel_b),
+        "compose": str(rel_b / "docker-compose.yml"),
+        "overrides": [],
+        "uid": None,
+        "gid": None,
+    }
+    ctrl = Compose(rel_root, description=desc_b)
+    with pytest.raises(ConfigError):
+        ctrl.bind({"helper_image": "alpine:latest"})
+    ctrl.bind(
+        {
+            "helper_image": "sha256:0123456789abcdef",
+            "release": rel_a.name,
+            "helper_pythonpath": "/app/src",
+            "helper_mounts": [{"source": str(rel_a / "src"), "target": "/app/src"}],
+        }
+    )
+    assert ctrl.helper_mounts == [{"source": str((rel_a / "src").resolve()), "target": "/app/src"}]
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    with pytest.raises(ConfigError):
+        ctrl.bind(
+            {
+                "helper_image": "sha256:0123456789abcdef",
+                "helper_pythonpath": "/app/src",
+                "helper_mounts": [{"source": str(outside), "target": "/app/src"}],
+            }
+        )
+
+    # B3: Gemini client_fingerprint switch default -> legacy-gemini and style_profile env ref moves
+    base_doc = {
+        "format_version": 3,
+        "style_profiles": {"a": "Hello ${SECRET_A}", "b": "Plain"},
+        "providers": [
+            {
+                "id": "gem",
+                "protocol": "gemini",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "api_key_env": "GEMINI_API_KEY",
+                "client_fingerprint": "default",
+                "default_model": "gemini-2.5-flash",
+                "parameters": {"style_profile": "b"},
+                "models": [{"model": "gemini-2.5-flash", "parameters": {}}],
+            }
+        ],
+        "pricing": [],
+        "routes": {},
+        "settings": {},
+    }
+    legacy_doc = json.loads(json.dumps(base_doc))
+    legacy_doc["providers"][0]["client_fingerprint"] = "legacy-gemini"
+    assert provider_touches_credential_delivery(
+        base_doc["providers"][0],
+        legacy_doc["providers"][0],
+        before_doc=base_doc,
+        after_doc=legacy_doc,
+    )
+    assert document_touches_sensitive_diff(base_doc, legacy_doc)
+    moved_style_doc = json.loads(json.dumps(base_doc))
+    moved_style_doc["style_profiles"] = {"a": "Plain", "b": "Hello ${SECRET_A}"}
+    assert document_touches_sensitive_diff(base_doc, moved_style_doc)
+    rebound_doc = json.loads(json.dumps(base_doc))
+    rebound_doc["providers"][0]["parameters"]["style_profile"] = "a"
+    assert provider_touches_credential_delivery(
+        base_doc["providers"][0],
+        rebound_doc["providers"][0],
+        before_doc=base_doc,
+        after_doc=rebound_doc,
+    )
+
+    # B5 + S13: sanitize_operation_for_response strips prompts & preserves truncated summary/state
+    oversized = _cap_trace_calls(
+        [
+            {
+                "id": 1,
+                "call_id": "big-1",
+                "provider_id": "openai",
+                "model": "gpt-4",
+                "method": "POST",
+                "url": "https://api.example.com/v1/chat?key=secret",
+                "state": "success",
+                "request_bytes": 70000,
+                "response_status": 200,
+                "response_bytes": 100,
+                "duration_ms": 50,
+                "request_text": "x" * 70000,
+            }
+        ]
+    )
+    assert oversized[0]["truncated"] is True
+    assert oversized[0]["state"] == "success"
+    op_raw = {
+        "id": "op-1",
+        "kind": "probe",
+        "status": "succeeded",
+        "payload": {
+            "provider_id": "openai",
+            "model": "gpt-4",
+            "system_prompt": "CONFIDENTIAL SYSTEM PROMPT",
+            "user_prompt": "PRIVATE USER PROMPT",
+        },
+        "result": {"text": "ok", "trace_calls": oversized},
+    }
+    op_safe = sanitize_operation_for_response(op_raw, include_trace_details=False)
+    assert "system_prompt" not in op_safe["payload"]
+    assert "user_prompt" not in op_safe["payload"]
+    assert op_safe["payload"]["provider_id"] == "openai"
+    assert op_safe["result"]["trace_calls"][0]["truncated"] is True
+    assert op_safe["result"]["trace_calls"][0]["state"] == "success"
+    assert "key=secret" not in op_safe["result"]["trace_calls"][0]["url"]
+
+    # S1: disabled legacy MCP server with ${VAR} in command passes validation; enabled fails
+    cs = ConfigService(tmp_path / "s1.db")
+    cs.initialize()
+    doc_s1 = cs.read()["document"]
+    doc_s1["settings"]["mcp"] = {
+        "enabled": True,
+        "servers": [
+            {
+                "id": "legacy_disabled",
+                "enabled": False,
+                "transport": "stdio",
+                "command": "${LEGACY_BIN}",
+            }
+        ],
+    }
+    validate_document(doc_s1)
+    doc_s1["settings"]["mcp"]["servers"][0]["enabled"] = True
+    with pytest.raises(ConfigError):
+        validate_document(doc_s1)
+
+    # B2: single step-up snapshot decision in /environment/changes prevents skipping both checks
+    state_dir = tmp_path / "env-b2-state"
+    state_dir.mkdir()
+    monkeypatch.setenv("QUICKQUIP_WEB_ADMIN_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("WEB_ADMIN_PASSWORD", "test-secret-password")
+    auth._session_store.cache_clear()
+    app = FastAPI()
+    app.add_exception_handler(
+        auth.WebAdminAuthError, lambda _req, exc: auth.auth_error_response(exc)
+    )
+    app.include_router(auth.router, prefix="/ops/api")
+    app.include_router(
+        env_routes.router, prefix="/ops/api", dependencies=auth.protected_dependencies
+    )
+    store = auth._session_store()
+    commit_totp_init(
+        state_dir, session_store=store, expected_generation=0, secret_b32=generate_secret_b32()
+    )
+    client = TestClient(app)
+    assert (
+        client.post(
+            "/ops/api/auth/login",
+            json={"password": "test-secret-password"},
+            headers=_ORIGIN,
+        ).status_code
+        == 200
+    )
+    calls = {"n": 0}
+    real_get = auth.get_step_up_status
+
+    def flapping_status():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_get()
+        return auth.StepUpStatus(
+            state="disabled",
+            enabled=False,
+            methods=(),
+            generation=2,
+            reason=None,
+            credentials=None,
+            inspection=None,
+        )
+
+    monkeypatch.setattr(auth, "get_step_up_status", flapping_status)
+    monkeypatch.setattr(env_route, "invoke", lambda *_a, **_kw: {"id": "should-not-run"})
+    resp = client.post(
+        "/ops/api/environment/changes",
+        json={
+            "expected_version": "v1",
+            "changes": [{"name": "DEMO_KEY", "action": "replace", "value": "v"}],
+            "request_id": "req-b2",
+        },
+        headers=_ORIGIN,
+    )
+    assert resp.status_code == 403
+    assert resp.json()["code"] == "sudo_required"
+    assert calls["n"] == 1

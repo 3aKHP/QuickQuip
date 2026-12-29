@@ -46,7 +46,24 @@ def _cap_trace_calls(trace_calls: list[dict]) -> list[dict]:
                 compact = {
                     k: v
                     for k, v in entry.items()
-                    if k in ("id", "provider", "model", "response_status", "duration_ms", "error")
+                    if k in (
+                        "id",
+                        "call_id",
+                        "provider",
+                        "provider_id",
+                        "model",
+                        "method",
+                        "url",
+                        "state",
+                        "request_bytes",
+                        "response_status",
+                        "response_bytes",
+                        "response_raw_bytes",
+                        "duration_ms",
+                        "error",
+                        "error_type",
+                        "error_message",
+                    )
                 }
                 compact["truncated"] = True
                 capped.append(compact)

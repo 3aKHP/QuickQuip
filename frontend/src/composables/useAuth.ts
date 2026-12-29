@@ -10,7 +10,7 @@ import {
   type StepUpStatus,
   type SudoStatus,
 } from '../api/auth'
-import { setUnauthorizedHandler } from '../api/index'
+import { setUnauthorizedHandler, type RequestGuardEpochs } from '../api/index'
 import { triggerLightFieldSonar, triggerRouteWarp } from '../lib/lightFieldBus'
 import { toast, toastMsg } from '../toast'
 
@@ -53,6 +53,10 @@ let sudoTimer: ReturnType<typeof setInterval> | null = null
 let lastFocusRefreshAt = 0
 let sudoGrantEpoch = 0
 let authSessionEpoch = 0
+let navigationEpoch = 0
+let sensitiveLossEpoch = 0
+let authStateSeq = 0
+let optionsRefreshInFlight: Promise<void> | null = null
 
 function stopSudoTimer(): void {
   if (sudoTimer !== null) {
@@ -69,6 +73,23 @@ export function getAuthSessionEpoch(): number {
   return authSessionEpoch
 }
 
+export function bumpNavigationEpoch(): void {
+  navigationEpoch += 1
+}
+
+export function bumpSensitiveLossEpoch(): void {
+  sensitiveLossEpoch += 1
+}
+
+export function getRequestGuardEpochs(): RequestGuardEpochs {
+  return {
+    sessionEpoch: authSessionEpoch,
+    navigationEpoch,
+    sudoGrantEpoch,
+    sensitiveLossEpoch,
+  }
+}
+
 export function onSensitiveCacheClear(
   listener: (reason: SensitiveCacheClearReason) => void,
 ): () => void {
@@ -79,6 +100,7 @@ export function onSensitiveCacheClear(
 }
 
 export function clearSensitiveCaches(reason: SensitiveCacheClearReason = 'revoked'): void {
+  sensitiveLossEpoch += 1
   for (const listener of [...sensitiveCacheListeners]) {
     try {
       listener(reason)
@@ -97,6 +119,7 @@ function syncSudoCountdown(): void {
   const left = Math.max(0, Math.ceil((sudoDeadlineMs - Date.now()) / 1000))
   sudoRemainingSeconds.value = left
   if (left <= 0) {
+    authStateSeq += 1
     sudoDeadlineMs = null
     stopSudoTimer()
     sudo.value = {
@@ -130,8 +153,11 @@ function resetSudoState(clearMode: SensitiveCacheClearReason | false = 'revoked'
   sudoRemainingSeconds.value = 0
   if (clearMode === 'revoked') {
     clearSensitiveCaches('revoked')
-  } else if (clearMode === 'sudo_required' && wasActive) {
-    clearSensitiveCaches('sudo_required')
+  } else if (clearMode === 'sudo_required') {
+    sensitiveLossEpoch += 1
+    if (wasActive) {
+      clearSensitiveCaches('sudo_required')
+    }
   }
 }
 
@@ -154,8 +180,14 @@ export function applyStepUpStatus(
   }
 }
 
-export function applyAuthState(data?: AuthStateResponse | null): void {
+export function applyAuthState(
+  data?: AuthStateResponse | null,
+  options: { authoritative?: boolean } = {},
+): void {
   if (!data) return
+  if (options.authoritative !== false) {
+    authStateSeq += 1
+  }
   let nextSudoActive = sudo.value.active
   if (data.sudo) {
     const wasActive = sudo.value.active
@@ -192,24 +224,37 @@ export function applyAuthState(data?: AuthStateResponse | null): void {
 }
 
 export function markSudoInactive(): void {
+  authStateSeq += 1
   resetSudoState('sudo_required')
 }
 
 export function markStepUpUnavailable(): void {
+  authStateSeq += 1
   stepUp.value = { state: 'unavailable', enabled: false, methods: [] }
   resetSudoState('revoked')
 }
 
 async function fetchOptionsSilently(): Promise<void> {
   if (typeof getAuthOptions !== 'function') return
-  try {
-    const options = await getAuthOptions()
-    if (options?.step_up) {
-      applyStepUpStatus(options.step_up, { clearReason: false })
+  if (optionsRefreshInFlight) return optionsRefreshInFlight
+  const seq = authStateSeq
+  let task: Promise<void> | null = null
+  task = (async () => {
+    try {
+      const options = await getAuthOptions()
+      if (options?.step_up && seq === authStateSeq) {
+        applyStepUpStatus(options.step_up, { clearReason: false })
+      }
+    } catch {
+      // /auth/options failure should not block checking /auth/me or rendering login.
+    } finally {
+      if (optionsRefreshInFlight === task) {
+        optionsRefreshInFlight = null
+      }
     }
-  } catch {
-    // /auth/options failure should not block checking /auth/me or rendering login.
-  }
+  })()
+  optionsRefreshInFlight = task
+  return task
 }
 
 async function initializeAuth(): Promise<void> {
@@ -217,12 +262,13 @@ async function initializeAuth(): Promise<void> {
   authError.value = ''
   authErrorCode.value = ''
   const sessionEpoch = ++authSessionEpoch
+  const stateSeq = ++authStateSeq
   const optionsPromise = fetchOptionsSilently()
   try {
     const state = await getAuthState()
-    if (sessionEpoch !== authSessionEpoch) return
+    if (sessionEpoch !== authSessionEpoch || stateSeq !== authStateSeq) return
     authenticated.value = true
-    applyAuthState(state)
+    applyAuthState(state, { authoritative: false })
   } catch (error: unknown) {
     if (sessionEpoch !== authSessionEpoch) return
     const err = error as ApiErrorLike
@@ -244,10 +290,13 @@ async function refreshAuthState(opts: { force?: boolean } = {}): Promise<void> {
   if (!opts.force && now - lastFocusRefreshAt < 3000) return
   lastFocusRefreshAt = now
   const sessionEpoch = authSessionEpoch
+  const stateSeq = authStateSeq
   try {
     const state = await getAuthState()
-    if (!authenticated.value || sessionEpoch !== authSessionEpoch) return
-    applyAuthState(state)
+    if (!authenticated.value || sessionEpoch !== authSessionEpoch || stateSeq !== authStateSeq) {
+      return
+    }
+    applyAuthState(state, { authoritative: false })
   } catch {
     // 401 is handled by unauthorizedHandler; transient errors keep current view intact.
   }
@@ -294,12 +343,13 @@ async function handleLogin(password: string, totpCode?: string): Promise<void> {
   authError.value = ''
   authErrorCode.value = ''
   const sessionEpoch = ++authSessionEpoch
+  authStateSeq += 1
   try {
     const trimmedCode = totpCode?.trim()
     const state = trimmedCode ? await apiLogin(password, trimmedCode) : await apiLogin(password)
     if (sessionEpoch !== authSessionEpoch) return
     authenticated.value = true
-    applyAuthState(state)
+    applyAuthState(state, { authoritative: true })
     // 登录解锁瞬间触发星海跃迁与中心能量环，配合工作台空间展开
     triggerRouteWarp('forward', 1.9)
     triggerLightFieldSonar({ kind: 'success', scale: 1.45 })
@@ -328,6 +378,7 @@ async function handleLogout(): Promise<void> {
   try {
     await apiLogout()
     authSessionEpoch += 1
+    authStateSeq += 1
     authenticated.value = false
     resetSudoState('revoked')
     void fetchOptionsSilently()
@@ -349,7 +400,7 @@ async function handleRevokeSudo(): Promise<void> {
   try {
     const state = await apiRevokeSudo()
     if (!authenticated.value || sessionEpoch !== authSessionEpoch) return
-    applyAuthState(state)
+    applyAuthState(state, { authoritative: true })
     clearSensitiveCaches('revoked')
     toast('已锁定 Sudo 权限')
   } catch (error: unknown) {
@@ -366,6 +417,7 @@ function attachUnauthorizedHandler(): void {
     // 仅此前已登录（会话真的失效）才提示；并发 401 到达时不覆盖已写入的失效提示
     const wasAuthenticated = authenticated.value
     authSessionEpoch += 1
+    authStateSeq += 1
     authenticated.value = false
     authReady.value = true
     authBusy.value = false
@@ -395,6 +447,9 @@ export function useAuth() {
     sudoRemainingSeconds,
     getSudoGrantEpoch,
     getAuthSessionEpoch,
+    bumpNavigationEpoch,
+    bumpSensitiveLossEpoch,
+    getRequestGuardEpochs,
     initializeAuth,
     refreshAuthState,
     handleLogin,

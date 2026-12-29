@@ -15,6 +15,17 @@ export interface RequestOptions extends RequestInit {
   timeoutMs?: number
   /** Disable automatic single-flight replay on 403 sudo_required. */
   skipSudoReplay?: boolean
+  /** Do not trigger global unauthorized logout handler on 401 (e.g. anonymous /auth/options). */
+  skipUnauthorizedHandler?: boolean
+  /** Reject stale 2xx plaintext responses if Sudo authorization was lost after attempt start. */
+  requireSensitiveAuth?: boolean
+}
+
+export interface RequestGuardEpochs {
+  sessionEpoch: number
+  navigationEpoch: number
+  sudoGrantEpoch: number
+  sensitiveLossEpoch: number
 }
 
 export class ApiError extends Error {
@@ -37,7 +48,9 @@ export interface SudoRequiredContext {
 
 let unauthorizedHandler: (() => void) | null = null
 let sudoRequiredHandler: ((signal?: AbortSignal, context?: SudoRequiredContext) => Promise<boolean>) | null = null
+let sudoLostHandler: ((errorData?: unknown) => void) | null = null
 let sudoEpochGetter: (() => number) | null = null
+let requestGuardEpochsGetter: (() => RequestGuardEpochs) | null = null
 let stepUpUnavailableHandler: (() => void) | null = null
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
@@ -54,12 +67,32 @@ export function setSudoRequiredHandler(
   sudoRequiredHandler = handler
 }
 
+export function setSudoLostHandler(handler: ((errorData?: unknown) => void) | null): void {
+  sudoLostHandler = handler
+}
+
 export function setSudoEpochGetter(getter: (() => number) | null): void {
   sudoEpochGetter = getter
 }
 
+export function setRequestGuardEpochsGetter(
+  getter: (() => RequestGuardEpochs) | null,
+): void {
+  requestGuardEpochsGetter = getter
+}
+
 export function setStepUpUnavailableHandler(handler: (() => void) | null): void {
   stepUpUnavailableHandler = handler
+}
+
+function readGuardEpochs(): RequestGuardEpochs {
+  if (requestGuardEpochsGetter) return requestGuardEpochsGetter()
+  return {
+    sessionEpoch: 0,
+    navigationEpoch: 0,
+    sudoGrantEpoch: sudoEpochGetter?.() ?? 0,
+    sensitiveLossEpoch: 0,
+  }
 }
 
 function formatErrorDetail(detail: unknown): string {
@@ -125,7 +158,10 @@ function buildAttemptSignal(callerSignal?: AbortSignal | null, timeoutMs?: numbe
   return AbortSignal.any([timeoutSignal, callerSignal])
 }
 
-async function parseResponse(res: Response) {
+async function parseErrorResponse(
+  res: Response,
+  opts: { skipUnauthorizedHandler?: boolean; startSessionEpoch: number },
+): Promise<never> {
   const text = await res.text()
   let data: unknown
   let parsedJson = false
@@ -145,8 +181,12 @@ async function parseResponse(res: Response) {
   const retryAfter = parseRetryAfter(res, record)
 
   if (res.status === 401) {
-    if (!code || !NON_SESSION_401_CODES.has(code)) {
-      notifyUnauthorized()
+    const isSessionInvalid = !code || !NON_SESSION_401_CODES.has(code)
+    if (isSessionInvalid) {
+      const sameSession = readGuardEpochs().sessionEpoch === opts.startSessionEpoch
+      if (!opts.skipUnauthorizedHandler && sameSession) {
+        notifyUnauthorized()
+      }
       const detail = record ? extractRecordErrorDetail(record, 'admin login required') : 'admin login required'
       const err = new ApiError(`401 ${formatErrorDetail(detail)}`, 401)
       err._isUnauthorized = true
@@ -164,32 +204,42 @@ async function parseResponse(res: Response) {
   }
 
   if (!text) {
-    if (!res.ok) {
-      const err = new ApiError(`${res.status}: ${res.statusText}`, res.status)
-      err.retryAfter = retryAfter
-      throw err
-    }
-    return null
-  }
-
-  if (!parsedJson) {
-    if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
-    return text
-  }
-
-  if (!res.ok) {
-    const detail = record ? extractRecordErrorDetail(record, res.statusText) : res.statusText
-    const err = new ApiError(`${res.status} ${formatErrorDetail(detail)}`, res.status)
-    err.code = code
+    const err = new ApiError(`${res.status}: ${res.statusText}`, res.status)
     err.retryAfter = retryAfter
-    err.data = data
-    if (res.status === 503 && code === 'step_up_unavailable') {
-      stepUpUnavailableHandler?.()
-    }
     throw err
   }
 
-  return data
+  if (!parsedJson) {
+    throw new Error(`${res.status}: ${res.statusText}`)
+  }
+
+  const detail = record ? extractRecordErrorDetail(record, res.statusText) : res.statusText
+  const err = new ApiError(`${res.status} ${formatErrorDetail(detail)}`, res.status)
+  err.code = code
+  err.retryAfter = retryAfter
+  err.data = data
+  if (res.status === 503 && code === 'step_up_unavailable') {
+    stepUpUnavailableHandler?.()
+  }
+  throw err
+}
+
+async function parseResponse(
+  res: Response,
+  opts: { skipUnauthorizedHandler?: boolean; startSessionEpoch: number },
+) {
+  if (!res.ok) {
+    return parseErrorResponse(res, opts)
+  }
+
+  const text = await res.text()
+  if (!text) return null
+
+  try {
+    return JSON.parse(text)
+  } catch {
+    return text
+  }
 }
 
 function canReplayForSudo(path: string, skipSudoReplay?: boolean): boolean {
@@ -198,8 +248,7 @@ function canReplayForSudo(path: string, skipSudoReplay?: boolean): boolean {
   return !SUDO_REPLAY_EXCLUDED_PATHS.has(barePath)
 }
 
-export async function request<T = any>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { timeoutMs, skipSudoReplay, signal: callerSignal, ...fetchOptions } = options
+function normalizeHeaders(fetchOptions: RequestInit): Record<string, string> {
   const headers: Record<string, string> = {}
   const incoming = fetchOptions.headers
   if (incoming) {
@@ -216,11 +265,29 @@ export async function request<T = any>(path: string, options: RequestOptions = {
   if (fetchOptions.body !== undefined && !hasContentType && !isFormData) {
     headers['Content-Type'] = 'application/json'
   }
+  return headers
+}
 
+async function runAuthenticatedRequest<T>(
+  path: string,
+  options: RequestOptions,
+  parseSuccess: (res: Response) => Promise<T>,
+): Promise<T> {
+  const {
+    timeoutMs,
+    skipSudoReplay,
+    skipUnauthorizedHandler,
+    requireSensitiveAuth,
+    signal: callerSignal,
+    ...fetchOptions
+  } = options
+  const headers = normalizeHeaders(fetchOptions)
   const method = (fetchOptions.method || 'GET').toUpperCase()
   const isMutation = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'
+  const startEpochs = readGuardEpochs()
 
   const executeAttempt = async (): Promise<T> => {
+    const attemptLossEpoch = readGuardEpochs().sensitiveLossEpoch
     const attemptSignal = buildAttemptSignal(callerSignal, timeoutMs)
     const init: RequestInit = {
       credentials: 'same-origin',
@@ -231,8 +298,23 @@ export async function request<T = any>(path: string, options: RequestOptions = {
       init.signal = attemptSignal
     }
     const res = await fetch(BASE + path, init)
-    // 网络边界唯一断言点：parseResponse 返回 unknown，由调用方声明的 T 承担契约
-    return (await parseResponse(res)) as T
+    if (!res.ok) {
+      await parseErrorResponse(res, {
+        skipUnauthorizedHandler,
+        startSessionEpoch: startEpochs.sessionEpoch,
+      })
+    }
+    const parsed = await parseSuccess(res)
+    if (
+      requireSensitiveAuth
+      && (readGuardEpochs().sensitiveLossEpoch !== attemptLossEpoch
+        || readGuardEpochs().sessionEpoch !== startEpochs.sessionEpoch)
+    ) {
+      const staleErr = new ApiError('403 Sudo authorization invalidated', 403)
+      staleErr.code = 'sudo_authorization_invalidated'
+      throw staleErr
+    }
+    return parsed
   }
 
   notifyApiActivity('start')
@@ -240,7 +322,6 @@ export async function request<T = any>(path: string, options: RequestOptions = {
   let aborted = false
   try {
     let parsed: T
-    const startEpoch = sudoEpochGetter?.() ?? 0
     try {
       parsed = await executeAttempt()
     } catch (err) {
@@ -253,8 +334,16 @@ export async function request<T = any>(path: string, options: RequestOptions = {
         if (callerSignal?.aborted) {
           throw buildAbortError(callerSignal)
         }
+        const beforeElevateEpochs = readGuardEpochs()
+        if (
+          beforeElevateEpochs.sessionEpoch !== startEpochs.sessionEpoch
+          || beforeElevateEpochs.navigationEpoch !== startEpochs.navigationEpoch
+        ) {
+          // 会话切换或页面导航后迟到的 403 绝不弹窗，也不跨会话重放
+          throw err
+        }
         const elevated = await sudoRequiredHandler!(callerSignal ?? undefined, {
-          startEpoch,
+          startEpoch: startEpochs.sudoGrantEpoch,
           errorData: err.data,
         })
         if (callerSignal?.aborted) {
@@ -263,8 +352,27 @@ export async function request<T = any>(path: string, options: RequestOptions = {
         if (!elevated) {
           throw err
         }
+        const beforeReplayEpochs = readGuardEpochs()
+        if (
+          beforeReplayEpochs.sessionEpoch !== startEpochs.sessionEpoch
+          || beforeReplayEpochs.navigationEpoch !== startEpochs.navigationEpoch
+        ) {
+          throw buildAbortError(callerSignal ?? undefined)
+        }
         // Single-flight 提权成功后原样重放一次（保留 body / revision / request_id）
-        parsed = await executeAttempt()
+        try {
+          parsed = await executeAttempt()
+        } catch (replayErr) {
+          if (
+            replayErr instanceof ApiError
+            && replayErr.status === 403
+            && replayErr.code === 'sudo_required'
+          ) {
+            // 重放仍返回 403（例如代次刚被轮换）：同步清理本地 Sudo 态与敏感缓存，但不再二次重放
+            sudoLostHandler?.(replayErr.data)
+          }
+          throw replayErr
+        }
       } else {
         throw err
       }
@@ -283,4 +391,30 @@ export async function request<T = any>(path: string, options: RequestOptions = {
     // 路由切换等主动 abort 不计为网络异常，避免状态条闪烁红点
     notifyApiActivity('end', ok || aborted)
   }
+}
+
+export async function request<T = any>(path: string, options: RequestOptions = {}): Promise<T> {
+  return runAuthenticatedRequest<T>(path, options, async (res) => {
+    const parsed = await parseResponse(res, {
+      skipUnauthorizedHandler: options.skipUnauthorizedHandler,
+      startSessionEpoch: readGuardEpochs().sessionEpoch,
+    })
+    return parsed as T
+  })
+}
+
+export interface BinaryResponse {
+  blob: Blob
+  contentType: string
+}
+
+export async function requestBlob(
+  path: string,
+  options: RequestOptions = {},
+): Promise<BinaryResponse> {
+  return runAuthenticatedRequest<BinaryResponse>(path, options, async (res) => {
+    const blob = await res.blob()
+    const contentType = res.headers?.get?.('content-type') || blob.type || 'application/octet-stream'
+    return { blob, contentType }
+  })
 }

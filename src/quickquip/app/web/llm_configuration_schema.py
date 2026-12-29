@@ -205,6 +205,7 @@ def enrich_openapi(schema):
             "message": {"type": "string"},
             "field_path": {"type": "string"},
             "details": {},
+            "step_up": {"type": "object"},
         },
     }
     components["ConfigOperation"] = {
@@ -384,7 +385,7 @@ def enrich_openapi(schema):
             if method not in ("get", "put", "post", "patch", "delete"):
                 continue
             spec["security"] = [{"AdminSession": []}]
-            for code in ("401", "403", "409", "413", "422"):
+            for code in ("401", "403", "409", "413", "422", "503"):
                 spec["responses"][code] = {
                     "description": "Configuration request rejected",
                     "content": {
