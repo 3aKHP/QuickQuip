@@ -92,16 +92,17 @@
           </UiButton>
         </div>
         <div v-if="traceDetailsError" class="error-block">{{ traceDetailsError }}</div>
-        <div v-for="call in displayTraceCalls" :key="call.call_id" class="trace-item">
+        <div v-for="(call, idx) in displayTraceCalls" :key="call.call_id || call.id || idx" class="trace-item">
           <div class="trace-head">
-            <UiTag size="sm" :variant="call.state === 'success' ? 'success' : 'danger'">
-              {{ call.state.toUpperCase() }}
+            <UiTag size="sm" :variant="(call.state || 'unknown') === 'success' ? 'success' : 'danger'">
+              {{ (call.state || 'unknown').toUpperCase() }}
             </UiTag>
-            <span class="trace-meta">{{ call.method }} {{ call.url }}</span>
-            <span v-if="!hasCallBodies(call)" class="trace-meta">
-              req {{ call.request_bytes }} B / resp {{ call.response_bytes }} B
+            <UiTag v-if="isTruncatedCall(call)" size="sm" variant="warn">已截断</UiTag>
+            <span class="trace-meta">{{ call.method || '' }} {{ call.url || '' }}</span>
+            <span v-if="!hasCallBodies(call) && (call.request_bytes != null || call.response_bytes != null)" class="trace-meta">
+              req {{ call.request_bytes ?? 0 }} B / resp {{ call.response_bytes ?? 0 }} B
             </span>
-            <UiButton size="sm" variant="ghost" icon="Copy" @click="copyText(`${call.method} ${call.url}`)">复制地址</UiButton>
+            <UiButton v-if="call.url" size="sm" variant="ghost" icon="Copy" @click="copyText(`${call.method || ''} ${call.url}`.trim())">复制地址</UiButton>
           </div>
           <details v-if="typeof call.request_text === 'string'">
             <summary>Request JSON · {{ call.request_bytes }} bytes</summary>
@@ -161,6 +162,10 @@ const displayTraceCalls = computed<TraceCallDetail[]>(() => (
 
 function hasCallBodies(call: Partial<TraceCallDetail>): boolean {
   return typeof call.request_text === 'string' || typeof call.response_text === 'string'
+}
+
+function isTruncatedCall(call: Partial<TraceCallDetail> & { truncated?: boolean }): boolean {
+  return Boolean(call.truncated)
 }
 
 const hasRawTraceBodies = computed(() => displayTraceCalls.value.some(hasCallBodies))

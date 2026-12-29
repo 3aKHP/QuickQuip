@@ -250,6 +250,16 @@ _TRACE_SUMMARY_ALLOWED_KEYS = frozenset({
     "state",
     "error_type",
     "error_message",
+    "truncated",
+})
+
+_OPERATION_PAYLOAD_ALLOWED_KEYS = frozenset({
+    "provider_id",
+    "model",
+    "stream",
+    "max_output_tokens",
+    "source",
+    "request_id",
 })
 
 
@@ -315,29 +325,49 @@ def project_trace_summary(entry: dict[str, Any]) -> dict[str, Any]:
             )
         else:
             projected[key] = entry[key]
+    if "provider_id" not in projected and isinstance(entry.get("provider"), str):
+        projected["provider_id"] = entry["provider"]
+    if "state" not in projected:
+        status_code = entry.get("response_status")
+        has_error = bool(
+            entry.get("error") or entry.get("error_message") or entry.get("error_type")
+        )
+        if has_error or (isinstance(status_code, int) and status_code >= 400):
+            projected["state"] = "error"
+        else:
+            projected["state"] = "success"
+    if "error_message" not in projected and entry.get("error"):
+        projected["error_message"] = summarize_trace_error(
+            entry.get("error_type"),
+            entry.get("error"),
+            entry.get("response_status"),
+        )
     return projected
 
 
 def sanitize_operation_for_response(
     op: dict[str, Any] | None, *, include_trace_details: bool = False
 ) -> dict[str, Any] | None:
-    """Filter trace payloads in config_operations results for non-Sudo API responses."""
+    """Filter trace payloads and sensitive diagnostic prompts for non-Sudo API responses."""
     if op is None or include_trace_details:
         return op
-    result = op.get("result")
-    if not isinstance(result, dict) or not isinstance(result.get("trace_calls"), list):
-        return op
-    filtered_calls = [
-        project_trace_summary(call) if isinstance(call, dict) else call
-        for call in result["trace_calls"]
-    ]
-    return {
-        **op,
-        "result": {
+    sanitized = dict(op)
+    payload = sanitized.get("payload")
+    if isinstance(payload, dict):
+        sanitized["payload"] = {
+            k: v for k, v in payload.items() if k in _OPERATION_PAYLOAD_ALLOWED_KEYS
+        }
+    result = sanitized.get("result")
+    if isinstance(result, dict) and isinstance(result.get("trace_calls"), list):
+        filtered_calls = [
+            project_trace_summary(call) if isinstance(call, dict) else call
+            for call in result["trace_calls"]
+        ]
+        sanitized["result"] = {
             **result,
             "trace_calls": filtered_calls,
-        },
-    }
+        }
+    return sanitized
 
 
 def sanitize_trace_call_for_persistence(detail: dict[str, Any]) -> dict[str, Any]:

@@ -29,7 +29,10 @@ export interface AuthStateResponse {
 }
 
 export async function getAuthOptions(): Promise<AuthOptionsResponse> {
-  return request<AuthOptionsResponse>('/api/auth/options', { skipSudoReplay: true })
+  return request<AuthOptionsResponse>('/api/auth/options', {
+    skipSudoReplay: true,
+    skipUnauthorizedHandler: true,
+  })
 }
 
 export async function login(password: string, totpCode?: string): Promise<AuthStateResponse> {

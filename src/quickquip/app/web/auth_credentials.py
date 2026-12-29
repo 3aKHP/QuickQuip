@@ -132,7 +132,7 @@ def _parse_credentials_payload(data: Any) -> AuthCredentials:
         raise ValueError("totp.enabled must be a boolean")
 
     algorithm = totp_raw.get("algorithm", DEFAULT_TOTP_ALGORITHM)
-    if not isinstance(algorithm, str) or algorithm.upper() not in {"SHA1", "SHA256", "SHA512"}:
+    if not isinstance(algorithm, str) or algorithm.upper() != DEFAULT_TOTP_ALGORITHM:
         raise ValueError(f"invalid totp.algorithm: {algorithm!r}")
 
     digits = totp_raw.get("digits", DEFAULT_TOTP_DIGITS)
@@ -151,7 +151,11 @@ def _parse_credentials_payload(data: Any) -> AuthCredentials:
         raise ValueError("totp string fields must be strings")
 
     if enabled:
-        decode_secret_b32(secret_b32)
+        secret_bytes = decode_secret_b32(secret_b32)
+        if len(secret_bytes) != 20:
+            raise ValueError(
+                f"totp.secret_b32 must decode to 20 bytes (160-bit), got {len(secret_bytes)}"
+            )
     elif secret_b32:
         raise ValueError("disabled totp record must not retain secret_b32")
 
@@ -292,6 +296,7 @@ def resolve_step_up_status(
 ) -> StepUpStatus:
     """Evaluate the 4-state step-up credential model (fail-closed on anomalies)."""
     inspection = inspect_credentials_file(state_dir)
+    initialized_ever = bool((db_state or {}).get("initialized_ever"))
     known_generation = int((db_state or {}).get("known_generation") or 0)
     last_known_enabled = bool((db_state or {}).get("last_known_enabled"))
 
@@ -312,9 +317,14 @@ def resolve_step_up_status(
         )
 
     if not inspection.exists:
-        if last_known_enabled:
+        if last_known_enabled or initialized_ever:
+            reason = (
+                "credentials_missing_after_enable"
+                if last_known_enabled
+                else "credentials_missing_after_init"
+            )
             logger.error(
-                "Web Admin step-up credentials missing after prior enablement (%s)",
+                "Web Admin step-up credentials missing after prior initialization (%s)",
                 inspection.path,
             )
             return StepUpStatus(
@@ -322,7 +332,7 @@ def resolve_step_up_status(
                 enabled=False,
                 methods=(),
                 generation=known_generation,
-                reason="credentials_missing_after_enable",
+                reason=reason,
                 credentials=None,
                 inspection=inspection,
             )
@@ -463,7 +473,9 @@ def _commit_totp_mutation(
             if current_inspection.credentials is not None
             else 0
         )
-        if current_file_gen != expected_generation and not allow_corrupt_override:
+        # Always reject concurrent generation changes when the file is readable;
+        # allow_corrupt_override only overrides corrupt/unreadable files or initial state.
+        if current_inspection.error is None and current_file_gen != expected_generation:
             raise CredentialConflictError(
                 f"Credentials generation changed concurrently "
                 f"(expected {expected_generation}, found {current_file_gen})"

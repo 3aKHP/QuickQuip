@@ -48,6 +48,7 @@ class AuthorizationContext:
             return
         if self.on_sudo_required is not None:
             self.on_sudo_required()
+            return
         raise ConfigError("sudo_required", "Sudo elevation required")
 
 DEFAULT_CONFIG_DB = PATHS.configuration
@@ -351,7 +352,12 @@ class ConfigService:
                         ),
                         None,
                     )
-                    if provider_touches_credential_delivery(published_provider, provider):
+                    if provider_touches_credential_delivery(
+                        published_provider,
+                        provider,
+                        before_doc=published_doc,
+                        after_doc=document,
+                    ):
                         auth_ctx.require_sudo()
             elif kind == "apply" and auth_ctx is not None and not auth_ctx.sudo_active:
                 published_doc = self.read("published")["document"]

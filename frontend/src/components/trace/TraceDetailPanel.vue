@@ -55,6 +55,23 @@
         <UiButton size="sm" variant="ghost" @click="forceFormat = true">仍要格式化</UiButton>
       </div>
 
+      <div v-if="blobRefs.length" class="blob-bar">
+        <span class="blob-bar__label">媒体附件 ({{ blobRefs.length }})</span>
+        <div class="blob-bar__list">
+          <UiButton
+            v-for="blobRef in blobRefs"
+            :key="blobRef.sha256"
+            size="sm"
+            variant="ghost"
+            icon="Download"
+            :loading="downloadingBlob === blobRef.sha256"
+            @click="downloadTraceBlob(blobRef.sha256)"
+          >
+            {{ blobRef.sha256.slice(0, 12) }}{{ blobRef.bytes ? ` (${formatBytes(blobRef.bytes)})` : '' }}
+          </UiButton>
+        </div>
+      </div>
+
       <pre class="payload">{{ currentText || emptyText }}</pre>
 
       <div v-if="detail.state === 'error'" class="error-detail">
@@ -68,7 +85,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import type { TraceCallDetail } from '../../api/logs'
+import { fetchTraceBlob, type TraceCallDetail } from '../../api/logs'
 import UiButton from '../ui/UiButton.vue'
 import UiEmpty from '../ui/UiEmpty.vue'
 import UiLoading from '../ui/UiLoading.vue'
@@ -89,7 +106,51 @@ const contentKind = ref<'body' | 'headers'>('body')
 const bodyView = ref<'formatted' | 'raw'>('formatted')
 const forceFormat = ref(false)
 const copied = ref(false)
+const downloadingBlob = ref('')
 let copyTimer: number | null = null
+
+const BLOB_PLACEHOLDER_RE = /\[qq:blob\s+sha256=([0-9a-f]{64})(?:[^\]]*?\bbytes=(\d+))?[^\]]*\]/gi
+
+const blobRefs = computed(() => {
+  if (!props.detail) return []
+  const sources = [
+    props.detail.request_text || '',
+    props.detail.response_text || '',
+    props.detail.response_raw_text || '',
+  ]
+  const seen = new Map<string, { sha256: string; bytes: number | null }>()
+  for (const text of sources) {
+    BLOB_PLACEHOLDER_RE.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = BLOB_PLACEHOLDER_RE.exec(text)) !== null) {
+      const sha256 = match[1]!.toLowerCase()
+      if (!seen.has(sha256)) {
+        const bytes = match[2] ? Number(match[2]) : null
+        seen.set(sha256, { sha256, bytes: Number.isFinite(bytes) ? bytes : null })
+      }
+    }
+  }
+  return [...seen.values()]
+})
+
+async function downloadTraceBlob(sha256: string) {
+  if (downloadingBlob.value) return
+  downloadingBlob.value = sha256
+  try {
+    const { blob, contentType } = await fetchTraceBlob(sha256)
+    const ext = contentType.split('/')[1]?.split(';')[0]?.replace(/[^a-z0-9]/gi, '') || 'bin'
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `trace-blob-${sha256.slice(0, 12)}.${ext}`
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch (error: unknown) {
+    toast((error as Error).message || '附件下载失败', 'error')
+  } finally {
+    downloadingBlob.value = ''
+  }
+}
 
 watch(() => props.detail?.call_id, () => {
   direction.value = 'request'
@@ -318,6 +379,30 @@ dt {
   background: var(--qq-warn-soft);
   color: var(--qq-warn);
   font-size: var(--qq-text-xs);
+}
+
+.blob-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--qq-gap-xs) var(--qq-gap-sm);
+  margin-bottom: var(--qq-gap-xs);
+  padding: 6px 10px;
+  border: 1px solid var(--qq-border);
+  border-radius: var(--qq-radius-sm);
+  background: var(--qq-surface-strong);
+  font-size: var(--qq-text-xs);
+}
+
+.blob-bar__label {
+  color: var(--qq-text-muted);
+  font-weight: 600;
+}
+
+.blob-bar__list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 .payload {

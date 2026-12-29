@@ -320,7 +320,7 @@ def get_operation(
 def cancel_operation(operation_id: str, request: Request):
     result = get_config_service().tasks.cancel(operation_id)
     _audit(request, "cancel", operation_id)
-    return result
+    return sanitize_operation_for_response(result, include_trace_details=False)
 
 
 @router.get("/history")

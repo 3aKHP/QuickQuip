@@ -238,6 +238,41 @@ class RequestBodyLimitMiddleware:
                 await _send_json_error(send, 413, "Request body too large")
                 return
 
+        method = str(scope.get("method") or "GET").upper()
+        if limit == _BODY_LIMIT_LOGIN_BYTES and method not in ("GET", "HEAD", "OPTIONS"):
+            # Eagerly enforce bounded reads for strict 64 KiB auth endpoints so
+            # streamed oversized payloads cannot bypass bodyless handlers (e.g. revoke).
+            buffered_chunks: list[bytes] = []
+            buffered_size = 0
+            while True:
+                message = await receive()
+                msg_type = message.get("type")
+                if msg_type == "http.disconnect":
+                    return
+                if msg_type != "http.request":
+                    continue
+                chunk = message.get("body", b"")
+                if chunk:
+                    buffered_size += len(chunk)
+                    if buffered_size > limit:
+                        await _send_json_error(send, 413, "Request body too large")
+                        return
+                    buffered_chunks.append(chunk)
+                if not message.get("more_body", False):
+                    break
+            full_body = b"".join(buffered_chunks)
+            replayed = False
+
+            async def replay_receive():
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": full_body, "more_body": False}
+                return await receive()
+
+            await self.app(scope, replay_receive, send)
+            return
+
         received = 0
         response_started = False
 

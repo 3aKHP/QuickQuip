@@ -10,11 +10,9 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import os
-import re
 import shutil
 import stat
 import tempfile
@@ -371,36 +369,6 @@ def _dir_contains_scripts(root_dir: Path) -> bool:
     return False
 
 
-def _stash_candidate_info(
-    stash_dir: Path, token: str, root: str
-) -> tuple[bool, str | None]:
-    """Return (has_scripts, candidate_skill_name) safely without traversing outside stash."""
-    if not token or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
-        return False, None
-    if root:
-        try:
-            assert_safe_relative_path(root)
-        except ValueError:
-            return False, None
-    tree_root = stash_dir / token / "tree"
-    if not tree_root.is_dir():
-        return False, None
-    candidate_dir = tree_root / root if root else tree_root
-    has_scripts = _dir_contains_scripts(candidate_dir)
-    meta_path = stash_dir / token / "meta.json"
-    candidate_name: str | None = None
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        manifest = meta.get("candidates_manifest") if isinstance(meta, dict) else None
-        if isinstance(manifest, dict) and isinstance(manifest.get(root), dict):
-            raw_name = manifest[root].get("name")
-            if isinstance(raw_name, str) and raw_name:
-                candidate_name = raw_name
-    except (OSError, ValueError):
-        candidate_name = None
-    return has_scripts, candidate_name
-
-
 @router.post("/skills/presets/apply")
 def apply_presets_route(body: PresetApplyBody, request: Request):
     catalog_dir = _effective_catalog_dir()
@@ -418,14 +386,20 @@ def apply_presets_route(body: PresetApplyBody, request: Request):
         or _dir_contains_scripts(catalog_dir / row.name)
         for row in selected_rows
     ):
-        auth.ensure_sudo_or_raise(request)
+        auth.ensure_sudo_or_raise(request, fresh=True)
     catalog_dir.mkdir(parents=True, exist_ok=True)
+
+    def _authorize_preset(_row, src_dir: Path, dst_dir: Path) -> None:
+        if _dir_contains_scripts(src_dir) or _dir_contains_scripts(dst_dir):
+            auth.ensure_sudo_or_raise(request, fresh=True)
+
     outcomes, failures = preset_sync.apply_presets(
         rows,
         catalog_dir,
         _EXAMPLE_DIR,
         names,
         lock_factory=lambda name: _skill_lock(catalog_dir, name),
+        before_apply=_authorize_preset,
     )
     logger.warning(
         "skill presets synced via web admin: %d applied, %d failed",
@@ -532,16 +506,16 @@ def inspect_github_import(body: GithubInspectBody):
 
 @router.post("/skills/import/confirm")
 def confirm_import(body: ImportConfirmBody, request: Request):
-    has_scripts, candidate_name = _stash_candidate_info(
-        _effective_stash_dir(), body.token, body.root
-    )
-    target_has_scripts = (
-        body.overwrite
-        and candidate_name is not None
-        and _dir_contains_scripts(_effective_catalog_dir() / candidate_name)
-    )
-    if has_scripts or target_has_scripts:
-        auth.ensure_sudo_or_raise(request)
+    def _authorize_import(
+        members: list[skill_import.IngestEntry], prefix: str, target: Path
+    ) -> None:
+        has_scripts = any(
+            _path_is_executable_script(entry.path[len(prefix) :]) for entry in members
+        )
+        target_has_scripts = body.overwrite and _dir_contains_scripts(target)
+        if has_scripts or target_has_scripts:
+            auth.ensure_sudo_or_raise(request, fresh=True)
+
     name, backup = skill_import.install_from_stash(
         _effective_stash_dir(),
         body.token,
@@ -549,6 +523,7 @@ def confirm_import(body: ImportConfirmBody, request: Request):
         _effective_catalog_dir(),
         overwrite=body.overwrite,
         lock_factory=_skill_lock,
+        before_install=_authorize_import,
     )
     logger.warning(
         "skill installed via web admin: %s (root=%s, backup=%s)", name, body.root, backup
@@ -594,8 +569,6 @@ def get_skill(name: str):
 @router.delete("/skills/{name}")
 def delete_skill(name: str, request: Request):
     skill_dir = _require_skill_dir(name)
-    if _dir_contains_scripts(skill_dir):
-        auth.ensure_sudo_or_raise(request)
     catalog_dir = skill_dir.parent
     with _skill_lock(catalog_dir, name):
         skill_dir = _require_skill_dir(name)
@@ -605,6 +578,8 @@ def delete_skill(name: str, request: Request):
         real_skill_dir = skill_dir.resolve(strict=True)
         if real_skill_dir.parent != real_catalog or real_catalog not in real_skill_dir.parents:
             raise HTTPException(status_code=422, detail="skill directory escapes catalog root")
+        if _dir_contains_scripts(real_skill_dir):
+            auth.ensure_sudo_or_raise(request, fresh=True)
         shutil.rmtree(skill_dir)
     # 保留锁文件，确保已等待与后续写入者锁定同一个 inode。
     logger.warning("skill deleted via web admin: %s", name)
@@ -659,10 +634,10 @@ def write_skill_file(name: str, body: SkillFileWriteBody, request: Request):
                     "diagnostics": _diagnostics_payload(parsed.diagnostics),
                 },
             )
-    elif _path_is_executable_script(body.path):
-        auth.ensure_sudo_or_raise(request)
     with _skill_lock(skill_dir.parent, name):
         skill_dir = _require_skill_dir(name)
+        if body.path != SKILL_FILE_NAME and _path_is_executable_script(body.path):
+            auth.ensure_sudo_or_raise(request, fresh=True)
         is_create = not os.path.lexists(target)
         _check_ancestor_contained(skill_dir, target)
         try:
@@ -710,8 +685,6 @@ def delete_skill_file(name: str, path: str, request: Request):
     skill_dir = _require_skill_dir(name)
     if path == SKILL_FILE_NAME:
         raise HTTPException(status_code=409, detail="SKILL.md cannot be deleted")
-    if _path_is_executable_script(path):
-        auth.ensure_sudo_or_raise(request)
     target = _resolve_for_write(skill_dir, path)
     try:
         info = target.lstat()
@@ -722,6 +695,8 @@ def delete_skill_file(name: str, path: str, request: Request):
     _check_contained(skill_dir, target)
     with _skill_lock(skill_dir.parent, name):
         _require_skill_dir(name)
+        if _path_is_executable_script(path):
+            auth.ensure_sudo_or_raise(request, fresh=True)
         _check_contained(skill_dir, target)
         target.unlink()
     logger.warning("skill file deleted via web admin: %s:%s", name, path)

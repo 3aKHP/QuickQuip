@@ -108,6 +108,7 @@ const {
   authError,
   authErrorCode,
   stepUp,
+  bumpNavigationEpoch,
   initializeAuth,
   refreshAuthState,
   handleLogin,
@@ -160,6 +161,7 @@ watch(
     routeTraceKey.value += 1
     recordVisitedPath(nextPath)
     if (prevPath !== undefined && prevPath !== nextPath) {
+      bumpNavigationEpoch()
       cancelSudoModal()
       const prevDomain = NAV_ITEMS.find(entry => entry.path === prevPath)?.section || 'overview'
       const nextDomain = NAV_ITEMS.find(entry => entry.path === nextPath)?.section || 'overview'

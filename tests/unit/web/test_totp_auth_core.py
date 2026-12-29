@@ -244,7 +244,7 @@ def test_four_state_model_and_fail_closed(isolated_web_env: Path, monkeypatch: p
     commit_totp_init(
         state_dir,
         session_store=store,
-        expected_generation=0,
+        expected_generation=1,
         secret_b32=secret_b32_2,
         force=True,
     )
@@ -711,7 +711,9 @@ def test_sudo_env_settings_and_isolation(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("WEB_ADMIN_SUDO_TTL_MINUTES", "not-a-number")
     assert get_web_admin_sudo_ttl_minutes() == 120
     monkeypatch.setenv("WEB_ADMIN_SUDO_TTL_MINUTES", "999999")
-    assert get_web_admin_sudo_ttl_minutes() == 7 * 24 * 60
+    assert get_web_admin_sudo_ttl_minutes() == 120
+    monkeypatch.setenv("WEB_ADMIN_SUDO_TTL_MINUTES", "0")
+    assert get_web_admin_sudo_ttl_minutes() == 120
 
     monkeypatch.delenv("WEB_ADMIN_STEP_UP_REQUIRED", raising=False)
     assert is_web_admin_step_up_required() is False
@@ -855,4 +857,115 @@ def test_global_already_locked_does_not_poison_other_ip_ban(isolated_web_env: Pa
         assert resp.status_code == 429
     # Clean IP must NOT have accumulated a fresh IP ban from global_already_locked rejections
     assert auth._check_totp_ip_rate_limit("testclient") == 0
+
+
+def test_aggregation_hardening_s6_to_s12(isolated_web_env: Path):
+    """Regression tests for Astra S6, S7, S8, S9, S10, and S12."""
+    import base64
+    import sqlite3
+
+    state_dir = isolated_web_env
+    store = WebAdminSessionStore(state_dir / "web_admin_sessions.db")
+    secret_b32 = generate_secret_b32()
+    creds = commit_totp_init(
+        state_dir, session_store=store, expected_generation=0, secret_b32=secret_b32
+    )
+    assert creds.generation == 1
+
+    # S8: init --force still rejects concurrent generation changes
+    with pytest.raises(CredentialConflictError):
+        commit_totp_init(
+            state_dir,
+            session_store=store,
+            expected_generation=0,
+            secret_b32=generate_secret_b32(),
+            force=True,
+        )
+
+    # S10a: strict v1 schema rejects non-SHA1 algorithm and non-20-byte secret
+    cpath = credentials_path(state_dir)
+    saved = cpath.read_text(encoding="utf-8")
+    raw_obj = json.loads(saved)
+    raw_obj["totp"]["algorithm"] = "SHA256"
+    cpath.write_text(json.dumps(raw_obj), encoding="utf-8")
+    assert (
+        resolve_step_up_status(
+            state_dir, db_state=store.get_step_up_state_readonly()
+        ).state
+        == "unavailable"
+    )
+    raw_obj["totp"]["algorithm"] = "SHA1"
+    raw_obj["totp"]["secret_b32"] = base64.b32encode(b"1" * 16).decode("ascii").rstrip("=")
+    cpath.write_text(json.dumps(raw_obj), encoding="utf-8")
+    assert (
+        resolve_step_up_status(
+            state_dir, db_state=store.get_step_up_state_readonly()
+        ).state
+        == "unavailable"
+    )
+    cpath.write_text(saved, encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(cpath, 0o600)
+
+    # S10b: missing credentials file after explicit disable fails closed via initialized_ever
+    commit_totp_disable(state_dir, session_store=store, expected_generation=1)
+    cpath.unlink()
+    st_deleted_after_disable = resolve_step_up_status(
+        state_dir, db_state=store.get_step_up_state_readonly()
+    )
+    assert st_deleted_after_disable.state == "unavailable"
+    assert st_deleted_after_disable.reason == "credentials_missing_after_init"
+
+    # Re-enable for remaining checks
+    commit_totp_init(
+        state_dir,
+        session_store=store,
+        expected_generation=0,
+        secret_b32=secret_b32,
+        force=True,
+    )
+
+    # S9: checkpointed WAL DB with no sidecars creates zero sidecars on qqtotp status
+    db_file = state_dir / "web_admin_sessions.db"
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{db_file}{suffix}")
+        if sidecar.exists():
+            sidecar.unlink()
+    before_files = set(os.listdir(state_dir))
+    assert totp_cli_main(["--state-dir", str(state_dir), "status"]) == 0
+    after_files = set(os.listdir(state_dir))
+    assert after_files == before_files
+    assert not Path(f"{db_file}-shm").exists()
+
+    # S7 & S12: streamed oversized revoke body returns 413; missing code returns 401 invalid_totp
+    client = TestClient(_build_test_app())
+    login_resp = client.post(
+        "/ops/api/auth/login",
+        json={"password": "test-secret-password"},
+        headers=_same_origin_headers(),
+    )
+    assert login_resp.status_code == 200
+    missing_code = client.post(
+        "/ops/api/auth/sudo",
+        json={"method": "totp"},
+        headers=_same_origin_headers(),
+    )
+    assert missing_code.status_code == 401
+    assert missing_code.json()["code"] == "invalid_totp"
+
+    def _chunks():
+        yield b"x" * 33_000
+        yield b"y" * 33_000
+
+    streamed = client.post(
+        "/ops/api/auth/sudo/revoke",
+        content=_chunks(),
+        headers={**_same_origin_headers(), "Content-Type": "application/json"},
+    )
+    assert streamed.status_code == 413
 

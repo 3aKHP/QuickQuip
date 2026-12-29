@@ -75,9 +75,10 @@ def preview(body: Preview):
 
 @router.post('/changes')
 def changes(body: Submission, request: Request):
+    # Single consistent step-up decision: never fall through with neither Sudo nor password.
     step_up = auth.get_step_up_status()
     if step_up.state in {'enabled', 'unavailable'}:
-        auth.ensure_sudo_or_raise(request)
+        auth.ensure_sudo_or_raise(request, status=step_up, fresh=True)
     else:
         ip = auth._get_client_ip(request)
         auth._check_login_rate_limit(ip)

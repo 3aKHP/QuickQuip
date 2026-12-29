@@ -2,8 +2,10 @@ import { ref } from 'vue'
 import { elevateSudo, type StepUpStatus } from '../api/auth'
 import {
   ApiError,
+  setRequestGuardEpochsGetter,
   setStepUpUnavailableHandler,
   setSudoEpochGetter,
+  setSudoLostHandler,
   setSudoRequiredHandler,
   type SudoRequiredContext,
 } from '../api/index'
@@ -32,6 +34,9 @@ function settleFlight(flight: SudoFlight | null, elevated: boolean): void {
   sudoSubmitting.value = false
   sudoModalError.value = ''
   sudoModalRetryAfter.value = null
+  if (!elevated) {
+    useAuth().bumpSensitiveLossEpoch()
+  }
   flight.resolve(elevated)
 }
 
@@ -46,6 +51,7 @@ export function cancelSudoModal(): void {
     sudoSubmitting.value = false
     sudoModalError.value = ''
     sudoModalRetryAfter.value = null
+    useAuth().bumpSensitiveLossEpoch()
   }
 }
 
@@ -133,15 +139,16 @@ export async function submitSudoCode(rawCode: string): Promise<boolean> {
 
   try {
     const state = await elevateSudo(code)
-    if (
-      seq !== submitSeq
-      || activeFlight !== targetFlight
-      || !authenticated.value
-      || sessionEpoch !== getAuthSessionEpoch()
-    ) {
+    if (!authenticated.value || sessionEpoch !== getAuthSessionEpoch()) {
       return false
     }
-    applyAuthState(state)
+    if (seq !== submitSeq || activeFlight !== targetFlight) {
+      // 导航取消弹窗期间服务端提权已完成：同步服务端最新 Sudo 状态
+      applyAuthState(state, { authoritative: true })
+      void refreshAuthState({ force: true })
+      return false
+    }
+    applyAuthState(state, { authoritative: true })
     settleFlight(targetFlight, true)
     toast('Sudo 权限已启用')
     return true
@@ -216,11 +223,21 @@ export function attachSudoHandlers(): void {
   const {
     sudo,
     getSudoGrantEpoch,
+    getRequestGuardEpochs,
     applyStepUpStatus,
     markSudoInactive,
     markStepUpUnavailable,
   } = useAuth()
   setSudoEpochGetter(() => getSudoGrantEpoch())
+  setRequestGuardEpochsGetter(() => getRequestGuardEpochs())
+  setSudoLostHandler((errorData?: unknown) => {
+    const stepUpFromError = extractStepUpFromError(errorData)
+    if (stepUpFromError) {
+      applyStepUpStatus(stepUpFromError, { clearReason: 'revoked' })
+    }
+    markSudoInactive()
+    useAuth().clearSensitiveCaches('revoked')
+  })
   setSudoRequiredHandler(async (signal?: AbortSignal, context?: SudoRequiredContext) => {
     const stepUpFromError = extractStepUpFromError(context?.errorData)
     if (stepUpFromError) {
@@ -244,7 +261,9 @@ export function attachSudoHandlers(): void {
 }
 
 export function detachSudoHandlers(): void {
+  setRequestGuardEpochsGetter(null)
   setSudoEpochGetter(null)
+  setSudoLostHandler(null)
   setSudoRequiredHandler(null)
   setStepUpUnavailableHandler(null)
   cancelSudoModal()

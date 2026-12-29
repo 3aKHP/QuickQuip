@@ -125,6 +125,7 @@ def apply_presets(
     names: set[str] | None = None,
     *,
     lock_factory: Callable[[str], AbstractContextManager] | None = None,
+    before_apply: Callable[[PresetSkillRow, Path, Path], None] | None = None,
 ) -> tuple[list[SyncOutcome], list[str]]:
     """执行同步，返回（成功项, 失败描述列表）。
 
@@ -141,6 +142,8 @@ def apply_presets(
             continue
         try:
             with lock_factory(row.name) if lock_factory else nullcontext():
+                if before_apply is not None:
+                    before_apply(row, example_dir / row.name, skills_dir / row.name)
                 outcome = _apply_preset(row, skills_dir, example_dir)
         except OSError as exc:
             failures.append(f"{row.name}：{exc.strerror or exc}")

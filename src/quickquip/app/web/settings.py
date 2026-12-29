@@ -199,15 +199,14 @@ def get_web_admin_sudo_ttl_minutes() -> int:
         )
         return DEFAULT_WEB_ADMIN_SUDO_TTL_MINUTES
     if value < MIN_WEB_ADMIN_SUDO_TTL_MINUTES or value > MAX_WEB_ADMIN_SUDO_TTL_MINUTES:
-        clamped = min(max(value, MIN_WEB_ADMIN_SUDO_TTL_MINUTES), MAX_WEB_ADMIN_SUDO_TTL_MINUTES)
         logger.warning(
-            "WEB_ADMIN_SUDO_TTL_MINUTES=%d out of range [%d, %d]; clamping to %d",
+            "WEB_ADMIN_SUDO_TTL_MINUTES=%d out of range [%d, %d]; falling back to %d",
             value,
             MIN_WEB_ADMIN_SUDO_TTL_MINUTES,
             MAX_WEB_ADMIN_SUDO_TTL_MINUTES,
-            clamped,
+            DEFAULT_WEB_ADMIN_SUDO_TTL_MINUTES,
         )
-        return clamped
+        return DEFAULT_WEB_ADMIN_SUDO_TTL_MINUTES
     return value
 
 

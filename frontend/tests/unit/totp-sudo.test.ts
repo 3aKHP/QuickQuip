@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { request, setSudoRequiredHandler, setUnauthorizedHandler } from '@/api/index'
+import { request, requestBlob, setSudoRequiredHandler, setUnauthorizedHandler } from '@/api/index'
 import * as authApi from '@/api/auth'
 import * as envApi from '@/api/environment'
 import * as diagApi from '@/api/diagnostics'
+import { fetchTraceCall } from '@/api/logs'
 import { useAuth } from '@/composables/useAuth'
 import { useSudo } from '@/composables/useSudo'
 import LoginView from '@/views/LoginView.vue'
@@ -614,5 +615,182 @@ describe('LogsTraceView first-click Sudo replay and cache clearing', () => {
     expect(res).toEqual({ ok: 'replayed-without-reprompt' })
     expect(auth.sudo.value.active).toBe(true)
     expect(sudoCtrl.sudoModalOpen.value).toBe(false)
+  })
+})
+
+describe('Aggregation hardening regressions (B7, B8, S3, S4, S5, S13, S15)', () => {
+  it('B7: delayed 403 from a previous session never replays under a new elevated login', async () => {
+    auth.applyStepUpStatus({ state: 'enabled', enabled: true, methods: ['totp'] })
+    sudoCtrl.attachSudoHandlers()
+
+    let releaseOld403!: (res: Response) => void
+    let clearCalls = 0
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/diagnostics/trace/clear')) {
+        clearCalls += 1
+        return new Promise<Response>((resolve) => { releaseOld403 = resolve })
+      }
+      if (url.endsWith('/api/auth/logout')) return fakeResponse(200, { ok: true })
+      if (url.endsWith('/api/auth/options')) {
+        return fakeResponse(200, { step_up: { state: 'enabled', enabled: true, methods: ['totp'] } })
+      }
+      if (url.endsWith('/api/auth/login')) {
+        return fakeResponse(200, {
+          ok: true,
+          authenticated: true,
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+          sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 7200, method: 'totp', ttl_seconds: 7200 },
+        })
+      }
+      return fakeResponse(200, {})
+    })
+
+    const oldReq = request('/api/diagnostics/trace/clear', { method: 'POST' })
+    await auth.handleLogout()
+    await auth.handleLogin('pw', '123456')
+    expect(auth.authenticated.value).toBe(true)
+    expect(auth.sudo.value.active).toBe(true)
+
+    releaseOld403(fakeResponse(403, { code: 'sudo_required', message: 'Sudo required' }))
+    const err = await oldReq.catch((e: unknown) => e) as { status: number }
+    expect(err.status).toBe(403)
+    expect(clearCalls).toBe(1)
+  })
+
+  it('B8: pending sensitive trace detail 200 is rejected after authorization loss and modal cancel', async () => {
+    auth.applyAuthState({
+      authenticated: true,
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 7200, method: 'totp', ttl_seconds: 7200 },
+    })
+    sudoCtrl.attachSudoHandlers()
+
+    let releasePending200!: (res: Response) => void
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { releasePending200 = resolve }))
+
+    const pendingDetail = fetchTraceCall('call-b8')
+    auth.markSudoInactive()
+    sudoCtrl.cancelSudoModal()
+
+    releasePending200(fakeResponse(200, { call_id: 'call-b8', request_text: '{"secret":"must-not-show"}' }))
+    const err = await pendingDetail.catch((e: unknown) => e) as { status: number; code?: string }
+    expect(err.status).toBe(403)
+    expect(err.code).toBe('sudo_authorization_invalidated')
+    expect(sudoCtrl.sudoModalOpen.value).toBe(false)
+  })
+
+  it('S3: stale /auth/me refresh cannot overwrite a newer Sudo grant or manual lock', async () => {
+    let releaseStaleMe!: (res: Response) => void
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/auth/me')) {
+        return new Promise<Response>((resolve) => { releaseStaleMe = resolve })
+      }
+      if (url.endsWith('/api/auth/sudo/revoke')) {
+        return fakeResponse(200, {
+          ok: true,
+          authenticated: true,
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+          sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+        })
+      }
+      return fakeResponse(200, {})
+    })
+
+    auth.applyAuthState({
+      authenticated: true,
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 3600, method: 'totp', ttl_seconds: 7200 },
+    })
+    const staleRefresh = auth.refreshAuthState({ force: true })
+    await auth.handleRevokeSudo()
+    expect(auth.sudo.value.active).toBe(false)
+
+    releaseStaleMe(fakeResponse(200, {
+      authenticated: true,
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 3500, method: 'totp', ttl_seconds: 7200 },
+    }))
+    await staleRefresh
+    expect(auth.sudo.value.active).toBe(false)
+  })
+
+  it('S4: 401 on /auth/options never triggers global unauthorized logout loop', async () => {
+    const onUnauthorized = vi.fn()
+    setUnauthorizedHandler(onUnauthorized)
+    fetchMock.mockResolvedValue(fakeResponse(401, { detail: 'proxy auth' }))
+
+    await authApi.getAuthOptions().catch(() => {})
+    expect(onUnauthorized).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('S5: second 403 sudo_required on replay clears sudo badge and sensitive caches', async () => {
+    auth.applyStepUpStatus({ state: 'enabled', enabled: true, methods: ['totp'] })
+    sudoCtrl.attachSudoHandlers()
+    const onClear = vi.fn()
+    const unsub = auth.onSensitiveCacheClear(onClear)
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/auth/sudo')) {
+        return fakeResponse(200, {
+          ok: true,
+          authenticated: true,
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+          sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 7200, method: 'totp', ttl_seconds: 7200 },
+        })
+      }
+      return fakeResponse(403, { code: 'sudo_required', message: 'Rotated' })
+    })
+
+    const req = request('/api/logs/trace/calls/c1')
+    await flushPromises()
+    expect(await sudoCtrl.submitSudoCode('123456')).toBe(true)
+    const err = await req.catch((e: unknown) => e) as { status: number }
+    unsub()
+    expect(err.status).toBe(403)
+    expect(auth.sudo.value.active).toBe(false)
+    expect(onClear).toHaveBeenCalledWith('revoked')
+  })
+
+  it('S15: requestBlob replays once after Sudo elevation and returns binary Blob', async () => {
+    auth.applyStepUpStatus({ state: 'enabled', enabled: true, methods: ['totp'] })
+    sudoCtrl.attachSudoHandlers()
+    let blobCalls = 0
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.includes('/api/logs/trace/blobs/')) {
+        blobCalls += 1
+        if (blobCalls === 1) {
+          return fakeResponse(403, { code: 'sudo_required', message: 'Sudo required' })
+        }
+        return {
+          status: 200,
+          ok: true,
+          statusText: 'OK',
+          headers: new Headers({ 'content-type': 'image/png' }),
+          blob: async () => new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }),
+        } as unknown as Response
+      }
+      if (url.endsWith('/api/auth/sudo')) {
+        return fakeResponse(200, {
+          ok: true,
+          authenticated: true,
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+          sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 7200, method: 'totp', ttl_seconds: 7200 },
+        })
+      }
+      return fakeResponse(200, {})
+    })
+
+    const blobPromise = requestBlob('/api/logs/trace/blobs/' + 'a'.repeat(64), { requireSensitiveAuth: true })
+    await flushPromises()
+    expect(await sudoCtrl.submitSudoCode('123456')).toBe(true)
+    const result = await blobPromise
+    expect(blobCalls).toBe(2)
+    expect(result.contentType).toBe('image/png')
+    expect(result.blob.size).toBe(3)
   })
 })

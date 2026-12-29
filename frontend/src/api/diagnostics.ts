@@ -106,6 +106,7 @@ export async function fetchDiagnosticOperation<T>(
   return request(`/api/llm-configuration/operations/${encodeURIComponent(id)}${query}`, {
     signal,
     timeoutMs: 10_000,
+    requireSensitiveAuth: Boolean(options?.includeTraceDetails),
   })
 }
 
