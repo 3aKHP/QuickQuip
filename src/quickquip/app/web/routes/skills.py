@@ -10,9 +10,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -24,6 +26,7 @@ from filelock import FileLock
 from pydantic import BaseModel, Field, field_validator
 
 from quickquip.app.web import skill_import, skill_import_github, skill_import_stash
+from quickquip.app.web import auth
 from quickquip.app.web.audit import audit_logger
 from quickquip.common.paths import SKILLS_EXAMPLE_DIR, LLM_CONFIG_DB_PATH
 from quickquip.llm.skills import preset_sync
@@ -339,12 +342,83 @@ def list_presets():
     return {"presets": presets, "local_only": local_only}
 
 
+_EXECUTABLE_SCRIPT_SUFFIXES = frozenset({
+    ".py", ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd",
+    ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".php", ".lua",
+})
+
+
+def _path_is_executable_script(rel_path: str) -> bool:
+    normalized = rel_path.replace("\\", "/").lstrip("/")
+    if not normalized:
+        return False
+    parts = [p for p in normalized.split("/") if p]
+    if parts and parts[0].lower() == "scripts":
+        return True
+    suffix = Path(normalized).suffix.lower()
+    return suffix in _EXECUTABLE_SCRIPT_SUFFIXES
+
+
+def _dir_contains_scripts(root_dir: Path) -> bool:
+    if not root_dir.is_dir():
+        return False
+    for dirpath, _dirnames, filenames in os.walk(root_dir, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(root_dir)
+        for fname in filenames:
+            rel_path = (rel_dir / fname).as_posix() if str(rel_dir) != "." else fname
+            if _path_is_executable_script(rel_path):
+                return True
+    return False
+
+
+def _stash_candidate_info(
+    stash_dir: Path, token: str, root: str
+) -> tuple[bool, str | None]:
+    """Return (has_scripts, candidate_skill_name) safely without traversing outside stash."""
+    if not token or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+        return False, None
+    if root:
+        try:
+            assert_safe_relative_path(root)
+        except ValueError:
+            return False, None
+    tree_root = stash_dir / token / "tree"
+    if not tree_root.is_dir():
+        return False, None
+    candidate_dir = tree_root / root if root else tree_root
+    has_scripts = _dir_contains_scripts(candidate_dir)
+    meta_path = stash_dir / token / "meta.json"
+    candidate_name: str | None = None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        manifest = meta.get("candidates_manifest") if isinstance(meta, dict) else None
+        if isinstance(manifest, dict) and isinstance(manifest.get(root), dict):
+            raw_name = manifest[root].get("name")
+            if isinstance(raw_name, str) and raw_name:
+                candidate_name = raw_name
+    except (OSError, ValueError):
+        candidate_name = None
+    return has_scripts, candidate_name
+
+
 @router.post("/skills/presets/apply")
 def apply_presets_route(body: PresetApplyBody, request: Request):
     catalog_dir = _effective_catalog_dir()
     rows = preset_sync.classify_presets(catalog_dir, _EXAMPLE_DIR)
     # 空（缺省或空列表）= 全部 missing+diverged，与脚本 --apply 语义一致。
     names = set(body.names) if body.names else None
+    selected_rows = [
+        row
+        for row in rows
+        if row.state in {"missing", "diverged"}
+        and (names is None or row.name in names)
+    ]
+    if any(
+        _dir_contains_scripts(_EXAMPLE_DIR / row.name)
+        or _dir_contains_scripts(catalog_dir / row.name)
+        for row in selected_rows
+    ):
+        auth.ensure_sudo_or_raise(request)
     catalog_dir.mkdir(parents=True, exist_ok=True)
     outcomes, failures = preset_sync.apply_presets(
         rows,
@@ -458,6 +532,16 @@ def inspect_github_import(body: GithubInspectBody):
 
 @router.post("/skills/import/confirm")
 def confirm_import(body: ImportConfirmBody, request: Request):
+    has_scripts, candidate_name = _stash_candidate_info(
+        _effective_stash_dir(), body.token, body.root
+    )
+    target_has_scripts = (
+        body.overwrite
+        and candidate_name is not None
+        and _dir_contains_scripts(_effective_catalog_dir() / candidate_name)
+    )
+    if has_scripts or target_has_scripts:
+        auth.ensure_sudo_or_raise(request)
     name, backup = skill_import.install_from_stash(
         _effective_stash_dir(),
         body.token,
@@ -510,6 +594,8 @@ def get_skill(name: str):
 @router.delete("/skills/{name}")
 def delete_skill(name: str, request: Request):
     skill_dir = _require_skill_dir(name)
+    if _dir_contains_scripts(skill_dir):
+        auth.ensure_sudo_or_raise(request)
     catalog_dir = skill_dir.parent
     with _skill_lock(catalog_dir, name):
         skill_dir = _require_skill_dir(name)
@@ -573,6 +659,8 @@ def write_skill_file(name: str, body: SkillFileWriteBody, request: Request):
                     "diagnostics": _diagnostics_payload(parsed.diagnostics),
                 },
             )
+    elif _path_is_executable_script(body.path):
+        auth.ensure_sudo_or_raise(request)
     with _skill_lock(skill_dir.parent, name):
         skill_dir = _require_skill_dir(name)
         is_create = not os.path.lexists(target)
@@ -622,6 +710,8 @@ def delete_skill_file(name: str, path: str, request: Request):
     skill_dir = _require_skill_dir(name)
     if path == SKILL_FILE_NAME:
         raise HTTPException(status_code=409, detail="SKILL.md cannot be deleted")
+    if _path_is_executable_script(path):
+        auth.ensure_sudo_or_raise(request)
     target = _resolve_for_write(skill_dir, path)
     try:
         info = target.lstat()

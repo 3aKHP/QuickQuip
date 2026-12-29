@@ -9,6 +9,7 @@ from filelock import FileLock
 from pydantic import BaseModel, Field
 
 from quickquip.app.web.audit import audit_logger
+from quickquip.app.web import auth
 from quickquip.app.web.action_queue import action_queue
 from quickquip.common.paths import CONFIG_DIR
 
@@ -105,6 +106,8 @@ def get_config(key: str):
 
 @router.put("/config/{key}")
 def put_config(key: str, body: ConfigBody, request: Request):
+    if key == "generation":
+        auth.ensure_sudo_or_raise(request)
     path = _resolve(key)
     try:
         parsed_toml = tomllib.loads(body.content)

@@ -4,11 +4,18 @@ import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from quickquip.llm.config_service import get_config_service
-from quickquip.app.web.routes.llm_configuration import ConfigurationRoute, ProbeBody
+from quickquip.app.web import auth
+from quickquip.app.web.routes.llm_configuration import (
+    ConfigurationRoute,
+    ProbeBody,
+    _source,
+    _web_auth_ctx,
+)
+from quickquip.common.sanitize import sanitize_operation_for_response
 from quickquip.llm.provider import trace_store, _TRACE_FLAG_FILE
 
 router = APIRouter(route_class=ConfigurationRoute)
@@ -59,9 +66,16 @@ def get_diagnostics_providers():
 
 
 @router.post("/diagnostics/providers/probe", status_code=202)
-def probe_providers(body: ProbeBody):
-    result = get_config_service().probe(body.source, body.provider_id, body.model, body.request_id)
-    return {**result, "may_charge": True, "automatic_retry": False}
+def probe_providers(body: ProbeBody, request: Request):
+    result = get_config_service().probe(
+        _source(body.source),
+        body.provider_id,
+        body.model,
+        body.request_id,
+        auth_ctx=_web_auth_ctx(request),
+    )
+    sanitized = sanitize_operation_for_response(result, include_trace_details=False) or result
+    return {**sanitized, "may_charge": True, "automatic_retry": False}
 
 
 # ── Trace control ────────────────────────────────────────────────────────────
@@ -80,7 +94,7 @@ def get_trace_status():
     }
 
 
-@router.post("/diagnostics/trace-status")
+@router.post("/diagnostics/trace-status", dependencies=auth.sudo_dependencies)
 def set_trace_status(body: TraceToggle):
     """Toggle persistent LLM HTTP tracing for administrator diagnostics."""
 
@@ -97,7 +111,7 @@ def set_trace_status(body: TraceToggle):
     return {"active": body.enabled}
 
 
-@router.post("/diagnostics/trace/clear")
+@router.post("/diagnostics/trace/clear", dependencies=auth.sudo_dependencies)
 def clear_traces():
     """Clear all stored LLM HTTP traces on an explicit administrator request."""
 
@@ -143,7 +157,11 @@ def get_chat_archive_diagnostics():
 # ── Sample request ───────────────────────────────────────────────────────────
 
 
-@router.post("/diagnostics/sample-request", status_code=202)
+@router.post(
+    "/diagnostics/sample-request",
+    status_code=202,
+    dependencies=auth.sudo_dependencies,
+)
 def run_sample_request(body: SampleRequest):
     service = get_config_service()
     document = service.read(body.source)["document"]
@@ -159,7 +177,10 @@ def run_sample_request(body: SampleRequest):
         body.request_id,
         body.model_dump(exclude={"source", "request_id"}),
     )
-    return {**result, "may_charge": True, "automatic_retry": False}
+    from quickquip.common.sanitize import sanitize_operation_for_response
+
+    sanitized = sanitize_operation_for_response(result, include_trace_details=False) or result
+    return {**sanitized, "may_charge": True, "automatic_retry": False}
 
 
 # ── Regression test ──────────────────────────────────────────────────────────

@@ -4,11 +4,46 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
+import re
 import subprocess
 import time
 
 from quickquip.config_sync.discovery import describe, candidate
 from quickquip.configuration.errors import ConfigError
+
+_CONTROL_CHARS = ("\x00", "\r", "\n")
+_SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_SAFE_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,255}$")
+
+
+def _validate_mount_target(target) -> str:
+    if not isinstance(target, str) or not target.strip():
+        raise ConfigError("invalid_compose", "PYTHONPATH bind mount target must be non-empty")
+    if any(ch in target for ch in _CONTROL_CHARS) or ":" in target:
+        raise ConfigError("invalid_compose", "PYTHONPATH bind mount target contains invalid chars")
+    norm = PurePosixPath(posixpath.normpath(target))
+    if not norm.is_absolute() or str(norm) == "/":
+        raise ConfigError("invalid_compose", "PYTHONPATH bind mount target must be absolute")
+    return str(norm)
+
+
+def _validate_pythonpath_entries(raw_pythonpath) -> list[str]:
+    if raw_pythonpath is None:
+        return []
+    if not isinstance(raw_pythonpath, str):
+        raise ConfigError("invalid_compose", "helper_pythonpath must be a string")
+    if any(ch in raw_pythonpath for ch in _CONTROL_CHARS):
+        raise ConfigError("invalid_compose", "helper_pythonpath contains control chars")
+    entries: list[str] = []
+    for part in raw_pythonpath.split(":"):
+        stripped = part.strip()
+        if not stripped:
+            continue
+        norm = PurePosixPath(posixpath.normpath(stripped))
+        if not norm.is_absolute() or str(norm) == "/":
+            raise ConfigError("invalid_compose", "helper_pythonpath entries must be absolute paths")
+        entries.append(str(norm))
+    return entries
 
 
 class Compose:
@@ -26,11 +61,120 @@ class Compose:
         self.helper_mounts = []
         self.target_project = None
 
+    def _validate_helper_mounts(self, raw_mounts, pythonpath_entries):
+        if not isinstance(raw_mounts, list):
+            raise ConfigError("invalid_compose", "Recorded helper_mounts must be a list")
+        validated_mounts = []
+        for mount in raw_mounts:
+            if not isinstance(mount, dict) or set(mount) != {"source", "target"}:
+                raise ConfigError(
+                    "invalid_compose", "Recorded helper_mount must contain source and target"
+                )
+            src = mount.get("source")
+            if (
+                not isinstance(src, str)
+                or not src
+                or any(ch in src for ch in _CONTROL_CHARS)
+                or (self.remote and ":" in src)
+                or (not self.remote and os.name == "posix" and ":" in src)
+            ):
+                raise ConfigError("invalid_compose", "Recorded helper_mount source is invalid")
+            validated_src = self._validate_helper_mount(src)
+            validated_tgt = _validate_mount_target(mount.get("target"))
+            if not pythonpath_entries or not any(
+                p == validated_tgt or p.startswith(validated_tgt.rstrip("/") + "/")
+                for p in pythonpath_entries
+            ):
+                raise ConfigError(
+                    "invalid_compose",
+                    "Recorded helper_mount target is not associated with helper_pythonpath",
+                )
+            validated_mounts.append({"source": validated_src, "target": validated_tgt})
+        return validated_mounts
+
     def bind(self, original, target_project=None):
-        self.helper_image = original.get("helper_image")
-        self.helper_pythonpath = original.get("helper_pythonpath")
-        self.helper_mounts = original.get("helper_mounts", [])
+        if not isinstance(original, dict):
+            raise ConfigError("invalid_compose", "Recorded helper metadata must be an object")
+        image = original.get("helper_image")
+        if image is not None:
+            if (
+                not isinstance(image, str)
+                or not _SAFE_IMAGE_RE.fullmatch(image)
+                or any(ch in image for ch in _CONTROL_CHARS)
+            ):
+                raise ConfigError("invalid_compose", "Recorded helper_image is invalid")
+        pythonpath = original.get("helper_pythonpath")
+        pythonpath_entries = _validate_pythonpath_entries(pythonpath)
+        validated_mounts = self._validate_helper_mounts(
+            original.get("helper_mounts", []), pythonpath_entries
+        )
+        if target_project is not None:
+            if not isinstance(target_project, str) or not _SAFE_PROJECT_RE.fullmatch(
+                target_project
+            ):
+                raise ConfigError("invalid_compose", "Recorded target_project is invalid")
+        self.helper_image = image
+        self.helper_pythonpath = pythonpath
+        self.helper_mounts = validated_mounts
         self.target_project = target_project
+
+    def _verify_remote_mount_realpaths(self, mounts):
+        if not self.remote or not mounts:
+            return
+        sources = [m["source"] for m in mounts]
+        probe = (
+            "import json, os, sys; "
+            "app = os.path.realpath(sys.argv[1]); "
+            "root = os.path.realpath(sys.argv[2]); "
+            "out = [os.path.realpath(p) for p in sys.argv[3:]]; "
+            "print(json.dumps({'app': app, 'root': root, 'sources': out}))"
+        )
+        raw = self.runner(
+            ["python3", "-c", probe, str(self.application), str(self.root), *sources],
+            {},
+            str(self.root),
+            None,
+        )
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                "invalid_compose", "Remote realpath verification returned invalid JSON"
+            ) from exc
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("app"), str)
+            or not data["app"]
+            or not isinstance(data.get("root"), str)
+            or not data["root"]
+            or not isinstance(data.get("sources"), list)
+            or len(data["sources"]) != len(sources)
+            or not all(isinstance(item, str) and item for item in data["sources"])
+        ):
+            raise ConfigError(
+                "invalid_compose", "Remote realpath verification payload is malformed"
+            )
+        app_real = PurePosixPath(posixpath.normpath(data["app"]))
+        root_real = PurePosixPath(posixpath.normpath(data["root"]))
+        for resolved in data["sources"]:
+            src_real = PurePosixPath(posixpath.normpath(resolved))
+            if not src_real.is_absolute() or not src_real.is_relative_to(app_real):
+                raise ConfigError(
+                    "invalid_compose",
+                    "Remote PYTHONPATH bind mount resolves outside application directory",
+                )
+            if src_real == root_real:
+                raise ConfigError(
+                    "invalid_compose",
+                    "Remote PYTHONPATH bind mount resolves to deployment root",
+                )
+            if src_real.is_relative_to(app_real / "data") or src_real.is_relative_to(
+                root_real / "data"
+            ):
+                raise ConfigError(
+                    "invalid_compose",
+                    "Remote PYTHONPATH bind mount resolves into data directory",
+                )
 
     def _validate_helper_mount(self, source):
         if self.remote:
@@ -341,10 +485,15 @@ else:
                 f"QUICKQUIP_SYNC_GID={self.description['gid']}",
             ]
         image = self.image()
+        pythonpath_entries = _validate_pythonpath_entries(self.helper_pythonpath)
+        validated_mounts = self._validate_helper_mounts(
+            self.helper_mounts, pythonpath_entries
+        )
+        self._verify_remote_mount_realpaths(validated_mounts)
         sources = []
         if self.helper_pythonpath is not None:
             sources.extend(["-e", "PYTHONPATH=" + self.helper_pythonpath])
-        for mount in self.helper_mounts:
+        for mount in validated_mounts:
             sources.extend(["-v", mount["source"] + ":" + mount["target"] + ":ro"])
         raw = self.runner(
             [

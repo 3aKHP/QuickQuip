@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from starlette.requests import Request
+
 from quickquip.app.web.routes import diagnostics
 from quickquip.app.web.routes.llm_configuration import ProbeBody
 from quickquip.llm.config_document import ConfigError
@@ -76,7 +78,8 @@ def test_probe_queues_explicit_snapshot(config_service):
     ]
     config_service.replace(draft["document"], 1)
     result = diagnostics.probe_providers(
-        ProbeBody(source="draft", provider_id="p", model="m", request_id="probe")
+        ProbeBody(source="draft", provider_id="p", model="m", request_id="probe"),
+        Request({"type": "http", "headers": []}),
     )
     assert result["status"] == "queued"
     assert result["kind"] == "probe"
@@ -87,7 +90,10 @@ def test_probe_queues_explicit_snapshot(config_service):
 
 def test_probe_unknown_target_rejected(config_service):
     with pytest.raises(ConfigError) as exc:
-        diagnostics.probe_providers(ProbeBody(provider_id="missing", model="m", request_id="probe"))
+        diagnostics.probe_providers(
+            ProbeBody(provider_id="missing", model="m", request_id="probe"),
+            Request({"type": "http", "headers": []}),
+        )
     assert exc.value.code in ("invalid_reference", "dependency_conflict")
     assert config_service.tasks.claim("bot") is None
 

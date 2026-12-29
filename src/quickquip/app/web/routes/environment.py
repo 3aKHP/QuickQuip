@@ -29,7 +29,7 @@ class Preview(BaseModel):
 
 class Submission(Preview):
     request_id: str = Field(pattern=r'^[A-Za-z0-9_-]{1,128}$')
-    password: SecretStr
+    password: SecretStr | None = None
 
 
 def invoke(action, body=None):
@@ -75,15 +75,20 @@ def preview(body: Preview):
 
 @router.post('/changes')
 def changes(body: Submission, request: Request):
-    ip = auth._get_client_ip(request)
-    auth._check_login_rate_limit(ip)
-    expected = get_web_admin_password()
-    if not expected:
-        raise HTTPException(500, detail='WEB_ADMIN_PASSWORD not configured')
-    if not auth.compare_password(body.password.get_secret_value(), expected):
-        auth._record_login_failure(ip)
-        raise HTTPException(403, 'Administrator password incorrect')
-    auth._clear_login_failures(ip)
+    step_up = auth.get_step_up_status()
+    if step_up.state in {'enabled', 'unavailable'}:
+        auth.ensure_sudo_or_raise(request)
+    else:
+        ip = auth._get_client_ip(request)
+        auth._check_login_rate_limit(ip)
+        expected = get_web_admin_password()
+        if not expected:
+            raise HTTPException(500, detail='WEB_ADMIN_PASSWORD not configured')
+        candidate = body.password.get_secret_value() if body.password is not None else ''
+        if not candidate or not auth.compare_password(candidate, expected):
+            auth._record_login_failure(ip)
+            raise HTTPException(403, 'Administrator password incorrect')
+        auth._clear_login_failures(ip)
     result = invoke('changes', {**payload(body), 'request_id': body.request_id})
     audit_logger.log(request, 'environment_change', 'environment', result['id'],
                      summary_after={'names': [c.name for c in body.changes]})
@@ -95,6 +100,6 @@ def operation(operation: str):
     return invoke('operation', {'id': operation})
 
 
-@router.post('/operations/{operation}/retry')
+@router.post('/operations/{operation}/retry', dependencies=auth.sudo_dependencies)
 def retry(operation: str):
     return invoke('retry', {'id': operation})

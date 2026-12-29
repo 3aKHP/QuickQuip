@@ -686,12 +686,9 @@ def is_request_sudo_active(request: Request) -> bool:
     return bool(sudo_state["active"])
 
 
-def require_sudo_session(
-    request: Request,
-    session: dict[str, Any] = Depends(require_admin_session),
-) -> dict[str, Any]:
-    ensure_sudo_or_raise(request, session)
-    return session
+def require_sudo_session(request: Request) -> None:
+    """Route-level Sudo guard (stacked inside router-level protected_dependencies)."""
+    ensure_sudo_or_raise(request)
 
 
 protected_dependencies = [Depends(require_admin_session)]

@@ -227,6 +227,119 @@ def sanitize_headers_for_persistence(headers: Any) -> Any:
     return separator.join(redacted_lines)
 
 
+_TRACE_SUMMARY_ALLOWED_KEYS = frozenset({
+    "id",
+    "event_id",
+    "call_id",
+    "session_id",
+    "agent_loop_id",
+    "loop_sequence",
+    "started_at",
+    "completed_at",
+    "provider_id",
+    "protocol",
+    "model",
+    "stream",
+    "method",
+    "url",
+    "request_bytes",
+    "response_status",
+    "response_bytes",
+    "response_raw_bytes",
+    "duration_ms",
+    "state",
+    "error_type",
+    "error_message",
+})
+
+
+def sanitize_url_location(raw_url: str) -> str:
+    """Return scheme://host[:port]/path with userinfo, query string, and fragment stripped."""
+    if not raw_url or not isinstance(raw_url, str):
+        return ""
+    try:
+        parsed = urlsplit(raw_url.strip())
+    except ValueError:
+        return sanitize_url(raw_url)
+    if not parsed.scheme or not parsed.hostname:
+        return sanitize_url(raw_url).split("?", 1)[0].split("#", 1)[0]
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    path = parsed.path or "/"
+    return f"{parsed.scheme.lower()}://{netloc}{path}"
+
+
+def summarize_trace_error(
+    error_type: Any,
+    error_message: Any,
+    response_status: Any = None,
+) -> str | None:
+    """Produce a safe error summary without upstream response body excerpts or secrets."""
+    has_msg = isinstance(error_message, str) and bool(error_message.strip())
+    has_type = isinstance(error_type, str) and bool(error_type.strip())
+    status_int: int | None = None
+    if isinstance(response_status, int) and not isinstance(response_status, bool):
+        status_int = response_status
+
+    if not has_msg and not has_type and (status_int is None or status_int < 400):
+        return None
+    parts: list[str] = []
+    if has_type:
+        parts.append(str(error_type).strip()[:64])
+    if status_int is not None and status_int >= 400:
+        parts.append(f"HTTP {status_int}")
+    if parts:
+        return " · ".join(parts)
+    return "request_error"
+
+
+def project_trace_summary(entry: dict[str, Any]) -> dict[str, Any]:
+    """Project a trace call/event record onto a strict whitelist safe for non-Sudo views."""
+    projected: dict[str, Any] = {}
+    for key in _TRACE_SUMMARY_ALLOWED_KEYS:
+        if key not in entry:
+            continue
+        if key == "url":
+            projected["url"] = sanitize_url_location(str(entry.get("url") or ""))
+        elif key == "error_message":
+            projected["error_message"] = summarize_trace_error(
+                entry.get("error_type"),
+                entry.get("error_message"),
+                entry.get("response_status"),
+            )
+        else:
+            projected[key] = entry[key]
+    return projected
+
+
+def sanitize_operation_for_response(
+    op: dict[str, Any] | None, *, include_trace_details: bool = False
+) -> dict[str, Any] | None:
+    """Filter trace payloads in config_operations results for non-Sudo API responses."""
+    if op is None or include_trace_details:
+        return op
+    result = op.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("trace_calls"), list):
+        return op
+    filtered_calls = [
+        project_trace_summary(call) if isinstance(call, dict) else call
+        for call in result["trace_calls"]
+    ]
+    return {
+        **op,
+        "result": {
+            **result,
+            "trace_calls": filtered_calls,
+        },
+    }
+
+
 def sanitize_trace_call_for_persistence(detail: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of a trace detail safe for long-term persistence in config_runtime.db."""
     sanitized = dict(detail)
@@ -244,8 +357,12 @@ def sanitize_trace_call_for_persistence(detail: dict[str, Any]) -> dict[str, Any
 __all__ = [
     "MAX_SAFE_ERROR_LENGTH",
     "mask_urls",
+    "project_trace_summary",
     "sanitize_error_message",
     "sanitize_headers_for_persistence",
+    "sanitize_operation_for_response",
     "sanitize_trace_call_for_persistence",
     "sanitize_url",
+    "sanitize_url_location",
+    "summarize_trace_error",
 ]

@@ -438,7 +438,7 @@ def list_trace_calls(
     }
 
 
-@router.get("/logs/trace/calls/{call_id}")
+@router.get("/logs/trace/calls/{call_id}", dependencies=auth.sudo_dependencies)
 def get_trace_call(call_id: str, restore: bool = False):
     """Load one Trace call, optionally splicing media blobs back in.
 
@@ -467,7 +467,7 @@ def get_trace_call(call_id: str, restore: bool = False):
     return entry
 
 
-@router.get("/logs/trace/blobs/{sha256}")
+@router.get("/logs/trace/blobs/{sha256}", dependencies=auth.sudo_dependencies)
 def get_trace_blob(sha256: str):
     """Download one content-addressed media blob by its sha256 digest."""
 

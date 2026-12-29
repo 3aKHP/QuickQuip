@@ -94,8 +94,12 @@ def _build_test_app() -> FastAPI:
     def secret_config():
         return {"ok": True}
 
-    app.include_router(regular_router, prefix="/ops/api")
-    app.include_router(config_router, prefix="/ops/api")
+    app.include_router(
+        regular_router, prefix="/ops/api", dependencies=auth.protected_dependencies
+    )
+    app.include_router(
+        config_router, prefix="/ops/api", dependencies=auth.protected_dependencies
+    )
     return app
 
 

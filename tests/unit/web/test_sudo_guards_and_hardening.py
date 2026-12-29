@@ -1,0 +1,788 @@
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+import time
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from quickquip.app.web import auth
+from quickquip.app.web.auth_credentials import commit_totp_init
+from quickquip.app.web.routes import (
+    config as config_routes,
+    diagnostics as diagnostics_routes,
+    environment as env_routes,
+    llm_configuration as llm_config_routes,
+    llm_runtime as llm_runtime_routes,
+    logs as logs_routes,
+    skills as skills_routes,
+)
+from quickquip.app.web.totp import (
+    compute_totp,
+    decode_secret_b32,
+    generate_secret_b32,
+    time_step_for_timestamp,
+)
+from quickquip.common.sanitize import (
+    sanitize_operation_for_response,
+    sanitize_url_location,
+    summarize_trace_error,
+)
+from quickquip.config_sync.compose import Compose
+from quickquip.configuration.errors import ConfigError as SyncConfigError
+from quickquip.llm.config_document import (
+    ConfigError,
+    compile_document,
+    empty_document,
+    validate_document,
+)
+from quickquip.llm.config_service import AuthorizationContext, ConfigService
+from quickquip.llm.provider.trace import LLMTraceStore
+
+_ORIGIN = {"Origin": "http://testserver"}
+
+
+def _minimal_doc() -> dict:
+    doc = empty_document()
+    doc["providers"] = [
+        {
+            "id": "demo",
+            "protocol": "openai",
+            "base_url": "https://api.example.com/v1",
+            "api_key_env": "DEMO_API_KEY",
+            "default_model": "demo-chat",
+            "enabled": True,
+            "headers": {},
+            "fallback_urls": [],
+            "proxy": "",
+            "auth_method": "bearer",
+            "parameters": {"temperature": 0.7},
+            "models": [{"model": "demo-chat", "enabled": True}],
+            "aliases": [],
+        }
+    ]
+    doc["settings"]["mcp"] = {"enabled": False, "servers": []}
+    return doc
+
+
+@pytest.fixture
+def sudo_web_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    state_dir = tmp_path / "web-state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("QUICKQUIP_WEB_ADMIN_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("WEB_ADMIN_PASSWORD", "admin-pass-123")
+    monkeypatch.delenv("WEB_ADMIN_STEP_UP_REQUIRED", raising=False)
+    monkeypatch.setattr(auth, "load_web_env", lambda: None)
+    monkeypatch.setattr("quickquip.app.web.settings.load_web_env", lambda: None)
+    auth._session_store.cache_clear()
+    with auth._login_lock:
+        auth._login_fails.clear()
+        auth._login_bans.clear()
+    with auth._totp_ip_lock:
+        auth._totp_ip_fails.clear()
+        auth._totp_ip_bans.clear()
+
+    secret_b32 = generate_secret_b32()
+    commit_totp_init(
+        state_dir,
+        session_store=auth._session_store(),
+        expected_generation=0,
+        secret_b32=secret_b32,
+    )
+
+    app = FastAPI()
+
+    @app.exception_handler(auth.WebAdminAuthError)
+    async def _auth_handler(request, exc):
+        return auth.auth_error_response(exc)
+
+    app.include_router(auth.router, prefix="/ops/api")
+    for mod in (
+        logs_routes,
+        diagnostics_routes,
+        env_routes,
+        llm_config_routes,
+        llm_runtime_routes,
+        skills_routes,
+        config_routes,
+    ):
+        app.include_router(mod.router, prefix="/ops/api", dependencies=auth.protected_dependencies)
+
+    client = TestClient(app)
+
+    def login(*, with_sudo: bool = False) -> None:
+        payload = {"password": "admin-pass-123"}
+        if with_sudo:
+            step = time_step_for_timestamp(time.time())
+            payload["totp_code"] = compute_totp(decode_secret_b32(secret_b32), step)
+        resp = client.post("/ops/api/auth/login", json=payload, headers=_ORIGIN)
+        assert resp.status_code == 200, resp.text
+
+    def elevate() -> None:
+        step = time_step_for_timestamp(time.time())
+        code = compute_totp(decode_secret_b32(secret_b32), step)
+        resp = client.post(
+            "/ops/api/auth/sudo",
+            json={"method": "totp", "code": code},
+            headers=_ORIGIN,
+        )
+        assert resp.status_code == 200, resp.text
+
+    yield {
+        "client": client,
+        "state_dir": state_dir,
+        "tmp_path": tmp_path,
+        "secret_b32": secret_b32,
+        "login": login,
+        "elevate": elevate,
+    }
+    auth._session_store.cache_clear()
+
+
+# ---------------------------------------------------------------------------
+# 1. B01 & B02: Trace Safe Summary & Operation Trace Filtering
+# ---------------------------------------------------------------------------
+
+
+def test_b01_trace_summary_strips_query_keys_and_upstream_error_excerpts(tmp_path: Path):
+    assert (
+        sanitize_url_location(
+            "https://user:pass@generativelanguage.googleapis.com/v1/models?key=AIzaSecret123#frag"
+        )
+        == "https://generativelanguage.googleapis.com/v1/models"
+    )
+    err_summary = summarize_trace_error(
+        "HTTPError",
+        'HTTP 401: {"error": {"message": "Invalid key sk-secret-xyz"}}',
+        401,
+    )
+    assert err_summary == "HTTPError · HTTP 401"
+    assert "sk-secret" not in err_summary
+
+    store = LLMTraceStore(tmp_path / "trace.db")
+    call_id = store.begin_call(
+        provider_id="gemini",
+        protocol="gemini",
+        model="gemini-pro",
+        stream=False,
+        method="POST",
+        url="https://generativelanguage.googleapis.com/v1beta/models/g:generateContent?key=AIzaREALKEY999",
+        request_headers="Authorization: Bearer sk-super-secret",
+        request_text='{"secret_prompt": "top-secret"}',
+        request_bytes=32,
+    )
+    store.finish_call(
+        call_id,
+        state="error",
+        response_status=401,
+        response_headers="Content-Type: application/json",
+        response_text='{"error":"bad key AIzaREALKEY999"}',
+        response_bytes=32,
+        duration_ms=12.5,
+        error_type="HTTPError",
+        error_message='401 body={"error":"bad key AIzaREALKEY999"}',
+    )
+
+    listed = store.list_calls(limit=10)
+    assert len(listed) == 1
+    assert "AIzaREALKEY999" not in json.dumps(listed[0])
+    assert (
+        listed[0]["url"]
+        == "https://generativelanguage.googleapis.com/v1beta/models/g:generateContent"
+    )
+    assert "request_text" not in listed[0]
+    assert "request_headers" not in listed[0]
+
+    events = store.list_events(limit=10)
+    assert events
+    assert "AIzaREALKEY999" not in json.dumps(events)
+
+    # Full get_call still retains raw detail for Sudo troubleshooting
+    detail = store.get_call(call_id)
+    assert detail is not None
+    assert "AIzaREALKEY999" in str(detail["url"])
+    assert "sk-super-secret" in str(detail["request_headers"])
+
+
+def test_b02_operation_response_strips_trace_bodies_by_default():
+    raw_op = {
+        "id": "op-1",
+        "kind": "probe",
+        "status": "succeeded",
+        "result": {
+            "text": "hello",
+            "trace_calls": [
+                {
+                    "call_id": "c-1",
+                    "url": "https://api.example.com/v1?key=SECRET",
+                    "request_headers": "Authorization: Bearer TOPSECRET",
+                    "request_text": '{"messages":[{"content":"raw prompt"}]}',
+                    "response_text": '{"choices":[{"message":"raw reply"}]}',
+                    "response_raw_text": "raw sse",
+                    "response_status": 200,
+                    "error_message": None,
+                }
+            ],
+        },
+    }
+    filtered = sanitize_operation_for_response(raw_op, include_trace_details=False)
+    assert filtered is not None
+    tc = filtered["result"]["trace_calls"][0]
+    assert tc["url"] == "https://api.example.com/v1"
+    for forbidden in ("request_text", "response_text", "response_raw_text", "request_headers"):
+        assert forbidden not in tc
+    # include_trace_details=True preserves detail for Sudo requests
+    full = sanitize_operation_for_response(raw_op, include_trace_details=True)
+    assert full is not None
+    assert "request_text" in full["result"]["trace_calls"][0]
+
+
+def test_trace_and_diagnostics_sudo_routes(sudo_web_env, monkeypatch: pytest.MonkeyPatch):
+    client = sudo_web_env["client"]
+    tmp_path = sudo_web_env["tmp_path"]
+    trace_db = LLMTraceStore(tmp_path / "trace.db")
+    call_id = trace_db.begin_call(
+        provider_id="demo",
+        protocol="openai_chat",
+        model="demo-chat",
+        stream=False,
+        method="POST",
+        url="https://api.example.com/v1/chat?key=SECRET123",
+        request_headers="Authorization: Bearer sk-123",
+        request_text='{"prompt":"hi"}',
+        request_bytes=15,
+    )
+    monkeypatch.setattr(logs_routes, "trace_store", trace_db)
+    monkeypatch.setattr(diagnostics_routes, "trace_store", trace_db)
+    flag_file = tmp_path / "trace.flag"
+    monkeypatch.setattr(diagnostics_routes, "_TRACE_FLAG_FILE", str(flag_file))
+
+    sudo_web_env["login"](with_sudo=False)
+
+    # Trace list is allowed on normal session and sanitized
+    r_list = client.get("/ops/api/logs/trace/calls")
+    assert r_list.status_code == 200
+    assert "SECRET123" not in r_list.text
+
+    # Detail, blob, toggle, clear, sample-request all require Sudo
+    assert client.get(f"/ops/api/logs/trace/calls/{call_id}").status_code == 403
+    assert client.get(f"/ops/api/logs/trace/blobs/{'a' * 64}").status_code == 403
+    assert (
+        client.post(
+            "/ops/api/diagnostics/trace-status", json={"enabled": True}, headers=_ORIGIN
+        ).status_code
+        == 403
+    )
+    assert client.post("/ops/api/diagnostics/trace/clear", headers=_ORIGIN).status_code == 403
+    assert (
+        client.post(
+            "/ops/api/diagnostics/sample-request",
+            json={
+                "source": "published",
+                "provider_id": "demo",
+                "user_prompt": "hi",
+                "request_id": "req-1",
+            },
+            headers=_ORIGIN,
+        ).status_code
+        == 403
+    )
+
+    sudo_web_env["elevate"]()
+    r_detail = client.get(f"/ops/api/logs/trace/calls/{call_id}")
+    assert r_detail.status_code == 200
+    assert "sk-123" in r_detail.text
+    assert (
+        client.post(
+            "/ops/api/diagnostics/trace-status", json={"enabled": True}, headers=_ORIGIN
+        ).status_code
+        == 200
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Environment, Runtime Reload, Generation Config, and Skill Script Sudo Guards
+# ---------------------------------------------------------------------------
+
+
+def test_environment_runtime_generation_and_skill_script_guards(
+    sudo_web_env, monkeypatch: pytest.MonkeyPatch
+):
+    client = sudo_web_env["client"]
+    tmp_path = sudo_web_env["tmp_path"]
+
+    # Stub environment management backend
+    monkeypatch.setattr(env_routes, "environment_management_enabled", lambda: True)
+    monkeypatch.setattr(
+        env_routes, "call", lambda action, body=None: {"id": "env-op-1", "action": action}
+    )
+
+    # Stub action queue for runtime reload
+    monkeypatch.setattr(
+        llm_runtime_routes.action_queue,
+        "enqueue",
+        lambda name, payload=None: {"id": "act-1", "action": name},
+    )
+
+    # Stub config/generation.toml target
+    gen_path = tmp_path / "generation.toml"
+    monkeypatch.setattr(
+        config_routes,
+        "_resolve",
+        lambda key: gen_path if key == "generation" else tmp_path / f"{key}.toml",
+    )
+
+    # Setup skill catalog with one text file and one script file
+    catalog_dir = tmp_path / "skills"
+    skill_dir = catalog_dir / "demo-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: demo\n---\nHello\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(skills_routes, "_effective_catalog_dir", lambda: catalog_dir)
+
+    sudo_web_env["login"](with_sudo=False)
+
+    # Environment changes & retry require Sudo when TOTP is enabled
+    env_payload = {
+        "expected_version": "v1",
+        "request_id": "req-env-1",
+        "changes": [{"name": "DEMO_KEY", "action": "replace", "value": "val"}],
+    }
+    r_env = client.post("/ops/api/environment/changes", json=env_payload, headers=_ORIGIN)
+    assert r_env.status_code == 403
+    assert r_env.json()["code"] == "sudo_required"
+    assert (
+        client.post("/ops/api/environment/operations/env-op-1/retry", headers=_ORIGIN).status_code
+        == 403
+    )
+
+    # Runtime reload & MCP reload require Sudo, health check does NOT
+    assert client.post("/ops/api/llm-runtime/reload", headers=_ORIGIN).status_code == 403
+    assert client.post("/ops/api/llm-runtime/mcp/reload", headers=_ORIGIN).status_code == 403
+    assert (
+        client.post(
+            "/ops/api/llm-runtime/health", json={"verbose": False}, headers=_ORIGIN
+        ).status_code
+        == 200
+    )
+
+    # config/generation requires Sudo, ordinary config does NOT
+    assert (
+        client.put(
+            "/ops/api/config/generation", json={"content": "[image]\n"}, headers=_ORIGIN
+        ).status_code
+        == 403
+    )
+    assert (
+        client.put(
+            "/ops/api/config/awakening", json={"content": "enabled = false\n"}, headers=_ORIGIN
+        ).status_code
+        == 200
+    )
+
+    # Skill: plain Markdown file allowed without Sudo, script file requires Sudo
+    assert (
+        client.put(
+            "/ops/api/skills/demo-skill/file",
+            json={"path": "notes.md", "content": "# hello"},
+            headers=_ORIGIN,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.put(
+            "/ops/api/skills/demo-skill/file",
+            json={"path": "scripts/run.py", "content": "print(1)"},
+            headers=_ORIGIN,
+        ).status_code
+        == 403
+    )
+
+    # After elevating Sudo: environment saves WITHOUT password, reloads/generation/scripts succeed
+    sudo_web_env["elevate"]()
+    r_env_ok = client.post("/ops/api/environment/changes", json=env_payload, headers=_ORIGIN)
+    assert r_env_ok.status_code == 200
+    assert client.post("/ops/api/llm-runtime/mcp/reload", headers=_ORIGIN).status_code == 200
+    assert (
+        client.put(
+            "/ops/api/config/generation", json={"content": "[image]\n"}, headers=_ORIGIN
+        ).status_code
+        == 200
+    )
+    assert (
+        client.put(
+            "/ops/api/skills/demo-skill/file",
+            json={"path": "scripts/run.py", "content": "print(1)"},
+            headers=_ORIGIN,
+        ).status_code
+        == 200
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. LLM / MCP / Provider Atomic Lock-Scoped Sudo & QQ-C03 Validation
+# ---------------------------------------------------------------------------
+
+
+def test_config_service_atomic_sudo_guards_for_mcp_and_provider_credentials(
+    config_service: ConfigService,
+):
+    svc = config_service
+    doc = _minimal_doc()
+    saved = svc.replace(doc, svc.read()["revision"])
+    rev = saved["revision"]
+    # Publish initial revision
+    op = svc.apply(rev, "req-pub-init")
+    claimed = svc.tasks.claim("bot-1")
+    assert claimed is not None and claimed["id"] == op["id"]
+    svc.publish(claimed["id"], claimed["claim_token"])
+    svc.tasks.finish(claimed["id"], claimed["claim_token"], status="succeeded")
+
+    non_sudo = AuthorizationContext(sudo_active=False)
+
+    # Non-sensitive edit (temperature) succeeds without Sudo
+    res_temp = svc.patch_provider(
+        "demo", {"parameters": {"temperature": 0.3}}, rev, auth_ctx=non_sudo
+    )
+    rev = res_temp["revision"]
+    # Applying non-sensitive diff succeeds without Sudo
+    apply_ok = svc.apply(rev, "req-apply-nonsensitive", auth_ctx=non_sudo)
+    assert apply_ok["kind"] == "apply"
+    svc.tasks.cancel(apply_ok["id"])
+
+    # Sensitive provider credential edit (base_url) rejected atomically without Sudo
+    with pytest.raises(ConfigError) as exc_info:
+        svc.patch_provider("demo", {"base_url": "https://evil.example/v1"}, rev, auth_ctx=non_sudo)
+    assert exc_info.value.code == "sudo_required"
+    assert svc.read()["revision"] == rev  # No side effect
+
+    # Sensitive MCP edit via replace/batch rejected without Sudo
+    mcp_doc = copy.deepcopy(svc.read()["document"])
+    mcp_doc["settings"]["mcp"] = {
+        "enabled": True,
+        "servers": [{"id": "s1", "transport": "stdio", "enabled": True, "command": "echo"}],
+    }
+    with pytest.raises(ConfigError) as exc_mcp:
+        svc.replace(mcp_doc, rev, auth_ctx=non_sudo)
+    assert exc_mcp.value.code == "sudo_required"
+
+    # With Sudo, MCP edit succeeds; applying without Sudo fails before snapshot side-effects
+    sudo_ctx = AuthorizationContext(sudo_active=True)
+    saved_mcp = svc.replace(mcp_doc, rev, auth_ctx=sudo_ctx)
+    rev_mcp = saved_mcp["revision"]
+    with pytest.raises(ConfigError) as exc_apply:
+        svc.apply(rev_mcp, "req-apply-mcp-denied", auth_ctx=non_sudo)
+    assert exc_apply.value.code == "sudo_required"
+
+    # Draft probe on modified provider base_url requires Sudo
+    prov_doc = copy.deepcopy(svc.read()["document"])
+    prov_doc["providers"][0]["base_url"] = "https://new-upstream.example/v1"
+    rev_prov = svc.replace(prov_doc, rev_mcp, auth_ctx=sudo_ctx)["revision"]
+    with pytest.raises(ConfigError) as exc_probe:
+        svc.probe("draft", "demo", "demo-chat", "req-probe-draft-denied", auth_ctx=non_sudo)
+    assert exc_probe.value.code == "sudo_required"
+    assert rev_prov > rev_mcp
+
+
+def test_qq_c03_mcp_validation_and_scoped_env_expansion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setenv("SAFE_TOKEN", "tok-123")
+    monkeypatch.setenv("WEB_ADMIN_PASSWORD", "super-secret-admin-pw")
+    monkeypatch.setenv("DATA_MOUNT", "/opt/data")
+
+    # Rejects control chars, missing command, '-' image, blocked env, no-expand, admin secret
+    bad_servers = [
+        {"id": "s1", "transport": "stdio", "enabled": True, "command": ""},
+        {"id": "s2", "transport": "stdio", "enabled": True, "command": "echo\nwhoami"},
+        {"id": "s3", "transport": "docker", "enabled": True, "image": "--privileged"},
+        {
+            "id": "s4",
+            "transport": "stdio",
+            "enabled": True,
+            "command": "echo",
+            "env": {"LD_PRELOAD": "/tmp/x.so"},
+        },
+        {"id": "s5", "transport": "stdio", "enabled": True, "command": "${SAFE_TOKEN}"},
+        {
+            "id": "s6",
+            "transport": "stdio",
+            "enabled": True,
+            "command": "echo",
+            "env": {"X": "${WEB_ADMIN_PASSWORD}"},
+        },
+    ]
+    for bad in bad_servers:
+        doc = _minimal_doc()
+        doc["settings"]["mcp"] = {"enabled": True, "servers": [bad]}
+        with pytest.raises(ConfigError):
+            validate_document(doc, config_dir=tmp_path)
+
+    # Disabled incomplete server allowed in draft
+    disabled_doc = _minimal_doc()
+    disabled_doc["settings"]["mcp"] = {
+        "enabled": False,
+        "servers": [{"id": "draft-srv", "transport": "stdio", "enabled": False, "command": ""}],
+    }
+    validate_document(disabled_doc, config_dir=tmp_path)
+
+    # Valid server expands env/mounts/args safely
+    ok_doc = _minimal_doc()
+    ok_doc["settings"]["mcp"] = {
+        "enabled": True,
+        "servers": [
+            {
+                "id": "ok-docker",
+                "transport": "docker",
+                "enabled": True,
+                "image": "mcp/fetch:latest",
+                "env": {"API_TOKEN": "${SAFE_TOKEN}"},
+                "mounts": ["${DATA_MOUNT}:/data:ro"],
+            }
+        ],
+    }
+    compiled = compile_document(ok_doc, revision=1, config_dir=tmp_path)
+    srv = compiled.mcp.servers[0]
+    assert srv.env["API_TOKEN"] == "tok-123"
+    assert srv.mounts == ["/opt/data:/data:ro"]
+
+
+# ---------------------------------------------------------------------------
+# 4. QQ-C06: config_sync Compose.bind() & Remote Realpath Validation
+# ---------------------------------------------------------------------------
+
+
+def test_qq_c06_compose_bind_validates_helper_metadata_and_remote_realpaths(tmp_path: Path):
+    app_dir = tmp_path / "releases" / "r1"
+    (app_dir / "src").mkdir(parents=True)
+    (app_dir / "data").mkdir(parents=True)
+    (app_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+
+    ctrl = Compose(
+        tmp_path,
+        description={
+            "root": str(tmp_path),
+            "application": str(app_dir),
+            "compose": str(app_dir / "docker-compose.yml"),
+            "overrides": [],
+            "uid": None,
+            "gid": None,
+        },
+    )
+
+    # Valid recorded metadata succeeds
+    ctrl.bind(
+        {
+            "helper_image": "sha256:abcdef0123456789",
+            "helper_pythonpath": "/app/src",
+            "helper_mounts": [{"source": str(app_dir / "src"), "target": "/app/src"}],
+        },
+        target_project="quickquip-prod",
+    )
+
+    # Rejects mount escaping into data/
+    with pytest.raises(SyncConfigError):
+        ctrl.bind(
+            {
+                "helper_image": "sha256:abcdef",
+                "helper_pythonpath": "/app/src",
+                "helper_mounts": [{"source": str(app_dir / "data"), "target": "/app/src"}],
+            }
+        )
+
+    # Rejects mount target unrelated to helper_pythonpath
+    with pytest.raises(SyncConfigError):
+        ctrl.bind(
+            {
+                "helper_image": "sha256:abcdef",
+                "helper_pythonpath": "/app/src",
+                "helper_mounts": [{"source": str(app_dir / "src"), "target": "/etc/evil"}],
+            }
+        )
+
+    # Rejects option-injected helper_image or malformed target_project
+    with pytest.raises(SyncConfigError):
+        ctrl.bind({"helper_image": "--privileged"})
+    with pytest.raises(SyncConfigError):
+        ctrl.bind({"helper_image": "sha256:abc"}, target_project="../evil")
+
+    # Remote symlink escape detected by _verify_remote_mount_realpaths
+    def fake_remote_runner(cmd, env, cwd, payload):
+        return json.dumps(
+            {
+                "app": "/opt/qq/releases/r1",
+                "root": "/opt/qq",
+                "sources": ["/opt/qq/data/escaped"],
+            }
+        )
+
+    remote_ctrl = Compose(
+        "/opt/qq",
+        description={
+            "root": "/opt/qq",
+            "application": "/opt/qq/releases/r1",
+            "compose": "/opt/qq/releases/r1/docker-compose.yml",
+            "overrides": [],
+            "uid": None,
+            "gid": None,
+        },
+        runner=fake_remote_runner,
+    )
+    remote_ctrl.bind(
+        {
+            "helper_image": "sha256:abcdef",
+            "helper_pythonpath": "/app/src",
+            "helper_mounts": [{"source": "/opt/qq/releases/r1/src", "target": "/app/src"}],
+        }
+    )
+    with pytest.raises(SyncConfigError):
+        remote_ctrl._verify_remote_mount_realpaths(remote_ctrl.helper_mounts)
+
+    # Empty helper_pythonpath with non-empty helper_mounts must be rejected
+    with pytest.raises(SyncConfigError):
+        ctrl.bind(
+            {
+                "helper_image": "sha256:abcdef",
+                "helper_pythonpath": None,
+                "helper_mounts": [{"source": str(app_dir / "src"), "target": "/app/src"}],
+            }
+        )
+
+    # Truncated remote sources list must fail closed
+    trunc_ctrl = Compose(
+        "/opt/qq",
+        description={
+            "root": "/opt/qq",
+            "application": "/opt/qq/releases/r1",
+            "compose": "/opt/qq/releases/r1/docker-compose.yml",
+            "overrides": [],
+            "uid": None,
+            "gid": None,
+        },
+        runner=lambda *_a: json.dumps(
+            {"app": "/opt/qq/releases/r1", "root": "/opt/qq", "sources": []}
+        ),
+    )
+    with pytest.raises(SyncConfigError):
+        trunc_ctrl._verify_remote_mount_realpaths(
+            [{"source": "/opt/qq/releases/r1/src", "target": "/app/src"}]
+        )
+
+
+def test_pr2_review_regressions_default_env_syntax_snapshot_probe_skill_delete_and_app_deps(
+    sudo_web_env, config_service: ConfigService, monkeypatch: pytest.MonkeyPatch
+):
+    from quickquip.app.web import app as web_app_module
+
+    # 1. Every route in create_app() using require_sudo_session also carries require_admin_session
+    full_app = web_app_module.create_app()
+    sudo_routes = 0
+    for entry in full_app.routes:
+        if hasattr(entry, "original_router"):
+            parent_deps = {
+                getattr(d, "dependency", None)
+                for d in (getattr(entry.include_context, "dependencies", None) or [])
+            }
+            sub_routes = entry.original_router.routes
+        else:
+            parent_deps = set()
+            sub_routes = [entry]
+        for route in sub_routes:
+            route_deps = getattr(route, "dependencies", None) or []
+            dependant = getattr(route, "dependant", None)
+            calls = set(parent_deps) | {getattr(d, "dependency", None) for d in route_deps}
+            if dependant is not None:
+                stack = list(dependant.dependencies)
+                while stack:
+                    item = stack.pop()
+                    calls.add(item.call)
+                    stack.extend(item.dependencies)
+            if auth.require_sudo_session in calls:
+                sudo_routes += 1
+                assert auth.require_admin_session in calls, f"Missing admin dep on {route.path}"
+    assert sudo_routes >= 7
+
+    # 2. ${VAR:-default} syntax cannot bypass blocked env ref or no-expand check
+    tmp_path = sudo_web_env["tmp_path"]
+    for bad in (
+        {
+            "id": "s-def-1",
+            "transport": "stdio",
+            "enabled": True,
+            "command": "echo",
+            "env": {"X": "${WEB_ADMIN_PASSWORD:-fallback}"},
+        },
+        {
+            "id": "s-def-2",
+            "transport": "stdio",
+            "enabled": True,
+            "command": "${SAFE_CMD:-echo}",
+        },
+    ):
+        doc = _minimal_doc()
+        doc["settings"]["mcp"] = {"enabled": True, "servers": [bad]}
+        with pytest.raises(ConfigError):
+            validate_document(doc, config_dir=tmp_path)
+
+    # 3. style_profiles / parameters ${ENV} injection requires Sudo
+    svc = config_service
+    doc = _minimal_doc()
+    rev = svc.replace(doc, svc.read()["revision"])["revision"]
+    op = svc.apply(rev, "req-reg-pub")
+    cl = svc.tasks.claim("bot-1")
+    assert cl is not None and cl["id"] == op["id"]
+    svc.publish(cl["id"], cl["claim_token"])
+    svc.tasks.finish(cl["id"], cl["claim_token"], status="succeeded")
+
+    non_sudo = AuthorizationContext(sudo_active=False)
+    style_doc = copy.deepcopy(svc.read()["document"])
+    style_doc["style_profiles"] = {"default": "leak ${OPENAI_API_KEY:-none}"}
+    with pytest.raises(ConfigError) as exc_style:
+        svc.replace(style_doc, rev, auth_ctx=non_sudo)
+    assert exc_style.value.code == "sudo_required"
+
+    # 4. Integer historical snapshot probe with different base_url requires Sudo
+    sudo_ctx = AuthorizationContext(sudo_active=True)
+    alt_doc = copy.deepcopy(svc.read()["document"])
+    alt_doc["providers"][0]["base_url"] = "https://other.example/v1"
+    rev2 = svc.replace(alt_doc, rev, auth_ctx=sudo_ctx)["revision"]
+    svc.probe("draft", "demo", "demo-chat", "req-snap-seed", auth_ctx=sudo_ctx)
+    with pytest.raises(ConfigError) as exc_hist:
+        svc.probe(rev2, "demo", "demo-chat", "req-snap-bypass", auth_ctx=non_sudo)
+    assert exc_hist.value.code == "sudo_required"
+
+    # 5. POST /diagnostics/providers/probe enforces Sudo for draft credential diff
+    monkeypatch.setattr(diagnostics_routes, "get_config_service", lambda: svc)
+    client = sudo_web_env["client"]
+    sudo_web_env["login"](with_sudo=False)
+    r_diag_probe = client.post(
+        "/ops/api/diagnostics/providers/probe",
+        json={
+            "source": "draft",
+            "provider_id": "demo",
+            "model": "demo-chat",
+            "request_id": "req-diag-probe-denied",
+        },
+        headers=_ORIGIN,
+    )
+    assert r_diag_probe.status_code == 403
+    assert r_diag_probe.json()["code"] == "sudo_required"
+
+    # 6. DELETE /skills/{name} on skill with executable script requires Sudo
+    catalog_dir = tmp_path / "skills-del"
+    sdir = catalog_dir / "scripted-skill"
+    (sdir / "scripts").mkdir(parents=True)
+    (sdir / "SKILL.md").write_text(
+        "---\nname: scripted-skill\ndescription: x\n---\n", encoding="utf-8"
+    )
+    (sdir / "scripts" / "tool.py").write_text("print(1)\n", encoding="utf-8")
+    monkeypatch.setattr(skills_routes, "_effective_catalog_dir", lambda: catalog_dir)
+    r_del = client.delete("/ops/api/skills/scripted-skill", headers=_ORIGIN)
+    assert r_del.status_code == 403
+
+    # 7. summarize_trace_error never leaks raw upstream error_message fallback
+    assert summarize_trace_error(None, "raw upstream secret sk-12345", None) == "request_error"
