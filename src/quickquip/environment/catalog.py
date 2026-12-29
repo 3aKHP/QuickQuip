@@ -239,6 +239,18 @@ CATALOG = {
         [_code('app.web', path=_P_SESSION, target_service='web',
                delivery='container_env_fixed')],
         internal=True),
+    'WEB_ADMIN_SUDO_TTL_MINUTES': _entry(
+        'Web 管理后台 Sudo 固定有效时长（分钟，默认 120）；宿主机管理，仅 Web 进程启动时读取',
+        'int', ['runtime.admin'],
+        [_code('app.web.auth', path=_P_AUTH, target_service='web',
+               delivery='container_env_fixed')],
+        internal=True),
+    'WEB_ADMIN_STEP_UP_REQUIRED': _entry(
+        'Web 管理后台强制启用二度鉴权策略开关；宿主机管理，仅 Web 进程启动时读取',
+        'bool', ['runtime.admin'],
+        [_code('app.web.auth', path=_P_AUTH, target_service='web',
+               delivery='container_env_fixed')],
+        internal=True),
     'QUICKQUIP_EGRESS_PROXY': _entry(
         '受限出站 HTTP 代理地址；进程启动时固定',
         'string', ['runtime.framework'],

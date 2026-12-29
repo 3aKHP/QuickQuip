@@ -90,7 +90,11 @@ class _BodyTooLargeError(BaseException):
 
 def _body_limit_for_path(path: str) -> int | None:
     normalized = path.rstrip("/") or "/"
-    if normalized == "/ops/api/auth/login":
+    if (
+        normalized == "/ops/api/auth/login"
+        or normalized == "/ops/api/auth/sudo"
+        or normalized.startswith("/ops/api/auth/sudo/")
+    ):
         return _BODY_LIMIT_LOGIN_BYTES
     if normalized == "/ops/api/skills/import/inspect":
         return _BODY_LIMIT_SKILL_INSPECT_BYTES
@@ -316,6 +320,10 @@ def create_app() -> FastAPI:
     # 管理 API 的 OpenAPI/文档端点不对网络暴露；llm-configuration 的公开机器契约
     # 由 scripts/ci/export_llm_configuration_openapi.py 在进程内导出维护。
     app = FastAPI(title="QuickQuip Admin", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.exception_handler(auth.WebAdminAuthError)
+    async def web_admin_auth_error_handler(request, error):
+        return auth.auth_error_response(error)
 
     @app.exception_handler(ConfigurationBusy)
     async def configuration_busy_handler(request, error):
