@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
+from quickquip.app.web import auth
 from quickquip.app.web.audit import audit_logger
 from quickquip.llm.config_document import (
     ConfigError,
@@ -69,6 +70,8 @@ class ConfigurationRoute(APIRoute):
             request._body = bytes(content)
             try:
                 return await original(request)
+            except auth.WebAdminAuthError as exc:
+                return auth.auth_error_response(exc, config_flat=True)
             except ConfigError as exc:
                 return error_response(exc)
             except RequestValidationError as exc:

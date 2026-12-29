@@ -148,6 +148,8 @@ services:
       QUICKQUIP_ENV_SOCKET: /run/quickquip-environment/control.sock
       QUICKQUIP_MANAGED_CONTAINER: "1"
       WEB_ADMIN_PASSWORD: ""
+      WEB_ADMIN_SUDO_TTL_MINUTES: ""
+      WEB_ADMIN_STEP_UP_REQUIRED: ""
       DRIVER: "${DRIVER:-~fastapi+~websockets}"
       HOST: "0.0.0.0"
       PORT: "8080"
