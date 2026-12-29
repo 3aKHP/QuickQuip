@@ -77,24 +77,40 @@
         <pre class="json-block">{{ prettyJson(sampleResult.thinking_blocks) }}</pre>
       </details>
 
-      <details v-if="sampleResult.trace_calls?.length" class="data-detail">
-        <summary>HTTP Traces ({{ sampleResult.trace_calls.length }})</summary>
-        <div v-for="call in sampleResult.trace_calls" :key="call.call_id" class="trace-item">
+      <details v-if="displayTraceCalls.length" class="data-detail">
+        <summary>HTTP Traces ({{ displayTraceCalls.length }})</summary>
+        <div v-if="!hasRawTraceBodies && sampleOperation?.id" class="trace-load-bar">
+          <span class="trace-meta">默认仅展示脱敏摘要，按需加载完整请求/响应正文。</span>
+          <UiButton
+            size="sm"
+            variant="ghost"
+            icon="ShieldCheck"
+            :loading="traceDetailsLoading"
+            @click="loadTraceDetails"
+          >
+            加载完整 HTTP 报文
+          </UiButton>
+        </div>
+        <div v-if="traceDetailsError" class="error-block">{{ traceDetailsError }}</div>
+        <div v-for="call in displayTraceCalls" :key="call.call_id" class="trace-item">
           <div class="trace-head">
             <UiTag size="sm" :variant="call.state === 'success' ? 'success' : 'danger'">
               {{ call.state.toUpperCase() }}
             </UiTag>
             <span class="trace-meta">{{ call.method }} {{ call.url }}</span>
+            <span v-if="!hasCallBodies(call)" class="trace-meta">
+              req {{ call.request_bytes }} B / resp {{ call.response_bytes }} B
+            </span>
             <UiButton size="sm" variant="ghost" icon="Copy" @click="copyText(`${call.method} ${call.url}`)">复制地址</UiButton>
           </div>
-          <details>
+          <details v-if="typeof call.request_text === 'string'">
             <summary>Request JSON · {{ call.request_bytes }} bytes</summary>
             <div class="json-toolbar">
               <UiButton size="sm" variant="ghost" icon="Copy" @click="copyText(call.request_text)">复制 Request</UiButton>
             </div>
             <pre class="json-block">{{ call.request_text }}</pre>
           </details>
-          <details>
+          <details v-if="typeof call.response_text === 'string'">
             <summary>Response JSON · {{ call.response_bytes }} bytes</summary>
             <div class="json-toolbar">
               <UiButton size="sm" variant="ghost" icon="Copy" @click="copyText(call.response_text)">复制 Response</UiButton>
@@ -108,15 +124,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import UiButton from '../ui/UiButton.vue'
 import UiCard from '../ui/UiCard.vue'
 import UiIcon from '../ui/UiIcon.vue'
 import UiInfoTip from '../ui/UiInfoTip.vue'
 import UiTag from '../ui/UiTag.vue'
-import { fetchProviders, runSampleRequest } from '../../api/diagnostics'
+import { fetchDiagnosticOperation, fetchProviders, runSampleRequest } from '../../api/diagnostics'
 import type { DiagnosticOperation, DiagnosticsProvider, SampleRequestResult } from '../../api/diagnostics'
+import type { TraceCallDetail } from '../../api/logs'
 import { cancelLlmConfigOperation } from '../../api/llmConfiguration'
+import { onSensitiveCacheClear } from '../../composables/useAuth'
 import { useDiagnosticTask } from '../../composables/useDiagnosticTask'
 import { formatVersionLabel } from '../../lib/llmConfig'
 import { toast } from '../../toast'
@@ -131,6 +149,50 @@ const publishedVersionText = ref('…')
 const sampleTask = useDiagnosticTask<SampleRequestResult>(undefined, { intervalMs: 1000, timeoutMs: 130_000 })
 const { loading: sampleLoading, cancelling: sampleCancelling, error: sampleError, result: sampleResult,
   pending: samplePending, operation: sampleOperation, statusText: sampleStatus } = sampleTask
+const detailedTraceCalls = ref<TraceCallDetail[] | null>(null)
+const traceDetailsLoading = ref(false)
+const traceDetailsError = ref('')
+let traceDetailsSeq = 0
+let unsubscribeSensitiveCache: (() => void) | null = null
+
+const displayTraceCalls = computed<TraceCallDetail[]>(() => (
+  detailedTraceCalls.value ?? sampleResult.value?.trace_calls ?? []
+))
+
+function hasCallBodies(call: Partial<TraceCallDetail>): boolean {
+  return typeof call.request_text === 'string' || typeof call.response_text === 'string'
+}
+
+const hasRawTraceBodies = computed(() => displayTraceCalls.value.some(hasCallBodies))
+
+function clearTraceDetailsCache() {
+  traceDetailsSeq += 1
+  detailedTraceCalls.value = null
+  traceDetailsError.value = ''
+  traceDetailsLoading.value = false
+}
+
+watch(() => [sampleOperation.value?.id, sampleResult.value] as const, () => {
+  clearTraceDetailsCache()
+})
+
+async function loadTraceDetails() {
+  const opId = sampleOperation.value?.id
+  if (!opId || traceDetailsLoading.value) return
+  const seq = ++traceDetailsSeq
+  traceDetailsLoading.value = true
+  traceDetailsError.value = ''
+  try {
+    const op = await fetchDiagnosticOperation<SampleRequestResult>(opId, undefined, { includeTraceDetails: true })
+    if (seq !== traceDetailsSeq) return
+    detailedTraceCalls.value = op.result?.trace_calls ?? []
+  } catch (e: unknown) {
+    if (seq !== traceDetailsSeq) return
+    traceDetailsError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    if (seq === traceDetailsSeq) traceDetailsLoading.value = false
+  }
+}
 
 interface SampleRequest {
   provider_id: string
@@ -225,7 +287,21 @@ async function cancelSample() {
 }
 
 onMounted(() => {
+  unsubscribeSensitiveCache = onSensitiveCacheClear((reason) => {
+    if (reason === 'sudo_required') {
+      // 清空旧明文但不推进 traceDetailsSeq，确保提权后的单次重放结果正常回填
+      detailedTraceCalls.value = null
+      return
+    }
+    clearTraceDetailsCache()
+  })
   loadProviders()
+})
+
+onBeforeUnmount(() => {
+  unsubscribeSensitiveCache?.()
+  unsubscribeSensitiveCache = null
+  clearTraceDetailsCache()
 })
 </script>
 
@@ -395,6 +471,19 @@ textarea {
 
 .trace-item {
   margin-top: var(--qq-gap-xs);
+}
+
+.trace-load-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--qq-gap-sm);
+  flex-wrap: wrap;
+  margin: var(--qq-gap-xs) 0;
+  padding: 6px 10px;
+  border: 1px solid var(--qq-border);
+  border-radius: var(--qq-radius-sm);
+  background: var(--qq-surface-strong);
 }
 
 @media (max-width: 640px) {

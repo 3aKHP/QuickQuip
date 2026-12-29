@@ -12,8 +12,7 @@ from quickquip.app.web import auth
 from quickquip.app.web.routes.llm_configuration import (
     ConfigurationRoute,
     ProbeBody,
-    _source,
-    _web_auth_ctx,
+    parse_config_source,
 )
 from quickquip.common.sanitize import sanitize_operation_for_response
 from quickquip.llm.provider import trace_store, _TRACE_FLAG_FILE
@@ -68,11 +67,11 @@ def get_diagnostics_providers():
 @router.post("/diagnostics/providers/probe", status_code=202)
 def probe_providers(body: ProbeBody, request: Request):
     result = get_config_service().probe(
-        _source(body.source),
+        parse_config_source(body.source),
         body.provider_id,
         body.model,
         body.request_id,
-        auth_ctx=_web_auth_ctx(request),
+        auth_ctx=auth.web_authorization_context(request),
     )
     sanitized = sanitize_operation_for_response(result, include_trace_details=False) or result
     return {**sanitized, "may_charge": True, "automatic_retry": False}
@@ -177,8 +176,6 @@ def run_sample_request(body: SampleRequest):
         body.request_id,
         body.model_dump(exclude={"source", "request_id"}),
     )
-    from quickquip.common.sanitize import sanitize_operation_for_response
-
     sanitized = sanitize_operation_for_response(result, include_trace_details=False) or result
     return {**sanitized, "may_charge": True, "automatic_retry": False}
 

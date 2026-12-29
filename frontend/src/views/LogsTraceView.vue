@@ -117,6 +117,7 @@ import {
   type TraceCallDetail,
   type TraceCallSummary,
 } from '../api/logs'
+import { onSensitiveCacheClear } from '../composables/useAuth'
 import { toast } from '../toast'
 
 const PAGE_SIZE = 50
@@ -141,6 +142,7 @@ const error = ref('')
 let source: EventSource | null = null
 let disposed = false
 let detailSeq = 0
+let unsubscribeSensitiveCache: (() => void) | null = null
 const togglingTrace = ref(false)
 
 const filteredCalls = computed(() => {
@@ -249,7 +251,10 @@ async function selectCall(callId: string) {
     detail.value = loaded
   } catch (e: unknown) {
     if (disposed || seq !== detailSeq) return
-    if (!sameCall) detail.value = null
+    if (!sameCall || !detail.value) {
+      detail.value = null
+      selectedCallId.value = ''
+    }
     toast((e as Error).message, 'error')
   } finally {
     if (seq === detailSeq) detailLoading.value = false
@@ -355,9 +360,21 @@ function loopVariant(loopCalls: TraceCallSummary[]): 'info' | 'success' | 'warn'
   return status === 'COMPLETE' ? 'success' : status === 'ERROR' ? 'danger' : 'warn'
 }
 
-onMounted(reload)
+onMounted(() => {
+  unsubscribeSensitiveCache = onSensitiveCacheClear((reason) => {
+    if (reason === 'sudo_required') {
+      // 清空先前明文，但保留本次待重放请求的 detailSeq 与 selectedCallId
+      detail.value = null
+      return
+    }
+    closeDetail()
+  })
+  void reload()
+})
 onBeforeUnmount(() => {
   disposed = true
+  unsubscribeSensitiveCache?.()
+  unsubscribeSensitiveCache = null
   source?.close()
   source = null
 })

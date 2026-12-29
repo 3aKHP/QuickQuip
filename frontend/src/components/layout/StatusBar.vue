@@ -25,6 +25,52 @@
     <span class="status-bar__seg status-bar__seg--hint">
       <span class="quiet">QuickQuip Admin</span>
     </span>
+    <span
+      v-if="stepUp.state === 'enabled'"
+      class="status-bar__seg status-bar__seg--sudo"
+    >
+      <template v-if="sudo.active">
+        <span class="status-bar__sudo-badge status-bar__sudo-badge--active" :title="sudoActiveTitle">
+          <UiIcon name="ShieldCheck" :size="11" />
+          <span>Sudo · {{ sudoRemainingLabel }}</span>
+        </span>
+        <button
+          type="button"
+          class="status-bar__sudo-btn status-bar__sudo-btn--lock"
+          :disabled="authBusy"
+          title="立即锁定 Sudo 权限"
+          aria-label="锁定 Sudo 权限"
+          @click="handleRevokeSudo"
+        >
+          <UiIcon name="Lock" :size="10" />
+          <span>锁定</span>
+        </button>
+      </template>
+      <button
+        v-else
+        type="button"
+        class="status-bar__sudo-btn"
+        :disabled="authBusy"
+        title="点击输入 TOTP 动态码解锁 Sudo 权限"
+        aria-label="解锁 Sudo 权限"
+        @click="openSudoModal"
+      >
+        <UiIcon name="Lock" :size="11" />
+        <span>Sudo 未解锁</span>
+      </button>
+    </span>
+    <span
+      v-else-if="stepUp.state === 'unavailable'"
+      class="status-bar__seg status-bar__seg--sudo"
+    >
+      <span
+        class="status-bar__sudo-badge status-bar__sudo-badge--warn"
+        title="宿主机 TOTP 凭据状态异常，请在宿主机执行 qqtotp status 检查修复"
+      >
+        <UiIcon name="ShieldAlert" :size="11" />
+        <span>TOTP 异常</span>
+      </span>
+    </span>
     <span class="status-bar__seg status-bar__seg--cmd">
       <button
         type="button"
@@ -54,9 +100,28 @@ import UiIcon from '../ui/UiIcon.vue'
 import { NAV_ITEMS, NAV_SECTIONS } from '../../config/nav'
 import { subscribeApiActivity } from '../../lib/lightFieldBus'
 import { useCommandPalette } from '../../composables/useCommandPalette'
+import { useAuth } from '../../composables/useAuth'
+import { useSudo } from '../../composables/useSudo'
 
 const route = useRoute()
 const { openPalette } = useCommandPalette()
+const { stepUp, sudo, sudoRemainingSeconds, authBusy, handleRevokeSudo } = useAuth()
+const { openSudoModal } = useSudo()
+
+const sudoRemainingLabel = computed(() => {
+  const total = Math.max(0, Math.floor(sudoRemainingSeconds.value))
+  const hours = Math.floor(total / 3600)
+  const minutes = Math.floor((total % 3600) / 60)
+  const seconds = total % 60
+  if (total < 60) return `剩余 ${seconds}s`
+  return `剩余 ${pad(hours)}:${pad(minutes)}`
+})
+
+const sudoActiveTitle = computed(() => {
+  const total = Math.max(0, Math.floor(sudoRemainingSeconds.value))
+  const mins = Math.ceil(total / 60)
+  return `当前会话已解锁 Sudo 权限（剩余约 ${mins} 分钟）`
+})
 
 const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent)
 const shortcutLabel = isMac ? '⌘K' : 'Ctrl K'
@@ -167,11 +232,67 @@ onUnmounted(() => {
   gap: 5px;
 }
 
-.status-bar__seg--path { padding-left: 0; }
+.status-bar__seg--path { padding-left: 0; min-width: 0; overflow: hidden; }
 .status-bar__seg--hint { color: var(--qq-text-muted); }
+.status-bar__seg--sudo { margin-left: auto; flex-shrink: 0; border-right: 1px solid var(--qq-border); padding: 0 8px; gap: 6px; }
 .status-bar__seg--cmd { margin-left: auto; border-right: 1px solid var(--qq-border); padding: 0 8px; }
-.status-bar__page { margin-left: 2px; }
+.status-bar__seg--sudo + .status-bar__seg--cmd { margin-left: 0; }
+.status-bar__page { margin-left: 2px; overflow: hidden; text-overflow: ellipsis; }
 .seg-clock { padding-right: 0; border-right: 0; }
+
+.status-bar__sudo-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--qq-radius-sm);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.status-bar__sudo-badge--active {
+  background: var(--qq-success-soft, var(--qq-primary-soft));
+  color: var(--qq-success, var(--qq-primary-ink));
+}
+
+.status-bar__sudo-badge--warn {
+  background: var(--qq-warn-soft);
+  color: var(--qq-warn);
+}
+
+.status-bar__sudo-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--qq-border);
+  border-radius: var(--qq-radius-sm);
+  background: var(--qq-shell-control-active);
+  color: var(--qq-text-muted);
+  font-family: var(--qq-font-base);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color var(--qq-transition-fast), color var(--qq-transition-fast), background var(--qq-transition-fast);
+}
+
+.status-bar__sudo-btn:hover:not(:disabled) {
+  color: var(--qq-text);
+  border-color: var(--qq-active-domain-border, var(--qq-primary-border));
+  background: var(--qq-shell-control-hover);
+}
+
+.status-bar__sudo-btn--lock:hover:not(:disabled) {
+  color: var(--qq-danger);
+  border-color: var(--qq-danger-border);
+}
+
+.status-bar__sudo-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 
 .accent {
   color: var(--qq-active-domain-ink, var(--qq-primary-ink));
@@ -305,6 +426,7 @@ onUnmounted(() => {
   .status-bar { font-size: calc(var(--qq-text-xs) - 1px); padding: 0 var(--qq-gap-sm); }
   .status-bar__seg { padding: 0 6px; }
   .status-bar__seg--path { border-right: 0; }
+  .status-bar__seg--sudo { border-right: 0; padding-right: 0; }
   .status-bar__ecg { display: none; }
   .status-bar__seg--hint { display: none; }
   .status-bar__seg--cmd { display: none; }

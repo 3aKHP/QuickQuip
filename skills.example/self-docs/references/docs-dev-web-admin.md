@@ -44,6 +44,22 @@ Web Admin 采用服务端持久化 Session 与 `HttpOnly` Cookie 授权，设计
    - **`Path=/ops` 与 `Secure`**：Cookie 作用域收敛在 `/ops` 路径下，`Secure` 属性由 `WEB_ADMIN_COOKIE_SECURE` 控制。
    - **同源校验与安全响应头**：后端对所有状态修改请求额外核验 `Origin` 或 `Referer` 请求头是否与当前 Host 同源，并对全部 HTTP 响应统一下发 `Content-Security-Policy`、`X-Frame-Options`、`X-Content-Type-Options` 与 `Referrer-Policy` 安全响应头。
 
+### 3. TOTP 步进鉴权与高危门禁
+
+1. **凭据四态模型与宿主机信任根（`auth_credentials.py` / `totp.py` / `totp_cli.py`）**：
+   - TOTP 元种子、开关状态与单调递增代次 `generation` 存放在 `QUICKQUIP_WEB_ADMIN_STATE_DIR/auth_credentials.json`（严格校验普通文件、禁止符号链接、POSIX 权限无 group/other 权限），仅由宿主机 CLI `qqtotp` 写入，Web HTTP 路由完全只读。
+   - 运行态区分四态：`uninitialized`（从未初始化，兼容放行）、`disabled`（显式停用，兼容放行）、`enabled`（强制门禁）与 `unavailable`（文件损坏、权限越界、曾启用但文件缺失、代次倒退或 `WEB_ADMIN_STEP_UP_REQUIRED=true` 下未就绪，全部高危入口失败关闭返回 HTTP `503 step_up_unavailable`）。
+   - 所有跨凭据文件与 `web_admin_sessions.db` 的写入统一遵循固定锁序：`FileLock(.auth_credentials.lock)` → 单连接 SQLite `BEGIN IMMEDIATE` 事务，避免与并发轮换或注销产生死锁和代次竞态。
+2. **会话 Sudo 状态与防重放（`session_store.py` / `auth.py`）**：
+   - `admin_sessions` 表记录 `sudo_until`、`sudo_method` 与 `sudo_generation`；`auth_step_up_state` 单行表记录 `principal_id`、`initialized_ever`、`known_generation`、`last_known_enabled`、`last_used_step`、`last_used_generation`、`failed_attempts_json` 与 `locked_until`。
+   - 单次 TOTP 校验在单连接 `BEGIN IMMEDIATE` 事务内原子校验时间步（RFC 6238 SHA-1、6 位、30 秒步长、`±1` 偏移窗口）、推进 `last_used_step` 防止同一 6 位码重放、写入 Sudo 截止时间，并对密码验证与 TOTP 校验实施隔离的每 IP + 全局失败限流。
+   - `/ops/api/auth/login` 与 `/ops/api/auth/sudo`（含子路径）均执行 `64 KiB` 请求体上限。统一认证错误经 `WebAdminAuthError` 透传过 `ConfigurationRoute`，返回结构化错误码：`401 unauthorized | invalid_password | invalid_totp`、`403 sudo_required`、`409 step_up_not_enabled`、`429 totp_rate_limited`（含 `retry_after`）及 `503 step_up_unavailable`。
+   - 认证接口契约：`GET /ops/api/auth/options`（公开返回 `step_up` 能力）、`GET /ops/api/auth/me`（匿名优先返回 `401`，登录态返回统一 `{authenticated, expires_at, sudo, step_up}`）、`POST /ops/api/auth/login`（支持可选 `totp_code`，密码正确但非空 TOTP 失败时原子拒绝不发 Cookie）、`POST /ops/api/auth/sudo`、`POST /ops/api/auth/sudo/revoke`。
+3. **高危路由门禁与 Trace 读侧投影**：
+   - **Trace 与诊断**：`GET /ops/api/logs/trace/calls`、SSE 流及默认 `GET /ops/api/llm-configuration/operations[/{id}]` 均经 `project_trace_summary()` / `sanitize_operation_for_response()` 读侧白名单投影（剥离 URL userinfo/query/fragment、原始请求／响应正文、Header 与上游错误正文片段）；明文详情（`/logs/trace/calls/{call_id}`、`/logs/trace/blobs/{sha256}`、`?include_trace_details=true`）、全局 Trace 开关／清空与 `/diagnostics/sample-request` 均要求 Sudo。
+   - **写操作门禁**：环境变量 `/changes` 与 `/retry`、`/llm-runtime/reload`、`/llm-runtime/mcp/reload`、`PUT /config/generation`、涉及可执行脚本文件的 Skill 写入／覆盖／删除／预设应用，以及 `ConfigService` 写锁与入队锁内经 `AuthorizationContext` 原子判定的 `settings.mcp` 与 Provider 凭据投递变更（含草稿与历史快照探测），在 TOTP 启用态均强制校验 Sudo。
+   - **前端协作**：`frontend/src/api/index.ts` 先解析 JSON 错误码再判定是否触发登出（`invalid_totp` 与 `invalid_password` 绝不登出），并在 `403 sudo_required` 时通过 `useSudo` 的 Single-Flight 队列将并发请求合并为单个 `SudoModal`，提权成功后按原 `body` / `expected_draft_revision` / `request_id` 最多自动重放一次；手动锁定、倒计时归零或退出登录时即时清空 Trace 与诊断明文内存缓存。
+
 ---
 
 ## 跨进程协作与动作队列
@@ -74,7 +90,7 @@ Web Admin 通过只写通道与私有守护服务 `env-agent` 协作管理根目
 `GET /ops/api/environment` 在通过管理员会话鉴权后返回能力状态与基础变量清单：
 
 - **能力状态字段**：包含 `enabled`、`restart_required`、`backend_available` 与 `reason`。管理开关 `QUICKQUIP_ENV_MANAGEMENT_ENABLED` 按进程启动时的取值固定：开关关闭时返回 `enabled=false`、`restart_required=true`（提示启用后需重启服务）且 `reason="environment_management_disabled"`；开关已开启但无法连接 `env-agent` 时返回 `backend_available=false`、`reason="environment_backend_unavailable"`（此时启用了环境管理的进程保持启动时凭据，拒绝静默回退）。上述两种不可用状态均返回空的 `variables`、`consumers` 与 `suggestions`，前端据此展示对应引导。
-- **变更预览与提交**：管理开关关闭时，`POST /preview`、`POST /changes` 及 `/operations/*` 均直接返回 HTTP `409`（`code="environment_management_disabled"`）。`POST /changes` 要求二次验证管理员密码（复用登录防爆破限流计数）并记录变更变量名审计日志。
+- **变更预览与提交**：管理开关关闭时，`POST /preview`、`POST /changes` 及 `/operations/*` 均直接返回 HTTP `409`（`code="environment_management_disabled"`）。`POST /changes` 在 TOTP 启用态由当前会话的 Sudo 权限授权，未启用 TOTP 时沿用管理员口令二次验证（复用登录防爆破限流计数），并统一记录变更变量名审计日志。`WEB_ADMIN_SUDO_TTL_MINUTES` 与 `WEB_ADMIN_STEP_UP_REQUIRED` 纳入受保护控制变量清单，禁止经由 Web 环境变量接口修改。
 - **变量生效模式（`mode`）**：每个变量按当前配置引用归类为四档之一：
   - `hot`：已适配进程内热更新的运行参数，确认快照版本后状态变为 `loaded`。
   - `credential`：LLM 草稿或已发布渠道显式引用的认证凭据变量（仅按配置引用关系判定，变量名后缀不参与归类），确认版本后状态变为 `loaded`。
