@@ -144,7 +144,10 @@ async def archive_service(tmp_path, monkeypatch):
         monkeypatch.setattr(skill_catalog, "SKILLS_DIR", skills_dir)
         write_skill(skills_dir, "archive-guide", body="引用馆藏指南正文。")
         settings["skills"]["catalog_dir"] = "skills"
-        settings["mcp"] = {"enabled": True, "servers": [{"id": "archive"}]}
+        settings["mcp"] = {
+            "enabled": True,
+            "servers": [{"id": "archive", "command": "archive-mcp"}],
+        }
         settings["capability_packs"] = {
             "enabled": True,
             "provider_id": "lookup",

@@ -298,16 +298,20 @@ class ConfigRuntimeWorker:
                     temperature=provider.temperature, tools=[], allow_tool_calls=False,
                 )
                 from quickquip.llm.provider import collect_trace_calls, trace_store
-                from quickquip.llm.provider.trace import get_captured_trace_call
+                from quickquip.llm.provider.trace import get_captured_trace_call, is_trace_enabled
                 from quickquip.llm.usage import usage_scope
 
                 started = time.monotonic()
                 probe_timeout = max(30.0, min(provider.timeout_seconds, 120.0))
+                persist_trace = (not is_draft) and is_trace_enabled()
+                in_memory_trace = not persist_trace
                 try:
                     with (
                         provider_call_priority(CallPriority.BACKGROUND),
                         usage_scope("diagnostics"),
-                        collect_trace_calls(force=True, in_memory=is_draft) as trace_call_ids,
+                        collect_trace_calls(
+                            force=True, in_memory=in_memory_trace
+                        ) as trace_call_ids,
                     ):
                         response = await asyncio.wait_for(
                             client.complete(request), timeout=probe_timeout
@@ -318,7 +322,7 @@ class ConfigRuntimeWorker:
                             if (
                                 detail := (
                                     get_captured_trace_call(call_id)
-                                    if is_draft
+                                    if in_memory_trace
                                     else trace_store.get_call(call_id)
                                 )
                             )
@@ -352,7 +356,7 @@ class ConfigRuntimeWorker:
                         "finish_reason": response.finish_reason,
                         "thinking_blocks": response.thinking_blocks,
                         "duration_ms": duration_ms,
-                        "trace_call_ids": [] if is_draft else list(trace_call_ids),
+                        "trace_call_ids": list(trace_call_ids) if persist_trace else [],
                         "trace_calls": trace_calls}
             from quickquip.llm.provider import collect_trace_calls
 

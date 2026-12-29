@@ -430,6 +430,124 @@ def _validate_configured_url(
         reject(path, "渠道地址禁止包含查询参数或片段")
 
 
+_MCP_BLOCKED_ENV_KEYS = frozenset({
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "PYTHONPATH",
+    "BASH_ENV",
+    "ENV",
+})
+_MCP_NO_ENV_EXPAND_FIELDS = (
+    "command",
+    "cwd",
+    "image",
+    "docker_command",
+    "network",
+    "container_workdir",
+)
+_MCP_CONTROL_CHARS = ("\x00", "\r", "\n")
+_PROVIDER_CREDENTIAL_FIELDS = (
+    "protocol",
+    "base_url",
+    "api_key_env",
+    "headers",
+    "fallback_urls",
+    "proxy",
+    "auth_method",
+)
+
+
+def _check_no_control_chars(value: str, path: str) -> None:
+    if any(ch in value for ch in _MCP_CONTROL_CHARS):
+        reject(path, "字段包含非法控制字符")
+
+
+def _extract_env_ref_names(value: Any) -> set[str]:
+    """Collect all ${VAR} and ${VAR:-default} variable names referenced inside value."""
+    refs: set[str] = set()
+    if isinstance(value, str):
+        for match in _OCCURRENCE_REFERENCE.finditer(value):
+            refs.add(match.group(1))
+    elif isinstance(value, list):
+        for elem in value:
+            refs.update(_extract_env_ref_names(elem))
+    elif isinstance(value, dict):
+        for v in value.values():
+            refs.update(_extract_env_ref_names(v))
+    return refs
+
+
+def _check_no_blocked_env_refs(value: Any, path: str) -> None:
+    from quickquip.environment.store import ADMIN_ONLY_SECRETS, BLOCKED_NAMES
+
+    forbidden = ADMIN_ONLY_SECRETS | BLOCKED_NAMES
+    if isinstance(value, str):
+        for match in _OCCURRENCE_REFERENCE.finditer(value):
+            ref = match.group(1)
+            if ref.upper() in forbidden:
+                reject(path, f"MCP 配置禁止引用受保护系统变量 {ref}")
+    elif isinstance(value, list):
+        for idx, elem in enumerate(value):
+            _check_no_blocked_env_refs(elem, f"{path}[{idx}]")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _check_no_blocked_env_refs(v, f"{path}.{k}")
+
+
+def _expand_mcp_server_for_runtime(server: dict) -> dict:
+    """Expand env references only in allowed MCP fields (never command/image/cwd/network)."""
+    expanded = deepcopy(server)
+    for field_name in ("env", "headers", "mounts", "url", "args", "docker_args"):
+        if field_name in expanded:
+            expanded[field_name] = expand_env_value(expanded[field_name])
+    return expanded
+
+
+def provider_credential_delivery_fingerprint(provider: dict | None) -> dict | None:
+    if not isinstance(provider, dict):
+        return None
+    fp = {k: provider.get(k) for k in _PROVIDER_CREDENTIAL_FIELDS}
+    # Also capture any ${VAR} / ${VAR:-default} refs embedded in parameters/models
+    fp["_param_env_refs"] = sorted(
+        _extract_env_ref_names(provider.get("parameters"))
+        | _extract_env_ref_names(provider.get("models"))
+    )
+    return fp
+
+
+def provider_touches_credential_delivery(
+    before_provider: dict | None, after_provider: dict | None
+) -> bool:
+    return provider_credential_delivery_fingerprint(
+        before_provider
+    ) != provider_credential_delivery_fingerprint(after_provider)
+
+
+def document_touches_sensitive_diff(before_doc: dict, after_doc: dict) -> bool:
+    """Return True if changes alter MCP, provider credentials, or embedded ${ENV} refs."""
+    before_mcp = (before_doc.get("settings") or {}).get("mcp")
+    after_mcp = (after_doc.get("settings") or {}).get("mcp")
+    if before_mcp != after_mcp:
+        return True
+    if _extract_env_ref_names(before_doc.get("style_profiles")) != _extract_env_ref_names(
+        after_doc.get("style_profiles")
+    ):
+        return True
+    before_providers = {
+        p["id"]: provider_credential_delivery_fingerprint(p)
+        for p in before_doc.get("providers", [])
+        if isinstance(p, dict) and "id" in p
+    }
+    after_providers = {
+        p["id"]: provider_credential_delivery_fingerprint(p)
+        for p in after_doc.get("providers", [])
+        if isinstance(p, dict) and "id" in p
+    }
+    return before_providers != after_providers
+
+
 def _validate_mcp(raw: dict) -> dict:
     _object(raw, "settings.mcp", {"enabled", "servers"})
     check_value(raw.get("enabled", False), bool, "settings.mcp.enabled", "enabled")
@@ -445,6 +563,50 @@ def _validate_mcp(raw: dict) -> dict:
         item = asdict(c.MCPServerConfig(**server))
         for key in ("transport", "negotiation", "pull_policy"):
             check_value(item[key], str, path + "." + key, "mcp." + key)
+        for str_key in (
+            "command",
+            "cwd",
+            "url",
+            "image",
+            "docker_command",
+            "network",
+            "container_workdir",
+        ):
+            val = item.get(str_key)
+            if isinstance(val, str):
+                _check_no_control_chars(val, f"{path}.{str_key}")
+        for list_key in ("args", "docker_args", "mounts"):
+            for idx, elem in enumerate(item.get(list_key) or []):
+                if isinstance(elem, str):
+                    _check_no_control_chars(elem, f"{path}.{list_key}[{idx}]")
+        for map_key in ("env", "headers"):
+            mapping = item.get(map_key) or {}
+            for k, v in mapping.items():
+                _check_no_control_chars(k, f"{path}.{map_key}.{k}")
+                _check_no_control_chars(v, f"{path}.{map_key}.{k}")
+                if map_key == "env":
+                    if not _VARIABLE.fullmatch(k):
+                        reject(f"{path}.env.{k}", "MCP 环境变量名格式无效")
+                    if k.upper() in _MCP_BLOCKED_ENV_KEYS:
+                        reject(f"{path}.env.{k}", f"MCP 禁止覆盖受保护运行变量 {k}")
+        for no_expand_key in _MCP_NO_ENV_EXPAND_FIELDS:
+            val = item.get(no_expand_key)
+            if isinstance(val, str) and _OCCURRENCE_REFERENCE.search(val):
+                reject(f"{path}.{no_expand_key}", f"字段 {no_expand_key} 不支持环境变量展开")
+        _check_no_blocked_env_refs(item, path)
+        if result["enabled"] and item["enabled"]:
+            if item["transport"] == "stdio" and not item["command"].strip():
+                reject(f"{path}.command", "启用 stdio MCP 时 command 不能为空")
+            if item["transport"] == "docker":
+                image_val = item["image"].strip()
+                if not image_val or image_val.startswith("-"):
+                    reject(f"{path}.image", "启用 docker MCP 时 image 必须非空且不能以 '-' 开头")
+                dc_val = item["docker_command"].strip()
+                if not dc_val or dc_val.startswith("-"):
+                    reject(
+                        f"{path}.docker_command",
+                        "启用 docker MCP 时 docker_command 必须非空且不能以 '-' 开头",
+                    )
         if item["url"]:
             _validate_configured_url(item["url"], path + ".url")
         if item["negotiation"] != "legacy":
@@ -955,7 +1117,10 @@ def compile_document(
             mcp = doc["settings"][name]
             config.mcp = c.MCPConfig(
                 enabled=mcp["enabled"],
-                servers=[c.MCPServerConfig(**expand_env_value(s)) for s in mcp["servers"]],
+                servers=[
+                    c.MCPServerConfig(**_expand_mcp_server_for_runtime(s))
+                    for s in mcp["servers"]
+                ],
             )
         elif name == "capability_packs":
             raw = doc["settings"][name].copy()

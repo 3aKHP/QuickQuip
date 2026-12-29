@@ -12,10 +12,15 @@ from pathlib import Path
 
 from filelock import FileLock
 
+from dataclasses import dataclass
+from typing import Callable
+
 from quickquip.common.paths import CONFIG_LLM_TOML
 from quickquip.llm.config_document import (
     ConfigError,
+    document_touches_sensitive_diff,
     empty_document,
+    provider_touches_credential_delivery,
     upgrade_document,
     TOOL_UPGRADE_KINDS,
     validate_document,
@@ -29,6 +34,21 @@ from quickquip.llm.config_tasks import ConfigTaskQueue
 from quickquip.llm.config_validation import document_diff as document_diff, validation_report
 
 from quickquip.configuration.paths import PATHS
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorizationContext:
+    """Explicit authorization context evaluated atomically inside ConfigService locks."""
+
+    sudo_active: bool = True
+    on_sudo_required: Callable[[], None] | None = None
+
+    def require_sudo(self) -> None:
+        if self.sudo_active:
+            return
+        if self.on_sudo_required is not None:
+            self.on_sudo_required()
+        raise ConfigError("sudo_required", "Sudo elevation required")
 
 DEFAULT_CONFIG_DB = PATHS.configuration
 MAX_NOTE_LENGTH = 120
@@ -195,7 +215,14 @@ class ConfigService:
             return {**self.replace(document, expected_revision), "migration": report}
 
     @configuration_mutation
-    def replace(self, document, expected_revision, *, note=None):
+    def replace(
+        self,
+        document,
+        expected_revision,
+        *,
+        note=None,
+        auth_ctx: AuthorizationContext | None = None,
+    ):
         """Save a draft revision. Without an explicit note an unpublished draft keeps its
         note across saves; the first save after publishing starts unlabeled."""
         note = _clean_note(note)
@@ -206,6 +233,10 @@ class ConfigService:
                 if note is not None:
                     _set_note(conn, expected_revision, note)
                 return {"revision": expected_revision, "document": document}
+            if auth_ctx is not None and not auth_ctx.sudo_active:
+                current_doc = upgrade_document(json.loads(meta["document"]))[0]
+                if document_touches_sensitive_diff(current_doc, document):
+                    auth_ctx.require_sudo()
             revision = next_revision(conn)
             if note is None:
                 note = (
@@ -224,7 +255,13 @@ class ConfigService:
             project_document(conn, document)
         return {"revision": revision, "document": document}
 
-    def update(self, expected_revision, transform):
+    def update(
+        self,
+        expected_revision,
+        transform,
+        *,
+        auth_ctx: AuthorizationContext | None = None,
+    ):
         draft = self.read()
         if draft["revision"] != expected_revision:
             raise ConfigError(
@@ -234,9 +271,16 @@ class ConfigService:
             )
         document = copy.deepcopy(draft["document"])
         transform(document)
-        return self.replace(document, expected_revision)
+        return self.replace(document, expected_revision, auth_ctx=auth_ctx)
 
-    def patch_provider(self, provider_id, fields, expected_revision):
+    def patch_provider(
+        self,
+        provider_id,
+        fields,
+        expected_revision,
+        *,
+        auth_ctx: AuthorizationContext | None = None,
+    ):
         if "id" in fields:
             raise ConfigError("invalid_field", "Provider identity is immutable", "fields.id")
 
@@ -255,10 +299,19 @@ class ConfigService:
                 else:
                     provider[key] = value
 
-        return self.update(expected_revision, transform)
+        return self.update(expected_revision, transform, auth_ctx=auth_ctx)
 
     @configuration_mutation
-    def _enqueue(self, kind, source, request_id, payload=None, expected_revision=None, note=None):
+    def _enqueue(
+        self,
+        kind,
+        source,
+        request_id,
+        payload=None,
+        expected_revision=None,
+        note=None,
+        auth_ctx: AuthorizationContext | None = None,
+    ):
         note = _clean_note(note)
         if not isinstance(request_id, str) or not request_id or len(request_id) > 128:
             raise ConfigError("invalid_field", "request_id must contain 1 to 128 characters",
@@ -288,6 +341,22 @@ class ConfigService:
                 if not provider or not any(m["model"] == payload["model"]
                                            for m in provider["models"]):
                     raise ConfigError("invalid_reference", "Unknown probe target", "model")
+                if source != "published" and auth_ctx is not None and not auth_ctx.sudo_active:
+                    published_doc = self.read("published")["document"]
+                    published_provider = next(
+                        (
+                            p
+                            for p in published_doc.get("providers", [])
+                            if p["id"] == payload["provider_id"]
+                        ),
+                        None,
+                    )
+                    if provider_touches_credential_delivery(published_provider, provider):
+                        auth_ctx.require_sudo()
+            elif kind == "apply" and auth_ctx is not None and not auth_ctx.sudo_active:
+                published_doc = self.read("published")["document"]
+                if document_touches_sensitive_diff(published_doc, document):
+                    auth_ctx.require_sudo()
             now = time.time()
             with self.store.connect(write=True) as conn:
                 if source == "draft":
@@ -343,9 +412,21 @@ class ConfigService:
             raise ConfigError("not_found", "Execution input not found")
         return {"revision": revision, "document": upgrade_document(json.loads(row[0]))[0]}
 
-    def apply(self, expected_revision, request_id, *, note=None):
+    def apply(
+        self,
+        expected_revision,
+        request_id,
+        *,
+        note=None,
+        auth_ctx: AuthorizationContext | None = None,
+    ):
         return self._enqueue(
-            "apply", "draft", request_id, expected_revision=expected_revision, note=note
+            "apply",
+            "draft",
+            request_id,
+            expected_revision=expected_revision,
+            note=note,
+            auth_ctx=auth_ctx,
         )
 
     @configuration_mutation
@@ -366,7 +447,16 @@ class ConfigService:
 
         return publish_offline(self, revision, request_id, stopped, environment=environment)
 
-    def probe(self, source, provider_id, model, request_id, payload=None):
+    def probe(
+        self,
+        source,
+        provider_id,
+        model,
+        request_id,
+        payload=None,
+        *,
+        auth_ctx: AuthorizationContext | None = None,
+    ):
         if source not in ("draft", "published"):
             try:
                 source = int(source)
@@ -379,6 +469,7 @@ class ConfigService:
             source,
             request_id,
             {**(payload or {}), "provider_id": provider_id, "model": model, "source": source},
+            auth_ctx=auth_ctx,
         )
 
     def publish(self, operation_id, token, before_publish=None, boot_id=None):
@@ -590,8 +681,16 @@ class ConfigService:
             raise ConfigError("not_found", "Snapshot not found", details={"revision": revision})
         return revision
 
-    def restore_snapshot(self, revision, expected_revision):
-        return self.replace(self.read(revision)["document"], expected_revision)
+    def restore_snapshot(
+        self,
+        revision,
+        expected_revision,
+        *,
+        auth_ctx: AuthorizationContext | None = None,
+    ):
+        return self.replace(
+            self.read(revision)["document"], expected_revision, auth_ctx=auth_ctx
+        )
 
     def validate(self, document=None):
         return validation_report(self.read()["document"] if document is None else document,

@@ -5,6 +5,7 @@ import re
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from quickquip.app.web import auth
 from quickquip.app.web.action_queue import action_queue
 from quickquip.app.web.audit import audit_logger
 
@@ -58,7 +59,7 @@ def queue_health_check(body: HealthBody, request: Request):
     return {"ok": True, "queued": True, "action": action}
 
 
-@router.post("/llm-runtime/reload")
+@router.post("/llm-runtime/reload", dependencies=auth.sudo_dependencies)
 def reload_runtime(request: Request):
     action = action_queue.enqueue("llm_reload")
     audit_logger.log(
@@ -71,7 +72,7 @@ def reload_runtime(request: Request):
     return {"ok": True, "queued": True, "action": action}
 
 
-@router.post("/llm-runtime/mcp/reload")
+@router.post("/llm-runtime/mcp/reload", dependencies=auth.sudo_dependencies)
 def reload_mcp(request: Request):
     action = action_queue.enqueue("mcp_reload")
     audit_logger.log(

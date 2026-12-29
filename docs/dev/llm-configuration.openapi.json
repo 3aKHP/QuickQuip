@@ -6270,6 +6270,16 @@
               "title": "Operation Id",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "include_trace_details",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Trace Details",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {

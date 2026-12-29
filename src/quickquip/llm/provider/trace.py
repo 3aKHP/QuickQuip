@@ -19,6 +19,7 @@ from uuid import uuid4
 import logging
 
 from quickquip.common.paths import LLM_TRACE_DB_PATH, LOGS_DIR
+from quickquip.common.sanitize import project_trace_summary
 from quickquip.llm.provider.media_truncator import (
     MediaBlobStore,
     MediaTruncator,
@@ -157,14 +158,17 @@ def current_agent_loop_id() -> str | None:
     return loop.loop_id if loop is not None else None
 
 
+def is_trace_enabled() -> bool:
+    """Return whether global persistent HTTP tracing is enabled."""
+
+    return bool(_TRACE_FLAG_FILE and os.path.exists(_TRACE_FLAG_FILE))
+
+
 def trace_active() -> bool:
     """Return whether global or operation-scoped HTTP tracing is active."""
 
     capture = _TRACE_CAPTURE.get()
-    return bool(
-        (capture is not None and capture.force)
-        or (_TRACE_FLAG_FILE and os.path.exists(_TRACE_FLAG_FILE))
-    )
+    return bool((capture is not None and capture.force) or is_trace_enabled())
 
 
 class LLMTraceStore:
@@ -551,7 +555,7 @@ class LLMTraceStore:
                 """,
                 params,
             ).fetchall()
-        return [self._metadata(row) for row in rows]
+        return [project_trace_summary(self._metadata(row)) for row in rows]
 
     def get_call(self, call_id: str) -> dict[str, object] | None:
         self._ensure_schema()
@@ -683,11 +687,13 @@ class LLMTraceStore:
             ).fetchall()
         items = []
         for row in rows:
-            item = {
-                **self._metadata(row),
-                "event_id": int(row["event_id"]),
-                "state": row["event_state"] or row["state"],
-            }
+            item = project_trace_summary(
+                {
+                    **self._metadata(row),
+                    "event_id": int(row["event_id"]),
+                    "state": row["event_state"] or row["state"],
+                }
+            )
             if item["state"] == "pending":
                 item.update(
                     completed_at=None,
