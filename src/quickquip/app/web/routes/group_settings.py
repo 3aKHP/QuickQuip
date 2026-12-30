@@ -63,6 +63,12 @@ def _store():
     return get_config_service().scope_settings
 
 
+def _sticker_store():
+    from quickquip.app.message_pipeline import sticker_store
+
+    return sticker_store
+
+
 class GroupSettingsBody(BaseModel):
     # Each field is optional. Pydantic model_dump(exclude_unset=True) is used
     # to distinguish "client omitted" from "client sent null". Sending null
@@ -85,6 +91,11 @@ class GroupSettingsBody(BaseModel):
     # 已撤回消息在归档消费侧是否可见（存 llm.db group_recalled_visibility_flags；
     # null = 清除本群覆盖继承全局，默认 true）。仅群聊 scope 可写。
     recalled_visible_to_llm: bool | None = None
+    # 表情包子系统三态覆盖（存 stickers.db sticker_group_flags；null = 继承全局）。
+    # stickers_auto_collect_enabled 仅群聊 scope 可写。
+    stickers_enabled: bool | None = None
+    stickers_auto_collect_enabled: bool | None = None
+    stickers_use_public_pool: bool | None = None
     # 思考档位覆盖（六档词表单源 REASONING_EFFORT_CHOICES；null = 跟随 provider 配置档）
     reasoning_effort: str | None = None
 
@@ -127,6 +138,7 @@ def get_options():
         }
         for p in cfg.personas.values()
     ]
+    stickers_cfg = getattr(cfg, "stickers", None)
     defaults = {
         "enabled": cfg.runtime.enabled,
         "memory_enabled": cfg.runtime.memory_enabled,
@@ -141,6 +153,9 @@ def get_options():
         "history_limit": cfg.runtime.history_limit,
         "history_enabled": cfg.group_history.enabled,
         "recalled_visible_to_llm": getattr(cfg.group_history, "recalled_visible_to_llm", True),
+        "stickers_enabled": getattr(stickers_cfg, "enabled", False),
+        "stickers_auto_collect_enabled": getattr(stickers_cfg, "auto_collect_enabled", False),
+        "stickers_use_public_pool": getattr(stickers_cfg, "use_public_pool_default", True),
     }
     return {
         "providers": providers,
@@ -168,6 +183,10 @@ def _format_group_entry(group_id: str, row) -> dict:
         "allow_at": None,
         "history_limit": None,
         "history_enabled": None,
+        "recalled_visible_to_llm": None,
+        "stickers_enabled": None,
+        "stickers_auto_collect_enabled": None,
+        "stickers_use_public_pool": None,
         "reasoning_effort": None,
         "updated_at": None,
     }
@@ -218,6 +237,22 @@ def _merge_history_flags(entries: list[dict]) -> None:
             entry["recalled_visible_to_llm"] = recalled_flags.get(entry["group_id"])
 
 
+def _merge_sticker_flags(entries: list[dict]) -> None:
+    """把 stickers.db 的表情包三态覆盖并入列表条目（auto_collect 仅群聊有效）。"""
+    try:
+        sticker_flags = _sticker_store().list_all_group_flags()
+    except Exception:
+        sticker_flags = {}
+    for entry in entries:
+        flag = sticker_flags.get(entry["group_id"])
+        if flag is None:
+            continue
+        entry["stickers_enabled"] = flag.enabled
+        entry["stickers_use_public_pool"] = flag.use_public_pool
+        if entry["type"] == "group":
+            entry["stickers_auto_collect_enabled"] = flag.auto_collect_enabled
+
+
 @router.get("/group-settings")
 def list_group_settings():
     # Collect all known active group IDs from stats_tracker.
@@ -231,6 +266,13 @@ def list_group_settings():
     states = _llm_store().list_private_chat_states() if _DB.exists() else {}
     for scope in states:
         db_entries.setdefault(scope, None)
+    try:
+        sticker_flag_scopes = _sticker_store().list_all_group_flags()
+    except Exception:
+        sticker_flag_scopes = {}
+    for scope in sticker_flag_scopes:
+        if _SCOPE_KEY_RE.match(scope):
+            db_entries.setdefault(scope, None)
 
     result: list[dict] = []
 
@@ -249,6 +291,7 @@ def list_group_settings():
         if entry["type"] == "private":
             entry["session_active"] = states.get(entry["group_id"], False)
     _merge_history_flags(result)
+    _merge_sticker_flags(result)
     return {"groups": result}
 
 
@@ -269,6 +312,19 @@ def get_group_settings(group_id: str):
         if not group_id.startswith("private:") and llm_store is not None
         else None
     )
+    try:
+        sticker_flag = _sticker_store().get_group_flags(group_id)
+    except Exception:
+        sticker_flag = None
+    result["stickers_enabled"] = sticker_flag.enabled if sticker_flag is not None else None
+    result["stickers_auto_collect_enabled"] = (
+        sticker_flag.auto_collect_enabled
+        if not group_id.startswith("private:") and sticker_flag is not None
+        else None
+    )
+    result["stickers_use_public_pool"] = (
+        sticker_flag.use_public_pool if sticker_flag is not None else None
+    )
     if group_id.startswith("private:"):
         result["session_active"] = _llm_store().private_chat_active(group_id.split(":", 1)[1])
     return result
@@ -281,18 +337,51 @@ def put_group_settings(group_id: str, body: GroupSettingsBody, request: Request)
     updated_fields = sorted(payload.keys())
     history_enabled = payload.pop("history_enabled", None)
     recalled_visible = payload.pop("recalled_visible_to_llm", None)
+    stickers_enabled = payload.pop("stickers_enabled", None)
+    stickers_auto_collect = payload.pop("stickers_auto_collect_enabled", None)
+    stickers_use_public = payload.pop("stickers_use_public_pool", None)
     has_history = "history_enabled" in body.model_fields_set
     has_recalled = "recalled_visible_to_llm" in body.model_fields_set
+    has_stickers_enabled = "stickers_enabled" in body.model_fields_set
+    has_stickers_auto = "stickers_auto_collect_enabled" in body.model_fields_set
+    has_stickers_public = "stickers_use_public_pool" in body.model_fields_set
     if has_history and group_id.startswith("private:"):
         raise HTTPException(status_code=422, detail="history_enabled is group-only")
     if has_recalled and group_id.startswith("private:"):
         raise HTTPException(status_code=422, detail="recalled_visible_to_llm is group-only")
-    if not payload and not has_history and not has_recalled:
+    if has_stickers_auto and group_id.startswith("private:"):
+        raise HTTPException(
+            status_code=422, detail="stickers_auto_collect_enabled is group-only"
+        )
+    has_any_sticker = has_stickers_enabled or has_stickers_auto or has_stickers_public
+    if not payload and not has_history and not has_recalled and not has_any_sticker:
         raise HTTPException(status_code=400, detail="no fields to update")
     if has_history:
         _llm_store().set_group_history_flag(group_id, history_enabled)
     if has_recalled:
         _llm_store().set_group_recalled_visibility_flag(group_id, recalled_visible)
+    if has_any_sticker:
+        sticker_db = _sticker_store()
+        current_flags = sticker_db.get_group_flags(group_id)
+        sticker_db.set_group_flags(
+            group_id,
+            enabled=stickers_enabled if has_stickers_enabled else current_flags.enabled,
+            auto_collect_enabled=(
+                None
+                if group_id.startswith("private:")
+                else (
+                    stickers_auto_collect
+                    if has_stickers_auto
+                    else current_flags.auto_collect_enabled
+                )
+            ),
+            use_public_pool=(
+                stickers_use_public
+                if has_stickers_public
+                else current_flags.use_public_pool
+            ),
+            replace=True,
+        )
     if payload:
         get_config_service().update_group_override(group_id, **payload)
     logger.info("group_settings updated: group=%s fields=%s", group_id, updated_fields)
@@ -316,6 +405,10 @@ def delete_group_settings(group_id: str, request: Request):
         store_db = _llm_store()
         store_db.set_group_history_flag(group_id, None)
         store_db.set_group_recalled_visibility_flag(group_id, None)
+    try:
+        _sticker_store().clear_group_flags(group_id)
+    except Exception:
+        logger.warning("group_settings: 清理表情包三态覆盖失败 group=%s", group_id, exc_info=True)
     logger.warning("group_settings cleared: group=%s deleted=%d", group_id, deleted)
     audit_logger.log(
         request,

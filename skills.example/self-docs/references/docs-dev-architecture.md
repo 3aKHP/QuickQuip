@@ -137,13 +137,14 @@ src/quickquip/
 ├── llm/                     # LLM 运行时（四协议 provider、渠道并发调度与审核拦截分类、客户端指纹与能力包缓存亲和、会话与纪元窗口、Persona v3 编译、主面冻结与只读能力包委派、群历史/语录/记忆工具、Skill、MCP 客户端、健康检查、用量计费、quick_judge、single_shot；服务门面拆至 service_parts/）
 ├── generation/              # 多模态输入/产出（图片/TTS/音乐渠道调用、ASR 语音转写、受限子进程 SILK/AMR 原始语音转码、本地 resvg 子进程沙箱 SVG 渲染）
 ├── tieba/                   # 贴吧配置加载（config/tieba.toml 与环境变量回退）、Playwright 爬虫与 SQLite 帖子池
+├── stickers/                # 表情包子系统（SQLite WAL 仓储与三步租约物理存储、动图预览、检索、旁路采集、发送限流与门面服务）
 ├── search/                  # 项目内 SearXNG 搜索客户端，以及 Responses web.run 独立搜索命令 Schema 与结果解析
 ├── sts/                     # 杀戮尖塔公式化回复（lexicon、formulas/card_le、formulas/defectify）
 ├── adapters/
 │   └── nonebot/             # NoneBot2 适配层（生命周期、群/私聊入口、语音提取、长文本转长图、全局 OneBot 出站守卫、命令与定时任务；命令按域拆至 command_parts/）
 └── app/                     # 应用级组合根（单例初始化、状态加载、游戏注册与优雅关闭）
     └── web/                 # Web 管理后台 FastAPI 应用、Session 鉴权与路由
-        └── routes/          # API 路由（统计、规则、群组、群组设置、记忆、总结、周期报告、对话、会话纪元、人格、资料、LLM 配置、思考档位、LLM 运行时、LLM 用量、配置、环境变量、Skill、日志、限流、贴吧、词云、诊断、敏感词状态、MCP 面板、调度器监控、定时消息、审计、金币经济、牛牛大作战、唤醒、语录）
+        └── routes/          # API 路由（统计、规则、群组、群组设置、记忆、总结、周期报告、对话、会话纪元、人格、资料、LLM 配置、思考档位、LLM 运行时、LLM 用量、配置、环境变量、Skill、表情包、日志、限流、贴吧、词云、诊断、敏感词状态、MCP 面板、调度器监控、定时消息、审计、金币经济、牛牛大作战、唤醒、语录）
 ```
 
 **规则**：业务逻辑只进 `src/quickquip/`（包路径 `quickquip.*`），不进 `src/plugins/`。NoneBot2 相关 import 只在 `adapters/nonebot/` 里出现。

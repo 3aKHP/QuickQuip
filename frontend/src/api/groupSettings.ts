@@ -16,6 +16,9 @@ export type GroupOverrideField =
   | 'history_limit'
   | 'history_enabled'
   | 'recalled_visible_to_llm'
+  | 'stickers_enabled'
+  | 'stickers_auto_collect_enabled'
+  | 'stickers_use_public_pool'
   | 'reasoning_effort'
 
 /** 单字段取值：布尔开关 / 字符串 id 或前缀 / 数值上限；null 见下方三态约定 */
@@ -46,6 +49,12 @@ export interface GroupOverrideDraft {
   history_enabled: boolean | null
   /** 已撤回消息归档可见性开关（llm.db；null = 继承全局，默认 true） */
   recalled_visible_to_llm: boolean | null
+  /** 表情包子系统总开关覆盖（stickers.db；null = 继承全局） */
+  stickers_enabled: boolean | null
+  /** 表情包旁路自动采集开关覆盖（stickers.db；仅群聊可写） */
+  stickers_auto_collect_enabled: boolean | null
+  /** 表情包公共池继承开关覆盖（stickers.db；null = 继承全局） */
+  stickers_use_public_pool: boolean | null
   /** 思考档位覆盖：六档词表之一；null = 跟随 provider 配置档 */
   reasoning_effort: string | null
 }
@@ -96,6 +105,9 @@ export interface GroupSettingsDefaults {
   history_limit?: number
   history_enabled?: boolean
   recalled_visible_to_llm?: boolean
+  stickers_enabled?: boolean
+  stickers_auto_collect_enabled?: boolean
+  stickers_use_public_pool?: boolean
 }
 
 export interface GroupSettingsOptions {

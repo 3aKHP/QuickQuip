@@ -144,7 +144,109 @@ async def _execute_runtime_action(action: WebAdminAction) -> dict[str, Any]:
                             raise
         return {"deleted": bool(deleted)}
 
+    if action.action_type == "sticker_auto_tag":
+        return await _execute_sticker_auto_tag(svc, action.payload)
+
     raise ValueError(f"unknown runtime action: {action.action_type}")
+
+
+async def _execute_sticker_auto_tag(svc: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """在 Bot 进程内经 BACKGROUND 调度与乐观锁完成 Web Admin 上传表情的异步打标。"""
+    sticker_id = int(payload.get("sticker_id") or 0)
+    expected_version = int(payload.get("expected_version") or 0)
+    if sticker_id <= 0 or expected_version <= 0:
+        raise ValueError("sticker_id and expected_version are required")
+
+    from quickquip.app.message_pipeline import sticker_service
+    from quickquip.llm.sticker_vlm import LLMStickerVlmJudge
+    from quickquip.stickers.sanitize import normalize_auto_label
+    from quickquip.stickers.store import StickerConflictError
+
+    record = await asyncio.to_thread(sticker_service.store.get_by_id, sticker_id)
+    if record is None:
+        return {"ok": True, "status": "deleted_before_tag"}
+    if record.version != expected_version:
+        return {
+            "ok": True,
+            "status": "skipped_stale_version",
+            "current_version": record.version,
+        }
+    if record.preview_truncated:
+        return {"ok": True, "status": "skipped_truncated_animated"}
+
+    preview_bytes = await asyncio.to_thread(sticker_service.read_preview_bytes, record)
+    if not preview_bytes:
+        return {"ok": False, "status": "missing_preview"}
+
+    judge = LLMStickerVlmJudge(lambda: svc.config)
+    verdict = await judge.judge_sticker(
+        scope_key=record.scope_key,
+        preview_bytes=preview_bytes,
+        is_animated=record.is_animated,
+        frame_count=record.frame_count,
+        preview_truncated=record.preview_truncated,
+        summary="",
+        context_lines=(),
+        usage_feature="sticker_admin_tag",
+    )
+    if verdict.status != "accept":
+        return {"ok": False, "status": verdict.status, "reason": verdict.reason}
+
+    candidate_label = normalize_auto_label(verdict.label, short_hash=record.sha256[:8])
+    try:
+        updated = await asyncio.to_thread(
+            sticker_service.update_metadata,
+            sticker_id,
+            expected_version=expected_version,
+            label=candidate_label,
+            desc=verdict.desc,
+            tags=verdict.tags,
+            emotion=verdict.emotion,
+            use_when=verdict.use_when,
+            avoid=verdict.avoid,
+            status="active",
+        )
+    except StickerConflictError as exc:
+        if exc.code == "version_conflict":
+            return {"ok": True, "status": "skipped_stale_version"}
+        if exc.code == "duplicate_label":
+            fallback_label = normalize_auto_label(
+                f"{candidate_label}_{record.sha256[:4]}",
+                short_hash=record.sha256[:8],
+            )
+            try:
+                updated = await asyncio.to_thread(
+                    sticker_service.update_metadata,
+                    sticker_id,
+                    expected_version=expected_version,
+                    label=fallback_label,
+                    desc=verdict.desc,
+                    tags=verdict.tags,
+                    emotion=verdict.emotion,
+                    use_when=verdict.use_when,
+                    avoid=verdict.avoid,
+                    status="active",
+                )
+            except StickerConflictError as retry_exc:
+                if retry_exc.code == "version_conflict":
+                    return {"ok": True, "status": "skipped_stale_version"}
+                return {"ok": False, "status": "conflict", "reason": str(retry_exc)}
+            except ValueError as retry_val_exc:
+                return {"ok": False, "status": "rejected_metadata", "reason": str(retry_val_exc)}
+        else:
+            return {"ok": False, "status": "conflict", "reason": str(exc)}
+    except ValueError as exc:
+        return {"ok": False, "status": "rejected_metadata", "reason": str(exc)}
+
+    if updated is None:
+        return {"ok": True, "status": "deleted_before_tag"}
+    return {
+        "ok": True,
+        "status": "tagged",
+        "sticker_id": updated.id,
+        "label": updated.label,
+        "version": updated.version,
+    }
 
 
 async def _execute_summary_now(action: WebAdminAction) -> dict[str, Any]:

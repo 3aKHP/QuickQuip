@@ -24,7 +24,7 @@ import {
   Database, Hourglass, RotateCcwClock, Pause,
   Route, Palette, Power, MessageSquare, CalendarClock, Rocket,
   ArrowLeftRight, Boxes, RotateCcw, ArrowUp, ArrowDown, GitCompareArrows,
-  Tag, ArrowUpRight, ListPlus
+  Tag, ArrowUpRight, ListPlus, Smile, Pin, Ban
 } from '@lucide/vue'
 import { computed } from 'vue'
 import type { Component } from 'vue'
@@ -48,7 +48,7 @@ type IconName =
   | 'Database' | 'Hourglass' | 'History' | 'Pause'
   | 'Route' | 'Palette' | 'Power' | 'MessageSquare' | 'CalendarClock' | 'Rocket'
   | 'ArrowLeftRight' | 'Boxes' | 'RotateCcw' | 'ArrowUp' | 'ArrowDown' | 'GitCompareArrows'
-  | 'Tag' | 'ArrowUpRight' | 'ListPlus'
+  | 'Tag' | 'ArrowUpRight' | 'ListPlus' | 'Smile' | 'Pin' | 'Ban'
 
 const ICON_MAP: Record<IconName, Component> = {
   BarChart3: ChartColumn, ToggleLeft, Users, Brain, FileText,
@@ -68,7 +68,7 @@ const ICON_MAP: Record<IconName, Component> = {
   Database, Hourglass, History: RotateCcwClock, Pause,
   Route, Palette, Power, MessageSquare, CalendarClock, Rocket,
   ArrowLeftRight, Boxes, RotateCcw, ArrowUp, ArrowDown, GitCompareArrows,
-  Tag, ArrowUpRight, ListPlus,
+  Tag, ArrowUpRight, ListPlus, Smile, Pin, Ban,
 }
 
 const props = defineProps<{

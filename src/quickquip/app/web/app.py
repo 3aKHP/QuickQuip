@@ -36,6 +36,7 @@ from quickquip.app.web.routes import (
     epochs,
     scheduled_messages,
     skills,
+    stickers,
     llm_configuration,
     environment,
 )
@@ -64,11 +65,11 @@ def _register_root_redirect(app: FastAPI) -> None:
         return RedirectResponse(f"{_OPS_PREFIX}/")
 
 
-# 全站安全响应头：CSP 允许同源 + data:/https: 图片（词云 base64、贴吧 imgproxy、
-# 总结外链图）与内联样式（组件 style 绑定）；SSE 走同源 connect-src。
+# 全站安全响应头：CSP 允许同源 + data:/blob:/https: 图片（词云 base64、本地上传预览
+# ObjectURL、贴吧 imgproxy、总结外链图）与内联样式（组件 style 绑定）；SSE 走同源 connect-src。
 _SECURITY_HEADERS = {
     "Content-Security-Policy": (
-        "default-src 'self'; img-src 'self' data: https:; "
+        "default-src 'self'; img-src 'self' data: blob: https:; "
         "style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
         "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'none'"
     ),
@@ -80,6 +81,7 @@ _SECURITY_HEADERS = {
 
 _BODY_LIMIT_LOGIN_BYTES = 64 * 1024
 _BODY_LIMIT_SKILL_INSPECT_BYTES = 48 * 1024 * 1024
+_BODY_LIMIT_STICKERS_UPLOAD_BYTES = 8 * 1024 * 1024
 _BODY_LIMIT_DEFAULT_API_BYTES = 4 * 1024 * 1024
 _BODYLESS_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -98,6 +100,8 @@ def _body_limit_for_path(path: str) -> int | None:
         return _BODY_LIMIT_LOGIN_BYTES
     if normalized == "/ops/api/skills/import/inspect":
         return _BODY_LIMIT_SKILL_INSPECT_BYTES
+    if normalized == "/ops/api/stickers/upload":
+        return _BODY_LIMIT_STICKERS_UPLOAD_BYTES
     if normalized == "/ops/api" or normalized.startswith("/ops/api/"):
         return _BODY_LIMIT_DEFAULT_API_BYTES
     return None
@@ -448,6 +452,9 @@ def create_app() -> FastAPI:
         scheduled_messages.router, prefix="/ops/api", dependencies=auth.protected_dependencies
     )
     app.include_router(skills.router, prefix="/ops/api", dependencies=auth.protected_dependencies)
+    app.include_router(
+        stickers.router, prefix="/ops/api", dependencies=auth.protected_dependencies
+    )
 
     app.include_router(
         llm_configuration.router, prefix="/ops/api", dependencies=auth.protected_dependencies
