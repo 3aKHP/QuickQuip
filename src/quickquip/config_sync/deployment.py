@@ -101,10 +101,15 @@ def _inspect(remote, operation, original):
         return remote.call("inspect", operation)
     except ConfigError as error:
         if remote.runtime != "docker" or error.code not in (
-            "compose_failed", "compose_missing", "remote_command_failed", "protocol_error"
+            "compose_failed",
+            "compose_missing",
+            "invalid_compose",
+            "remote_command_failed",
+            "protocol_error",
         ):
             raise
-        # Interrupted installation can leave live Compose unusable for discovery.
+        # Interrupted installation or invalid candidate helper metadata can leave live
+        # Compose unusable for discovery; fall back to the validated recorded helper.
         remote.controller.bind(original)
         return remote.call("inspect", operation)
 

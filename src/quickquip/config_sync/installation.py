@@ -15,7 +15,10 @@ from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.images import write_settings
 from quickquip.configuration.merge import reconcile, same
 from quickquip.configuration.snapshot import validate
-from quickquip.llm.config_document import restore_runtime_defaults, validate_document
+from quickquip.llm.config_document import (
+    restore_runtime_defaults,
+    validate_document,
+)
 from quickquip.llm.config_service import ConfigService
 
 
@@ -28,9 +31,11 @@ def _same_document(left, right, *, config_dir=None) -> bool:
         right_doc = deepcopy(right)
         restore_runtime_defaults(left_doc)
         restore_runtime_defaults(right_doc)
+        if same(left_doc, right_doc):
+            return True
         return same(
-            validate_document(left_doc, config_dir=config_dir),
-            validate_document(right_doc, config_dir=config_dir),
+            validate_document(left_doc, config_dir=config_dir, check_skills_filesystem=False),
+            validate_document(right_doc, config_dir=config_dir, check_skills_filesystem=False),
         )
     except ConfigError:
         return False
@@ -91,7 +96,10 @@ class Installation:
 
     def service(self):
         return ConfigService(
-            self.layout.database, config_dir=self.layout.config_dir, data_dir=self.root / "data"
+            self.layout.database,
+            config_dir=self.layout.config_dir,
+            data_dir=self.root / "data",
+            skills_root=self.layout.skills_dir,
         )
 
     @contextmanager
@@ -234,6 +242,7 @@ class Installation:
                             "qqsync-" + operation,
                             stopped,
                             environment=environment,
+                            include_candidate_skills=bool(record.get("deployment")),
                         )
                 record["phase"] = "installed"
                 self.save(record)
@@ -350,7 +359,9 @@ class Installation:
                 current = service.read()
                 if not any(
                     _same_document(
-                        current["document"], expected, config_dir=self.layout.config_dir
+                        current["document"],
+                        expected,
+                        config_dir=self.layout.config_dir,
                     )
                     for expected in (before["draft"], record["draft"])
                 ):
@@ -368,6 +379,7 @@ class Installation:
                         current["revision"],
                         draft=before["draft"],
                         note="qqsync recovery",
+                        allow_legacy_published=True,
                     )
                     record["recovery_revision"] = restored["revision"]
                     self.save(record)
@@ -379,6 +391,7 @@ class Installation:
                         "qqsync-recovery-" + operation,
                         stopped,
                         environment=environment,
+                        allow_legacy_published=True,
                     )
                 record["phase"] = "restored"
                 self.save(record)
@@ -388,14 +401,23 @@ class Installation:
     def _finalize_recovered(self, operation, record):
         actual = capture.read(self.layout, "published" if record["publish"] else "draft")
         actual_snap = actual["snapshot"]
-        before_snap = record["before"]["snapshot"]
-        if not _same_document(
-            actual_snap["document"],
-            before_snap["document"],
-            config_dir=self.layout.config_dir,
-        ) or any(
-            not same(actual_snap[key], before_snap[key])
-            for key in ("scopes", "text_modes", "files")
+        before = record["before"]
+        before_snap = before["snapshot"]
+        if (
+            not _same_document(
+                actual["published"],
+                before["published"],
+                config_dir=self.layout.config_dir,
+            )
+            or not _same_document(
+                actual["draft"],
+                before["draft"],
+                config_dir=self.layout.config_dir,
+            )
+            or any(
+                not same(actual_snap[key], before_snap[key])
+                for key in ("scopes", "text_modes", "files")
+            )
         ):
             raise ConfigError(
                 "revision_conflict", "Configuration recovery differs from original"

@@ -85,11 +85,17 @@ SharedSudo=0
 ServicesStopped=0
 StorageBackup=""
 RecoveryReady=0
+TightenedDirModes=()
 
 record_transaction() {
+    local tightened_serialized=""
+    if [ "${#TightenedDirModes[@]}" -gt 0 ]; then
+        local IFS=","
+        tightened_serialized="${TightenedDirModes[*]}"
+    fi
     "$Python" "$StateTool" transaction "$Root" "$Id" \
         "$Prev" "$PrevPrevious" "$OriginalCurrent" "$Changed" "$Activated" \
-        "$ServicesStopped" "$SyncOperation" "$SharedSudo"
+        "$ServicesStopped" "$SyncOperation" "$SharedSudo" "$tightened_serialized"
 }
 
 shared_state() {
@@ -191,10 +197,12 @@ ensure_shared_skills_dir() {
     fi
 }
 prepare_runtime_dirs() {
-    local target_owner="$1" release="$2" deploy_owner data_existed=0
+    local target_owner="$1" release="$2" deploy_owner data_existed=0 config_existed=0 managed_existed=0
     deploy_owner="$(id -u):$(id -g)"
     [ -d "$Root/data" ] && data_existed=1
-    local dirs=("$Root/data" "$Root/data/config-sync" "$Root/data/environment" "$Root/config/managed")
+    [ -d "$Root/config" ] && config_existed=1
+    [ -d "$Root/config/managed" ] && managed_existed=1
+    local dirs=("$Root/data" "$Root/data/config-sync" "$Root/data/environment" "$Root/data/host_metrics" "$Root/config/managed")
     local align_dirs=("$Root/data/config-sync" "$Root/data/environment" "$Root/config/managed" "$Root/skills")
     if [ "$data_existed" = 0 ]; then
         align_dirs=("$Root/data" "${align_dirs[@]}")
@@ -215,6 +223,36 @@ prepare_runtime_dirs() {
             fi
         fi
     done
+    local created_traversable=()
+    [ "$data_existed" = 0 ] && created_traversable+=("$Root/data")
+    [ "$config_existed" = 0 ] && created_traversable+=("$Root/config")
+    [ "$managed_existed" = 0 ] && created_traversable+=("$Root/config/managed")
+    for dir in "${created_traversable[@]}"; do
+        if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+            if chmod 0755 "$dir" 2>/dev/null; then
+                :
+            elif [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ] && sudo -n true 2>/dev/null; then
+                sudo -n chmod 0755 "$dir" \
+                    || fail "failed setting mode 0755 on $dir; run: sudo chmod 0755 $dir"
+            else
+                fail "failed setting mode 0755 on $dir; run: sudo chmod 0755 $dir"
+            fi
+        fi
+    done
+    if [ -d "$Root/data/host_metrics" ] && [ ! -L "$Root/data/host_metrics" ]; then
+        local hm_owner
+        hm_owner="$(stat -c '%u:%g' "$Root/data/host_metrics" 2>/dev/null || true)"
+        if [ "$hm_owner" != "$deploy_owner" ] && [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
+            sudo -n chown "$deploy_owner" "$Root/data/host_metrics" \
+                || fail "host_metrics directory ownership alignment failed; run: sudo chown $deploy_owner $Root/data/host_metrics"
+        fi
+        if chmod 0755 "$Root/data/host_metrics" 2>/dev/null; then
+            :
+        elif [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ] && sudo -n true 2>/dev/null; then
+            sudo -n chmod 0755 "$Root/data/host_metrics" \
+                || fail "failed setting mode 0755 on $Root/data/host_metrics; run: sudo chmod 0755 $Root/data/host_metrics"
+        fi
+    fi
     ensure_shared_skills_dir
     for dir in "$Root/data/config-sync" "$Root/data/environment"; do
         if [ -d "$dir" ] && [ ! -L "$dir" ]; then
@@ -241,6 +279,41 @@ prepare_runtime_dirs() {
             sudo -n chmod 2770 "$Root/data/config-sync" "$Root/data/environment" \
                 || fail "shared coordination directory mode alignment failed; run: sudo chmod 2770 $Root/data/config-sync $Root/data/environment"
             step "aligned runtime directory ownership to $target_owner"
+        fi
+    fi
+    local target_uid="${target_owner%%:*}" tightened=() dir_uid dir_mode
+    if [ "$target_uid" != 0 ]; then
+        for dir in "$Root/data" "$Root/config/managed"; do
+            [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+            dir_uid="$(stat -c '%u' "$dir" 2>/dev/null || true)"
+            dir_mode="$(stat -c '%a' "$dir" 2>/dev/null || true)"
+            if [ "$dir_uid" = "$target_uid" ] && [ -n "$dir_mode" ] && (( (8#$dir_mode & 8#022) != 0 )); then
+                TightenedDirModes+=("$dir:$dir_mode")
+                if declare -F record_transaction >/dev/null 2>&1; then
+                    record_transaction
+                fi
+                if chmod go-w "$dir" 2>/dev/null; then
+                    tightened+=("$dir")
+                elif [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
+                    if sudo -n chmod go-w "$dir"; then
+                        tightened+=("$dir")
+                    else
+                        unset 'TightenedDirModes[-1]'
+                        if declare -F record_transaction >/dev/null 2>&1; then
+                            record_transaction
+                        fi
+                        fail "failed tightening SQLite directory mode on $dir; run: sudo chmod go-w $dir"
+                    fi
+                else
+                    unset 'TightenedDirModes[-1]'
+                    if declare -F record_transaction >/dev/null 2>&1; then
+                        record_transaction
+                    fi
+                fi
+            fi
+        done
+        if [ "${#tightened[@]}" -gt 0 ]; then
+            step "tightened SQLite directory permissions (go-w): ${tightened[*]}"
         fi
     fi
 }
@@ -319,15 +392,28 @@ compose() {
 sync_rpc() {
     local release="$1"; shift
     if [ "$ConfigSyncProtocol" = 2 ]; then
-        local action="${1:-}" digest_args=() helper_image=""
+        local action="${1:-}" digest_args=() helper_image="" worker_release="$release" cand_image=""
         if [ -n "$SyncTargetDigest" ] && [[ "$action" = bind-deployment || "$action" = stage || "$action" = candidate-commit ]]; then
             digest_args=(--target-digest "$SyncTargetDigest")
         fi
-        helper_image="$(compose_service_image "$release" web-admin)"
-        helper_image="${helper_image:-quickquip-app:$release}"
+        # During rollback/recovery to an older release ($Prev), run the candidate's ($Id)
+        # deployment worker code when its release tree and image are available, targeting
+        # --application-release "$release" so rollback inherits the latest recovery fixes.
+        if [[ "$action" = recover || "$action" = recovery-verified ]] \
+            && [ -n "${Id:-}" ] && [ "$Id" != "$release" ] \
+            && [ -d "$Root/releases/$Id/src" ] \
+            && [ -f "$Root/releases/$Id/prod/docker-compose.yml" ]; then
+            cand_image="$(compose_service_image "$Id" web-admin)"
+            cand_image="${cand_image:-quickquip-app:$Id}"
+            if docker image inspect "$cand_image" >/dev/null 2>&1; then
+                worker_release="$Id"
+            fi
+        fi
+        helper_image="$(compose_service_image "$worker_release" web-admin)"
+        helper_image="${helper_image:-quickquip-app:$worker_release}"
         docker run --rm -i --network none --user 0:0 --entrypoint python \
             -v "$Root:/qqsync-host" \
-            -v "$Root/releases/$release/src:/app/src:ro" \
+            -v "$Root/releases/$worker_release/src:/app/src:ro" \
             -e PYTHONPATH=/app/src \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e QUICKQUIP_SYNC_UID="$(id -u)" \
@@ -763,6 +849,30 @@ finish() {
             fi
         fi
     fi
+    local mode_restored=1
+    if [ "$Succeeded" = 0 ] && [ "${#TightenedDirModes[@]}" -gt 0 ]; then
+        local entry orig_dir orig_mode cur_mode
+        for entry in "${TightenedDirModes[@]}"; do
+            orig_mode="${entry##*:}"
+            orig_dir="${entry%:*}"
+            [ -d "$orig_dir" ] && [ ! -L "$orig_dir" ] || continue
+            cur_mode="$(stat -c '%a' "$orig_dir" 2>/dev/null || true)"
+            if [[ "$cur_mode" =~ ^[0-7]{3,4}$ ]] && (( 8#$cur_mode == 8#$orig_mode )); then
+                continue
+            fi
+            if ! chmod "$orig_mode" "$orig_dir" 2>/dev/null; then
+                if [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
+                    if ! sudo -n chmod "$orig_mode" "$orig_dir" 2>/dev/null; then
+                        step "failed restoring mode $orig_mode on $orig_dir"
+                        mode_restored=0
+                    fi
+                else
+                    step "failed restoring mode $orig_mode on $orig_dir"
+                    mode_restored=0
+                fi
+            fi
+        done
+    fi
     if [ "$Succeeded" = 0 ] && [ "$Changed" = 1 ]; then
         step "restoring shared files and previous release: ${Prev:-none}"
         shared_state restore "$Root" "$Backup" || restored=0
@@ -781,7 +891,9 @@ finish() {
             fi
         fi
         if [ "$restored" = 1 ]; then
-            step "RECOVERY SUCCEEDED; requested action failed"
+            if [ "$mode_restored" = 1 ]; then
+                step "RECOVERY SUCCEEDED; requested action failed"
+            fi
         else
             step "RECOVERY FAILED; containers may be unavailable; preserve $Incoming"
             exit 2
@@ -789,6 +901,10 @@ finish() {
     fi
     if [ "$Succeeded" = 0 ] && [ "$ServicesStopped" = 1 ] && [ "$Activated" = 0 ] && [ -n "$Prev" ]; then
         up "$Prev" && health "$Prev" || { step "RECOVERY FAILED: previous services unavailable"; exit 2; }
+    fi
+    if [ "$Succeeded" = 0 ] && [ "$mode_restored" = 0 ]; then
+        step "RECOVERY FAILED: could not restore pre-existing directory permissions; preserve $Incoming"
+        exit 2
     fi
     if [ "$Succeeded" = 0 ] && [ -n "$SyncOperation" ] && [ -n "$Prev" ]; then
         sync_rpc "$Prev" recovery-verified --operation "$SyncOperation" || { step "CONFIG RECOVERY UNVERIFIED"; exit 2; }
@@ -827,7 +943,9 @@ PrevPrevious="$(release_id previous)"
 if [ "$Action" = recover ]; then
     Saved="$("$Python" "$StateTool" read-transaction "$Root" "$Id")" || fail "recovery journal unavailable"
     mapfile -t Fields <<<"$Saved"
-    [ "${Fields[6]}" = "$SyncOperation" ] || fail "recovery operation mismatch"
+    RecordedSyncOp="${Fields[6]}"
+    [ "$RecordedSyncOp" = "_" ] && RecordedSyncOp=""
+    [ "$RecordedSyncOp" = "$SyncOperation" ] || fail "recovery operation mismatch"
     Prev=${Fields[0]#_}
     PrevPrevious=${Fields[1]#_}
     OriginalCurrent=${Fields[2]#_}
@@ -835,6 +953,10 @@ if [ "$Action" = recover ]; then
     [[ "$Current" = "$Id" || "$Current" = "$Prev" ]] || fail "another release replaced the interrupted operation"
     Changed=${Fields[3]}
     SharedSudo=${Fields[7]}
+    TightenedDirModes=()
+    if [ "${#Fields[@]}" -ge 9 ] && [ -n "${Fields[8]}" ] && [ "${Fields[8]}" != "_" ]; then
+        IFS="," read -r -a TightenedDirModes <<<"${Fields[8]}"
+    fi
     Activated=0
     [ "$Current" != "$Id" ] || Activated=1
     ServicesStopped=1
@@ -955,6 +1077,23 @@ fi
 compose "$Id" config --quiet
 # Resolved values stay within the private transaction and never enter the release.
 compose "$Id" config --format json > "$Incoming/candidate-compose.json"
+"$Python" -c 'import json, posixpath, sys
+from pathlib import PurePosixPath
+data = json.load(sys.stdin)
+svc = (data.get("services") or {}).get("web-admin") or {}
+env = svc.get("environment")
+if isinstance(env, dict):
+    raw = env.get("PYTHONPATH")
+    if raw is not None:
+        if not isinstance(raw, str) or not raw or any(ch in raw for ch in ("\x00", "\r", "\n")):
+            sys.exit("invalid candidate web-admin PYTHONPATH")
+        for part in raw.split(":"):
+            if not part or part != part.strip():
+                sys.exit("candidate web-admin PYTHONPATH contains empty or whitespace-padded entry")
+            norm = PurePosixPath(posixpath.normpath(part))
+            if not norm.is_absolute() or str(norm) == "/":
+                sys.exit("candidate web-admin PYTHONPATH entries must be absolute paths")
+' < "$Incoming/candidate-compose.json" || fail "candidate web-admin PYTHONPATH validation failed"
 if "$Python" -c 'import json,sys; sys.exit("llbot" not in json.load(sys.stdin)["services"])' < "$Incoming/candidate-compose.json"; then
     llbot_image="$(compose_service_image "$Id" llbot)"
     if [ -n "$llbot_image" ] && ! docker image inspect "$llbot_image" >/dev/null 2>&1; then

@@ -62,6 +62,7 @@ __all__ = [
     "restore_runtime_defaults",
     "upgrade_document",
     "validate_document",
+    "sanitize_legacy_published_document",
     "compile_document",
     "compile_published_document",
     "metadata",
@@ -430,6 +431,254 @@ def _validate_configured_url(
         reject(path, "渠道地址禁止包含查询参数或片段")
 
 
+_MCP_BLOCKED_ENV_KEYS = frozenset({
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "PYTHONPATH",
+    "BASH_ENV",
+    "ENV",
+})
+_MCP_NO_ENV_EXPAND_BY_TRANSPORT: dict[str, tuple[str, ...]] = {
+    "stdio": ("command", "cwd"),
+    "docker": ("image", "docker_command", "network", "container_workdir", "cwd"),
+}
+_MCP_CONTROL_CHARS = ("\x00", "\r", "\n")
+_PROVIDER_CREDENTIAL_FIELDS = (
+    "protocol",
+    "base_url",
+    "api_key_env",
+    "headers",
+    "fallback_urls",
+    "proxy",
+    "auth_method",
+    "client_fingerprint",
+)
+
+
+def _check_no_control_chars(value: str, path: str) -> None:
+    if any(ch in value for ch in _MCP_CONTROL_CHARS):
+        reject(path, "字段包含非法控制字符")
+
+
+_PathSegment = tuple[str, str | int]
+_PathTuple = tuple[_PathSegment, ...]
+
+
+def _extract_env_ref_occurrences(
+    value: Any, prefix: _PathTuple = ()
+) -> list[tuple[_PathTuple, tuple[str, ...]]]:
+    """Collect typed-path (path_tuple, ordered_expressions) pairs for ${VAR}/${VAR:-default}."""
+    occurrences: list[tuple[_PathTuple, tuple[str, ...]]] = []
+    if isinstance(value, str):
+        matches = tuple(match.group(0) for match in _OCCURRENCE_REFERENCE.finditer(value))
+        if matches:
+            occurrences.append((prefix, matches))
+    elif isinstance(value, list):
+        for idx, elem in enumerate(value):
+            occurrences.extend(
+                _extract_env_ref_occurrences(elem, (*prefix, ("index", idx)))
+            )
+    elif isinstance(value, dict):
+        for key in sorted(value.keys(), key=str):
+            occurrences.extend(
+                _extract_env_ref_occurrences(value[key], (*prefix, ("key", str(key))))
+            )
+    return occurrences
+
+
+def _check_no_blocked_env_refs(value: Any, path: str) -> None:
+    from quickquip.environment.store import ADMIN_ONLY_SECRETS, is_blocked_variable
+
+    if isinstance(value, str):
+        for match in _OCCURRENCE_REFERENCE.finditer(value):
+            ref = match.group(1)
+            if ref.upper() in ADMIN_ONLY_SECRETS or is_blocked_variable(ref):
+                reject(path, f"MCP 配置禁止引用受保护系统变量 {ref}")
+    elif isinstance(value, list):
+        for idx, elem in enumerate(value):
+            _check_no_blocked_env_refs(elem, f"{path}[{idx}]")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _check_no_blocked_env_refs(v, f"{path}.{k}")
+
+
+def _expand_mcp_server_for_runtime(server: dict) -> dict:
+    """Expand env refs in allowed MCP fields (never executable/container-isolation fields)."""
+    expanded = deepcopy(server)
+    for field_name in (
+        "env",
+        "headers",
+        "mounts",
+        "url",
+        "args",
+        "docker_args",
+        "include_tools",
+        "exclude_tools",
+        "allowed_tools",
+        "tool_prefix",
+        "protocol_version",
+        "supported_protocol_versions",
+    ):
+        if field_name in expanded:
+            expanded[field_name] = expand_env_value(expanded[field_name])
+    return expanded
+
+
+def _resolve_style_profile_name(
+    provider_params: dict[str, Any],
+    model_params: dict[str, Any] | None = None,
+) -> str:
+    """Match runtime style_profile lookup exactly (no whitespace stripping)."""
+    raw = (
+        model_params.get("style_profile")
+        if isinstance(model_params, dict) and model_params.get("style_profile") is not None
+        else provider_params.get("style_profile")
+    )
+    return raw if isinstance(raw, str) else ""
+
+
+def _effective_provider_env_refs(
+    provider: dict, doc: dict | None
+) -> list[tuple[_PathTuple, tuple[str, ...]]]:
+    """Collect typed-path env refs for provider params, per-model effective params, and styles.
+
+    Keying per-model parameters and inherited-or-overridden style profiles by stable
+    `model["model"]` identity ensures swapping model names or removing a model's plain
+    style override (activating an inherited provider style containing ${ENV}) is detected.
+    """
+    styles = doc.get("style_profiles") if isinstance(doc, dict) else None
+    if not isinstance(styles, dict):
+        styles = {}
+    refs: list[tuple[_PathTuple, tuple[str, ...]]] = []
+
+    raw_p_params = provider.get("parameters")
+    p_params = raw_p_params if isinstance(raw_p_params, dict) else {}
+    refs.extend(
+        _extract_env_ref_occurrences(raw_p_params, (("section", "provider_parameters"),))
+    )
+    p_style = _resolve_style_profile_name(p_params)
+    if p_style and p_style in styles:
+        refs.extend(
+            _extract_env_ref_occurrences(
+                styles[p_style],
+                (("section", "provider_style_profile"), ("style_profile", p_style)),
+            )
+        )
+
+    for idx, model_entry in enumerate(provider.get("models") or []):
+        if not isinstance(model_entry, dict):
+            refs.extend(
+                _extract_env_ref_occurrences(
+                    model_entry, (("section", "model_raw"), ("index", idx))
+                )
+            )
+            continue
+        model_id = str(model_entry.get("model") or "")
+        model_prefix: _PathTuple = (("section", "model"), ("model", model_id))
+        # Capture any non-parameter fields carrying env refs under the stable model identity.
+        for key in sorted(model_entry.keys(), key=str):
+            if key == "parameters":
+                continue
+            refs.extend(
+                _extract_env_ref_occurrences(
+                    model_entry[key], (*model_prefix, ("field", str(key)))
+                )
+            )
+        raw_m_params = model_entry.get("parameters")
+        m_params = raw_m_params if isinstance(raw_m_params, dict) else {}
+        # Compute effective parameter map for this model (provider defaults + non-None overrides).
+        effective_params: dict[str, Any] = {
+            k: v for k, v in p_params.items() if v is not None
+        }
+        for k, v in m_params.items():
+            if v is not None:
+                effective_params[k] = v
+        refs.extend(
+            _extract_env_ref_occurrences(
+                effective_params, (*model_prefix, ("section", "effective_parameters"))
+            )
+        )
+        # Resolve effective style_profile (model override or inherited provider style).
+        effective_style = _resolve_style_profile_name(p_params, m_params)
+        if effective_style and effective_style in styles:
+            refs.extend(
+                _extract_env_ref_occurrences(
+                    styles[effective_style],
+                    (
+                        *model_prefix,
+                        ("section", "effective_style_profile"),
+                        ("style_profile", effective_style),
+                    ),
+                )
+            )
+    return sorted(refs, key=lambda item: item[0])
+
+
+def provider_credential_delivery_fingerprint(
+    provider: dict | None, doc: dict | None = None
+) -> dict | None:
+    if not isinstance(provider, dict):
+        return None
+    fp: dict[str, Any] = {k: provider.get(k) for k in _PROVIDER_CREDENTIAL_FIELDS}
+    # Normalize default client_fingerprint so omitted vs explicit "default" match.
+    fp["client_fingerprint"] = (
+        str(provider.get("client_fingerprint") or "default").strip() or "default"
+    )
+    # Resolve effective auth transport (e.g. Gemini header vs URL query).
+    try:
+        profile = resolve_profile(
+            fp["client_fingerprint"],
+            str(provider.get("protocol") or ""),
+            None,
+        )
+        proto_fp = profile.for_protocol(str(provider.get("protocol") or ""))
+        fp["_api_key_transport"] = getattr(proto_fp, "api_key_transport", None)
+    except Exception:
+        fp["_api_key_transport"] = None
+    # Capture typed-path ${VAR}/${VAR:-default} refs across parameters, effective models, styles.
+    fp["_param_env_refs"] = _effective_provider_env_refs(provider, doc)
+    return fp
+
+
+def provider_touches_credential_delivery(
+    before_provider: dict | None,
+    after_provider: dict | None,
+    *,
+    before_doc: dict | None = None,
+    after_doc: dict | None = None,
+) -> bool:
+    return provider_credential_delivery_fingerprint(
+        before_provider, before_doc
+    ) != provider_credential_delivery_fingerprint(after_provider, after_doc)
+
+
+def document_touches_sensitive_diff(before_doc: dict, after_doc: dict) -> bool:
+    """Return True if changes alter MCP, provider credentials, or location-aware ${ENV} refs."""
+    before_mcp = (before_doc.get("settings") or {}).get("mcp")
+    after_mcp = (after_doc.get("settings") or {}).get("mcp")
+    if before_mcp != after_mcp:
+        return True
+    if _extract_env_ref_occurrences(
+        before_doc.get("style_profiles"), (("section", "style_profiles"),)
+    ) != _extract_env_ref_occurrences(
+        after_doc.get("style_profiles"), (("section", "style_profiles"),)
+    ):
+        return True
+    before_providers = {
+        p["id"]: provider_credential_delivery_fingerprint(p, before_doc)
+        for p in before_doc.get("providers", [])
+        if isinstance(p, dict) and "id" in p
+    }
+    after_providers = {
+        p["id"]: provider_credential_delivery_fingerprint(p, after_doc)
+        for p in after_doc.get("providers", [])
+        if isinstance(p, dict) and "id" in p
+    }
+    return before_providers != after_providers
+
+
 def _validate_mcp(raw: dict) -> dict:
     _object(raw, "settings.mcp", {"enabled", "servers"})
     check_value(raw.get("enabled", False), bool, "settings.mcp.enabled", "enabled")
@@ -445,6 +694,54 @@ def _validate_mcp(raw: dict) -> dict:
         item = asdict(c.MCPServerConfig(**server))
         for key in ("transport", "negotiation", "pull_policy"):
             check_value(item[key], str, path + "." + key, "mcp." + key)
+        for str_key in (
+            "command",
+            "cwd",
+            "url",
+            "image",
+            "docker_command",
+            "network",
+            "container_workdir",
+        ):
+            val = item.get(str_key)
+            if isinstance(val, str):
+                _check_no_control_chars(val, f"{path}.{str_key}")
+        for list_key in ("args", "docker_args", "mounts"):
+            for idx, elem in enumerate(item.get(list_key) or []):
+                if isinstance(elem, str):
+                    _check_no_control_chars(elem, f"{path}.{list_key}[{idx}]")
+        for map_key in ("env", "headers"):
+            mapping = item.get(map_key) or {}
+            for k, v in mapping.items():
+                _check_no_control_chars(k, f"{path}.{map_key}.{k}")
+                _check_no_control_chars(v, f"{path}.{map_key}.{k}")
+                if map_key == "env":
+                    if not _VARIABLE.fullmatch(k):
+                        reject(f"{path}.env.{k}", "MCP 环境变量名格式无效")
+                    if k.upper() in _MCP_BLOCKED_ENV_KEYS:
+                        reject(f"{path}.env.{k}", f"MCP 禁止覆盖受保护运行变量 {k}")
+        if result["enabled"] and item["enabled"]:
+            _check_no_blocked_env_refs(item, path)
+            active_no_expand = _MCP_NO_ENV_EXPAND_BY_TRANSPORT.get(item["transport"], ())
+            for no_expand_key in active_no_expand:
+                val = item.get(no_expand_key)
+                if isinstance(val, str) and _OCCURRENCE_REFERENCE.search(val):
+                    reject(
+                        f"{path}.{no_expand_key}",
+                        f"字段 {no_expand_key} 不支持环境变量展开",
+                    )
+            if item["transport"] == "stdio" and not item["command"].strip():
+                reject(f"{path}.command", "启用 stdio MCP 时 command 不能为空")
+            if item["transport"] == "docker":
+                image_val = item["image"].strip()
+                if not image_val or image_val.startswith("-"):
+                    reject(f"{path}.image", "启用 docker MCP 时 image 必须非空且不能以 '-' 开头")
+                dc_val = item["docker_command"].strip()
+                if not dc_val or dc_val.startswith("-"):
+                    reject(
+                        f"{path}.docker_command",
+                        "启用 docker MCP 时 docker_command 必须非空且不能以 '-' 开头",
+                    )
         if item["url"]:
             _validate_configured_url(item["url"], path + ".url")
         if item["negotiation"] != "legacy":
@@ -516,6 +813,7 @@ def validate_document(
     document: Any,
     *,
     config_dir: Path | None = None,
+    skills_root: Path | str | None = None,
     check_skills_filesystem: bool = True,
 ) -> dict:
     """Normalize a complete replacement; no secret expansion or silent clamping."""
@@ -732,9 +1030,13 @@ def validate_document(
         elif name == "capability_packs":
             output["settings"][name] = asdict(parse_capability_packs(raw))
         else:
-            skills_root = (
-                (Path(config_dir).parent / "skills")
-                if name == "skills" and config_dir is not None
+            resolved_skills_root = (
+                (
+                    Path(skills_root)
+                    if skills_root is not None
+                    else (Path(config_dir).parent / "skills" if config_dir is not None else None)
+                )
+                if name == "skills"
                 else None
             )
             check_fields(
@@ -742,7 +1044,7 @@ def validate_document(
                 cls,
                 "settings." + name,
                 exclude=("model_cascade",),
-                skills_root=skills_root,
+                skills_root=resolved_skills_root,
                 check_skills_filesystem=check_skills_filesystem,
             )
             output["settings"][name].update(raw)
@@ -940,11 +1242,13 @@ def compile_document(
     config_dir: Path | str | None = None,
     revision=0,
     *,
+    skills_root: Path | str | None = None,
     check_skills_filesystem: bool = True,
 ) -> c.LLMConfig:
     doc = validate_document(
         document,
         config_dir=config_dir,
+        skills_root=skills_root,
         check_skills_filesystem=check_skills_filesystem,
     )
     directory = Path(config_dir) if config_dir is not None else CONFIG_DIR
@@ -955,7 +1259,16 @@ def compile_document(
             mcp = doc["settings"][name]
             config.mcp = c.MCPConfig(
                 enabled=mcp["enabled"],
-                servers=[c.MCPServerConfig(**expand_env_value(s)) for s in mcp["servers"]],
+                servers=[
+                    c.MCPServerConfig(
+                        **(
+                            _expand_mcp_server_for_runtime(s)
+                            if mcp["enabled"] and s["enabled"]
+                            else deepcopy(s)
+                        )
+                    )
+                    for s in mcp["servers"]
+                ],
             )
         elif name == "capability_packs":
             raw = doc["settings"][name].copy()
@@ -1035,44 +1348,141 @@ def compile_document(
     return config
 
 
+_PUBLISHED_MCP_SERVER_PATH_RE = re.compile(r"^settings\.mcp\.servers\[(\d+)\](?:\.|$)")
+
+
+def sanitize_legacy_published_document(
+    document: dict,
+    *,
+    config_dir: Path | str | None = None,
+    skills_root: Path | str | None = None,
+    check_skills_filesystem: bool = False,
+) -> dict:
+    """Validate an already-accepted/published snapshot, degrading legacy-incompatible entries.
+
+    Published configurations written by older versions may contain a
+    ``skills.catalog_dir`` outside the controlled ``skills/`` root, a dangling
+    symlink, or an enabled MCP server relying on deprecated execution-field
+    interpolation or newly disallowed fields. Disabling (or dropping if still
+    structurally invalid) only the offending entries avoids breaking boot,
+    reload, provider inspection, backup restore, and ``qqsync`` recovery until
+    the operator updates and republishes the configuration.
+    """
+    working_document = deepcopy(document)
+    mcp_servers = (
+        working_document.get("settings", {}).get("mcp", {}).get("servers")
+        if isinstance(working_document, dict)
+        else None
+    )
+    max_attempts = (len(mcp_servers) * 2 if isinstance(mcp_servers, list) else 0) + 3
+    for _ in range(max_attempts):
+        try:
+            return validate_document(
+                working_document,
+                config_dir=config_dir,
+                skills_root=skills_root,
+                check_skills_filesystem=check_skills_filesystem,
+            )
+        except ConfigError as exc:
+            if exc.field_path == "settings.skills.catalog_dir":
+                logger.warning(
+                    "已发布配置中的 skills.catalog_dir 无效（%s），将以禁用 Skill 降级启动",
+                    exc.message,
+                )
+                skills_section = working_document.setdefault("settings", {}).setdefault(
+                    "skills", {}
+                )
+                skills_section["enabled"] = False
+                skills_section["catalog_dir"] = ""
+                continue
+            mcp_match = _PUBLISHED_MCP_SERVER_PATH_RE.match(exc.field_path or "")
+            if mcp_match:
+                idx = int(mcp_match.group(1))
+                servers = (
+                    working_document.setdefault("settings", {})
+                    .setdefault("mcp", {})
+                    .get("servers")
+                )
+                if isinstance(servers, list) and 0 <= idx < len(servers):
+                    entry = servers[idx]
+                    srv_id = (
+                        entry.get("id")
+                        if isinstance(entry, dict) and entry.get("id")
+                        else f"#{idx}"
+                    )
+                    if isinstance(entry, dict) and entry.get("enabled", True):
+                        logger.warning(
+                            "已发布配置中的 MCP 服务 %s（%s）不符合当前安全校验规则（%s），"
+                            "将以禁用该服务降级启动；请更新配置并重新发布",
+                            srv_id,
+                            exc.field_path,
+                            exc.message,
+                        )
+                        entry["enabled"] = False
+                        continue
+                    logger.warning(
+                        "已发布配置中的 MCP 服务 %s（%s）结构无效（%s），"
+                        "已在本次运行态降级跳过该条目；请更新配置并重新发布",
+                        srv_id,
+                        exc.field_path,
+                        exc.message,
+                    )
+                    popped = servers.pop(idx)
+                    popped_id = popped.get("id") if isinstance(popped, dict) else None
+                    if (
+                        isinstance(popped_id, str)
+                        and popped_id
+                        and not any(
+                            isinstance(s, dict) and s.get("id") == popped_id for s in servers
+                        )
+                    ):
+                        cap_packs = (
+                            working_document.get("settings", {})
+                            .get("capability_packs", {})
+                            .get("packs")
+                        )
+                        if isinstance(cap_packs, list):
+                            for pack in cap_packs:
+                                if (
+                                    isinstance(pack, dict)
+                                    and pack.get("enabled", True)
+                                    and pack.get("mcp_server_id") == popped_id
+                                ):
+                                    logger.warning(
+                                        "已发布配置中的能力包 %s 依赖被降级跳过的 MCP 服务 %s，"
+                                        "已同步禁用该能力包",
+                                        pack.get("id") or "<unknown>",
+                                        popped_id,
+                                    )
+                                    pack["enabled"] = False
+                    continue
+            raise
+    return validate_document(
+        working_document,
+        config_dir=config_dir,
+        skills_root=skills_root,
+        check_skills_filesystem=check_skills_filesystem,
+    )
+
+
 def compile_published_document(
     document: dict,
     *,
     config_dir: Path | str | None = None,
     revision=0,
 ) -> c.LLMConfig:
-    """Compile a published snapshot, degrading invalid ``skills.catalog_dir``.
-
-    Published configurations written by older versions may contain a
-    ``catalog_dir`` outside the controlled ``skills/`` root or a dangling
-    symlink. Skipping filesystem checks avoids breaking boot, reload, and
-    read-only Web Admin endpoints; structurally invalid paths are reset with
-    Skills disabled until the operator updates the configuration.
-    """
-    try:
-        return compile_document(
-            document,
-            config_dir=config_dir,
-            revision=revision,
-            check_skills_filesystem=False,
-        )
-    except ConfigError as exc:
-        if exc.field_path != "settings.skills.catalog_dir":
-            raise
-        logger.warning(
-            "已发布配置中的 skills.catalog_dir 无效（%s），将以禁用 Skill 降级启动",
-            exc.message,
-        )
-        fallback_document = deepcopy(document)
-        skills_section = fallback_document.setdefault("settings", {}).setdefault("skills", {})
-        skills_section["enabled"] = False
-        skills_section["catalog_dir"] = ""
-        return compile_document(
-            fallback_document,
-            config_dir=config_dir,
-            revision=revision,
-            check_skills_filesystem=False,
-        )
+    """Compile a published snapshot, degrading legacy-incompatible skills or MCP entries."""
+    sanitized = sanitize_legacy_published_document(
+        document,
+        config_dir=config_dir,
+        check_skills_filesystem=False,
+    )
+    return compile_document(
+        sanitized,
+        config_dir=config_dir,
+        revision=revision,
+        check_skills_filesystem=False,
+    )
 
 
 def _style(config: c.LLMConfig, profile: str, append: str) -> str:
@@ -1115,7 +1525,9 @@ def effective_parameters(
     document: dict, provider_id: str, model: str, *, config_dir: Path | None = None,
 ) -> dict:
     """Return unexpanded values and source for UI; never expose resolved credentials."""
-    doc = validate_document(document, config_dir=config_dir)
+    doc = sanitize_legacy_published_document(
+        document, config_dir=config_dir, check_skills_filesystem=False
+    )
     provider = next((p for p in doc["providers"] if p["id"] == provider_id), None)
     if provider is None:
         reject("provider_id", "渠道不存在", "dependency_conflict")

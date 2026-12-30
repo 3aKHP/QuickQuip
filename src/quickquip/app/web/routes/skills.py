@@ -24,6 +24,7 @@ from filelock import FileLock
 from pydantic import BaseModel, Field, field_validator
 
 from quickquip.app.web import skill_import, skill_import_github, skill_import_stash
+from quickquip.app.web import auth
 from quickquip.app.web.audit import audit_logger
 from quickquip.common.paths import SKILLS_EXAMPLE_DIR, LLM_CONFIG_DB_PATH
 from quickquip.llm.skills import preset_sync
@@ -339,19 +340,66 @@ def list_presets():
     return {"presets": presets, "local_only": local_only}
 
 
+_EXECUTABLE_SCRIPT_SUFFIXES = frozenset({
+    ".py", ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd",
+    ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".php", ".lua",
+})
+
+
+def _path_is_executable_script(rel_path: str) -> bool:
+    normalized = rel_path.replace("\\", "/").lstrip("/")
+    if not normalized:
+        return False
+    parts = [p for p in normalized.split("/") if p]
+    if parts and parts[0].lower() == "scripts":
+        return True
+    suffix = Path(normalized).suffix.lower()
+    return suffix in _EXECUTABLE_SCRIPT_SUFFIXES
+
+
+def _dir_contains_scripts(root_dir: Path) -> bool:
+    if not root_dir.is_dir():
+        return False
+    for dirpath, _dirnames, filenames in os.walk(root_dir, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(root_dir)
+        for fname in filenames:
+            rel_path = (rel_dir / fname).as_posix() if str(rel_dir) != "." else fname
+            if _path_is_executable_script(rel_path):
+                return True
+    return False
+
+
 @router.post("/skills/presets/apply")
 def apply_presets_route(body: PresetApplyBody, request: Request):
     catalog_dir = _effective_catalog_dir()
     rows = preset_sync.classify_presets(catalog_dir, _EXAMPLE_DIR)
     # 空（缺省或空列表）= 全部 missing+diverged，与脚本 --apply 语义一致。
     names = set(body.names) if body.names else None
+    selected_rows = [
+        row
+        for row in rows
+        if row.state in {"missing", "diverged"}
+        and (names is None or row.name in names)
+    ]
+    if any(
+        _dir_contains_scripts(_EXAMPLE_DIR / row.name)
+        or _dir_contains_scripts(catalog_dir / row.name)
+        for row in selected_rows
+    ):
+        auth.ensure_sudo_or_raise(request, fresh=True)
     catalog_dir.mkdir(parents=True, exist_ok=True)
+
+    def _authorize_preset(_row, src_dir: Path, dst_dir: Path) -> None:
+        if _dir_contains_scripts(src_dir) or _dir_contains_scripts(dst_dir):
+            auth.ensure_sudo_or_raise(request, fresh=True)
+
     outcomes, failures = preset_sync.apply_presets(
         rows,
         catalog_dir,
         _EXAMPLE_DIR,
         names,
         lock_factory=lambda name: _skill_lock(catalog_dir, name),
+        before_apply=_authorize_preset,
     )
     logger.warning(
         "skill presets synced via web admin: %d applied, %d failed",
@@ -458,6 +506,16 @@ def inspect_github_import(body: GithubInspectBody):
 
 @router.post("/skills/import/confirm")
 def confirm_import(body: ImportConfirmBody, request: Request):
+    def _authorize_import(
+        members: list[skill_import.IngestEntry], prefix: str, target: Path
+    ) -> None:
+        has_scripts = any(
+            _path_is_executable_script(entry.path[len(prefix) :]) for entry in members
+        )
+        target_has_scripts = body.overwrite and _dir_contains_scripts(target)
+        if has_scripts or target_has_scripts:
+            auth.ensure_sudo_or_raise(request, fresh=True)
+
     name, backup = skill_import.install_from_stash(
         _effective_stash_dir(),
         body.token,
@@ -465,6 +523,7 @@ def confirm_import(body: ImportConfirmBody, request: Request):
         _effective_catalog_dir(),
         overwrite=body.overwrite,
         lock_factory=_skill_lock,
+        before_install=_authorize_import,
     )
     logger.warning(
         "skill installed via web admin: %s (root=%s, backup=%s)", name, body.root, backup
@@ -519,6 +578,8 @@ def delete_skill(name: str, request: Request):
         real_skill_dir = skill_dir.resolve(strict=True)
         if real_skill_dir.parent != real_catalog or real_catalog not in real_skill_dir.parents:
             raise HTTPException(status_code=422, detail="skill directory escapes catalog root")
+        if _dir_contains_scripts(real_skill_dir):
+            auth.ensure_sudo_or_raise(request, fresh=True)
         shutil.rmtree(skill_dir)
     # 保留锁文件，确保已等待与后续写入者锁定同一个 inode。
     logger.warning("skill deleted via web admin: %s", name)
@@ -575,6 +636,8 @@ def write_skill_file(name: str, body: SkillFileWriteBody, request: Request):
             )
     with _skill_lock(skill_dir.parent, name):
         skill_dir = _require_skill_dir(name)
+        if body.path != SKILL_FILE_NAME and _path_is_executable_script(body.path):
+            auth.ensure_sudo_or_raise(request, fresh=True)
         is_create = not os.path.lexists(target)
         _check_ancestor_contained(skill_dir, target)
         try:
@@ -632,6 +695,8 @@ def delete_skill_file(name: str, path: str, request: Request):
     _check_contained(skill_dir, target)
     with _skill_lock(skill_dir.parent, name):
         _require_skill_dir(name)
+        if _path_is_executable_script(path):
+            auth.ensure_sudo_or_raise(request, fresh=True)
         _check_contained(skill_dir, target)
         target.unlink()
     logger.warning("skill file deleted via web admin: %s:%s", name, path)

@@ -4,11 +4,17 @@ import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from quickquip.llm.config_service import get_config_service
-from quickquip.app.web.routes.llm_configuration import ConfigurationRoute, ProbeBody
+from quickquip.app.web import auth
+from quickquip.app.web.routes.llm_configuration import (
+    ConfigurationRoute,
+    ProbeBody,
+    parse_config_source,
+)
+from quickquip.common.sanitize import sanitize_operation_for_response
 from quickquip.llm.provider import trace_store, _TRACE_FLAG_FILE
 
 router = APIRouter(route_class=ConfigurationRoute)
@@ -59,9 +65,16 @@ def get_diagnostics_providers():
 
 
 @router.post("/diagnostics/providers/probe", status_code=202)
-def probe_providers(body: ProbeBody):
-    result = get_config_service().probe(body.source, body.provider_id, body.model, body.request_id)
-    return {**result, "may_charge": True, "automatic_retry": False}
+def probe_providers(body: ProbeBody, request: Request):
+    result = get_config_service().probe(
+        parse_config_source(body.source),
+        body.provider_id,
+        body.model,
+        body.request_id,
+        auth_ctx=auth.web_authorization_context(request),
+    )
+    sanitized = sanitize_operation_for_response(result, include_trace_details=False) or result
+    return {**sanitized, "may_charge": True, "automatic_retry": False}
 
 
 # ── Trace control ────────────────────────────────────────────────────────────
@@ -80,7 +93,7 @@ def get_trace_status():
     }
 
 
-@router.post("/diagnostics/trace-status")
+@router.post("/diagnostics/trace-status", dependencies=auth.sudo_dependencies)
 def set_trace_status(body: TraceToggle):
     """Toggle persistent LLM HTTP tracing for administrator diagnostics."""
 
@@ -97,7 +110,7 @@ def set_trace_status(body: TraceToggle):
     return {"active": body.enabled}
 
 
-@router.post("/diagnostics/trace/clear")
+@router.post("/diagnostics/trace/clear", dependencies=auth.sudo_dependencies)
 def clear_traces():
     """Clear all stored LLM HTTP traces on an explicit administrator request."""
 
@@ -105,11 +118,50 @@ def clear_traces():
     return {"cleared": count}
 
 
+# ── Chat archive health ──────────────────────────────────────────────────────
+
+
+@router.get("/diagnostics/chat-archive")
+def get_chat_archive_diagnostics():
+    """Report chat archive storage stats merged with cross-process bot write health."""
+    from quickquip.app.message_pipeline import chat_archive
+    from quickquip.chat.archive import read_archive_status_file
+    from quickquip.common.paths import CHAT_ARCHIVE_STATUS_JSON_PATH
+
+    db_stats = chat_archive.stats()
+    runtime = read_archive_status_file(CHAT_ARCHIVE_STATUS_JSON_PATH)
+    if runtime is not None:
+        return {
+            **db_stats,
+            "runtime_status_available": True,
+            "write_degraded": (not db_stats.get("available", False))
+            or bool(runtime["write_degraded"]),
+            "write_failures": int(runtime.get("write_failures", 0)),
+            "consecutive_write_failures": int(runtime.get("consecutive_write_failures", 0)),
+            "recall_write_failures": int(runtime.get("recall_write_failures", 0)),
+            "last_write_error": runtime.get("last_write_error"),
+            "last_write_error_at": runtime.get("last_write_error_at"),
+            "last_write_ok_at": runtime.get("last_write_ok_at"),
+            "runtime_updated_at": runtime.get("updated_at"),
+            "runtime_pid": runtime.get("pid"),
+        }
+    return {
+        **db_stats,
+        "runtime_status_available": False,
+        "runtime_updated_at": None,
+        "runtime_pid": None,
+    }
+
+
 # ── Sample request ───────────────────────────────────────────────────────────
 
 
-@router.post("/diagnostics/sample-request", status_code=202)
-def run_sample_request(body: SampleRequest):
+@router.post(
+    "/diagnostics/sample-request",
+    status_code=202,
+    dependencies=auth.sudo_dependencies,
+)
+def run_sample_request(body: SampleRequest, request: Request):
     service = get_config_service()
     document = service.read(body.source)["document"]
     provider = next((p for p in document["providers"] if p["id"] == body.provider_id), None)
@@ -123,8 +175,11 @@ def run_sample_request(body: SampleRequest):
         body.model or provider["default_model"],
         body.request_id,
         body.model_dump(exclude={"source", "request_id"}),
+        auth_ctx=auth.web_authorization_context(request),
+        always_require_sudo=True,
     )
-    return {**result, "may_charge": True, "automatic_retry": False}
+    sanitized = sanitize_operation_for_response(result, include_trace_details=False) or result
+    return {**sanitized, "may_charge": True, "automatic_retry": False}
 
 
 # ── Regression test ──────────────────────────────────────────────────────────

@@ -6,6 +6,37 @@
 
 （暂无）
 
+## [1.17.7] - 2026-12-30
+
+本版为 **v1.17「分层工坊／能力编排更新」** 第七个累积维护版本（1.17 系列收官维护版），聚焦 **Web Admin 可选 TOTP 二度鉴权（会话级 Sudo）与 Trace 读侧安全摘要投影、MCP 与配置同步恢复边界加固，以及 WAL SQLite 跨 UID 写边界隔离与存储健康巡检**。
+
+> [!NOTE]
+> **从 `1.17.6` 升级至 `1.17.7` 无破坏性数据库 Schema 变更与 Compose／卷契约变更**，支持原地升级与无损回退（`web_admin_sessions.db` 为增量列与新增表，与 `1.17.6` 显式列读写双向兼容）。升级前后请关注以下三项提示：
+>
+> 1. **TOTP 步进鉴权默认处于未初始化兼容态（`uninitialized`）**：升级后既有口令登录与后台操作保持零摩擦不变；需要启用时在宿主机执行 `docker exec -it quickquip-web-admin qqtotp init`（或源码环境 `qqtotp init`）即可开启。参考 `prod.example/docker-compose.yml`，生产 Compose 建议为 `quickquip` 容器显式置空 `WEB_ADMIN_SUDO_TTL_MINUTES` 与 `WEB_ADMIN_STEP_UP_REQUIRED`，仅由 `web-admin` 读取。
+> 2. **宿主机指标目录与预置 Skill 同步**：`scripts/ops/host_metrics_collector.py` 默认输出已迁至 `data/host_metrics/host_metrics.json`（`host-healthcheck` 兼容回退旧文件）；升级后建议通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py --apply` 同步 `host-healthcheck` 与 `self-docs` 预置 Skill 副本，并清理旧 `data/host_metrics.json`。
+> 3. **MCP 配置校验与执行字段收紧**：无论 MCP 总开关或单条服务是否启用，所有 MCP 条目的传输与执行相关字段（`command`、`cwd`、`url`、`image`、`docker_command`、`network`、`container_workdir`、`args`、`docker_args`、`mounts`、`env`、`headers`）均禁止控制字符（`NUL`／`\r`／`\n`），且 `env` 禁止非法键名与危险运行环境变量键（`PYTHONPATH`、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_INSERT_LIBRARIES`、`DYLD_LIBRARY_PATH`、`BASH_ENV`、`ENV`）；启用态下，`stdio`（`command`、`cwd`）与 `docker`（`image`、`docker_command`、`network`、`container_workdir`、`cwd`）执行字段不支持 `${ENV_VAR}` 展开，且禁止引用受保护管理环境变量。若升级前已发布配置包含上述旧写法，Bot 启动、只读渠道查询／已发布探测、备份恢复与失败 `qqsync` 回滚仅在运行态副本中按服务降级禁用或跳过异常条目（保留存储快照原样，不阻塞主服务与配置回滚）；如需保存新草稿、重新发布或继续执行 `qqsync` 同步，请先清理所有 MCP 条目（含已停用条目）中的受限 `env` 键与控制字符，并将启用服务的执行字段替换为字面量后重新发布。
+
+### 新增
+
+- **Web Admin 可选 TOTP 二度鉴权（会话级 Sudo）与宿主机 CLI（`qqtotp`）**：基于 RFC 6238 提供会话级固定窗口 Sudo 授权（默认 `120` 分钟，支持通过 `WEB_ADMIN_SUDO_TTL_MINUTES` 调整，另提供 `WEB_ADMIN_STEP_UP_REQUIRED` 强制策略开关，两者均纳入宿主机受保护环境变量）；凭据存放于 `QUICKQUIP_WEB_ADMIN_STATE_DIR/auth_credentials.json`（`0600`，Web HTTP 接口严格只读），支持未初始化／已停用／已启用／不可用四态失败关闭模型与防重放水位；新增宿主机命令行工具 `qqtotp`（`status`、`init`、`rotate`、`disable`、`verify`，内置纯 Python 终端二维码与 `-o text|json` 输出）。
+- **Web Admin 前端 Sudo 交互、敏感缓存清理与截断诊断提示**：登录页在启用 TOTP 时提供可选验证码输入框（口令正确但验证码错误时保留口令并仅清空验证码框）；API 客户端支持并发 `403 sudo_required` 的 Single-Flight 合并弹窗与同会话单次原样重放、跨标签页会话与 Sudo 撤销同步，以及非 JSON 503 响应退避；顶部状态条实时显示 Sudo 剩余时间并支持一键锁定，锁定或过期时即时清空内存中的 Trace 与诊断明文缓存；环境变量页在启用 TOTP 时由 Sudo 会话直接确认；诊断样本卡片对超出内联预算的截断 Trace 显示明确截断状态，并在全局 Trace 已持久化时提供按条受控读取入口。
+- **归档写降级可观测性与存储健康巡检**：`ChatArchive` 统计写入与撤回写入失败次数、连续失败次数与最近错误，并在状态变化或恢复时原子落盘 `data/chat_archive_status.json`，Web Admin 新增 `GET /ops/api/diagnostics/chat-archive` 诊断端点；`scripts/ops/check_bot.sh` 新增 `storage` 子命令（纯元数据与文件头只读检查 WAL 模式、目录／主库／侧车写权限、跨 UID 侧车、WAL 父目录写位风险、归档运行状态与带时区解析的近期只读日志报错，目录不可访问或无库可查时返回 `UNKNOWN` 以保留既有告警），`scripts/ops/cron_check_bot.sh` 联动去重告警与自动消警。
+
+### 安全
+
+- **Trace 读侧白名单摘要投影与高危操作 Sudo 门禁**：Trace 列表、SSE 实时流与默认诊断操作响应统一经读侧白名单投影剥离 URL 查询参数、认证 Header、请求／响应正文与上游错误正文片段；原始 Trace 详情与附件下载、按需加载诊断完整 HTTP 报文（`?include_trace_details=true`）、全局 Trace 开关与清空、样本请求、环境变量修改与重试、`settings.mcp` 及渠道凭据投递字段变更／发布／草稿探测、LLM／MCP 运行时重载、可执行脚本 Skill 变更以及 `config/generation.toml` 写入在启用 TOTP 时均要求实时 Sudo 授权。关闭全局 Trace 时，已发布样例请求不写入 `data/llm_trace.db`，但诊断任务记录（含单独留存的提示词／回复正文及受 64 KiB 体积上限约束的内联脱敏 `trace_calls`）仍随操作历史保存在 `data/config_runtime.db` 中；默认 API 响应剥离提示词并仅返回摘要投影，启用 TOTP 时仅在 Sudo 态通过 `?include_trace_details=true` 展开原始报文与提示词。
+- **MCP 传输字段校验、展开收口与配置同步恢复边界加固**：补齐 `MCPServerConfig` 按传输模式（`stdio`／`docker`／`http`）的真实字段校验，对全部条目（含已停用条目）无条件拦截传输与执行相关字段中的控制字符（`NUL`／`\r`／`\n`）、非法 `env` 键名与危险运行环境变量键（如 `PYTHONPATH`、`LD_PRELOAD` 等），对启用条目拦截非法 Docker 参数、受保护管理环境变量引用及活跃执行字段（含 `stdio` 与 `docker` 的 `cwd`）的 `${ENV_VAR}` 展开，并为升级前已发布的不合规 MCP 条目提供运行态按服务降级启动兼容（存储快照保持原样）；加固 `config_sync` `Compose` 恢复元数据（`helper_image` 64 位 `sha256` 校验与 `--pull=never`、`helper_pythonpath` 严格绝对路径校验、`helper_mounts` 与 `target_project` 校验）与远端宿主机 `realpath` 路径核验。
+
+### 修复
+
+- **修复宿主机只读访问引发 WAL SQLite 跨 UID 侧车滞留与归档写降级盲区（#479）**：将 `scripts/ops/host_metrics_collector.py` 默认输出迁移至独立的宿主机属主子目录 `data/host_metrics/host_metrics.json` 并逐级执行 `O_NOFOLLOW` 目录遍历校验，`remote-deploy-v4.sh` 自动准备该目录并在非 root 容器模式下收紧 `data/` 与 `config/managed/` 的 `go-w` 权限（部署失败回滚时恢复变更前目录权限）；`environment/policy.py` 跨 UID 读取配置库时改用无侧车一致性快照拷贝；同步补齐 `docs/admin/deployment.md` 的容器内安全只读查库与 SQLite Backup API 离线快照规范。
+- **修复幂等配置发布重试覆盖已清空版本备注**：`ConfigService._enqueue()` 在当前进程内以按版本单槽有界状态追踪后置写备注瞬时失败的待补写记录，仅接受匹配原请求与原备注的幂等重试补写，并在显式备注修改或同版本后续发布提交后自动失效，避免管理员手动修改或清空的版本备注被历史 `request_id` 乱序重试覆盖。
+
+### 预置 Skill 变动
+
+`host-healthcheck` 更新指标采集读取路径（优先 `data/host_metrics/host_metrics.json` 并兼容回退旧文件）；`self-docs` 同步 `ROADMAP.md`、`CHANGELOG.md`、`docs/admin/configuration.md`、`docs/admin/deployment.md`、`docs/admin/environment.md`、`docs/admin/mcp-servers.md`、`docs/admin/web-admin.md`、`docs/dev/branching.md`、`docs/dev/web-admin.md`、`docs/dev/workflow.md`、`scripts/deploy/README.md` 与 `scripts/ops/README.md` 快照及索引。已安装副本可通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py` 检查，再加 `--apply` 更新；操作见 [Skill 管理](docs/admin/skills.md)。
+
 ## [1.17.6] - 2026-12-26
 
 本版为 **v1.17「分层工坊／能力编排更新」** 第六个累积维护版本（紧急修复），修复 `1.17.5` 引入 `egress-proxy` 服务后，服务端发布事务脚本在 Docker Compose v2 环境下误取镜像导致升级中断的问题。
@@ -1449,7 +1480,8 @@ Trace 会随历史请求重复存储内联媒体，多模态请求较多的部�
 - 初始化项目骨架：NoneBot2 + OneBot V11，规则驱动回复
 - 时区猜测、复读检测、好姐姐接龙、文字 meme 回复
 
-[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.6...HEAD
+[Unreleased]: https://github.com/3aKHP/QuickQuip/compare/v1.17.7...HEAD
+[1.17.7]: https://github.com/3aKHP/QuickQuip/compare/v1.17.6...v1.17.7
 [1.17.6]: https://github.com/3aKHP/QuickQuip/compare/v1.17.5...v1.17.6
 [1.17.5]: https://github.com/3aKHP/QuickQuip/compare/v1.17.4...v1.17.5
 [1.17.4]: https://github.com/3aKHP/QuickQuip/compare/v1.17.3...v1.17.4

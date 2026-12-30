@@ -33,6 +33,10 @@ def main():
         driver = nonebot.get_driver()
         driver.register_adapter(OneBotV11Adapter)
         nonebot.load_plugins(*plugins.__path__)
+        from quickquip.app.message_pipeline import chat_archive
+        from quickquip.common.paths import CHAT_ARCHIVE_STATUS_JSON_PATH
+
+        chat_archive.enable_status_reporting(CHAT_ARCHIVE_STATUS_JSON_PATH)
         nonebot.run()
 
 

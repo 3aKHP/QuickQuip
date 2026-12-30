@@ -3,8 +3,9 @@
 
 Collects optional host data for the host-healthcheck Skill: process count,
 full disk usage and temperatures when sensors exist. Each run atomically
-writes <root>/data/host_metrics.json, which the quickquip container reads
-through its data/ bind mount.
+writes <root>/data/host_metrics/host_metrics.json, which the quickquip
+container reads through its data/ bind mount while keeping <root>/data/
+free of host group-write permissions.
 
 Install (crontab -e on the host):
 
@@ -17,6 +18,7 @@ Pure Python 3 standard library.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import secrets
@@ -29,7 +31,9 @@ from pathlib import Path
 
 SCHEMA = "quickquip.host-metrics/1"
 DEPLOY_ROOT = Path(os.environ.get("QUICKQUIP_ROOT", "/opt/QuickQuip"))
-OUTPUT = DEPLOY_ROOT / "data" / "host_metrics.json"
+OUTPUT_REL_PARTS = ("data", "host_metrics")
+OUTPUT_NAME = "host_metrics.json"
+OUTPUT = DEPLOY_ROOT.joinpath(*OUTPUT_REL_PARTS, OUTPUT_NAME)
 
 PSEUDO_FS_TYPES = {
     "autofs",
@@ -122,6 +126,54 @@ def collect_temperatures() -> list[dict]:
     return temperatures
 
 
+def _open_output_dir_fd() -> int:
+    try:
+        current_fd = os.open(
+            DEPLOY_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError("host metrics root must be a real directory") from exc
+        raise
+    try:
+        for part in OUTPUT_REL_PARTS:
+            try:
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=current_fd,
+                )
+            except FileNotFoundError:
+                os.mkdir(part, 0o755, dir_fd=current_fd)
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=current_fd,
+                )
+                try:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(next_fd, 0o755)
+                    os.fsync(current_fd)
+                except BaseException:
+                    os.close(next_fd)
+                    raise
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(
+                        "host metrics output path must not traverse symlinks"
+                    ) from exc
+                raise
+            os.close(current_fd)
+            current_fd = next_fd
+        return current_fd
+    except BaseException:
+        try:
+            os.close(current_fd)
+        except OSError:
+            pass
+        raise
+
+
 def main() -> int:
     now = time.time()
     payload = {
@@ -140,21 +192,21 @@ def main() -> int:
     temperatures = collect_temperatures()
     if temperatures:
         payload["temperatures"] = temperatures
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     if (
         os.name != "nt"
         and hasattr(os, "O_NOFOLLOW")
         and hasattr(os, "O_DIRECTORY")
         and os.open in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
         and os.unlink in os.supports_dir_fd
         and os.stat in os.supports_dir_fd
     ):
-        parent_fd = os.open(OUTPUT.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent_fd = _open_output_dir_fd()
         temp_name = None
         try:
             try:
-                existing = os.stat(OUTPUT.name, dir_fd=parent_fd, follow_symlinks=False)
+                existing = os.stat(OUTPUT_NAME, dir_fd=parent_fd, follow_symlinks=False)
                 if stat.S_ISLNK(existing.st_mode):
                     raise ValueError("host metrics output must not be a symlink")
             except FileNotFoundError:
@@ -180,7 +232,7 @@ def main() -> int:
                 os.fsync(handle.fileno())
                 if hasattr(os, "fchmod"):
                     os.fchmod(handle.fileno(), 0o644)
-            os.replace(temp_name, OUTPUT.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            os.replace(temp_name, OUTPUT_NAME, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             temp_name = None
             os.fsync(parent_fd)
         finally:
@@ -191,8 +243,14 @@ def main() -> int:
                     pass
             os.close(parent_fd)
         return 0
-    if OUTPUT.parent.is_symlink() or OUTPUT.is_symlink():
+    if (
+        DEPLOY_ROOT.is_symlink()
+        or (DEPLOY_ROOT / "data").is_symlink()
+        or OUTPUT.parent.is_symlink()
+        or OUTPUT.is_symlink()
+    ):
         raise ValueError("host metrics output must not be a symlink")
+    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".host_metrics.", dir=OUTPUT.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

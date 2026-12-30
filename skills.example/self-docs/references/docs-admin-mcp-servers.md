@@ -138,7 +138,7 @@ PowerShell 执行：
    ```
 
    使用 JSON 导入时，先导出完整配置，将示例服务对象追加到 `settings.mcp.servers`，设置 `settings.mcp.enabled` 并保留其他字段与已有服务；预览完整文件差异后再导入。`id` 在全部 server 间唯一，重复条目会被保存校验拒绝；`transport` 缺省为 `stdio`，`timeout_seconds` 缺省为 30，单个 server 的 `enabled` 缺省为 `true`，设为 `false` 可临时停用而保留配置。
-3. **凭证走环境变量**：server 条目内的普通字符串支持 `${ENV_VAR}` 与 `${ENV_VAR:-default}` 展开；认证字段只保存 `${ENV_VAR}` 引用——未设置的 `${ENV_VAR}` 展开为空串，`${ENV_VAR:-default}` 展开为默认值。凭证一律写在仓库根 `.env`，配置数据库和 JSON 中仅保存变量引用：
+3. **凭证走环境变量**：server 条目内的 `env`、`headers`、`mounts`、`url`、`args`、`docker_args`、工具过滤／前缀（`include_tools`、`exclude_tools`、`allowed_tools`、`tool_prefix`）及协议版本字段支持 `${ENV_VAR}` 与 `${ENV_VAR:-default}` 展开（启用态下对应传输的执行字段如 `command`、`cwd`、`image`、`docker_command`、`network` 与 `container_workdir` 不支持环境变量展开，且启用服务禁止引用受保护管理变量）；认证字段只保存 `${ENV_VAR}` 引用——未设置的 `${ENV_VAR}` 展开为空串，`${ENV_VAR:-default}` 展开为默认值。凭证一律写在仓库根 `.env`，配置数据库和 JSON 中仅保存变量引用：
 
    ```json
    {
@@ -205,7 +205,7 @@ MCP_PRTS_WIKI_TOKEN=your_token_here
 | `tool_prefix` | 自定义工具名前缀；缺省按 server id 生成 `mcp_<id>_<工具名>` |
 | `protocol_version` | legacy 握手的协议版本 pin，默认 `"2025-03-26"` |
 | `negotiation` | 协议协商模式，仅 `http` transport 生效：`legacy`（默认）/ `auto` / `modern`；`auto` / `modern` 需同时配置 `supported_protocol_versions` |
-| `image` / `mounts` | docker transport 的镜像与卷挂载，格式 `host:container` 或 `host:container:ro`，值支持 `${ENV_VAR}` 展开 |
+| `image` / `mounts` | docker transport 的镜像与卷挂载，`mounts` 格式为 `host:container` 或 `host:container:ro` 且支持 `${ENV_VAR}` 展开；`image` 为静态镜像名，不支持 `${ENV_VAR}` 展开 |
 
 字段全集与默认值见[配置参考](configuration.md)。接入大型 MCP 服务时，可在“工具清单与过滤”中展开“工具白名单与排除规则”，使用 `include_tools` 收窄注册范围，再选中服务并点击详情顶部的“新建能力包”（已有绑定包时显示“查看能力包”），将审核过的只读工具归入[能力包](tool-discovery.md)。
 

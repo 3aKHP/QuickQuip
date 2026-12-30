@@ -20,6 +20,15 @@
           <h2 class="qq-stagger-item" style="--stagger-i: 1">QuickQuip Admin</h2>
           <p class="muted qq-stagger-item" style="--stagger-i: 2">请输入管理员口令</p>
         </div>
+        <div
+          v-if="stepUpUnavailable"
+          class="login-card__warn qq-stagger-item"
+          style="--stagger-i: 2"
+          role="alert"
+        >
+          <UiIcon name="ShieldAlert" :size="15" />
+          <span>宿主机 TOTP 凭据状态异常，高危操作已暂停；普通登录仍可用，请在宿主机执行 <code>qqtotp status</code> 排查。</span>
+        </div>
         <form class="qq-stagger-item" style="--stagger-i: 3" @submit.prevent="handleSubmit">
           <input
             type="text"
@@ -44,6 +53,25 @@
               autofocus
             />
           </div>
+          <div v-if="totpEnabled" class="login-card__totp-block">
+            <div class="login-card__field">
+              <UiIcon name="ShieldCheck" :size="16" class="login-card__field-icon" />
+              <input
+                ref="totpInputRef"
+                v-model="totpCode"
+                type="text"
+                name="totp_code"
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                maxlength="12"
+                placeholder="TOTP 验证码（可选，填写即同步启用 Sudo）"
+                aria-label="TOTP 验证码（可选，填写即同步启用 Sudo）"
+                class="login-card__input login-card__input--mono"
+                :disabled="submitting"
+              />
+            </div>
+            <p class="login-card__hint">留空以普通会话登录；填写 6 位动态码可同步开启 Sudo 权限。</p>
+          </div>
           <Transition name="error-pop">
             <p v-if="displayError" class="login-card__error" role="alert">{{ displayError }}</p>
           </Transition>
@@ -58,6 +86,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import type { StepUpStatus } from '../api/auth'
 import UiCard from '../components/ui/UiCard.vue'
 import UiButton from '../components/ui/UiButton.vue'
 import UiIcon from '../components/ui/UiIcon.vue'
@@ -67,18 +96,24 @@ import { triggerLightFieldSonar } from '../lib/lightFieldBus'
 const props = defineProps<{
   submitting?: boolean
   error?: string
+  errorCode?: string
+  stepUp?: StepUpStatus
 }>()
 
 const emit = defineEmits<{
-  submit: [password: string]
+  submit: [password: string, totpCode?: string]
 }>()
 
 const { lowMotion } = useMotionPrefs()
 const password = ref('')
+const totpCode = ref('')
 const localError = ref('')
 const shaking = ref(false)
 const inputRef = ref<HTMLInputElement>()
+const totpInputRef = ref<HTMLInputElement>()
 
+const totpEnabled = computed(() => props.stepUp?.state === 'enabled')
+const stepUpUnavailable = computed(() => props.stepUp?.state === 'unavailable')
 const displayError = computed(() => localError.value || props.error || '')
 
 function isReducedMotion(): boolean {
@@ -112,13 +147,20 @@ function onShakeEnd(e: AnimationEvent) {
   }
 }
 
-watch(password, () => {
+watch([password, totpCode], () => {
   if (localError.value) localError.value = ''
 })
 
-// 服务端返回鉴权错误时同样触发物理摇头与光场警示环
-watch(() => props.error, (val) => {
-  if (val) triggerShake()
+// 服务端返回鉴权错误时同样触发物理摇头与光场警示环；TOTP 失败保留口令并重新聚焦验证码框
+watch(() => [props.error, props.errorCode] as const, ([val, code]) => {
+  if (!val) return
+  triggerShake()
+  if (code === 'invalid_totp' && totpEnabled.value) {
+    totpCode.value = ''
+    void nextTick(() => {
+      totpInputRef.value?.focus()
+    })
+  }
 })
 
 onMounted(() => {
@@ -133,7 +175,8 @@ function handleSubmit() {
     return
   }
   localError.value = ''
-  emit('submit', password.value)
+  const trimmedCode = totpEnabled.value ? totpCode.value.replace(/\s+/g, '') : ''
+  emit('submit', password.value, trimmedCode || undefined)
 }
 </script>
 
@@ -286,6 +329,45 @@ function handleSubmit() {
 
 .login-card__input:disabled {
   opacity: 0.6;
+}
+
+.login-card__input--mono {
+  font-family: var(--qq-font-mono);
+  font-size: var(--qq-text-sm);
+}
+
+.login-card__totp-block {
+  margin-top: var(--qq-gap-sm);
+}
+
+.login-card__hint {
+  margin: 6px 2px 0;
+  font-size: var(--qq-text-xs);
+  line-height: 1.45;
+  color: var(--qq-text-muted);
+}
+
+.login-card__warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: var(--qq-gap-md);
+  padding: 9px 11px;
+  border: 1px solid var(--qq-warn-border, var(--qq-border));
+  border-radius: var(--qq-radius-sm);
+  background: var(--qq-warn-soft);
+  color: var(--qq-warn);
+  font-size: var(--qq-text-xs);
+  line-height: 1.5;
+}
+
+.login-card__warn svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.login-card__warn code {
+  font-family: var(--qq-font-mono);
 }
 
 .login-card__error {

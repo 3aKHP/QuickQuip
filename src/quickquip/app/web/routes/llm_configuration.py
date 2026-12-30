@@ -10,7 +10,9 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
+from quickquip.app.web import auth
 from quickquip.app.web.audit import audit_logger
+from quickquip.common.sanitize import sanitize_operation_for_response
 from quickquip.llm.config_document import (
     ConfigError,
     dependencies,
@@ -18,7 +20,7 @@ from quickquip.llm.config_document import (
     environment_references,
     metadata,
 )
-from quickquip.llm.config_service import get_config_service
+from quickquip.llm.config_service import AuthorizationContext, get_config_service
 
 MAX_BODY_BYTES = 1024 * 1024
 CONFLICT_CODES = {
@@ -69,6 +71,8 @@ class ConfigurationRoute(APIRoute):
             request._body = bytes(content)
             try:
                 return await original(request)
+            except auth.WebAdminAuthError as exc:
+                return auth.auth_error_response(exc, config_flat=True)
             except ConfigError as exc:
                 return error_response(exc)
             except RequestValidationError as exc:
@@ -150,7 +154,7 @@ class BatchBody(RevisionBody):
     changes: list[dict[str, Any]] = Field(min_length=1, max_length=100)
 
 
-def _source(source):
+def parse_config_source(source):
     if source in ("draft", "published") or isinstance(source, int):
         return source
     try:
@@ -163,8 +167,15 @@ def _source(source):
         ) from None
 
 
+_source = parse_config_source
+
+
 def _audit(request, action, target="draft"):
     audit_logger.log(request, action=action, target_type="llm_configuration", target_id=target)
+
+
+def _web_auth_ctx(request: Request) -> AuthorizationContext:
+    return auth.web_authorization_context(request)
 
 
 @router.get("/metadata")
@@ -180,7 +191,10 @@ def get_document(source: str = "draft"):
 @router.put("")
 def put_document(body: DocumentBody, request: Request):
     result = get_config_service().replace(
-        body.document, body.expected_draft_revision, note=body.note
+        body.document,
+        body.expected_draft_revision,
+        note=body.note,
+        auth_ctx=_web_auth_ctx(request),
     )
     _audit(request, "update")
     return result
@@ -237,7 +251,11 @@ def preview_import(body: ImportDocumentBody):
 
 @router.post("/import")
 def import_config(body: ImportDocumentBody, request: Request):
-    result = get_config_service().replace(body.document, body.expected_draft_revision)
+    result = get_config_service().replace(
+        body.document,
+        body.expected_draft_revision,
+        auth_ctx=_web_auth_ctx(request),
+    )
     _audit(request, "import")
     return result
 
@@ -250,38 +268,59 @@ def export_config(source: str = "draft"):
 @router.post("/apply", status_code=202)
 def apply_config(body: ApplyBody, request: Request):
     result = get_config_service().apply(
-        body.expected_draft_revision, body.request_id, note=body.note
+        body.expected_draft_revision,
+        body.request_id,
+        note=body.note,
+        auth_ctx=_web_auth_ctx(request),
     )
     _audit(request, "apply", result["id"])
-    return result
+    return sanitize_operation_for_response(result, include_trace_details=False) or result
 
 
 @router.post("/probe", status_code=202)
 def probe_config(body: ProbeBody, request: Request):
     result = get_config_service().probe(
-        _source(body.source), body.provider_id, body.model, body.request_id
+        _source(body.source),
+        body.provider_id,
+        body.model,
+        body.request_id,
+        auth_ctx=_web_auth_ctx(request),
     )
     _audit(request, "probe", result["id"])
-    return {**result, "may_charge": True, "automatic_retry": False}
+    sanitized = sanitize_operation_for_response(result, include_trace_details=False) or result
+    return {**sanitized, "may_charge": True, "automatic_retry": False}
 
 
 @router.get("/operations")
 def list_operations(limit: int = 20):
     if not 1 <= limit <= 100:
         raise ConfigError("invalid_field", "limit must be between 1 and 100", field_path="limit")
-    return {"operations": get_config_service().tasks.list(limit)}
+    ops = get_config_service().tasks.list(limit)
+    return {
+        "operations": [
+            sanitize_operation_for_response(op, include_trace_details=False)
+            for op in ops
+        ]
+    }
 
 
 @router.get("/operations/{operation_id}")
-def get_operation(operation_id: str):
-    return get_config_service().tasks.get(operation_id)
+def get_operation(
+    operation_id: str,
+    request: Request,
+    include_trace_details: bool = False,
+):
+    if include_trace_details:
+        auth.ensure_sudo_or_raise(request, fresh=True)
+    op = get_config_service().tasks.get(operation_id)
+    return sanitize_operation_for_response(op, include_trace_details=include_trace_details)
 
 
 @router.post("/operations/{operation_id}/cancel")
 def cancel_operation(operation_id: str, request: Request):
     result = get_config_service().tasks.cancel(operation_id)
     _audit(request, "cancel", operation_id)
-    return result
+    return sanitize_operation_for_response(result, include_trace_details=False)
 
 
 @router.get("/history")
@@ -291,7 +330,11 @@ def get_history():
 
 @router.post("/history/{revision}/restore")
 def restore_snapshot(revision: int, body: RevisionBody, request: Request):
-    result = get_config_service().restore_snapshot(revision, body.expected_draft_revision)
+    result = get_config_service().restore_snapshot(
+        revision,
+        body.expected_draft_revision,
+        auth_ctx=_web_auth_ctx(request),
+    )
     _audit(request, "restore", str(revision))
     return result
 
@@ -359,7 +402,11 @@ def put_provider(provider_id: str, body: ValueBody, request: Request):
         else:
             providers.append(body.value)
 
-    result = get_config_service().update(body.expected_draft_revision, transform)
+    result = get_config_service().update(
+        body.expected_draft_revision,
+        transform,
+        auth_ctx=_web_auth_ctx(request),
+    )
     _audit(request, "update", provider_id)
     return result
 
@@ -367,7 +414,10 @@ def put_provider(provider_id: str, body: ValueBody, request: Request):
 @router.patch("/providers/{provider_id}")
 def patch_provider(provider_id: str, body: PatchBody, request: Request):
     result = get_config_service().patch_provider(
-        provider_id, body.fields, body.expected_draft_revision
+        provider_id,
+        body.fields,
+        body.expected_draft_revision,
+        auth_ctx=_web_auth_ctx(request),
     )
     _audit(request, "update", provider_id)
     return result
@@ -380,7 +430,11 @@ def delete_provider(provider_id: str, expected_draft_revision: int, request: Req
         document["providers"] = [p for p in document["providers"] if p["id"] != provider_id]
 
     try:
-        result = get_config_service().update(expected_draft_revision, transform)
+        result = get_config_service().update(
+            expected_draft_revision,
+            transform,
+            auth_ctx=_web_auth_ctx(request),
+        )
     except ConfigError as exc:
         if exc.code in ("invalid_reference", "dependency_conflict"):
             raise ConfigError(
@@ -398,6 +452,7 @@ def put_models(provider_id: str, body: ValueBody, request: Request):
     result = get_config_service().update(
         body.expected_draft_revision,
         lambda document: _provider(document, provider_id).__setitem__("models", body.value),
+        auth_ctx=_web_auth_ctx(request),
     )
     _audit(request, "update", provider_id)
     return result
@@ -408,6 +463,7 @@ def put_aliases(provider_id: str, body: ValueBody, request: Request):
     result = get_config_service().update(
         body.expected_draft_revision,
         lambda document: _provider(document, provider_id).__setitem__("aliases", body.value),
+        auth_ctx=_web_auth_ctx(request),
     )
     _audit(request, "update", provider_id)
     return result
@@ -426,7 +482,9 @@ def put_section(section: str, body: ValueBody, request: Request):
     if section not in ("style_profiles", "pricing", "routes", "settings"):
         raise ConfigError("not_found", "Unknown configuration section")
     result = get_config_service().update(
-        body.expected_draft_revision, lambda document: document.__setitem__(section, body.value)
+        body.expected_draft_revision,
+        lambda document: document.__setitem__(section, body.value),
+        auth_ctx=_web_auth_ctx(request),
     )
     _audit(request, "update", section)
     return result
@@ -434,12 +492,19 @@ def put_section(section: str, body: ValueBody, request: Request):
 
 @router.put("/settings/{name}")
 def put_settings(name: str, body: ValueBody, request: Request):
+    if name == "mcp":
+        auth.ensure_sudo_or_raise(request, fresh=True)
+
     def transform(document):
         if name not in document["settings"]:
             raise ConfigError("not_found", "Unknown settings section")
         document["settings"][name] = body.value
 
-    result = get_config_service().update(body.expected_draft_revision, transform)
+    result = get_config_service().update(
+        body.expected_draft_revision,
+        transform,
+        auth_ctx=_web_auth_ctx(request),
+    )
     _audit(request, "update", name)
     return result
 
@@ -462,6 +527,10 @@ def batch_update(body: BatchBody, request: Request):
                 )
             document[change["section"]] = change["value"]
 
-    result = get_config_service().update(body.expected_draft_revision, transform)
+    result = get_config_service().update(
+        body.expected_draft_revision,
+        transform,
+        auth_ctx=_web_auth_ctx(request),
+    )
     _audit(request, "update", "batch")
     return result

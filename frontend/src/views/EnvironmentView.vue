@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { loadEnvironment, previewEnvironment, saveEnvironment, getEnvironmentOperation } from '../api/environment'
 import type { DirectoryEntry, Edit, EnvironmentList, Operation, Variable } from '../api/environment'
+import { useAuth } from '../composables/useAuth'
 import UiPageHeader from '../components/ui/UiPageHeader.vue'
 import UiCard from '../components/ui/UiCard.vue'
 import UiButton from '../components/ui/UiButton.vue'
@@ -14,6 +15,9 @@ import UiEmpty from '../components/ui/UiEmpty.vue'
 type Row = DirectoryEntry & { local?: boolean }
 type EditAction = Edit['action']
 
+const { stepUp, sudo } = useAuth()
+const usesSudoConfirmation = computed(() => stepUp.value.state === 'enabled')
+const stepUpUnavailable = computed(() => stepUp.value.state === 'unavailable')
 const listing = ref<EnvironmentList | null>(null)
 const edits = reactive<Record<string, Edit>>({})
 const route = useRoute()
@@ -231,7 +235,12 @@ async function submit() {
       preview.value = await previewEnvironment(listing.value.version, changes.value)
       reviewed.value = true; return
     }
-    operation.value = await saveEnvironment(listing.value.version, changes.value, password.value, requestId.value)
+    operation.value = await saveEnvironment(
+      listing.value.version,
+      changes.value,
+      usesSudoConfirmation.value ? undefined : password.value,
+      requestId.value,
+    )
     for (const name of Object.keys(edits)) delete edits[name]
     password.value = ''; reviewed.value = false; requestId.value = crypto.randomUUID()
     await refresh()
@@ -419,12 +428,26 @@ onUnmounted(() => { disposed = true; clearInterval(timer); window.removeEventLis
       </UiCard>
 
       <UiCard v-if="changes.length" class="submission" accent="primary">
-        <div class="submission-summary"><div><h2 class="section-title">待提交 {{ changes.length }} 项修改</h2><p class="row-reference">先预览修改，再输入管理员口令确认保存。</p></div>
+        <div class="submission-summary">
+          <div>
+            <h2 class="section-title">待提交 {{ changes.length }} 项修改</h2>
+            <p v-if="usesSudoConfirmation" class="row-reference">先预览修改，再通过 TOTP Sudo 会话确认保存。</p>
+            <p v-else-if="stepUpUnavailable" class="row-warning">宿主机 TOTP 凭据状态异常，暂不可提交环境变量修改；请在宿主机执行 qqtotp status 检查修复。</p>
+            <p v-else class="row-reference">先预览修改，再输入管理员口令确认保存。</p>
+          </div>
           <UiButton v-if="!reviewed" variant="primary" icon="ArrowRight" :loading="busy" @click="submit">预览修改</UiButton>
         </div>
         <template v-if="reviewed">
           <ul class="change-preview"><li v-for="change in preview?.changes" :key="change.name"><span class="variable-name">{{ change.name }}</span><UiTag size="sm">{{ actionLabel(edits[change.name]!.action) }}</UiTag><span>{{ modeLabel(change.mode) }}</span><span v-if="change.references?.length">渠道：{{ change.references.join('、') }}</span><p v-if="change.mode === 'unknown'" class="row-reference">{{ usageHint }}</p><p v-if="change.warning" class="row-warning">{{ change.warning }}</p></li></ul>
-          <div class="confirmation"><label>管理员当前口令<input v-model="password" type="password" autocomplete="current-password" placeholder="输入当前管理口令" @keyup.enter="password && !busy && submit()"></label><UiButton variant="primary" icon="Check" :loading="busy" :disabled="!password" @click="submit">确认并保存</UiButton></div>
+          <div v-if="usesSudoConfirmation" class="confirmation">
+            <span class="row-reference">{{ sudo.active ? '当前 Sudo 会话有效，可直接确认保存。' : '点击确认后将提示输入 TOTP 验证码解锁 Sudo。' }}</span>
+            <UiButton variant="primary" icon="Check" :loading="busy" @click="submit">确认并保存</UiButton>
+          </div>
+          <div v-else-if="stepUpUnavailable" class="confirmation">
+            <span class="row-warning"><UiIcon name="AlertTriangle" :size="14" />宿主机 TOTP 凭据异常，已暂停保存</span>
+            <UiButton variant="primary" icon="Check" :disabled="true">确认并保存</UiButton>
+          </div>
+          <div v-else class="confirmation"><label>管理员当前口令<input v-model="password" type="password" autocomplete="current-password" placeholder="输入当前管理口令" @keyup.enter="password && !busy && submit()"></label><UiButton variant="primary" icon="Check" :loading="busy" :disabled="!password" @click="submit">确认并保存</UiButton></div>
         </template>
       </UiCard>
     </fieldset>

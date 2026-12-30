@@ -78,7 +78,7 @@ Web Admin 左侧边栏按 **7 个工作域**组织全部 **30 个功能页面**�
 |---|---|
 | **19. 运维诊断** | 一站式运维诊断台：提供已发布 LLM 配置手动重载、MCP 服务手动重连、会话上下文清理、发送样本测试请求、文本规则回归测试、**探活 Provider**（通过 Bot 队列逐个测试，按需计费）以及查看 LLM 整体健康状态。 |
 | **20. 纪元看板** | 会话上下文窗口（Epoch）演化分析看板：可视化查看会话窗口的消息条数、Token 占用及输入构成随时间的变化曲线；支持按**冷场重置、Token 触顶、行数限制、预算裁剪、历史修订、投影配置变更、记录清理、人格切换**等事件回看窗口是如何重建的。展示冻结历史段数、回放估算、轮次上下文构成、生效水位与冷场倒计时，点击曲线上任意时间点即可定格查看当时的快照。 |
-| **21. LLM Trace** | 底层 HTTP 级调用追踪器：按每次 HTTP 尝试索引 QuickQuip 与上游 LLM Provider 之间的完整 JSON 请求与响应正文（支持持久化开关、实时更新、分页与按需加载详情）。 |
+| **21. LLM Trace** | 底层 HTTP 级调用追踪器：按每次 HTTP 尝试索引 QuickQuip 与上游 LLM Provider 之间的调用记录（列表与实时流仅展示脱敏元数据，点击查看完整请求／响应正文、切换采集开关或清空库在启用 TOTP 时需 Sudo 授权）。 |
 | **22. 实时日志** | 实时流式查看当前运行日志、WebSocket 连接状态，并支持一键下载当前日志文件。 |
 | **23. 日志归档** | 浏览、在线预览与下载历史轮转归档的日志文件。 |
 | **24. 限流状态** | 实时限流状态观测看板（支持按 Scope 切换全局视图或按群视图，可开启 5 秒自动刷新）。 |
@@ -99,7 +99,7 @@ Web Admin 左侧边栏按 **7 个工作域**组织全部 **30 个功能页面**�
 
 | 页面名称 | 功能与操作说明 |
 |---|---|
-| **28. 环境变量** | 位于侧边栏“系统安全 → 环境变量”（`/ops/#/environment`）：以只写方式（已有值永不回显）管理项目根目录 `.env`，支持新增、覆写、设置空值与删除变量，查看各变量的定义状态、消费功能及生效方式，并在输入管理员口令二次确认后落盘生效（详见[环境变量管理](environment.md)）。 |
+| **28. 环境变量** | 位于侧边栏“系统安全 → 环境变量”（`/ops/#/environment`）：以只写方式（已有值永不回显）管理项目根目录 `.env`，支持新增、覆写、设置空值与删除变量，查看各变量的定义状态、消费功能及生效方式，并在通过 Sudo 会话（启用 TOTP 时）或管理员口令确认后落盘生效（详见[环境变量管理](environment.md)）。 |
 | **29. TOML 配置** | 多文件 TOML 在线编辑器，支持编辑 `config/generation.toml`、`config/chat_rules.toml`、`config/games.toml`、`config/awakening.toml`、`config/niuniu_text.toml`、`config/niuniu_text_safe.toml`（其中 `awakening.toml` 与 `chat_rules.toml` 保存后会自动热重载，其余文件修改后需重启 Bot 生效）。 |
 | **30. 审计日志** | Web Admin 后台变更审计日志（支持按操作类型、目标类型、操作人、日期范围等多条件组合过滤与分页查阅）。 |
 
@@ -154,7 +154,7 @@ Web Admin 左侧边栏按 **7 个工作域**组织全部 **30 个功能页面**�
 ### 4. “运维诊断”页：探活 Provider 与样本请求机制
 - **探活 Provider**：点击后会对当前**已发布配置中所有已启用的 Provider 的默认模型**分别提交探测任务。每个目标最多发送一次 `max_tokens=16` 的真实 API 请求（按渠道规则计费），专供管理员主动全量巡检（群内发送 `/llm reload` 仅探活当前会话实际生效的那一个 `provider/model`）。
 - **防重发保护**：页面实时展示任务的排队与执行状态，并以 Bot 回报的最终结果为准。如果提交探测时网络响应丢失，页面会凭原任务请求标识继续查询进度，请先确认原任务是否已完成，再决定是否重新发起探测。
-- **样本请求**：同样复用这套异步任务机制，执行完成后直接在页面展示模型回复正文、Token 用量、耗时及关联的 Trace 记录。
+- **样本请求**：同样复用这套异步任务机制，执行完成后直接在页面展示模型回复正文、Token 用量、耗时及关联的脱敏 Trace 摘要；需要核对完整 HTTP 请求与响应正文时，可在卡片中按需加载（启用 TOTP 时需 Sudo 授权）。当全局 Trace 采集关闭时，样例请求不会写入 `data/llm_trace.db`，但诊断任务记录（含单独留存的提示词／回复正文，以及受 64 KiB 体积上限约束的内联脱敏 `trace_calls`）仍保存在 `data/config_runtime.db` 中并随操作历史滚动留存；默认接口响应剥离提示词并投影 Trace 摘要，通过 `?include_trace_details=true` 展开原始报文与提示词（启用 TOTP 时须处于 Sudo 态）。
 
 ### 5. “LLM Trace”页：协议重建、高敏警告与存储索引
 - **分组与按需加载**：以**单次 HTTP 尝试**为一条基础记录，并将同一轮 Agent Tool Loop（工具调用循环）、故障切换（Fallback）和重试产生的多次 HTTP 请求自动归入同一个可视化分组（通过 `Agent Loop ID` 与组内序号关联）。主列表与实时流仅传输轻量元数据，只有当你点击某条记录时才会按需读取庞大的请求/响应正文与 Header。
@@ -180,6 +180,49 @@ Web Admin 左侧边栏按 **7 个工作域**组织全部 **30 个功能页面**�
 
 Cookie 使用 `HttpOnly`、`SameSite=Strict` 和 `/ops` 路径；HTTPS 部署还需正确设置 `Secure`。后台会检查写请求的来源。开发者需要了解接口、存储哈希和具体校验流程时，可查看[鉴权实现](../dev/web-admin.md#鉴权实现)。
 
+## TOTP 二度鉴权（Sudo 会话）
+
+Web Admin 支持基于 RFC 6238 的可选 TOTP 步进鉴权（默认处于未初始化兼容态，不改变已有登录与操作流程）。在宿主机启用 TOTP 后，普通浏览、聊天规则、人格与群聊运营操作维持普通会话零摩擦；高危操作与明文排障入口受**会话级固定窗口 Sudo 权限**保护（默认有效期 `120` 分钟，由 `WEB_ADMIN_SUDO_TTL_MINUTES` 控制，并受会话绝对寿命封顶）。
+
+### 1. 受 Sudo 保护的高危操作范围
+
+- **明文排障与 Trace 控制**：查看单条原始 HTTP Trace 正文与媒体附件、按需加载诊断样例的完整 HTTP 报文、开关全局 Trace 采集、清空 Trace 库、发送外部样本请求。
+- **环境变量写入**：提交根目录 `.env` 变更与重试环境操作（启用 TOTP 时由 Sudo 会话直接授权，无需重复输入管理员口令）。
+- **外部连接、凭据投递与进程执行**：修改 `settings.mcp`、变更渠道凭据投递与认证相关字段（`protocol`、`base_url`、`api_key_env`、`headers`、`fallback_urls`、`proxy`、`auth_method`、`client_fingerprint` 以及 `parameters`、`models`、`style_profiles` 中的内嵌 `${ENV}` 引用）或将其发布／探测、触发 LLM／MCP 运行时重载、增删改可执行脚本 Skill，以及修改 `config/generation.toml`。
+
+### 2. 登录与日常使用
+
+- **可选第二输入框**：启用 TOTP 后，登录页会出现可选的 6 位 TOTP 验证码输入框。留空即以普通会话登录；填入有效动态码可一步解锁 Sudo；若口令正确但填写了错误的非空验证码，登录会直接拒绝且不下发会话 Cookie（前端保留已输入的口令，清空验证码框供重试或清空登录）。
+- **按需提权与一键锁定**：在普通会话下触发受保护操作时，后台会弹出 TOTP 验证窗，通过后自动续跑刚才的请求。顶部状态条实时显示 Sudo 剩余时间，并支持随时点击“锁定”立即吊销 Sudo 权限并清空浏览器内存中已加载的 Trace 与诊断明文缓存。
+
+### 3. 宿主机管理 CLI（`qqtotp`）
+
+TOTP 的开关与元种子只能通过宿主机 CLI `qqtotp` 管理，Web Admin HTTP 接口对凭据配置严格只读。凭据保存在 `QUICKQUIP_WEB_ADMIN_STATE_DIR/auth_credentials.json`（权限 `0600`，Docker 模板下位于 `web-admin-state` 独占卷 `/var/lib/quickquip-web`）。
+
+Docker 部署推荐直接在运行中的 `web-admin` 容器内执行（保持与运行进程一致的 UID/GID 与状态卷路径；默认容器名为 `quickquip-web-admin`，标准 Compose 与版本化发布布局均可通用；若自定义了容器名，可改为 `docker compose -f <compose文件路径> exec web-admin qqtotp ...`）：
+
+```bash
+# 只读查看四态状态、凭据路径、权限与代次（不创建任何文件，不输出密钥）
+docker exec -it quickquip-web-admin qqtotp status
+
+# 初始化并打印终端二维码，默认要求输入一次 6 位动态码确认后生效
+docker exec -it quickquip-web-admin qqtotp init
+
+# 轮换元种子（立即作废全部存量 Sudo 权限）
+docker exec -it quickquip-web-admin qqtotp rotate
+
+# 只读校验 6 位动态码与时钟偏移（排查宿主机 NTP 同步）
+docker exec -it quickquip-web-admin qqtotp verify
+
+# 显式停用 TOTP 并清空全部存量 Sudo 权限
+docker exec -it quickquip-web-admin qqtotp disable
+```
+
+源码部署可直接在项目环境中运行 `qqtotp <subcommand>`（可用 `--state-dir` 指定状态目录，用 `-o json` 输出结构化 JSON）。若凭据文件在启用后异常，受保护路由会失败关闭返回 `503`，管理员可先执行 `qqtotp status` 核查具体原因并按情况恢复：
+
+- **凭据文件缺失**：在宿主机执行 `qqtotp disable --yes`（显式停用）或 `qqtotp init --force`（重新初始化）。
+- **凭据文件损坏或权限越界**：`qqtotp disable --yes` 会拒绝读取损坏/不可读凭据以防静默绕过；若仅为权限过宽，先修正为 `0600` 即可恢复；若文件已损坏，请先在宿主机状态卷中备份并移除损坏的 `auth_credentials.json`，再执行 `qqtotp disable --yes` 或 `qqtotp init --force`。
+
 ## 环境变量
 
 Web Admin 的鉴权行为与环境变量面板开关由根目录 `.env`（或容器环境变量）中的以下参数控制：
@@ -188,6 +231,8 @@ Web Admin 的鉴权行为与环境变量面板开关由根目录 `.env`（或容
 WEB_ADMIN_PASSWORD=change-this-admin-password
 WEB_ADMIN_SESSION_TTL_HOURS=168
 WEB_ADMIN_SESSION_MAX_AGE_HOURS=168
+WEB_ADMIN_SUDO_TTL_MINUTES=120
+WEB_ADMIN_STEP_UP_REQUIRED=false
 WEB_ADMIN_COOKIE_SECURE=auto
 QUICKQUIP_ENV_MANAGEMENT_ENABLED=false
 ```
@@ -197,6 +242,8 @@ QUICKQUIP_ENV_MANAGEMENT_ENABLED=false
 | `WEB_ADMIN_PASSWORD` | （必填） | 应用层后台登录密码 |
 | `WEB_ADMIN_SESSION_TTL_HOURS` | `168`（7 天） | 会话空闲滑动续期窗口（小时） |
 | `WEB_ADMIN_SESSION_MAX_AGE_HOURS` | `168`（7 天） | 会话绝对寿命上限（小时），自创建起超过该时长必须重新登录 |
+| `WEB_ADMIN_SUDO_TTL_MINUTES` | `120`（2 小时，范围 `1`–`10080`） | TOTP Sudo 固定有效窗口（分钟，不滑动续期，并受会话绝对寿命封顶；超范围或非法值均记录告警并回退默认 `120`；由宿主机管理，不可在 Web 环境变量页修改） |
+| `WEB_ADMIN_STEP_UP_REQUIRED` | `false`（可选 `true` / `false`） | 强制要求已启用 TOTP；设为 `true` 时若凭据未初始化或异常，所有受保护高危入口均失败关闭返回 `503`（由宿主机管理，不可在 Web 环境变量页修改） |
 | `WEB_ADMIN_COOKIE_SECURE` | `auto`（可选 `auto` / `true` / `false`） | 控制是否给 Cookie 打上 `Secure` 标记（仅允许通过 HTTPS 传输） |
 | `WEB_ADMIN_UDS` | 空（未启用） | Unix Domain Socket 监听路径（如 `/run/quickquip-web/web.sock`）；生产模板默认启用 |
 | `WEB_ADMIN_UDS_MODE` | `0660` | UDS 文件权限模式 |

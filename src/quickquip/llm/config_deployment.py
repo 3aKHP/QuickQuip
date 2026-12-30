@@ -11,7 +11,13 @@ from dotenv.main import DotEnv
 from quickquip.common.config_utils import expansion_environment
 from quickquip.configuration.activity import StoppedService
 from quickquip.configuration.errors import ConfigError
-from quickquip.llm.config_document import compile_document, upgrade_document, validate_document
+from quickquip.llm.config_document import (
+    compile_document,
+    restore_runtime_defaults,
+    sanitize_legacy_published_document,
+    upgrade_document,
+    validate_document,
+)
 from quickquip.llm.config_preflight import validate_runtime_configuration
 from quickquip.llm.config_store import dumps, next_revision, project_document
 
@@ -31,14 +37,76 @@ def _pin(connection, document, revision, now, note):
     )
 
 
-def prepare(service, document, expected_revision, *, draft=None, note="qqsync"):
+def _preserve_legacy_document(document, *, config_dir, skills_root=None):
+    """Validate strictly when possible; otherwise preserve legacy entries verbatim."""
+    try:
+        normalized = validate_document(
+            deepcopy(document),
+            config_dir=config_dir,
+            skills_root=skills_root,
+            check_skills_filesystem=True,
+        )
+        from quickquip.llm.surface_plan import validate_surface_budget
+
+        compiled = compile_document(
+            deepcopy(normalized),
+            config_dir=config_dir,
+            skills_root=skills_root,
+            check_skills_filesystem=False,
+        )
+        validate_surface_budget(
+            compiled,
+            config_dir=config_dir,
+            skills_root=skills_root,
+        )
+        return normalized
+    except ConfigError:
+        preserved, _ = upgrade_document(deepcopy(document))
+        restore_runtime_defaults(preserved)
+        sanitize_legacy_published_document(
+            deepcopy(preserved),
+            config_dir=config_dir,
+            skills_root=skills_root,
+            check_skills_filesystem=True,
+        )
+        return preserved
+
+
+def prepare(
+    service,
+    document,
+    expected_revision,
+    *,
+    draft=None,
+    note="qqsync",
+    allow_legacy_published: bool = False,
+):
     from quickquip.llm.client_fingerprints.catalog import _load_catalog
 
     _load_catalog.cache_clear()
-    document = validate_document(deepcopy(document), config_dir=service.config_dir)
-    draft = document if draft is None else validate_document(
-        deepcopy(draft), config_dir=service.config_dir
-    )
+    skills_root = getattr(service, "skills_root", None)
+    if allow_legacy_published:
+        document = _preserve_legacy_document(
+            document, config_dir=service.config_dir, skills_root=skills_root
+        )
+        draft = (
+            document
+            if draft is None
+            else _preserve_legacy_document(
+                draft, config_dir=service.config_dir, skills_root=skills_root
+            )
+        )
+    else:
+        document = validate_document(
+            deepcopy(document), config_dir=service.config_dir, skills_root=skills_root
+        )
+        draft = (
+            document
+            if draft is None
+            else validate_document(
+                deepcopy(draft), config_dir=service.config_dir, skills_root=skills_root
+            )
+        )
     now = time.time()
     with service.shared_lock, service.store.connect(write=True) as connection:
         meta = service._check_revision(connection, expected_revision)
@@ -79,7 +147,16 @@ def _environment(service):
     return values
 
 
-def publish_offline(service, revision, request_id, stopped, *, environment=None):
+def publish_offline(
+    service,
+    revision,
+    request_id,
+    stopped,
+    *,
+    environment=None,
+    allow_legacy_published: bool = False,
+    include_candidate_skills: bool = False,
+):
     root = service.data_dir.parent
     if not isinstance(stopped, StoppedService):
         raise ConfigError("services_running", "A stopped Bot lease is required")
@@ -103,13 +180,56 @@ def publish_offline(service, revision, request_id, stopped, *, environment=None)
         _load_catalog.cache_clear()
         target = service.read(revision)
         values = _environment(service) if environment is None else dict(environment)
+        skills_root = getattr(service, "skills_root", None)
+        supplemental_skills_root = None
+        if (
+            include_candidate_skills
+            and not allow_legacy_published
+            and service.config_dir is not None
+        ):
+            candidate_skills = service.config_dir.parent / "skills"
+            if candidate_skills != skills_root and candidate_skills.is_dir():
+                supplemental_skills_root = candidate_skills
         with expansion_environment(values):
-            document = validate_document(target["document"], config_dir=service.config_dir)
-            compiled = compile_document(document, revision=revision, config_dir=service.config_dir)
+            if allow_legacy_published:
+                stored_document = deepcopy(target["document"])
+                runtime_document = sanitize_legacy_published_document(
+                    deepcopy(stored_document),
+                    config_dir=service.config_dir,
+                    skills_root=skills_root,
+                    check_skills_filesystem=True,
+                )
+                compiled = compile_document(
+                    runtime_document,
+                    revision=revision,
+                    config_dir=service.config_dir,
+                    skills_root=skills_root,
+                    check_skills_filesystem=False,
+                )
+                preflight_document = runtime_document
+            else:
+                stored_document = validate_document(
+                    target["document"],
+                    config_dir=service.config_dir,
+                    skills_root=skills_root,
+                )
+                compiled = compile_document(
+                    stored_document,
+                    revision=revision,
+                    config_dir=service.config_dir,
+                    skills_root=skills_root,
+                )
+                preflight_document = stored_document
             validate_runtime_configuration(
-                compiled, document, environment=values, config_dir=service.config_dir,
+                compiled,
+                preflight_document,
+                environment=values,
+                config_dir=service.config_dir,
+                skills_root=skills_root,
+                supplemental_skills_root=supplemental_skills_root,
+                enforce_surface_budget=not allow_legacy_published,
             )
-            service.validate_group_overrides(document)
+            service.validate_group_overrides(preflight_document)
         stopped.verify(root, "bot")
         with service.execution.connect(write=True) as connection:
             if connection.execute(
@@ -117,7 +237,7 @@ def publish_offline(service, revision, request_id, stopped, *, environment=None)
                 "AND status IN ('queued','running')"
             ).fetchone():
                 raise ConfigError("operation_conflict", "Another configuration apply is pending")
-            raw = dumps(document)
+            raw = dumps(stored_document)
             pinned = connection.execute(
                 "SELECT document FROM execution_snapshots WHERE revision=?", (revision,)
             ).fetchone()

@@ -80,8 +80,8 @@ fi
 
 _send_target() {
     local target_kind="$1" title="$2" desp="$3"
-    python3 - "$SENDKEY_FILE" "$target_kind" "$title" "$desp" <<'PY' || true
-import os, subprocess, sys
+    python3 - "$SENDKEY_FILE" "$target_kind" "$title" "$desp" <<'PY'
+import json, os, subprocess, sys
 _ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
 def parse_value(raw_val, is_literal):
     v = raw_val.lstrip()
@@ -159,24 +159,67 @@ if url:
         f"data-urlencode = {q('title=' + title)}",
         f"data-urlencode = {q('desp=' + desp)}",
     ]) + "\n"
-    subprocess.run(
-        ["curl", "--silent", "--show-error", "--fail", "--max-time", "15", "--config", "-", "-o", "/dev/null"],
+    proc = subprocess.run(
+        [
+            "curl",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--max-time",
+            "15",
+            "--config",
+            "-",
+            "--write-out",
+            "\n%{http_code}",
+        ],
         input=cfg,
         text=True,
+        capture_output=True,
         check=False,
     )
+    if proc.returncode != 0:
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        sys.exit(1)
+    body, _, code_str = proc.stdout.rpartition("\n")
+    try:
+        status_code = int(code_str.strip())
+    except ValueError:
+        sys.exit(1)
+    if not (200 <= status_code < 300):
+        sys.stderr.write(f"notify {kind} failed with HTTP {status_code}\n")
+        sys.exit(1)
+    stripped_body = body.strip()
+    if stripped_body:
+        try:
+            payload = json.loads(stripped_body)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            code = payload.get("code")
+            if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+                sys.stderr.write(f"notify {kind} rejected by provider (code={code})\n")
+                sys.exit(1)
+            errno_val = payload.get("errno")
+            if isinstance(errno_val, int) and not isinstance(errno_val, bool) and errno_val != 0:
+                sys.stderr.write(f"notify {kind} rejected by provider (errno={errno_val})\n")
+                sys.exit(1)
+    sys.exit(0)
+sys.exit(1)
 PY
 }
 
 _notify() {
-    local title="$1" desp="$2"
-    _send_target sendkey "$title" "$desp"
-    _send_target server3 "$title" "$desp"
+    local title="$1" desp="$2" sent=0
+    if _send_target sendkey "$title" "$desp"; then sent=1; fi
+    if _send_target server3 "$title" "$desp"; then sent=1; fi
+    [ "$sent" = 1 ]
 }
 
 STATE_DIR="$REMOTE_DIR/.deploy"
 if mkdir -p -m 700 "$STATE_DIR" 2>/dev/null && [ -w "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ]; then
     FLAG_FILE="$STATE_DIR/bot-offline.flag"
+    STORAGE_FLAG_FILE="$STATE_DIR/storage-degraded.flag"
     LOG_FILE="$STATE_DIR/bot-check.log"
 else
     RUNTIME_FALLBACK="${XDG_RUNTIME_DIR:-${HOME:-/tmp}/.cache/quickquip-ops-$(id -u)}"
@@ -186,6 +229,7 @@ else
         exit 1
     fi
     FLAG_FILE="$RUNTIME_FALLBACK/quickquip_bot_offline_flag"
+    STORAGE_FLAG_FILE="$RUNTIME_FALLBACK/quickquip_storage_degraded_flag"
     LOG_FILE="$RUNTIME_FALLBACK/quickquip_bot_check.log"
 fi
 
@@ -205,13 +249,42 @@ case "$STATUS" in
         ;;
     OFFLINE)
         if [ ! -f "$FLAG_FILE" ]; then
-            _notify "QuickQuip Bot offline" "The Bot container or its OneBot connection is offline. Check QuickQuip and the configured OneBot service. $(date '+%Y-%m-%d %H:%M:%S')"
-            : > "$FLAG_FILE"
-            chmod 600 "$FLAG_FILE" 2>/dev/null || true
-            log "Bot offline, notification sent"
+            if _notify "QuickQuip Bot offline" "The Bot container or its OneBot connection is offline. Check QuickQuip and the configured OneBot service. $(date '+%Y-%m-%d %H:%M:%S')"; then
+                : > "$FLAG_FILE"
+                chmod 600 "$FLAG_FILE" 2>/dev/null || true
+                log "Bot offline, notification sent"
+            else
+                log "Bot offline, notification delivery failed; will retry next run"
+            fi
         fi
         ;;
     *)
         log "Status check inconclusive: $STATUS"
+        ;;
+esac
+
+STORAGE_STATUS=$(REMOTE_DIR="$REMOTE_DIR" bash "$REMOTE_DIR/scripts/ops/check_bot.sh" storage 2>/dev/null || echo UNKNOWN)
+log "storage=$STORAGE_STATUS"
+
+case "$STORAGE_STATUS" in
+    OK)
+        if [ -f "$STORAGE_FLAG_FILE" ]; then
+            rm -f "$STORAGE_FLAG_FILE"
+            log "Storage health recovered"
+        fi
+        ;;
+    DEGRADED*)
+        if [ ! -f "$STORAGE_FLAG_FILE" ]; then
+            if _notify "QuickQuip storage degraded" "$STORAGE_STATUS ($(date '+%Y-%m-%d %H:%M:%S'))"; then
+                : > "$STORAGE_FLAG_FILE"
+                chmod 600 "$STORAGE_FLAG_FILE" 2>/dev/null || true
+                log "Storage degraded, notification sent"
+            else
+                log "Storage degraded, notification delivery failed; will retry next run"
+            fi
+        fi
+        ;;
+    *)
+        log "Storage check inconclusive: $STORAGE_STATUS"
         ;;
 esac

@@ -77,24 +77,67 @@
         <pre class="json-block">{{ prettyJson(sampleResult.thinking_blocks) }}</pre>
       </details>
 
-      <details v-if="sampleResult.trace_calls?.length" class="data-detail">
-        <summary>HTTP Traces ({{ sampleResult.trace_calls.length }})</summary>
-        <div v-for="call in sampleResult.trace_calls" :key="call.call_id" class="trace-item">
+      <details v-if="displayTraceCalls.length" class="data-detail">
+        <summary>HTTP Traces ({{ displayTraceCalls.length }})</summary>
+        <div
+          v-if="showInlineTraceLoadBar"
+          class="trace-load-bar"
+        >
+          <template v-if="hasExpandableInlineTraces && detailedTraceCalls === null">
+            <span class="trace-meta">默认仅展示脱敏摘要，按需加载完整请求/响应正文。</span>
+            <UiButton
+              size="sm"
+              variant="ghost"
+              icon="ShieldCheck"
+              :loading="traceDetailsLoading"
+              @click="loadTraceDetails"
+            >
+              加载完整 HTTP 报文
+            </UiButton>
+          </template>
+          <template v-else>
+            <span class="trace-meta">当前诊断记录未包含可展开的完整 HTTP 报文。</span>
+          </template>
+        </div>
+        <div v-if="traceDetailsError" class="error-block">{{ traceDetailsError }}</div>
+        <div v-for="(call, idx) in displayTraceCalls" :key="call.call_id || call.id || idx" class="trace-item">
           <div class="trace-head">
-            <UiTag size="sm" :variant="call.state === 'success' ? 'success' : 'danger'">
-              {{ call.state.toUpperCase() }}
+            <UiTag size="sm" :variant="(call.state || 'unknown') === 'success' ? 'success' : 'danger'">
+              {{ (call.state || 'unknown').toUpperCase() }}
             </UiTag>
-            <span class="trace-meta">{{ call.method }} {{ call.url }}</span>
-            <UiButton size="sm" variant="ghost" icon="Copy" @click="copyText(`${call.method} ${call.url}`)">复制地址</UiButton>
+            <UiTag v-if="isTruncatedCall(call) && !hasCallBodies(call)" size="sm" variant="warn">已截断</UiTag>
+            <span class="trace-meta">{{ call.method || '' }} {{ call.url || '' }}</span>
+            <span v-if="!hasCallBodies(call) && (call.request_bytes != null || call.response_bytes != null)" class="trace-meta">
+              req {{ call.request_bytes ?? 0 }} B / resp {{ call.response_bytes ?? 0 }} B
+            </span>
+            <UiButton v-if="call.url" size="sm" variant="ghost" icon="Copy" @click="copyText(`${call.method || ''} ${call.url}`.trim())">复制地址</UiButton>
           </div>
-          <details>
+          <div v-if="isTruncatedCall(call) && !hasCallBodies(call)" class="trace-truncated-bar">
+            <template v-if="canLoadPersistedTrace(call)">
+              <span class="trace-meta">内联摘要已截断，完整报文保存在全局 Trace 中。</span>
+              <UiButton
+                size="sm"
+                variant="ghost"
+                icon="ShieldCheck"
+                :loading="Boolean(call.call_id && persistedLoadingIds[call.call_id])"
+                @click="call.call_id && loadPersistedTraceDetail(call.call_id)"
+              >
+                从全局 Trace 读取完整报文
+              </UiButton>
+            </template>
+            <span v-else class="trace-meta">报文超出内联大小上限已截断，且未开启全局 Trace，无完整报文可加载。</span>
+          </div>
+          <div v-if="call.call_id && persistedDetailErrors[call.call_id]" class="error-block">
+            {{ persistedDetailErrors[call.call_id] }}
+          </div>
+          <details v-if="typeof call.request_text === 'string'">
             <summary>Request JSON · {{ call.request_bytes }} bytes</summary>
             <div class="json-toolbar">
               <UiButton size="sm" variant="ghost" icon="Copy" @click="copyText(call.request_text)">复制 Request</UiButton>
             </div>
             <pre class="json-block">{{ call.request_text }}</pre>
           </details>
-          <details>
+          <details v-if="typeof call.response_text === 'string'">
             <summary>Response JSON · {{ call.response_bytes }} bytes</summary>
             <div class="json-toolbar">
               <UiButton size="sm" variant="ghost" icon="Copy" @click="copyText(call.response_text)">复制 Response</UiButton>
@@ -108,15 +151,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import UiButton from '../ui/UiButton.vue'
 import UiCard from '../ui/UiCard.vue'
 import UiIcon from '../ui/UiIcon.vue'
 import UiInfoTip from '../ui/UiInfoTip.vue'
 import UiTag from '../ui/UiTag.vue'
-import { fetchProviders, runSampleRequest } from '../../api/diagnostics'
+import { fetchDiagnosticOperation, fetchProviders, runSampleRequest } from '../../api/diagnostics'
 import type { DiagnosticOperation, DiagnosticsProvider, SampleRequestResult } from '../../api/diagnostics'
+import { fetchTraceCall, type TraceCallDetail } from '../../api/logs'
 import { cancelLlmConfigOperation } from '../../api/llmConfiguration'
+import { onSensitiveCacheClear } from '../../composables/useAuth'
 import { useDiagnosticTask } from '../../composables/useDiagnosticTask'
 import { formatVersionLabel } from '../../lib/llmConfig'
 import { toast } from '../../toast'
@@ -131,6 +176,120 @@ const publishedVersionText = ref('…')
 const sampleTask = useDiagnosticTask<SampleRequestResult>(undefined, { intervalMs: 1000, timeoutMs: 130_000 })
 const { loading: sampleLoading, cancelling: sampleCancelling, error: sampleError, result: sampleResult,
   pending: samplePending, operation: sampleOperation, statusText: sampleStatus } = sampleTask
+const detailedTraceCalls = ref<TraceCallDetail[] | null>(null)
+const detailedTraceCallIds = ref<string[] | null>(null)
+const traceDetailsLoading = ref(false)
+const traceDetailsError = ref('')
+const persistedTraceDetails = ref<Record<string, TraceCallDetail>>({})
+const persistedLoadingIds = ref<Record<string, boolean>>({})
+const persistedDetailErrors = ref<Record<string, string>>({})
+let traceCacheEpoch = 0
+let opDetailsLoadSeq = 0
+let unsubscribeSensitiveCache: (() => void) | null = null
+
+const persistedCallIdSet = computed<Set<string>>(() => {
+  const ids = detailedTraceCallIds.value ?? sampleResult.value?.trace_call_ids ?? []
+  return new Set(ids.filter((id): id is string => typeof id === 'string' && id.length > 0))
+})
+
+const displayTraceCalls = computed<TraceCallDetail[]>(() => {
+  const baseCalls = detailedTraceCalls.value ?? sampleResult.value?.trace_calls ?? []
+  const overrides = persistedTraceDetails.value
+  return baseCalls.map((call) => {
+    const persisted = call.call_id ? overrides[call.call_id] : undefined
+    return persisted ? { ...call, ...persisted } : call
+  })
+})
+
+function hasCallBodies(call: Partial<TraceCallDetail>): boolean {
+  return typeof call.request_text === 'string' || typeof call.response_text === 'string'
+}
+
+function isTruncatedCall(call: Partial<TraceCallDetail> & { truncated?: boolean }): boolean {
+  return Boolean(call.truncated)
+}
+
+function canLoadPersistedTrace(call: Partial<TraceCallDetail>): boolean {
+  return typeof call.call_id === 'string' && call.call_id.length > 0 && persistedCallIdSet.value.has(call.call_id)
+}
+
+const hasRawTraceBodies = computed(() => displayTraceCalls.value.some(hasCallBodies))
+const hasExpandableInlineTraces = computed(() => (
+  displayTraceCalls.value.some(call => !isTruncatedCall(call) && !hasCallBodies(call))
+))
+const allTracesTruncated = computed(() => (
+  displayTraceCalls.value.length > 0
+  && displayTraceCalls.value.every(call => isTruncatedCall(call) && !hasCallBodies(call))
+))
+const showInlineTraceLoadBar = computed(() => {
+  if (hasRawTraceBodies.value || !sampleOperation.value?.id || allTracesTruncated.value) {
+    return false
+  }
+  return (hasExpandableInlineTraces.value && detailedTraceCalls.value === null)
+    || detailedTraceCalls.value !== null
+})
+
+function clearTraceDetailsCache() {
+  traceCacheEpoch += 1
+  opDetailsLoadSeq += 1
+  detailedTraceCalls.value = null
+  detailedTraceCallIds.value = null
+  traceDetailsError.value = ''
+  traceDetailsLoading.value = false
+  persistedTraceDetails.value = {}
+  persistedLoadingIds.value = {}
+  persistedDetailErrors.value = {}
+}
+
+watch(() => [sampleOperation.value?.id, sampleResult.value] as const, () => {
+  clearTraceDetailsCache()
+})
+
+async function loadTraceDetails() {
+  const opId = sampleOperation.value?.id
+  if (!opId || traceDetailsLoading.value) return
+  const epoch = traceCacheEpoch
+  const seq = ++opDetailsLoadSeq
+  traceDetailsLoading.value = true
+  traceDetailsError.value = ''
+  try {
+    const op = await fetchDiagnosticOperation<SampleRequestResult>(opId, undefined, { includeTraceDetails: true })
+    if (epoch !== traceCacheEpoch || seq !== opDetailsLoadSeq) return
+    detailedTraceCalls.value = op.result?.trace_calls ?? []
+    detailedTraceCallIds.value = op.result?.trace_call_ids ?? null
+  } catch (e: unknown) {
+    if (epoch !== traceCacheEpoch || seq !== opDetailsLoadSeq) return
+    traceDetailsError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    if (epoch === traceCacheEpoch && seq === opDetailsLoadSeq) traceDetailsLoading.value = false
+  }
+}
+
+async function loadPersistedTraceDetail(callId: string) {
+  if (!callId || persistedLoadingIds.value[callId]) return
+  const epoch = traceCacheEpoch
+  persistedLoadingIds.value = { ...persistedLoadingIds.value, [callId]: true }
+  const nextErrors = { ...persistedDetailErrors.value }
+  delete nextErrors[callId]
+  persistedDetailErrors.value = nextErrors
+  try {
+    const detail = await fetchTraceCall(callId)
+    if (epoch !== traceCacheEpoch) return
+    persistedTraceDetails.value = { ...persistedTraceDetails.value, [callId]: detail }
+  } catch (e: unknown) {
+    if (epoch !== traceCacheEpoch) return
+    persistedDetailErrors.value = {
+      ...persistedDetailErrors.value,
+      [callId]: e instanceof Error ? e.message : String(e),
+    }
+  } finally {
+    if (epoch === traceCacheEpoch) {
+      const nextLoading = { ...persistedLoadingIds.value }
+      delete nextLoading[callId]
+      persistedLoadingIds.value = nextLoading
+    }
+  }
+}
 
 interface SampleRequest {
   provider_id: string
@@ -225,7 +384,22 @@ async function cancelSample() {
 }
 
 onMounted(() => {
+  unsubscribeSensitiveCache = onSensitiveCacheClear((reason) => {
+    if (reason === 'sudo_required') {
+      // 清空旧明文但不推进 traceCacheEpoch / opDetailsLoadSeq，确保提权后的单次重放结果正常回填
+      detailedTraceCalls.value = null
+      persistedTraceDetails.value = {}
+      return
+    }
+    clearTraceDetailsCache()
+  })
   loadProviders()
+})
+
+onBeforeUnmount(() => {
+  unsubscribeSensitiveCache?.()
+  unsubscribeSensitiveCache = null
+  clearTraceDetailsCache()
 })
 </script>
 
@@ -395,6 +569,20 @@ textarea {
 
 .trace-item {
   margin-top: var(--qq-gap-xs);
+}
+
+.trace-load-bar,
+.trace-truncated-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--qq-gap-sm);
+  flex-wrap: wrap;
+  margin: var(--qq-gap-xs) 0;
+  padding: 6px 10px;
+  border: 1px solid var(--qq-border);
+  border-radius: var(--qq-radius-sm);
+  background: var(--qq-surface-strong);
 }
 
 @media (max-width: 640px) {

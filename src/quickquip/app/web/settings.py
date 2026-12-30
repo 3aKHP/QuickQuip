@@ -19,6 +19,9 @@ def load_web_env() -> None:
 DEFAULT_WEB_ADMIN_HOST = "127.0.0.1"
 DEFAULT_WEB_ADMIN_PORT = 5104
 DEFAULT_WEB_ADMIN_UDS_MODE = 0o660
+DEFAULT_WEB_ADMIN_SUDO_TTL_MINUTES = 120
+MIN_WEB_ADMIN_SUDO_TTL_MINUTES = 1
+MAX_WEB_ADMIN_SUDO_TTL_MINUTES = 7 * 24 * 60
 DEFAULT_WEB_ADMIN_ALLOWED_HOSTS: tuple[str, ...] = (
     "localhost",
     "127.0.0.1",
@@ -178,6 +181,50 @@ def get_web_admin_session_max_age_hours() -> int:
     except ValueError:
         return 168
     return min(max(value, 1), 24 * 365)
+
+
+def get_web_admin_sudo_ttl_minutes() -> int:
+    """WEB_ADMIN_SUDO_TTL_MINUTES（.env），Sudo 固定授权窗口（分钟），默认 120。"""
+    load_web_env()
+    raw = os.environ.get("WEB_ADMIN_SUDO_TTL_MINUTES", "").strip()
+    if not raw:
+        return DEFAULT_WEB_ADMIN_SUDO_TTL_MINUTES
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid WEB_ADMIN_SUDO_TTL_MINUTES=%r; falling back to %d",
+            raw,
+            DEFAULT_WEB_ADMIN_SUDO_TTL_MINUTES,
+        )
+        return DEFAULT_WEB_ADMIN_SUDO_TTL_MINUTES
+    if value < MIN_WEB_ADMIN_SUDO_TTL_MINUTES or value > MAX_WEB_ADMIN_SUDO_TTL_MINUTES:
+        logger.warning(
+            "WEB_ADMIN_SUDO_TTL_MINUTES=%d out of range [%d, %d]; falling back to %d",
+            value,
+            MIN_WEB_ADMIN_SUDO_TTL_MINUTES,
+            MAX_WEB_ADMIN_SUDO_TTL_MINUTES,
+            DEFAULT_WEB_ADMIN_SUDO_TTL_MINUTES,
+        )
+        return DEFAULT_WEB_ADMIN_SUDO_TTL_MINUTES
+    return value
+
+
+def is_web_admin_step_up_required() -> bool:
+    """WEB_ADMIN_STEP_UP_REQUIRED（.env），硬策略开关：true 时凭据缺失/禁用也 fail-closed。"""
+    load_web_env()
+    raw = os.environ.get("WEB_ADMIN_STEP_UP_REQUIRED", "").strip().lower()
+    if not raw:
+        return False
+    if raw in _TRUTHY_ENV_VALUES:
+        return True
+    if raw in _FALSEY_ENV_VALUES:
+        return False
+    logger.warning(
+        "Unrecognized WEB_ADMIN_STEP_UP_REQUIRED=%r; failing closed (True)",
+        raw,
+    )
+    return True
 
 
 def get_web_admin_cookie_secure_mode() -> str:

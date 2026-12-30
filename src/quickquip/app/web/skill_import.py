@@ -407,6 +407,7 @@ def install_from_stash(
     *,
     overwrite: bool = False,
     lock_factory: Callable[[Path, str], AbstractContextManager] | None = None,
+    before_install: Callable[[list[IngestEntry], str, Path], None] | None = None,
 ) -> tuple[str, Path | None]:
     """以候选根 frontmatter ``name`` 建目标目录安装，返回 ``(name, backup)``。
 
@@ -485,6 +486,8 @@ def install_from_stash(
         cleanup_stale_staging(catalog_dir)
         with lock_factory(catalog_dir, name) if lock_factory else nullcontext():
             target = catalog_dir / name
+            if before_install is not None:
+                before_install(members, prefix, target)
             staging = Path(tempfile.mkdtemp(prefix=INSTALL_STAGING_PREFIX, dir=catalog_dir))
             backup: Path | None = None
             try:

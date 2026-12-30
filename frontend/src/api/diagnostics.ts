@@ -65,6 +65,7 @@ export interface SampleRequestResult {
   output_tokens: number | null
   thinking_blocks: Array<Record<string, unknown>>
   duration_ms: number
+  trace_call_ids?: string[]
   trace_calls: TraceCallDetail[]
 }
 
@@ -88,22 +89,25 @@ export interface RegressionResult {
 }
 
 export async function fetchProviders(): Promise<{ revision: number; version: ConfigVersion; providers: DiagnosticsProvider[] }> {
-  return request('/api/diagnostics/providers', { signal: AbortSignal.timeout(10_000) })
+  return request('/api/diagnostics/providers', { timeoutMs: 10_000 })
 }
 
 export async function probeProviders(body: ProbeRequestBody): Promise<DiagnosticOperation<ProbeOperationResult>> {
   return request('/api/diagnostics/providers/probe', {
-    method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+    method: 'POST', body: JSON.stringify(body), timeoutMs: 10_000,
   })
 }
 
-export async function fetchDiagnosticOperation<T>(id: string, signal?: AbortSignal): Promise<DiagnosticOperation<T>> {
-  const timeoutSignal = AbortSignal.timeout(10_000)
-  const combined = signal && typeof AbortSignal.any === 'function'
-    ? AbortSignal.any([timeoutSignal, signal])
-    : signal ?? timeoutSignal
-  return request(`/api/llm-configuration/operations/${encodeURIComponent(id)}`, {
-    signal: combined,
+export async function fetchDiagnosticOperation<T>(
+  id: string,
+  signal?: AbortSignal,
+  options?: { includeTraceDetails?: boolean },
+): Promise<DiagnosticOperation<T>> {
+  const query = options?.includeTraceDetails ? '?include_trace_details=true' : ''
+  return request(`/api/llm-configuration/operations/${encodeURIComponent(id)}${query}`, {
+    signal,
+    timeoutMs: 10_000,
+    requireSensitiveAuth: Boolean(options?.includeTraceDetails),
   })
 }
 
@@ -126,7 +130,7 @@ export async function runSampleRequest(body: SampleRequestBody): Promise<Diagnos
   return request('/api/diagnostics/sample-request', {
     method: 'POST',
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10_000),
+    timeoutMs: 10_000,
   })
 }
 

@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quickquip"
-version = "1.17.6"
+version = "1.17.7"
 requires-python = ">=3.11"
 dynamic = ["dependencies"]
 
 [project.scripts]
 qqconf = "quickquip.config_workspace.__main__:main"
 qqsync = "quickquip.config_sync.__main__:main"
+qqtotp = "quickquip.app.web.totp_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

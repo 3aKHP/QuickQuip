@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from quickquip.llm.config_document import validate_document
+from quickquip.llm.config_document import sanitize_legacy_published_document
 from quickquip.llm.config_errors import ConfigError
 from quickquip.llm.config_execution_store import ConfigExecutionStore
 from quickquip.llm.config_store import ConfigStore, dumps
@@ -61,10 +61,10 @@ def restore(service, source, *, stopped=False):
         import json
 
         document = json.loads(connection.execute("SELECT document FROM config_meta").fetchone()[0])
-    validate_document(document, config_dir=service.config_dir)
+    sanitize_legacy_published_document(document, config_dir=service.config_dir)
     import json
 
-    validate_document(
+    sanitize_legacy_published_document(
         json.loads(execution.read_published()["document"]), config_dir=service.config_dir
     )
     previous = service.path.with_name(f"{service.path.name}.{time.time_ns()}.backup")

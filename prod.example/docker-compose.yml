@@ -103,6 +103,8 @@ services:
       QUICKQUIP_ENV_MANAGEMENT_ENABLED: "true"
       QUICKQUIP_ENV_SOCKET: /run/quickquip-environment/control.sock
       WEB_ADMIN_PASSWORD: ""
+      WEB_ADMIN_SUDO_TTL_MINUTES: ""
+      WEB_ADMIN_STEP_UP_REQUIRED: ""
       TZ: "${TZ:-Asia/Shanghai}"
       DRIVER: "${DRIVER:-~fastapi+~websockets}"
       HOST: "0.0.0.0"

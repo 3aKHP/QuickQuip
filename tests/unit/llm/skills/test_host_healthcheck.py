@@ -339,3 +339,19 @@ def test_skill_loads_via_production_scan():
     script = next(r for r in skill.resources if r.path == "scripts/collect.py")
     assert script.kind == "script" and script.sha256
     assert all(not r.path.startswith("references/") for r in skill.resources)
+
+
+def test_default_host_metrics_file_prefers_subdir_with_legacy_fallback(tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    preferred = data_dir / "host_metrics" / "host_metrics.json"
+    legacy = data_dir / "host_metrics.json"
+
+    assert collect._default_host_metrics_file(data_dir) == preferred
+
+    legacy.write_text("{}", encoding="utf-8")
+    assert collect._default_host_metrics_file(data_dir) == legacy
+
+    preferred.parent.mkdir()
+    preferred.write_text("{}", encoding="utf-8")
+    assert collect._default_host_metrics_file(data_dir) == preferred

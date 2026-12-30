@@ -1,18 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getAuthState, login, logout } from '@/api/auth'
+import { getAuthOptions, getAuthState, login, logout, revokeSudo } from '@/api/auth'
 import { request, setUnauthorizedHandler } from '@/api/index'
 import { useAuth } from '@/composables/useAuth'
 import { toastMsg, toastType } from '@/toast'
 
 vi.mock('@/api/auth', () => ({
+  getAuthOptions: vi.fn(),
   login: vi.fn(),
   logout: vi.fn(),
   getAuthState: vi.fn(),
+  elevateSudo: vi.fn(),
+  revokeSudo: vi.fn(),
 }))
 
+const mockGetAuthOptions = vi.mocked(getAuthOptions)
 const mockLogin = vi.mocked(login)
 const mockLogout = vi.mocked(logout)
 const mockGetAuthState = vi.mocked(getAuthState)
+const mockRevokeSudo = vi.mocked(revokeSudo)
 
 const auth = useAuth()
 
@@ -21,8 +26,12 @@ function resetAuthState(): void {
   auth.authReady.value = false
   auth.authBusy.value = false
   auth.authError.value = ''
+  auth.authErrorCode.value = ''
+  auth.applyStepUpStatus({ state: 'uninitialized', enabled: false, methods: [] })
+  auth.markSudoInactive()
   toastMsg.value = null
   setUnauthorizedHandler(null)
+  mockGetAuthOptions.mockResolvedValue({ step_up: { state: 'uninitialized', enabled: false, methods: [] } })
 }
 
 beforeEach(resetAuthState)
@@ -140,5 +149,35 @@ describe('useAuth', () => {
     mockLogout.mockRejectedValue({ status: 401 })
     await auth.handleLogout()
     expect(toastMsg.value).toBeNull()
+  })
+
+  it('handleLogin classifies invalid_totp without mislabeling password error', async () => {
+    mockLogin.mockRejectedValue({ status: 401, code: 'invalid_totp' })
+    await auth.handleLogin('secret', '000000')
+    expect(mockLogin).toHaveBeenCalledWith('secret', '000000')
+    expect(auth.authenticated.value).toBe(false)
+    expect(auth.authErrorCode.value).toBe('invalid_totp')
+    expect(auth.authError.value).toContain('TOTP')
+  })
+
+  it('handleRevokeSudo clears sudo state and invokes sensitive cache listeners', async () => {
+    auth.authenticated.value = true
+    auth.applyAuthState({
+      authenticated: true,
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: true, expires_at: 9999999999, remaining_seconds: 3600, method: 'totp', ttl_seconds: 7200 },
+    })
+    const onClear = vi.fn()
+    const unsubscribe = auth.onSensitiveCacheClear(onClear)
+    mockRevokeSudo.mockResolvedValue({
+      authenticated: true,
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+    })
+
+    await auth.handleRevokeSudo()
+    unsubscribe()
+    expect(auth.sudo.value.active).toBe(false)
+    expect(onClear).toHaveBeenCalled()
   })
 })

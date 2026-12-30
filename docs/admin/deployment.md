@@ -132,10 +132,15 @@ cp prod.example/docker-compose.yml prod/docker-compose.yml
 
 ```bash
 cd /path/to/QuickQuip
-mkdir -p data data/config-sync data/environment config/managed llm_about skills run/web
+mkdir -p data data/config-sync data/environment data/host_metrics config/managed llm_about skills run/web
 sudo chown -R 10001:10001 data config config/managed llm_about skills run/web
+sudo chmod 0755 data config/managed
 sudo chmod 2770 data/config-sync data/environment
+# 如需在宿主机部署 scripts/ops/host_metrics_collector.py，将专用子目录归属宿主机运维用户
+sudo chown "$(id -u):$(id -g)" data/host_metrics && sudo chmod 0755 data/host_metrics
 ```
+
+> **目录写权限边界**：存放 SQLite 数据库的 `data/` 与 `config/managed/` 根目录保持 `0755` 或 `0750`（禁止开启组写 `g+w` / `2775`），避免宿主机用户在空闲 WAL 库旁创建跨 UID 的 `-wal` / `-shm` 侧车文件导致容器丧失写权限。宿主机 cron 采集器写入专用子目录 `data/host_metrics/host_metrics.json`，与业务数据库隔离。
 
 随后进入 `prod/` 目录，依次执行构建镜像、初始化配置库、后台启动服务：
 
@@ -450,6 +455,27 @@ docker compose --env-file ../.env exec -T quickquip python scripts/maintenance/b
 docker compose --env-file ../.env build quickquip
 docker compose --env-file ../.env up -d
 ```
+
+### 安全只读查询 SQLite 数据库
+
+运行期业务数据库大多采用 WAL 日志模式（包括 `data/chat_archive.db`、`data/daily_summaries.db`、`data/period_reports.db`、`data/llm.db`、`data/llm_trace.db`、`data/llm_usage.db`、`data/quotes.db`、`data/offline_messages.db`、`data/game_economy.db`、`data/niuniu.db`、`data/tieba/pool.db` 与 `config/managed/config.db` 等）。在宿主机直接以运维用户运行 `sqlite3` 读取容器属主的 WAL 库，可能在库旁残留跨 UID 的 `-wal` / `-shm` 文件，使容器后续写入报 `attempt to write a readonly database`。
+
+按场景选择以下只读访问方式：
+
+1. **查询在线库（优先）**：在容器内使用应用 UID 以只读 URI（`mode=ro`）查询：
+   ```bash
+   docker compose --env-file ../.env exec -T quickquip python -c \
+     "import sqlite3; c=sqlite3.connect('file:/app/data/chat_archive.db?mode=ro', uri=True); print(c.execute('SELECT COUNT(*) FROM archive_messages').fetchone()[0]); c.close()"
+   ```
+2. **离线分析或大数据量导出**：先在容器内以相同应用 UID 调用 SQLite Backup API 生成一致快照，再在宿主机分析该独立快照：
+   ```bash
+   docker compose --env-file ../.env exec -T quickquip python -c \
+     "import sqlite3; s=sqlite3.connect('file:/app/data/chat_archive.db?mode=ro', uri=True); d=sqlite3.connect('/app/data/chat_archive.snapshot.db'); s.backup(d); d.close(); s.close()"
+   ```
+3. **离线快照查询边界**：
+   - `immutable=1` 仅适用于确定不再变更且已完整落盘的独立快照；对在线活动库使用 `immutable=1` 会忽略写连接已提交在 WAL 中的新事务。
+   - 切勿在宿主机直接 `cp` 活动库的主 `.db` 文件作为快照，同样会遗漏尚未 checkpoint 的 WAL 事务。
+   - 日常可使用 `bash scripts/ops/check_bot.sh storage` 检查数据库目录权限、侧车文件属主、归档写入健康状态与近期 `readonly` 日志报错（`scripts/ops/cron_check_bot.sh` 已默认联动巡检）。
 
 ---
 

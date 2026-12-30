@@ -163,3 +163,137 @@ def test_list_groups_counts_distinct_asia_shanghai_dates(tmp_path: Path):
     archive.record("10001", "n", "次日", ts=after_midnight, message_id="m3")
 
     assert archive.list_groups()[0]["days"] == 2
+
+
+def test_readonly_write_failures_exposed_while_reads_still_succeed(tmp_path: Path, monkeypatch):
+    """WAL cross-UID readonly: reads succeed while writes fail must report degradation."""
+    from unittest.mock import patch
+    import quickquip.chat.archive as archive_module
+    from quickquip.chat.archive import read_archive_status_file
+
+    clock = [100.0]
+    monkeypatch.setattr(archive_module, "monotonic", lambda: clock[0])
+
+    db_path = tmp_path / "chat_archive.db"
+    status_path = tmp_path / "chat_archive_status.json"
+    archive = ChatArchive(db_path, status_path=status_path)
+    res = archive.record_result("10001", "张三", "正常消息", message_id="m1")
+    assert res is RecordResult.INSERTED
+
+    initial = archive.stats()
+    assert initial["available"] is True
+    assert initial["write_degraded"] is False
+    assert initial["write_failures"] == 0
+    assert initial["consecutive_write_failures"] == 0
+    assert initial["last_write_ok_at"] is not None
+
+    real_connect = archive._connect
+
+    def _readonly_connect():
+        conn = real_connect()
+        conn.execute("PRAGMA query_only = ON")
+        return conn
+
+    with patch.object(archive, "_connect", side_effect=_readonly_connect):
+        r1 = archive.record_result("10001", "张三", "漏写1", message_id="m2")
+        assert r1 is RecordResult.FAILED
+        # First transition to degraded flushes immediately.
+        first_persisted = read_archive_status_file(status_path)
+        assert first_persisted is not None
+        assert first_persisted["write_degraded"] is True
+        assert first_persisted["write_failures"] == 1
+
+        # Advance past failure debounce window so subsequent failures flush updated counters.
+        clock[0] += 10.0
+        r2 = archive.record_result("10001", "张三", "漏写2", message_id="m3")
+        assert r2 is RecordResult.FAILED
+        clock[0] += 10.0
+        assert archive.record_recall("10001", "m1") is False
+
+        # Reads still work, yet stats() must explicitly report write_degraded.
+        degraded = archive.stats()
+        assert degraded["available"] is True
+        assert degraded["messages"] == 1
+        assert degraded["write_degraded"] is True
+        assert degraded["write_failures"] == 2
+        assert degraded["recall_write_failures"] == 1
+        assert degraded["consecutive_write_failures"] == 3
+        assert "readonly" in (degraded["last_write_error"] or "").lower()
+        assert degraded["last_write_error_at"] is not None
+
+    # Cross-process status file persisted updated counts after debounce interval.
+    persisted = read_archive_status_file(status_path)
+    assert persisted is not None
+    assert persisted["write_degraded"] is True
+    assert persisted["write_failures"] == 2
+    assert persisted["recall_write_failures"] == 1
+    assert persisted["consecutive_write_failures"] == 3
+
+    # Secondary reader (e.g. web-admin) initializing on status_path must NOT clobber it.
+    _reader_archive = ChatArchive(db_path, status_path=status_path)
+    still_degraded = read_archive_status_file(status_path)
+    assert still_degraded is not None and still_degraded["write_degraded"] is True
+
+    # Once writes recover, consecutive failures reset and status file updates to healthy.
+    rec = archive.record_result("10001", "张三", "恢复后", message_id="m4")
+    assert rec is RecordResult.INSERTED
+    recovered = archive.stats()
+    assert recovered["available"] is True
+    assert recovered["write_degraded"] is False
+    assert recovered["consecutive_write_failures"] == 0
+    assert recovered["write_failures"] == 2
+    persisted_ok = read_archive_status_file(status_path)
+    assert persisted_ok is not None
+    assert persisted_ok["write_degraded"] is False
+    assert persisted_ok["consecutive_write_failures"] == 0
+
+    # Init failure on corrupted DB must immediately flush write_degraded status
+    # without waiting for subsequent messages, AND default status_path=None (Web Admin)
+    # must NEVER overwrite an existing Bot status file.
+    corrupt_db = tmp_path / "corrupt_archive.db"
+    corrupt_db.write_bytes(b"not a valid sqlite file")
+    corrupt_status = tmp_path / "corrupt_status.json"
+    bot_archive = ChatArchive(corrupt_db)
+    assert bot_archive._unavailable is True
+    assert not corrupt_status.exists()
+    bot_archive.enable_status_reporting(corrupt_status)
+    persisted_init_fail = read_archive_status_file(corrupt_status)
+    assert persisted_init_fail is not None
+    assert persisted_init_fail["write_degraded"] is True
+    assert persisted_init_fail["last_write_error"]
+    # Subsecond precision must be present in updated_at (Astra R6 S4)
+    assert "." in (persisted_init_fail["updated_at"] or "")
+    # Secondary process (Web Admin) constructing ChatArchive(corrupt_db) without
+    # enable_status_reporting() must not clobber Bot's persisted status file, AND once the
+    # DB recovers, Web Admin stats() must retry init and return available=True without
+    # touching the Bot's status file (Astra R7 S2).
+    orig_raw = corrupt_status.read_text(encoding="utf-8")
+    web_archive = ChatArchive(corrupt_db)
+    assert web_archive._unavailable is True
+    assert corrupt_status.read_text(encoding="utf-8") == orig_raw
+    corrupt_db.unlink()
+    healthy_bot = ChatArchive(corrupt_db, status_path=corrupt_status)
+    assert healthy_bot.record_result("10001", "张三", "恢复消息", message_id="m-rec") is (
+        RecordResult.INSERTED
+    )
+    bot_recovered_raw = corrupt_status.read_text(encoding="utf-8")
+    clock[0] += 120.0
+    web_stats = web_archive.stats()
+    assert web_stats["available"] is True
+    assert web_stats["write_degraded"] is False
+    assert web_stats["messages"] == 1
+    assert corrupt_status.read_text(encoding="utf-8") == bot_recovered_raw
+
+
+def test_status_file_write_oserror_is_fail_soft(tmp_path: Path, monkeypatch):
+    import quickquip.chat.archive as archive_module
+
+    archive = ChatArchive(tmp_path / "a.db", status_path=tmp_path / "status.json")
+
+    def boom(*args, **kwargs):
+        raise OSError("read-only filesystem")
+
+    monkeypatch.setattr(archive_module, "durable_write", boom)
+    res = archive.record_result("10001", "张三", "仍可写入主库", message_id="m1")
+    assert res is RecordResult.INSERTED
+    assert archive.stats()["messages"] == 1

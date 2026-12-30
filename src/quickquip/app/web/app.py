@@ -90,7 +90,11 @@ class _BodyTooLargeError(BaseException):
 
 def _body_limit_for_path(path: str) -> int | None:
     normalized = path.rstrip("/") or "/"
-    if normalized == "/ops/api/auth/login":
+    if (
+        normalized == "/ops/api/auth/login"
+        or normalized == "/ops/api/auth/sudo"
+        or normalized.startswith("/ops/api/auth/sudo/")
+    ):
         return _BODY_LIMIT_LOGIN_BYTES
     if normalized == "/ops/api/skills/import/inspect":
         return _BODY_LIMIT_SKILL_INSPECT_BYTES
@@ -234,6 +238,41 @@ class RequestBodyLimitMiddleware:
                 await _send_json_error(send, 413, "Request body too large")
                 return
 
+        method = str(scope.get("method") or "GET").upper()
+        if limit == _BODY_LIMIT_LOGIN_BYTES and method not in ("GET", "HEAD", "OPTIONS"):
+            # Eagerly enforce bounded reads for strict 64 KiB auth endpoints so
+            # streamed oversized payloads cannot bypass bodyless handlers (e.g. revoke).
+            buffered_chunks: list[bytes] = []
+            buffered_size = 0
+            while True:
+                message = await receive()
+                msg_type = message.get("type")
+                if msg_type == "http.disconnect":
+                    return
+                if msg_type != "http.request":
+                    continue
+                chunk = message.get("body", b"")
+                if chunk:
+                    buffered_size += len(chunk)
+                    if buffered_size > limit:
+                        await _send_json_error(send, 413, "Request body too large")
+                        return
+                    buffered_chunks.append(chunk)
+                if not message.get("more_body", False):
+                    break
+            full_body = b"".join(buffered_chunks)
+            replayed = False
+
+            async def replay_receive():
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": full_body, "more_body": False}
+                return await receive()
+
+            await self.app(scope, replay_receive, send)
+            return
+
         received = 0
         response_started = False
 
@@ -316,6 +355,10 @@ def create_app() -> FastAPI:
     # 管理 API 的 OpenAPI/文档端点不对网络暴露；llm-configuration 的公开机器契约
     # 由 scripts/ci/export_llm_configuration_openapi.py 在进程内导出维护。
     app = FastAPI(title="QuickQuip Admin", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.exception_handler(auth.WebAdminAuthError)
+    async def web_admin_auth_error_handler(request, error):
+        return auth.auth_error_response(error)
 
     @app.exception_handler(ConfigurationBusy)
     async def configuration_busy_handler(request, error):

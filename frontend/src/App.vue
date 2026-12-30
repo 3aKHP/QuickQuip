@@ -10,7 +10,9 @@
         key="login"
         :submitting="authBusy"
         :error="authError"
-        @submit="handleLogin"
+        :error-code="authErrorCode"
+        :step-up="stepUp"
+        @submit="(pw, code) => handleLogin(pw, code)"
       />
 
       <!-- Main layout -->
@@ -57,6 +59,9 @@
       @logout="handleLogout"
     />
 
+    <!-- 全局 Single-Flight TOTP Sudo 提权弹窗 -->
+    <SudoModal v-if="authenticated" />
+
     <!-- Toast（提升至 app-root 级，登录页同样可提示；悬停暂停、点击关闭） -->
     <Transition name="toast">
       <div
@@ -83,12 +88,14 @@ import LoginView from './views/LoginView.vue'
 import AppNav from './components/layout/AppNav.vue'
 import StatusBar from './components/layout/StatusBar.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
+import SudoModal from './components/layout/SudoModal.vue'
 import LightField from './components/background/LightField.vue'
 import UiCard from './components/ui/UiCard.vue'
 import UiIcon from './components/ui/UiIcon.vue'
 import { dismissToast, pauseToast, resumeToast, toastMsg, toastType } from './toast'
 import { NAV_ITEMS, NAV_SECTIONS } from './config/nav'
 import { useAuth } from './composables/useAuth'
+import { useSudo } from './composables/useSudo'
 import { useTheme } from './composables/useTheme'
 import { useCommandPalette } from './composables/useCommandPalette'
 import { usePointerGlow } from './composables/usePointerGlow'
@@ -99,12 +106,18 @@ const {
   authenticated,
   authBusy,
   authError,
+  authErrorCode,
+  stepUp,
+  bumpNavigationEpoch,
   initializeAuth,
+  refreshAuthState,
   handleLogin,
   handleLogout,
   attachUnauthorizedHandler,
   detachUnauthorizedHandler,
 } = useAuth()
+
+const { attachSudoHandlers, detachSudoHandlers, cancelSudoModal } = useSudo()
 
 const { theme, loadTheme, toggleTheme } = useTheme()
 const { paletteOpen, recordVisitedPath } = useCommandPalette()
@@ -148,6 +161,8 @@ watch(
     routeTraceKey.value += 1
     recordVisitedPath(nextPath)
     if (prevPath !== undefined && prevPath !== nextPath) {
+      bumpNavigationEpoch()
+      cancelSudoModal()
       const prevDomain = NAV_ITEMS.find(entry => entry.path === prevPath)?.section || 'overview'
       const nextDomain = NAV_ITEMS.find(entry => entry.path === nextPath)?.section || 'overview'
       triggerRouteWarp(warpDir, prevDomain !== nextDomain ? 1.35 : 1)
@@ -164,13 +179,35 @@ if (import.meta.env.DEV) {
   (window as any).__qqToggleTheme = toggleTheme
 }
 
+watch(authenticated, (isAuth) => {
+  if (!isAuth) {
+    cancelSudoModal()
+  }
+})
+
+function onWindowFocus() {
+  void refreshAuthState()
+}
+
+function onVisibilityChange() {
+  if (!document.hidden) {
+    void refreshAuthState()
+  }
+}
+
 onMounted(() => {
   loadTheme()
   attachUnauthorizedHandler()
+  attachSudoHandlers()
+  window.addEventListener('focus', onWindowFocus)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   initializeAuth()
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('focus', onWindowFocus)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  detachSudoHandlers()
   detachUnauthorizedHandler()
   if (import.meta.env.DEV) {
     delete (window as any).__qqToggleTheme

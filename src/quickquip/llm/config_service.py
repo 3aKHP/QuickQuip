@@ -5,6 +5,9 @@ from __future__ import annotations
 import copy
 from functools import wraps
 import json
+import logging
+import sqlite3
+import threading
 import time
 import uuid
 from functools import lru_cache
@@ -12,10 +15,16 @@ from pathlib import Path
 
 from filelock import FileLock
 
+from dataclasses import dataclass
+from typing import Callable
+
 from quickquip.common.paths import CONFIG_LLM_TOML
 from quickquip.llm.config_document import (
     ConfigError,
+    document_touches_sensitive_diff,
     empty_document,
+    provider_touches_credential_delivery,
+    sanitize_legacy_published_document,
     upgrade_document,
     TOOL_UPGRADE_KINDS,
     validate_document,
@@ -30,8 +39,30 @@ from quickquip.llm.config_validation import document_diff as document_diff, vali
 
 from quickquip.configuration.paths import PATHS
 
+
+@dataclass(frozen=True, slots=True)
+class AuthorizationContext:
+    """Explicit authorization context evaluated atomically inside ConfigService locks."""
+
+    sudo_active: bool = True
+    on_sudo_required: Callable[[], None] | None = None
+
+    def require_sudo(self) -> None:
+        if self.sudo_active:
+            return
+        if self.on_sudo_required is not None:
+            self.on_sudo_required()
+            return
+        raise ConfigError("sudo_required", "Sudo elevation required")
+
 DEFAULT_CONFIG_DB = PATHS.configuration
 MAX_NOTE_LENGTH = 120
+_MAX_PENDING_NOTE_RECONCILIATIONS = 256
+_PENDING_NOTE_LOCK = threading.Lock()
+# Process-local, bounded reconciliation state for transient post-commit note failures.
+# Keyed by (resolved_db_path, target_revision) -> (request_id, intended_note, baseline_note).
+_PENDING_NOTE_RECONCILIATIONS: dict[tuple[str, int], tuple[str, str, str]] = {}
+logger = logging.getLogger(__name__)
 
 
 def _clean_note(note):
@@ -83,7 +114,13 @@ def configuration_mutation(method):
 
 class ConfigService:
     def __init__(
-        self, path=DEFAULT_CONFIG_DB, *, config_dir=None, runtime_path=None, data_dir=None
+        self,
+        path=DEFAULT_CONFIG_DB,
+        *,
+        config_dir=None,
+        runtime_path=None,
+        data_dir=None,
+        skills_root=None,
     ):
         self.path = Path(path)
         self.config_dir = Path(config_dir) if config_dir else (
@@ -93,6 +130,15 @@ class ConfigService:
         self.data_dir = Path(data_dir) if data_dir is not None else (self.config_dir.parent / "data"
                          if config_dir is not None or self.path.parent.name == "managed"
                          else self.path.parent)
+        self.skills_root = (
+            Path(skills_root)
+            if skills_root is not None
+            else (
+                self.data_dir.parent / "skills"
+                if self.data_dir.name == "data"
+                else self.config_dir.parent / "skills"
+            )
+        )
         from quickquip.llm.config_execution_store import ConfigExecutionStore
         from quickquip.llm.scope_settings import ScopeSettingsRepository
         execution_path = runtime_path or (
@@ -135,7 +181,9 @@ class ConfigService:
                 document, report = migrate_legacy(legacy)
             else:
                 document = empty_document()
-            document = validate_document(document, config_dir=self.config_dir)
+            document = validate_document(
+                document, config_dir=self.config_dir, skills_root=self.skills_root
+            )
             self.store.create(document, report, str(legacy or ""))
             try:
                 self.execution.create(1, dumps(document), time.time())
@@ -195,36 +243,65 @@ class ConfigService:
             return {**self.replace(document, expected_revision), "migration": report}
 
     @configuration_mutation
-    def replace(self, document, expected_revision, *, note=None):
+    def replace(
+        self,
+        document,
+        expected_revision,
+        *,
+        note=None,
+        auth_ctx: AuthorizationContext | None = None,
+    ):
         """Save a draft revision. Without an explicit note an unpublished draft keeps its
         note across saves; the first save after publishing starts unlabeled."""
         note = _clean_note(note)
-        document = validate_document(copy.deepcopy(document), config_dir=self.config_dir)
-        with self.shared_lock, self.store.connect(write=True) as conn:
-            meta = self._check_revision(conn, expected_revision)
-            if dumps(document) == meta["document"]:
-                if note is not None:
-                    _set_note(conn, expected_revision, note)
+        document = validate_document(
+            copy.deepcopy(document), config_dir=self.config_dir, skills_root=self.skills_root
+        )
+        with self.shared_lock:
+            cleared_revision: int | None = None
+            same_doc_unchanged = False
+            with self.store.connect(write=True) as conn:
+                meta = self._check_revision(conn, expected_revision)
+                if dumps(document) == meta["document"]:
+                    same_doc_unchanged = True
+                    if note is not None:
+                        _set_note(conn, expected_revision, note)
+                        cleared_revision = expected_revision
+                else:
+                    if auth_ctx is not None and not auth_ctx.sudo_active:
+                        current_doc = upgrade_document(json.loads(meta["document"]))[0]
+                        if document_touches_sensitive_diff(current_doc, document):
+                            auth_ctx.require_sudo()
+                    revision = next_revision(conn)
+                    if note is None:
+                        note = (
+                            ""
+                            if expected_revision == self.read("published")["revision"]
+                            else _version(conn, expected_revision)["note"]
+                        )
+                    conn.execute(
+                        "UPDATE config_meta SET draft_revision=?,document=? WHERE singleton=1",
+                        (revision, dumps(document)),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO config_revisions(revision,saved_at,note) "
+                        "VALUES(?,?,?)",
+                        (revision, time.time(), note),
+                    )
+                    project_document(conn, document)
+            if same_doc_unchanged:
+                if cleared_revision is not None:
+                    self._clear_pending_notes_for_revision(cleared_revision)
                 return {"revision": expected_revision, "document": document}
-            revision = next_revision(conn)
-            if note is None:
-                note = (
-                    ""
-                    if expected_revision == self.read("published")["revision"]
-                    else _version(conn, expected_revision)["note"]
-                )
-            conn.execute(
-                "UPDATE config_meta SET draft_revision=?,document=? WHERE singleton=1",
-                (revision, dumps(document)),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO config_revisions(revision,saved_at,note) VALUES(?,?,?)",
-                (revision, time.time(), note),
-            )
-            project_document(conn, document)
         return {"revision": revision, "document": document}
 
-    def update(self, expected_revision, transform):
+    def update(
+        self,
+        expected_revision,
+        transform,
+        *,
+        auth_ctx: AuthorizationContext | None = None,
+    ):
         draft = self.read()
         if draft["revision"] != expected_revision:
             raise ConfigError(
@@ -234,9 +311,16 @@ class ConfigService:
             )
         document = copy.deepcopy(draft["document"])
         transform(document)
-        return self.replace(document, expected_revision)
+        return self.replace(document, expected_revision, auth_ctx=auth_ctx)
 
-    def patch_provider(self, provider_id, fields, expected_revision):
+    def patch_provider(
+        self,
+        provider_id,
+        fields,
+        expected_revision,
+        *,
+        auth_ctx: AuthorizationContext | None = None,
+    ):
         if "id" in fields:
             raise ConfigError("invalid_field", "Provider identity is immutable", "fields.id")
 
@@ -255,10 +339,73 @@ class ConfigService:
                 else:
                     provider[key] = value
 
-        return self.update(expected_revision, transform)
+        return self.update(expected_revision, transform, auth_ctx=auth_ctx)
+
+    def _pending_note_db_key(self) -> str:
+        return str(self.path.resolve())
+
+    def _record_pending_note(
+        self, request_id: str, revision: int, intended_note: str, baseline_note: str
+    ) -> None:
+        key = (self._pending_note_db_key(), revision)
+        with _PENDING_NOTE_LOCK:
+            _PENDING_NOTE_RECONCILIATIONS.pop(key, None)
+            _PENDING_NOTE_RECONCILIATIONS[key] = (request_id, intended_note, baseline_note)
+            while len(_PENDING_NOTE_RECONCILIATIONS) > _MAX_PENDING_NOTE_RECONCILIATIONS:
+                oldest = next(iter(_PENDING_NOTE_RECONCILIATIONS))
+                _PENDING_NOTE_RECONCILIATIONS.pop(oldest, None)
+
+    def _get_pending_note(self, revision: int) -> tuple[str, str, str] | None:
+        key = (self._pending_note_db_key(), revision)
+        with _PENDING_NOTE_LOCK:
+            return _PENDING_NOTE_RECONCILIATIONS.get(key)
+
+    def _clear_pending_notes_for_revision(self, revision: int) -> None:
+        key = (self._pending_note_db_key(), revision)
+        with _PENDING_NOTE_LOCK:
+            _PENDING_NOTE_RECONCILIATIONS.pop(key, None)
+
+    def _try_set_note(
+        self,
+        revision: int,
+        note: str,
+        *,
+        expected_note: str | None = None,
+    ) -> bool:
+        """Best-effort post-commit revision note persistence (never fails a committed enqueue).
+
+        Returns True when the revision note is reconciled (written, already matched, or
+        superseded by another write when ``expected_note`` is supplied), and False when
+        the database write failed transiently and may be reconciled on idempotent retry.
+        """
+        try:
+            with self.store.connect(write=True) as conn:
+                existing_note = _version(conn, revision)["note"]
+                if expected_note is not None and existing_note != expected_note:
+                    return True
+                if existing_note != note:
+                    _set_note(conn, revision, note)
+            return True
+        except (ConfigError, sqlite3.Error) as exc:
+            logger.warning(
+                "Post-commit revision note update skipped for revision %s: %s",
+                revision,
+                exc,
+            )
+            return False
 
     @configuration_mutation
-    def _enqueue(self, kind, source, request_id, payload=None, expected_revision=None, note=None):
+    def _enqueue(
+        self,
+        kind,
+        source,
+        request_id,
+        payload=None,
+        expected_revision=None,
+        note=None,
+        auth_ctx: AuthorizationContext | None = None,
+        always_require_sudo: bool = False,
+    ):
         note = _clean_note(note)
         if not isinstance(request_id, str) or not request_id or len(request_id) > 128:
             raise ConfigError("invalid_field", "request_id must contain 1 to 128 characters",
@@ -276,26 +423,78 @@ class ConfigService:
                     raise ConfigError(
                         "operation_conflict", "Request ID belongs to another operation"
                     )
+                pending = self._get_pending_note(existing["target_revision"])
+                if pending is not None and pending[0] == request_id:
+                    _, intended_note, baseline_note = pending
+                    if note is not None and note != intended_note:
+                        raise ConfigError(
+                            "operation_conflict",
+                            "Request ID belongs to another operation",
+                        )
+                    if note == intended_note and self._try_set_note(
+                        existing["target_revision"],
+                        intended_note,
+                        expected_note=baseline_note,
+                    ):
+                        self._clear_pending_notes_for_revision(
+                            existing["target_revision"]
+                        )
                 return self.tasks.get(existing["id"])
             target = self.read(source)
             revision, document = target["revision"], target["document"]
             if expected_revision is not None and revision != expected_revision:
                 raise ConfigError("revision_conflict", "Draft changed before operation enqueue")
-            validate_document(document, config_dir=self.config_dir)
+            if kind == "probe" and source != "draft":
+                sanitize_legacy_published_document(
+                    document, config_dir=self.config_dir, skills_root=self.skills_root
+                )
+            else:
+                validate_document(
+                    document, config_dir=self.config_dir, skills_root=self.skills_root
+                )
+            requires_sudo = False
             if kind == "probe":
                 provider = next((p for p in document["providers"]
                                  if p["id"] == payload["provider_id"]), None)
                 if not provider or not any(m["model"] == payload["model"]
                                            for m in provider["models"]):
                     raise ConfigError("invalid_reference", "Unknown probe target", "model")
+                if auth_ctx is not None and not auth_ctx.sudo_active:
+                    if always_require_sudo:
+                        requires_sudo = True
+                    elif source != "published":
+                        published_doc = self.read("published")["document"]
+                        published_provider = next(
+                            (
+                                p
+                                for p in published_doc.get("providers", [])
+                                if p["id"] == payload["provider_id"]
+                            ),
+                            None,
+                        )
+                        if provider_touches_credential_delivery(
+                            published_provider,
+                            provider,
+                            before_doc=published_doc,
+                            after_doc=document,
+                        ):
+                            requires_sudo = True
+            elif kind == "apply" and auth_ctx is not None and not auth_ctx.sudo_active:
+                published_doc = self.read("published")["document"]
+                if always_require_sudo or document_touches_sensitive_diff(published_doc, document):
+                    requires_sudo = True
+            if requires_sudo and auth_ctx is not None:
+                auth_ctx.require_sudo()
             now = time.time()
+            baseline_note = ""
             with self.store.connect(write=True) as conn:
                 if source == "draft":
                     self._check_revision(conn, revision)
+                if requires_sudo and auth_ctx is not None:
+                    auth_ctx.require_sudo()
+                baseline_note = _version(conn, revision)["note"]
                 conn.execute("INSERT OR IGNORE INTO config_snapshots VALUES(?,?,?)",
                              (revision, dumps(document), now))
-                if note is not None:
-                    _set_note(conn, revision, note)
             with self.execution.connect(write=True) as conn:
                 if kind == "apply" and conn.execute(
                     "SELECT 1 FROM config_operations WHERE kind='apply' "
@@ -316,6 +515,10 @@ class ConfigService:
                             "queue_full",
                             f"Too many pending probe operations ({pending_probes})",
                         )
+                if requires_sudo and auth_ctx is not None:
+                    # Revalidate live session + sudo inside the final write transaction
+                    # immediately before committing the enqueued operation.
+                    auth_ctx.require_sudo()
                 conn.execute("INSERT OR IGNORE INTO execution_snapshots VALUES(?,?,?)",
                              (revision, dumps(document), now))
                 pinned = conn.execute(
@@ -333,6 +536,15 @@ class ConfigService:
                     "VALUES(?,?,?,?, 'queued','queued',?,?,?)",
                     (identifier, request_id, kind, revision, dumps(payload), now, now),
                 )
+            if note is not None:
+                if self._try_set_note(revision, note):
+                    self._clear_pending_notes_for_revision(revision)
+                else:
+                    self._record_pending_note(request_id, revision, note, baseline_note)
+            elif kind == "apply":
+                # A newer apply omitting note supersedes any older failed pending note write
+                # on the same revision so historical retries cannot backfill stale notes.
+                self._clear_pending_notes_for_revision(revision)
             return self.tasks.get(identifier)
 
     def read_execution(self, revision):
@@ -343,30 +555,84 @@ class ConfigService:
             raise ConfigError("not_found", "Execution input not found")
         return {"revision": revision, "document": upgrade_document(json.loads(row[0]))[0]}
 
-    def apply(self, expected_revision, request_id, *, note=None):
+    def apply(
+        self,
+        expected_revision,
+        request_id,
+        *,
+        note=None,
+        auth_ctx: AuthorizationContext | None = None,
+    ):
         return self._enqueue(
-            "apply", "draft", request_id, expected_revision=expected_revision, note=note
+            "apply",
+            "draft",
+            request_id,
+            expected_revision=expected_revision,
+            note=note,
+            auth_ctx=auth_ctx,
         )
 
     @configuration_mutation
-    def prepare_deployment(self, document, expected_revision, *, draft=None, note="qqsync"):
+    def prepare_deployment(
+        self,
+        document,
+        expected_revision,
+        *,
+        draft=None,
+        note="qqsync",
+        allow_legacy_published: bool = False,
+    ):
         """Pin a deployment input while independently retaining the editable draft."""
         from quickquip.llm.config_deployment import prepare
 
-        return prepare(self, document, expected_revision, draft=draft, note=_clean_note(note))
+        return prepare(
+            self,
+            document,
+            expected_revision,
+            draft=draft,
+            note=_clean_note(note),
+            allow_legacy_published=allow_legacy_published,
+        )
 
     def apply_deployment(self, revision, request_id):
         """Apply a pinned deployment input without publishing an independent draft."""
         return self._enqueue("apply", revision, request_id, expected_revision=revision)
 
     @configuration_mutation
-    def publish_offline(self, revision, request_id, stopped, *, environment=None):
+    def publish_offline(
+        self,
+        revision,
+        request_id,
+        stopped,
+        *,
+        environment=None,
+        allow_legacy_published: bool = False,
+        include_candidate_skills: bool = False,
+    ):
         """Publish a validated deployment while holding the Bot lifetime lock."""
         from quickquip.llm.config_deployment import publish_offline
 
-        return publish_offline(self, revision, request_id, stopped, environment=environment)
+        return publish_offline(
+            self,
+            revision,
+            request_id,
+            stopped,
+            environment=environment,
+            allow_legacy_published=allow_legacy_published,
+            include_candidate_skills=include_candidate_skills,
+        )
 
-    def probe(self, source, provider_id, model, request_id, payload=None):
+    def probe(
+        self,
+        source,
+        provider_id,
+        model,
+        request_id,
+        payload=None,
+        *,
+        auth_ctx: AuthorizationContext | None = None,
+        always_require_sudo: bool = False,
+    ):
         if source not in ("draft", "published"):
             try:
                 source = int(source)
@@ -379,6 +645,8 @@ class ConfigService:
             source,
             request_id,
             {**(payload or {}), "provider_id": provider_id, "model": model, "source": source},
+            auth_ctx=auth_ctx,
+            always_require_sudo=always_require_sudo,
         )
 
     def publish(self, operation_id, token, before_publish=None, boot_id=None):
@@ -568,9 +836,12 @@ class ConfigService:
         note = _clean_note(note)
         if note is None:
             raise ConfigError("invalid_field", "Note must be a string", field_path="note")
-        with self.shared_lock, self.store.connect(write=True) as conn:
-            meta = conn.execute("SELECT * FROM config_meta WHERE singleton=1").fetchone()
-            _set_note(conn, self._revision(conn, meta, source), note)
+        with self.shared_lock:
+            with self.store.connect(write=True) as conn:
+                meta = conn.execute("SELECT * FROM config_meta WHERE singleton=1").fetchone()
+                target_revision = self._revision(conn, meta, source)
+                _set_note(conn, target_revision, note)
+            self._clear_pending_notes_for_revision(target_revision)
         return self.status()
 
     def _revision(self, conn, meta, source):
@@ -590,12 +861,23 @@ class ConfigService:
             raise ConfigError("not_found", "Snapshot not found", details={"revision": revision})
         return revision
 
-    def restore_snapshot(self, revision, expected_revision):
-        return self.replace(self.read(revision)["document"], expected_revision)
+    def restore_snapshot(
+        self,
+        revision,
+        expected_revision,
+        *,
+        auth_ctx: AuthorizationContext | None = None,
+    ):
+        return self.replace(
+            self.read(revision)["document"], expected_revision, auth_ctx=auth_ctx
+        )
 
     def validate(self, document=None):
-        return validation_report(self.read()["document"] if document is None else document,
-                                 config_dir=self.config_dir)
+        return validation_report(
+            self.read()["document"] if document is None else document,
+            config_dir=self.config_dir,
+            skills_root=self.skills_root,
+        )
 
     def preview_import(self, document, expected_revision):
         draft = self.read()
@@ -606,8 +888,15 @@ class ConfigService:
                 details={"actual": draft["revision"]},
             )
         upgraded, changes = upgrade_document(document)
-        normalized = validate_document(upgraded, config_dir=self.config_dir)
-        report = validation_report(normalized, draft["document"], config_dir=self.config_dir)
+        normalized = validate_document(
+            upgraded, config_dir=self.config_dir, skills_root=self.skills_root
+        )
+        report = validation_report(
+            normalized,
+            draft["document"],
+            config_dir=self.config_dir,
+            skills_root=self.skills_root,
+        )
         report["warnings"] = [
             {
                 "code": ("tools_upgraded" if change["kind"] in TOOL_UPGRADE_KINDS
@@ -625,8 +914,12 @@ class ConfigService:
         }
 
     def diff(self, source="draft", target="published"):
-        return validation_report(self.read(source)["document"], self.read(target)["document"],
-                                 config_dir=self.config_dir)
+        return validation_report(
+            self.read(source)["document"],
+            self.read(target)["document"],
+            config_dir=self.config_dir,
+            skills_root=self.skills_root,
+        )
 
     def backup(self, destination):
         from quickquip.llm.config_backup import backup

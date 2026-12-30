@@ -17,7 +17,10 @@ import uuid
 from quickquip.common.http_client import UnsafeUrlError
 from quickquip.common.sanitize import sanitize_error_message
 from quickquip.llm.config_document import (
-    compile_document, environment_references, resolve_model_provider,
+    compile_document,
+    environment_references,
+    resolve_model_provider,
+    sanitize_legacy_published_document,
 )
 from quickquip.llm.config_errors import ConfigError
 from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
@@ -27,6 +30,78 @@ from quickquip.llm.usage import configuration_pricing
 
 _MAX_INLINE_TRACE_CALLS = 20
 _MAX_INLINE_TRACE_CALLS_BYTES = 64 * 1024
+_COMPACT_SHORT_FIELD_BYTES = 256
+_COMPACT_LONG_FIELD_BYTES = 1024
+
+
+def _truncate_utf8(value: str, max_bytes: int) -> str:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value
+    if max_bytes <= 3:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return encoded[: max_bytes - 3].decode("utf-8", errors="ignore") + "..."
+
+
+def _compact_trace_entry(entry: dict) -> dict:
+    """Build a strictly byte-bounded summary when even one trace entry exceeds budget."""
+    short_str_fields = (
+        "id",
+        "call_id",
+        "provider",
+        "provider_id",
+        "model",
+        "method",
+        "state",
+        "error_type",
+    )
+    long_str_fields = ("url", "error", "error_message")
+    numeric_fields = (
+        "request_bytes",
+        "response_status",
+        "response_bytes",
+        "response_raw_bytes",
+        "duration_ms",
+    )
+    compact: dict = {}
+    for key in short_str_fields:
+        if key not in entry or entry[key] is None:
+            continue
+        val = entry[key]
+        if isinstance(val, str):
+            compact[key] = _truncate_utf8(val, _COMPACT_SHORT_FIELD_BYTES)
+        elif isinstance(val, (int, float, bool)):
+            compact[key] = val
+    for key in long_str_fields:
+        if key not in entry or entry[key] is None:
+            continue
+        val = entry[key]
+        if isinstance(val, str):
+            compact[key] = _truncate_utf8(val, _COMPACT_LONG_FIELD_BYTES)
+    for key in numeric_fields:
+        if key in entry and isinstance(entry[key], (int, float, bool)):
+            compact[key] = entry[key]
+    compact["truncated"] = True
+    try:
+        encoded_len = len(
+            json.dumps(compact, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+    except (TypeError, ValueError):
+        encoded_len = _MAX_INLINE_TRACE_CALLS_BYTES + 1
+    if 2 + encoded_len <= _MAX_INLINE_TRACE_CALLS_BYTES:
+        return compact
+    minimal: dict = {"truncated": True}
+    for key in ("id", "call_id", "state"):
+        val = entry.get(key)
+        if isinstance(val, str):
+            minimal[key] = _truncate_utf8(val, 128)
+        elif isinstance(val, bool):
+            minimal[key] = val
+        elif isinstance(val, int) and abs(val) < 10**18:
+            minimal[key] = val
+        elif isinstance(val, float) and val == val and abs(val) < 1e18:
+            minimal[key] = val
+    return minimal
 
 
 def _cap_trace_calls(trace_calls: list[dict]) -> list[dict]:
@@ -42,14 +117,7 @@ def _cap_trace_calls(trace_calls: list[dict]) -> list[dict]:
         sep = 1 if capped else 0
         if total_bytes + sep + encoded_len > _MAX_INLINE_TRACE_CALLS_BYTES:
             if not capped:
-                # Keep a compact summary if even the first entry exceeds budget.
-                compact = {
-                    k: v
-                    for k, v in entry.items()
-                    if k in ("id", "provider", "model", "response_status", "duration_ms", "error")
-                }
-                compact["truncated"] = True
-                capped.append(compact)
+                capped.append(_compact_trace_entry(entry))
             break
         capped.append(entry)
         total_bytes += sep + encoded_len
@@ -111,10 +179,7 @@ class ConfigRuntimeWorker:
         published = service.read("published")
         if published["revision"] != runtime.config.revision:
             current = runtime.config
-            config = self.compiler(
-                published["document"], revision=published["revision"],
-                config_dir=service.config_dir,
-            )
+            config = self._compile(published["document"], revision=published["revision"])
             snapshot = runtime.prepare_configuration(config)
             if schedules is not None:
                 with runtime.configuration_view(snapshot):
@@ -123,6 +188,20 @@ class ConfigRuntimeWorker:
             if snapshot.resources.dirty:
                 with runtime.configuration_view(snapshot):
                     runtime.start_mcp_background()
+
+    def _compile(self, document, *, revision):
+        if self.compiler is compile_document:
+            return self.compiler(
+                document,
+                revision=revision,
+                config_dir=self.service.config_dir,
+                skills_root=getattr(self.service, "skills_root", None),
+            )
+        return self.compiler(
+            document,
+            revision=revision,
+            config_dir=self.service.config_dir,
+        )
 
     def _capture_runtime_component_snapshot(self) -> dict:
         """Capture event-loop-owned runtime & MCP status into an immutable snapshot."""
@@ -221,7 +300,11 @@ class ConfigRuntimeWorker:
             else self._known_surface_bindings(config)
         )
         validate_runtime_configuration(
-            config, document, known_mcp_bindings=bindings, config_dir=self.service.config_dir,
+            config,
+            document,
+            known_mcp_bindings=bindings,
+            config_dir=self.service.config_dir,
+            skills_root=getattr(self.service, "skills_root", None),
         )
         return self._surface_binding_versions(bindings)
 
@@ -298,16 +381,20 @@ class ConfigRuntimeWorker:
                     temperature=provider.temperature, tools=[], allow_tool_calls=False,
                 )
                 from quickquip.llm.provider import collect_trace_calls, trace_store
-                from quickquip.llm.provider.trace import get_captured_trace_call
+                from quickquip.llm.provider.trace import get_captured_trace_call, is_trace_enabled
                 from quickquip.llm.usage import usage_scope
 
                 started = time.monotonic()
                 probe_timeout = max(30.0, min(provider.timeout_seconds, 120.0))
+                persist_trace = (not is_draft) and is_trace_enabled()
+                in_memory_trace = not persist_trace
                 try:
                     with (
                         provider_call_priority(CallPriority.BACKGROUND),
                         usage_scope("diagnostics"),
-                        collect_trace_calls(force=True, in_memory=is_draft) as trace_call_ids,
+                        collect_trace_calls(
+                            force=True, in_memory=in_memory_trace
+                        ) as trace_call_ids,
                     ):
                         response = await asyncio.wait_for(
                             client.complete(request), timeout=probe_timeout
@@ -318,7 +405,7 @@ class ConfigRuntimeWorker:
                             if (
                                 detail := (
                                     get_captured_trace_call(call_id)
-                                    if is_draft
+                                    if in_memory_trace
                                     else trace_store.get_call(call_id)
                                 )
                             )
@@ -352,7 +439,7 @@ class ConfigRuntimeWorker:
                         "finish_reason": response.finish_reason,
                         "thinking_blocks": response.thinking_blocks,
                         "duration_ms": duration_ms,
-                        "trace_call_ids": [] if is_draft else list(trace_call_ids),
+                        "trace_call_ids": list(trace_call_ids) if persist_trace else [],
                         "trace_calls": trace_calls}
             from quickquip.llm.provider import collect_trace_calls
 
@@ -488,10 +575,19 @@ class ConfigRuntimeWorker:
                     self.service.read_execution, operation["target_revision"]
                 )
                 await asyncio.to_thread(self._verify, operation)
-                config = self.compiler(
-                    target["document"], revision=target["revision"],
-                    config_dir=self.service.config_dir,
-                )
+                target_doc = target["document"]
+                skills_root = getattr(self.service, "skills_root", None)
+                if (
+                    operation["kind"] == "probe"
+                    and (operation.get("payload") or {}).get("source") != "draft"
+                ):
+                    target_doc = sanitize_legacy_published_document(
+                        target_doc,
+                        config_dir=self.service.config_dir,
+                        skills_root=skills_root,
+                        check_skills_filesystem=True,
+                    )
+                config = self._compile(target_doc, revision=target["revision"])
                 execution = asyncio.create_task(
                     self._apply(operation, config, target["document"])
                     if operation["kind"] == "apply"
