@@ -311,7 +311,7 @@ def get_operation(
     include_trace_details: bool = False,
 ):
     if include_trace_details:
-        auth.ensure_sudo_or_raise(request)
+        auth.ensure_sudo_or_raise(request, fresh=True)
     op = get_config_service().tasks.get(operation_id)
     return sanitize_operation_for_response(op, include_trace_details=include_trace_details)
 
@@ -493,7 +493,7 @@ def put_section(section: str, body: ValueBody, request: Request):
 @router.put("/settings/{name}")
 def put_settings(name: str, body: ValueBody, request: Request):
     if name == "mcp":
-        auth.ensure_sudo_or_raise(request)
+        auth.ensure_sudo_or_raise(request, fresh=True)
 
     def transform(document):
         if name not in document["settings"]:

@@ -117,8 +117,15 @@ import {
   type TraceCallDetail,
   type TraceCallSummary,
 } from '../api/logs'
-import { onSensitiveCacheClear } from '../composables/useAuth'
+import {
+  getAuthSessionEpoch,
+  onSensitiveCacheClear,
+  onSessionReplaced,
+  useAuth,
+} from '../composables/useAuth'
 import { toast } from '../toast'
+
+const { authenticated } = useAuth()
 
 const PAGE_SIZE = 50
 const MAX_LIVE_CALLS = 300
@@ -143,6 +150,7 @@ let source: EventSource | null = null
 let disposed = false
 let detailSeq = 0
 let unsubscribeSensitiveCache: (() => void) | null = null
+let unsubscribeSessionReplaced: (() => void) | null = null
 const togglingTrace = ref(false)
 
 const filteredCalls = computed(() => {
@@ -299,18 +307,31 @@ async function clear() {
 }
 
 function connect() {
-  if (disposed) return
+  if (disposed || !authenticated.value) return
   source?.close()
-  source = new EventSource(buildTraceStreamUrl(latestEventId.value))
-  source.onopen = () => { connected.value = true }
-  source.onerror = () => { connected.value = false }
-  source.addEventListener('session_expired', () => {
+  const streamSessionEpoch = getAuthSessionEpoch()
+  const currentSource = new EventSource(buildTraceStreamUrl(latestEventId.value))
+  source = currentSource
+  currentSource.onopen = () => {
+    if (disposed || source !== currentSource || getAuthSessionEpoch() !== streamSessionEpoch) return
+    connected.value = true
+  }
+  currentSource.onerror = () => {
+    if (disposed || source !== currentSource || getAuthSessionEpoch() !== streamSessionEpoch) return
     connected.value = false
-    source?.close()
-    source = null
-    notifyUnauthorized()
+  }
+  currentSource.addEventListener('session_expired', () => {
+    if (source === currentSource) {
+      connected.value = false
+      source.close()
+      source = null
+    }
+    if (!disposed && getAuthSessionEpoch() === streamSessionEpoch) {
+      notifyUnauthorized()
+    }
   })
-  source.onmessage = event => {
+  currentSource.onmessage = event => {
+    if (disposed || source !== currentSource || getAuthSessionEpoch() !== streamSessionEpoch) return
     if (!event.data) return
     try {
       const call = JSON.parse(event.data) as TraceCallSummary
@@ -369,12 +390,23 @@ onMounted(() => {
     }
     closeDetail()
   })
+  unsubscribeSessionReplaced = onSessionReplaced(() => {
+    if (disposed) return
+    source?.close()
+    source = null
+    connected.value = false
+    if (authenticated.value) {
+      connect()
+    }
+  })
   void reload()
 })
 onBeforeUnmount(() => {
   disposed = true
   unsubscribeSensitiveCache?.()
   unsubscribeSensitiveCache = null
+  unsubscribeSessionReplaced?.()
+  unsubscribeSessionReplaced = null
   source?.close()
   source = null
 })

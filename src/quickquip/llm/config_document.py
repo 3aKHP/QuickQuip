@@ -508,12 +508,36 @@ def _check_no_blocked_env_refs(value: Any, path: str) -> None:
 
 
 def _expand_mcp_server_for_runtime(server: dict) -> dict:
-    """Expand env references only in allowed MCP fields (never command/image/cwd/network)."""
+    """Expand env references in allowed MCP fields (never command/cwd/image/network/workdir)."""
     expanded = deepcopy(server)
-    for field_name in ("env", "headers", "mounts", "url", "args", "docker_args"):
+    for field_name in (
+        "env",
+        "headers",
+        "mounts",
+        "url",
+        "args",
+        "docker_args",
+        "include_tools",
+        "exclude_tools",
+        "allowed_tools",
+        "tool_prefix",
+    ):
         if field_name in expanded:
             expanded[field_name] = expand_env_value(expanded[field_name])
     return expanded
+
+
+def _resolve_style_profile_name(
+    provider_params: dict[str, Any],
+    model_params: dict[str, Any] | None = None,
+) -> str:
+    """Match runtime style_profile lookup exactly (no whitespace stripping)."""
+    raw = (
+        model_params.get("style_profile")
+        if isinstance(model_params, dict) and model_params.get("style_profile") is not None
+        else provider_params.get("style_profile")
+    )
+    return raw if isinstance(raw, str) else ""
 
 
 def _effective_provider_env_refs(
@@ -535,7 +559,7 @@ def _effective_provider_env_refs(
     refs.extend(
         _extract_env_ref_occurrences(raw_p_params, (("section", "provider_parameters"),))
     )
-    p_style = str(p_params.get("style_profile") or "").strip()
+    p_style = _resolve_style_profile_name(p_params)
     if p_style and p_style in styles:
         refs.extend(
             _extract_env_ref_occurrences(
@@ -578,10 +602,7 @@ def _effective_provider_env_refs(
             )
         )
         # Resolve effective style_profile (model override or inherited provider style).
-        raw_m_style = m_params.get("style_profile")
-        effective_style = (
-            p_style if raw_m_style is None else str(raw_m_style).strip()
-        )
+        effective_style = _resolve_style_profile_name(p_params, m_params)
         if effective_style and effective_style in styles:
             refs.extend(
                 _extract_env_ref_occurrences(

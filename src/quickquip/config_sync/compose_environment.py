@@ -17,15 +17,16 @@ def _validate_candidate_web_admin_pythonpath(service):
     raw_pythonpath = env.get("PYTHONPATH")
     if raw_pythonpath is None:
         return
-    if not isinstance(raw_pythonpath, str) or any(
-        ch in raw_pythonpath for ch in ("\x00", "\r", "\n")
+    if (
+        not isinstance(raw_pythonpath, str)
+        or not raw_pythonpath
+        or any(ch in raw_pythonpath for ch in ("\x00", "\r", "\n"))
     ):
         raise ValueError("Candidate web-admin PYTHONPATH is invalid")
     for part in raw_pythonpath.split(":"):
-        stripped = part.strip()
-        if not stripped:
-            continue
-        norm = PurePosixPath(posixpath.normpath(stripped))
+        if not part or part != part.strip():
+            raise ValueError("Candidate web-admin PYTHONPATH contains empty or padded entry")
+        norm = PurePosixPath(posixpath.normpath(part))
         if not norm.is_absolute() or str(norm) == "/":
             raise ValueError("Candidate web-admin PYTHONPATH entries must be absolute paths")
 

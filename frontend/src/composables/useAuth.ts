@@ -64,10 +64,12 @@ interface AuthSyncMessage {
 
 const sensitiveCacheListeners = new Set<(reason: SensitiveCacheClearReason) => void>()
 const sessionReplacedListeners = new Set<() => void>()
+const sudoRevokedListeners = new Set<() => void>()
 let sudoDeadlineMs: number | null = null
 let sudoTimer: ReturnType<typeof setInterval> | null = null
 let lastFocusRefreshAt = 0
 let sudoGrantEpoch = 0
+let sudoRevocationEpoch = 0
 let authSessionEpoch = 0
 let activeSessionRef: string | null = null
 let navigationEpoch = 0
@@ -80,6 +82,16 @@ let storageListenerAttached = false
 
 function notifySessionReplaced(): void {
   for (const listener of [...sessionReplacedListeners]) {
+    try {
+      listener()
+    } catch {
+      // Keep notifying remaining listeners.
+    }
+  }
+}
+
+function notifySudoRevoked(): void {
+  for (const listener of [...sudoRevokedListeners]) {
     try {
       listener()
     } catch {
@@ -121,11 +133,13 @@ function handleCrossTabStorageEvent(ev: StorageEvent): void {
     if (authenticated.value || activeSessionRef !== null) {
       authSessionEpoch += 1
       authStateSeq += 1
+      sudoRevocationEpoch += 1
       activeSessionRef = null
       authenticated.value = false
       authReady.value = true
       authBusy.value = false
       resetSudoState('revoked')
+      notifySudoRevoked()
       notifySessionReplaced()
       void fetchOptionsSilently()
     }
@@ -135,8 +149,10 @@ function handleCrossTabStorageEvent(ev: StorageEvent): void {
     if (incomingRef !== null && incomingRef !== activeSessionRef) {
       authSessionEpoch += 1
       authStateSeq += 1
+      sudoRevocationEpoch += 1
       authBusy.value = false
       resetSudoState('revoked')
+      notifySudoRevoked()
       notifySessionReplaced()
       if (authenticated.value) {
         activeSessionRef = incomingRef
@@ -153,8 +169,10 @@ function handleCrossTabStorageEvent(ev: StorageEvent): void {
       authenticated.value
       && (incomingRef === null || activeSessionRef === null || incomingRef === activeSessionRef)
     ) {
+      sudoRevocationEpoch += 1
       markSudoInactive()
       clearSensitiveCaches('revoked')
+      notifySudoRevoked()
       void refreshAuthState({ force: true })
     }
     return
@@ -175,6 +193,17 @@ function stopSudoTimer(): void {
 
 export function getSudoGrantEpoch(): number {
   return sudoGrantEpoch
+}
+
+export function getSudoRevocationEpoch(): number {
+  return sudoRevocationEpoch
+}
+
+export function onSudoRevoked(listener: () => void): () => void {
+  sudoRevokedListeners.add(listener)
+  return () => {
+    sudoRevokedListeners.delete(listener)
+  }
 }
 
 export function getAuthSessionEpoch(): number {
@@ -567,13 +596,19 @@ async function handleRevokeSudo(): Promise<void> {
   try {
     const state = await apiRevokeSudo()
     if (!authenticated.value || sessionEpoch !== authSessionEpoch) return
+    sudoRevocationEpoch += 1
     applyAuthState(state, { authoritative: true })
     clearSensitiveCaches('revoked')
+    notifySudoRevoked()
     broadcastAuthSync('sudo_revoked', activeSessionRef)
     toast('已锁定 Sudo 权限')
   } catch (error: unknown) {
     const err = error as ApiErrorLike
     if (err.status === 401) return
+    // 撤销请求因瞬时存储/网络异常失败时，不丢失可能仍有效的服务端倒计时与手动锁定入口，
+    // 但阻塞未决敏感响应并立即与 /auth/me 对账。
+    sensitiveLossEpoch += 1
+    void refreshAuthState({ force: true })
     toast(`锁定 Sudo 失败：${err.data?.message || err.data?.detail || err.message || '请稍后重试'}`, 'error')
   } finally {
     authBusy.value = false
@@ -586,11 +621,13 @@ function attachUnauthorizedHandler(): void {
     const wasAuthenticated = authenticated.value
     authSessionEpoch += 1
     authStateSeq += 1
+    sudoRevocationEpoch += 1
     activeSessionRef = null
     authenticated.value = false
     authReady.value = true
     authBusy.value = false
     resetSudoState('revoked')
+    notifySudoRevoked()
     notifySessionReplaced()
     if (wasAuthenticated) {
       authError.value = '登录状态已失效，请重新登录。'
@@ -633,6 +670,8 @@ export function useAuth() {
     sudo,
     sudoRemainingSeconds,
     getSudoGrantEpoch,
+    getSudoRevocationEpoch,
+    onSudoRevoked,
     getAuthSessionEpoch,
     getActiveSessionRef,
     resetActiveSessionRef,

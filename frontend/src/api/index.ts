@@ -52,7 +52,7 @@ let sudoRequiredHandler: ((signal?: AbortSignal, context?: SudoRequiredContext) 
 let sudoLostHandler: ((errorData?: unknown) => void) | null = null
 let sudoEpochGetter: (() => number) | null = null
 let requestGuardEpochsGetter: (() => RequestGuardEpochs) | null = null
-let stepUpUnavailableHandler: (() => void) | null = null
+let stepUpUnavailableHandler: ((errorData?: unknown) => void) | null = null
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler
@@ -82,7 +82,9 @@ export function setRequestGuardEpochsGetter(
   requestGuardEpochsGetter = getter
 }
 
-export function setStepUpUnavailableHandler(handler: (() => void) | null): void {
+export function setStepUpUnavailableHandler(
+  handler: ((errorData?: unknown) => void) | null,
+): void {
   stepUpUnavailableHandler = handler
 }
 
@@ -232,7 +234,7 @@ async function parseErrorResponse(
     && code === 'step_up_unavailable'
     && isSameSession(opts.startEpochs, readGuardEpochs())
   ) {
-    stepUpUnavailableHandler?.()
+    stepUpUnavailableHandler?.(data)
   }
   throw err
 }

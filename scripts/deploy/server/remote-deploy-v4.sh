@@ -1007,6 +1007,23 @@ fi
 compose "$Id" config --quiet
 # Resolved values stay within the private transaction and never enter the release.
 compose "$Id" config --format json > "$Incoming/candidate-compose.json"
+"$Python" -c 'import json, posixpath, sys
+from pathlib import PurePosixPath
+data = json.load(sys.stdin)
+svc = (data.get("services") or {}).get("web-admin") or {}
+env = svc.get("environment")
+if isinstance(env, dict):
+    raw = env.get("PYTHONPATH")
+    if raw is not None:
+        if not isinstance(raw, str) or not raw or any(ch in raw for ch in ("\x00", "\r", "\n")):
+            sys.exit("invalid candidate web-admin PYTHONPATH")
+        for part in raw.split(":"):
+            if not part or part != part.strip():
+                sys.exit("candidate web-admin PYTHONPATH contains empty or whitespace-padded entry")
+            norm = PurePosixPath(posixpath.normpath(part))
+            if not norm.is_absolute() or str(norm) == "/":
+                sys.exit("candidate web-admin PYTHONPATH entries must be absolute paths")
+' < "$Incoming/candidate-compose.json" || fail "candidate web-admin PYTHONPATH validation failed"
 if "$Python" -c 'import json,sys; sys.exit("llbot" not in json.load(sys.stdin)["services"])' < "$Incoming/candidate-compose.json"; then
     llbot_image="$(compose_service_image "$Id" llbot)"
     if [ -n "$llbot_image" ] && ! docker image inspect "$llbot_image" >/dev/null 2>&1; then

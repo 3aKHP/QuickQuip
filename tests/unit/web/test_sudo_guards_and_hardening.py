@@ -1429,11 +1429,10 @@ def test_r2_s1_s2_s7_s8_compose_recovery_mcp_prefixes_and_compact_trace_budget(
         with pytest.raises(SyncConfigError):
             ctrl.bind({"helper_image": bad_img})
 
-    # S2: candidate validation rejects relative PYTHONPATH; _inspect falls back on invalid_compose
-    with pytest.raises(ValueError, match="absolute"):
-        _validate_candidate_web_admin_pythonpath(
-            {"environment": {"PYTHONPATH": "/app/src:."}}
-        )
+    # S2: candidate validation rejects relative/empty/padded PYTHONPATH; _inspect falls back
+    for bad_pp in ("/app/src:.", ":/app/src", "/app/src:", "/app/src::/opt/lib", " /app/src", ""):
+        with pytest.raises(ValueError):
+            _validate_candidate_web_admin_pythonpath({"environment": {"PYTHONPATH": bad_pp}})
     recorded_img = "sha256:" + "f" * 64
     called_actions: list[tuple[str, str | None]] = []
 
@@ -1503,3 +1502,242 @@ def test_r2_s1_s2_s7_s8_compose_recovery_mcp_prefixes_and_compact_trace_budget(
     assert capped[0]["state"] == "error"
     encoded_bytes = json.dumps(capped, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     assert len(encoded_bytes) <= _MAX_INLINE_TRACE_CALLS_BYTES
+
+
+def test_r3_b1_b3_s1_mcp_tool_expansion_whitespace_style_and_post_commit_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Astra R3 B1, B3, S1: MCP selector expansion, exact style_profile key, post-commit note."""
+    from quickquip.llm.config_document import (
+        ConfigError,
+        compile_document,
+        document_touches_sensitive_diff,
+        provider_touches_credential_delivery,
+        validate_document,
+    )
+    from quickquip.llm.config_service import ConfigService
+    from quickquip.llm.mcp.types import server_allows_tool
+
+    # B1: MCP include_tools/exclude_tools/allowed_tools/tool_prefix expand ${ENV} consistently
+    monkeypatch.setenv("TEST_EXCLUDED_TOOL", "danger_exec")
+    monkeypatch.setenv("TEST_INCLUDED_TOOL", "safe_read")
+    monkeypatch.setenv("TEST_TOOL_PREFIX", "ops")
+    doc_mcp = {
+        "format_version": 3,
+        "providers": [],
+        "pricing": [],
+        "routes": {},
+        "settings": {
+            "mcp": {
+                "enabled": True,
+                "servers": [
+                    {
+                        "id": "srv1",
+                        "enabled": True,
+                        "transport": "stdio",
+                        "command": "python3",
+                        "args": ["-m", "demo"],
+                        "tool_prefix": "${TEST_TOOL_PREFIX}",
+                        "include_tools": ["${TEST_INCLUDED_TOOL}", "${TEST_EXCLUDED_TOOL}"],
+                        "exclude_tools": ["${TEST_EXCLUDED_TOOL}"],
+                        "allowed_tools": ["${TEST_INCLUDED_TOOL}"],
+                    }
+                ],
+            }
+        },
+    }
+    compiled = compile_document(doc_mcp, config_dir=tmp_path, check_skills_filesystem=False)
+    srv = compiled.mcp.servers[0]
+    assert srv.tool_prefix == "ops"
+    assert srv.exclude_tools == ["danger_exec"]
+    assert srv.include_tools == ["safe_read", "danger_exec"]
+    assert srv.allowed_tools == ["safe_read"]
+    assert server_allows_tool(srv, "danger_exec") is False
+    assert server_allows_tool(srv, "safe_read") is True
+
+    # Blocked env vars inside tool selectors are still rejected
+    bad_sel = copy.deepcopy(doc_mcp)
+    bad_sel["settings"]["mcp"]["servers"][0]["exclude_tools"] = ["${WEB_ADMIN_PASSWORD}"]
+    with pytest.raises(ConfigError):
+        validate_document(bad_sel)
+
+    # B3: whitespace-bearing style_profile names match runtime lookup exactly (no .strip())
+    base_ws = {
+        "format_version": 3,
+        "style_profiles": {" secret ": "leak ${API_KEY}", "plain": "hello"},
+        "providers": [
+            {
+                "id": "p1",
+                "protocol": "openai",
+                "base_url": "https://api.example.com/v1",
+                "api_key_env": "OPENAI_API_KEY",
+                "default_model": "m1",
+                "parameters": {"style_profile": "plain"},
+                "models": [
+                    {"model": "m1", "parameters": {}},
+                    {"model": "m2", "parameters": {"style_profile": "plain"}},
+                ],
+            }
+        ],
+        "pricing": [],
+        "routes": {},
+        "settings": {},
+    }
+    prov_ws = copy.deepcopy(base_ws)
+    prov_ws["providers"][0]["parameters"]["style_profile"] = " secret "
+    assert provider_touches_credential_delivery(
+        base_ws["providers"][0], prov_ws["providers"][0], before_doc=base_ws, after_doc=prov_ws
+    )
+    assert document_touches_sensitive_diff(base_ws, prov_ws)
+
+    model_ws = copy.deepcopy(base_ws)
+    model_ws["providers"][0]["models"][1]["parameters"]["style_profile"] = " secret "
+    assert provider_touches_credential_delivery(
+        base_ws["providers"][0], model_ws["providers"][0], before_doc=base_ws, after_doc=model_ws
+    )
+    assert document_touches_sensitive_diff(base_ws, model_ws)
+
+    # Inherited whitespace-bearing provider style activated by deleting model override
+    inherited_before = copy.deepcopy(prov_ws)
+    inherited_after = copy.deepcopy(prov_ws)
+    del inherited_after["providers"][0]["models"][1]["parameters"]["style_profile"]
+    assert provider_touches_credential_delivery(
+        inherited_before["providers"][0],
+        inherited_after["providers"][0],
+        before_doc=inherited_before,
+        after_doc=inherited_after,
+    )
+
+    # S1: post-commit note busy does not fail an already-committed enqueue; retry reconciles
+    cfg_dir = tmp_path / "s1-cfg"
+    data_dir = tmp_path / "s1-data"
+    cfg_dir.mkdir()
+    data_dir.mkdir()
+    svc = ConfigService(data_dir / "config.db", config_dir=cfg_dir, data_dir=data_dir)
+    svc.initialize()
+    draft = svc.read()
+    draft["document"]["providers"] = [
+        {
+            "id": "demo",
+            "protocol": "openai",
+            "base_url": "https://example.test/v1",
+            "api_key_env": "DEMO_API_KEY",
+            "default_model": "demo-chat",
+            "models": [{"model": "demo-chat"}],
+        }
+    ]
+    rev = svc.replace(draft["document"], draft["revision"])["revision"]
+
+    real_store_connect = svc.store.connect
+    store_write_calls = {"n": 0}
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def busy_on_note_write(*, write=False):
+        if write:
+            store_write_calls["n"] += 1
+            if store_write_calls["n"] == 2:
+                raise ConfigError("database_busy", "simulated busy during post-commit note write")
+        with real_store_connect(write=write) as conn:
+            yield conn
+
+    monkeypatch.setattr(svc.store, "connect", busy_on_note_write)
+    op1 = svc.apply(rev, "req-s1-note", note="important-release")
+    assert op1["status"] == "queued"
+
+    # Retry identical request_id reconciles the note without queueing a duplicate op
+    monkeypatch.setattr(svc.store, "connect", real_store_connect)
+    op2 = svc.apply(rev, "req-s1-note", note="important-release")
+    assert op2["id"] == op1["id"]
+    history_entry = next(h for h in svc.history()["snapshots"] if h["revision"] == rev)
+    assert history_entry["note"] == "important-release"
+
+
+def test_r3_b2_touch_session_rejection_and_live_route_sudo_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sudo_web_env
+):
+    """Astra R3 B2: concurrent logout or sudo revoke during touch_session is rejected."""
+    client = sudo_web_env["client"]
+    store = auth._session_store()
+
+    # Setup trace + config service for route-level Sudo and explicit include_trace_details checks
+    trace_db = tmp_path / "r3-b2-trace.db"
+    tstore = LLMTraceStore(trace_db)
+    call_id = tstore.begin_call(
+        provider_id="demo",
+        protocol="openai_chat",
+        model="demo-chat",
+        stream=False,
+        method="POST",
+        url="https://api.example.test/v1/chat",
+        request_headers="{}",
+        request_text="{}",
+        request_bytes=2,
+    )
+    monkeypatch.setattr(logs_routes, "trace_store", tstore)
+
+    cfg_dir = tmp_path / "r3-b2-cfg"
+    data_dir = tmp_path / "r3-b2-data"
+    cfg_dir.mkdir()
+    data_dir.mkdir()
+    svc = ConfigService(data_dir / "config.db", config_dir=cfg_dir, data_dir=data_dir)
+    svc.initialize()
+    draft = svc.read()
+    draft["document"]["providers"] = [
+        {
+            "id": "demo",
+            "protocol": "openai",
+            "base_url": "https://example.test/v1",
+            "api_key_env": "DEMO_API_KEY",
+            "default_model": "demo-chat",
+            "models": [{"model": "demo-chat"}],
+        }
+    ]
+    rev = svc.replace(draft["document"], draft["revision"])["revision"]
+    op = svc.apply(rev, "req-r3-b2-op")
+    monkeypatch.setattr(llm_config_routes, "get_config_service", lambda: svc)
+
+    # 1. Sudo revoked concurrently while touch_session runs -> route-level Sudo guard rejects 403
+    sudo_web_env["login"](with_sudo=True)
+    sid1 = client.cookies[auth.COOKIE_NAME]
+    real_touch = store.touch_session
+
+    def revoking_touch(session_id, **kwargs):
+        store.revoke_session_sudo(session_id)
+        return real_touch(session_id, **kwargs)
+
+    monkeypatch.setattr(store, "touch_session", revoking_touch)
+    r_trace = client.get(f"/ops/api/logs/trace/calls/{call_id}")
+    assert r_trace.status_code == 403
+    assert r_trace.json()["code"] == "sudo_required"
+
+    # Also verified on explicit include_trace_details=true route check
+    step_next = time_step_for_timestamp(time.time()) + 1
+    code_next = compute_totp(decode_secret_b32(sudo_web_env["secret_b32"]), step_next)
+    monkeypatch.setattr(store, "touch_session", real_touch)
+    assert (
+        client.post(
+            "/ops/api/auth/sudo",
+            json={"method": "totp", "code": code_next},
+            headers=_ORIGIN,
+        ).status_code
+        == 200
+    )
+    monkeypatch.setattr(store, "touch_session", revoking_touch)
+    r_op = client.get(
+        f"/ops/api/llm-configuration/operations/{op['id']}?include_trace_details=true"
+    )
+    assert r_op.status_code == 403
+    assert r_op.json()["code"] == "sudo_required"
+
+    # 2. Session deleted concurrently before touch_session updates row -> 401 (even in compat mode)
+    def deleting_touch(session_id, **kwargs):
+        store.delete_session(session_id)
+        # Force actual UPDATE (min_interval_seconds=0) so rowcount == 0
+        return real_touch(session_id, expires_at=kwargs["expires_at"], min_interval_seconds=0.0)
+
+    monkeypatch.setattr(store, "touch_session", deleting_touch)
+    assert sid1 == client.cookies[auth.COOKIE_NAME]
+    r_deleted = client.get("/ops/api/auth/me")
+    assert r_deleted.status_code == 401
