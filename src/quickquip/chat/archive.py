@@ -393,6 +393,36 @@ class ChatArchive:
             )
             return False
 
+    def is_recalled(self, group_id: int | str, message_id: int | str) -> bool:
+        """只读点查某群指定消息是否已登记在撤回旁表中。"""
+        gid = _safe_group_id(group_id)
+        mid = str(message_id).strip()
+        if not mid:
+            return False
+        if self._unavailable:
+            self._maybe_retry_init()
+            if self._unavailable:
+                return False
+        try:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT 1 FROM recalled_messages
+                    WHERE group_id = ? AND message_id = ?
+                    LIMIT 1
+                    """,
+                    (gid, mid),
+                ).fetchone()
+                return row is not None
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            logger.warning(
+                "chat_archive: failed to query recall for group %s: %s", gid, exc
+            )
+            return False
+
     def query_connection(self) -> sqlite3.Connection | None:
         """供查询模块（history_query）复用的连接：与写入同一套 PRAGMA，
         WAL 下读写并发安全。归档不可用时返回 None，由调用方决定降级语义。

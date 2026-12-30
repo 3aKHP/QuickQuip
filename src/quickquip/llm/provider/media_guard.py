@@ -21,6 +21,14 @@ from io import BytesIO
 
 from PIL import Image, ImageOps, UnidentifiedImageError, features
 
+from quickquip.common.animated_media import (
+    MEDIA_GUARD_BUDGET,
+    AnimatedMediaError,
+    extract_first_frame_png,
+    is_animated_image_bytes,
+    render_animated_collage,
+    scan_animated_header,
+)
 from quickquip.common.image_safety import (
     DEFAULT_ALLOWED_IMAGE_MIMES,
     DEFAULT_MAX_IMAGE_BYTES,
@@ -36,17 +44,17 @@ logger = logging.getLogger(__name__)
 MAX_IMAGE_BYTES = DEFAULT_MAX_IMAGE_BYTES
 
 # 魔数嗅探优先于声明的 media_type：QQ CDN 的 content-type 不可信，
-# 且 MIME 白名单本身含 image/gif（动图体积主力，必须转码）。
-_GIF_MAGIC = (b"GIF87a", b"GIF89a")
+# 且 MIME 白名单本身含 image/gif 与动态 image/webp（动图必须静态化）。
 _STILL_IMAGE_MIMES = DEFAULT_ALLOWED_IMAGE_MIMES - frozenset({"image/gif"})
+_COLLAGE_MIN_FRAMES = 3
+_COLLAGE_MIN_LONG_EDGE = 64
 
 # 转码结果内容寻址缓存：工具循环逐轮重建请求会对同一批图片反复过 guard，
-# 以原始字节哈希为键复用转码结果，避免逐轮重复 Pillow 解码。
-# 值为不可变字节，无 TTL；容量对齐 provider 图片下载缓存（32 条）。
-# 设计假设：GIF 首帧 PNG 只由原始字节决定，与调用方 provider/预算无关——
-# 若未来需要按 provider 差异化转码策略，此缓存必须先行键扩展。
+# 以 (原始字节哈希, 模式) 为键复用转码结果，避免逐轮重复 Pillow 解码。
+# 模式区分 "collage" 与 "first_frame"，支持配置热切换。
 _TRANSCODE_CACHE_MAX = 32
-_transcode_cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+_TranscodeCacheKey = tuple[str, str]
+_transcode_cache: OrderedDict[_TranscodeCacheKey, tuple[bytes, str]] = OrderedDict()
 
 # 超限适配（降采样重编码）：原始尺寸优先、长边阶梯次之，两档 JPEG 质量
 # 逐级尝试，命中目标额度即停——照片与截图在第一档通常已达标，保真损耗
@@ -73,11 +81,7 @@ class GuardedMedia:
     content_hash: str
 
 
-def _is_gif(raw: bytes) -> bool:
-    return raw.startswith(_GIF_MAGIC)
-
-
-def _cache_get(key: str) -> tuple[bytes, str] | None:
+def _cache_get(key: _TranscodeCacheKey) -> tuple[bytes, str] | None:
     with _CACHE_LOCK:
         hit = _transcode_cache.get(key)
         if hit is not None:
@@ -85,7 +89,7 @@ def _cache_get(key: str) -> tuple[bytes, str] | None:
         return hit
 
 
-def _cache_put(key: str, value: tuple[bytes, str]) -> None:
+def _cache_put(key: _TranscodeCacheKey, value: tuple[bytes, str]) -> None:
     with _CACHE_LOCK:
         _transcode_cache[key] = value
         _transcode_cache.move_to_end(key)
@@ -94,25 +98,58 @@ def _cache_put(key: str, value: tuple[bytes, str]) -> None:
 
 
 def _gif_first_frame_png(raw: bytes) -> bytes | None:
-    try:
-        inspect_image_bytes(raw, allowed_mimes=("image/gif",), max_bytes=None, verify=True)
-        with Image.open(BytesIO(raw)) as img:
-            img.seek(0)
-            has_alpha = img.info.get("transparency") is not None
-            frame = img.convert("RGBA" if has_alpha else "RGB")
-            buf = BytesIO()
-            frame.save(buf, format="PNG")
-            return buf.getvalue()
-    except (
-        ImageValidationError,
-        Image.DecompressionBombError,
-        UnidentifiedImageError,
-        OSError,
-        ValueError,
-        SyntaxError,
-    ) as exc:
-        logger.warning("media_guard: GIF 首帧提取失败，跳过该图：%s", exc)
+    return extract_first_frame_png(raw)
+
+
+def _transcode_animated_first_frame(raw: bytes) -> tuple[bytes, str] | None:
+    key: _TranscodeCacheKey = (hashlib.sha256(raw).hexdigest(), "first_frame")
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+    png = _gif_first_frame_png(raw)
+    if png is None:
+        logger.warning("media_guard: 动图首帧提取失败，跳过该图")
         return None
+    result = (png, "image/png")
+    _cache_put(key, result)
+    return result
+
+
+def _transcode_animated(
+    raw: bytes,
+    *,
+    collage_enabled: bool,
+    remaining_bytes: int | None,
+) -> tuple[bytes, str] | None:
+    raw_hash = hashlib.sha256(raw).hexdigest()
+    if collage_enabled:
+        collage_key: _TranscodeCacheKey = (raw_hash, "collage")
+        cached_collage = _cache_get(collage_key)
+        if cached_collage is not None:
+            if remaining_bytes is None or len(cached_collage[0]) <= remaining_bytes:
+                return cached_collage
+            fallback = _transcode_animated_first_frame(raw)
+            if fallback is not None and len(fallback[0]) < len(cached_collage[0]):
+                return fallback
+            return cached_collage
+        try:
+            header = scan_animated_header(raw, budget=MEDIA_GUARD_BUDGET)
+            if (
+                header.frame_count >= _COLLAGE_MIN_FRAMES
+                and max(header.width, header.height) >= _COLLAGE_MIN_LONG_EDGE
+            ):
+                collage = render_animated_collage(raw, budget=MEDIA_GUARD_BUDGET)
+                result = (collage.jpeg_bytes, "image/jpeg")
+                _cache_put(collage_key, result)
+                if remaining_bytes is None or len(result[0]) <= remaining_bytes:
+                    return result
+                fallback = _transcode_animated_first_frame(raw)
+                if fallback is not None and len(fallback[0]) < len(result[0]):
+                    return fallback
+                return result
+        except AnimatedMediaError as exc:
+            logger.debug("media_guard: 动图拼图回退首帧：%s", exc)
+    return _transcode_animated_first_frame(raw)
 
 
 def _sniff_media_type(raw: bytes) -> str | None:
@@ -288,22 +325,24 @@ def _compress_to_fit(raw: bytes, media_type: str, target_bytes: int) -> tuple[by
     return compress_image_to_fit(raw, media_type, target_bytes)
 
 
-def _normalize(label: str, raw: bytes, declared: str) -> tuple[bytes, str] | None:
-    """单图归一：GIF 转首帧 PNG；声明缺失/异常时按实际字节嗅探补全。"""
+def _normalize(
+    label: str,
+    raw: bytes,
+    declared: str,
+    *,
+    animated_collage_enabled: bool = True,
+    remaining_bytes: int | None = None,
+) -> tuple[bytes, str] | None:
+    """单图归一：GIF/动态 WebP 静态化；声明缺失/异常时按实际字节嗅探补全。"""
     if not raw:
         logger.warning("media_guard: 跳过空数据的内联媒体 %s（declared=%r）", label, declared)
         return None
-    if _is_gif(raw):
-        key = hashlib.sha256(raw).hexdigest()
-        cached = _cache_get(key)
-        if cached is not None:
-            return cached
-        png = _gif_first_frame_png(raw)
-        if png is None:
-            return None
-        result = (png, "image/png")
-        _cache_put(key, result)
-        return result
+    if is_animated_image_bytes(raw):
+        return _transcode_animated(
+            raw,
+            collage_enabled=animated_collage_enabled,
+            remaining_bytes=remaining_bytes,
+        )
     sniffed = _sniff_media_type(raw)
     if sniffed is None:
         logger.warning(
@@ -325,9 +364,11 @@ class InlineMediaBudget:
     """
 
     max_total_bytes: int
+    animated_collage_enabled: bool = True
     total: int = field(default=0, init=False)
     exhausted: bool = field(default=False, init=False)
     _seen: set[str] = field(default_factory=set, init=False, repr=False)
+    _seen_raw: set[str] = field(default_factory=set, init=False, repr=False)
 
     def guard(
         self, candidates: list[tuple[str, bytes, str]]
@@ -338,7 +379,23 @@ class InlineMediaBudget:
             if self.exhausted:
                 dropped.extend(item[0] for item in candidates[index:])
                 break
-            normalized = _normalize(label, raw, declared)
+            raw_hash = hashlib.sha256(raw).hexdigest() if raw else ""
+            if raw_hash and raw_hash in self._seen_raw:
+                logger.info("media_guard: 去重内联媒体 %s（原始字节同内容已保留）", label)
+                dropped.append(label)
+                continue
+            remaining = (
+                max(0, self.max_total_bytes - self.total)
+                if self.max_total_bytes > 0
+                else None
+            )
+            normalized = _normalize(
+                label,
+                raw,
+                declared,
+                animated_collage_enabled=self.animated_collage_enabled,
+                remaining_bytes=remaining,
+            )
             if normalized is None:
                 dropped.append(label)
                 continue
@@ -378,6 +435,8 @@ class InlineMediaBudget:
                 dropped.append(label)
                 continue
             self._seen.add(content_hash)
+            if raw_hash:
+                self._seen_raw.add(raw_hash)
             self.total += len(data)
             kept.append(
                 GuardedMedia(
@@ -390,6 +449,11 @@ class InlineMediaBudget:
 def guard_inline_media(
     candidates: list[tuple[str, bytes, str]],
     max_total_bytes: int,
+    *,
+    animated_collage_enabled: bool = True,
 ) -> tuple[list[GuardedMedia], list[str]]:
     """归一、去重并限制一批媒体；多批请求通过 InlineMediaBudget 共享额度。"""
-    return InlineMediaBudget(max_total_bytes).guard(candidates)
+    return InlineMediaBudget(
+        max_total_bytes,
+        animated_collage_enabled=animated_collage_enabled,
+    ).guard(candidates)

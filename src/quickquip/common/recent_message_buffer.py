@@ -18,6 +18,7 @@ class RecentMessage:
     created_at: float
     message_id: str = ""
     image_urls: list[str] = field(default_factory=list)
+    media_candidates: tuple[dict[str, object], ...] = ()
     sender_role: str = "unknown"
     mentioned_qq_ids: tuple[str, ...] = ()
     seq: int = 0
@@ -68,6 +69,8 @@ class RecentMessageBuffer:
             row["created_at"] = item.created_at
         if item.mentioned_qq_ids:
             row["mentioned_qq_ids"] = list(item.mentioned_qq_ids)
+        if item.media_candidates:
+            row["media_candidates"] = [dict(c) for c in item.media_candidates]
         return row
 
     def _touch_group(self, group_key: str) -> None:
@@ -99,6 +102,7 @@ class RecentMessageBuffer:
         sender_role: str = "unknown",
         message_id: str = "",
         image_urls: list[str] | None = None,
+        media_candidates: list[dict[str, object]] | tuple[dict[str, object], ...] | None = None,
         mentioned_qq_ids: tuple[str, ...] = (),
         now_ts: float | None = None,
     ) -> None:
@@ -116,6 +120,11 @@ class RecentMessageBuffer:
             self.messages[group_key] = queue
 
         normalized_image_urls = [u.strip() for u in (image_urls or []) if u.strip()]
+        normalized_media = tuple(
+            dict(item)
+            for item in list(media_candidates or ())[:6]
+            if isinstance(item, dict) and str(item.get("url", "") or "").strip()
+        )
         queue.append(
             RecentMessage(
                 user_id=str(user_id),
@@ -126,6 +135,7 @@ class RecentMessageBuffer:
                 created_at=current_ts,
                 message_id=str(message_id) if message_id else "",
                 image_urls=normalized_image_urls,
+                media_candidates=normalized_media,
                 mentioned_qq_ids=mentioned_qq_ids,
                 seq=next(self._sequence),
             )
