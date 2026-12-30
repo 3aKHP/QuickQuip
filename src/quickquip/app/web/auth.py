@@ -653,9 +653,9 @@ def _reload_live_session_for_sudo(
 ) -> tuple[dict[str, Any], datetime | None]:
     """Re-read the active session from SQLite so lock waits cannot reuse revoked/expired sudo."""
     session_id = getattr(request.state, "admin_session_id", None)
-    if not session_id:
+    if not isinstance(session_id, str) or not session_id:
         active_session = getattr(request.state, "admin_session", None)
-        if active_session is None:
+        if not isinstance(active_session, dict):
             raise WebAdminAuthError(401, "unauthorized", "admin login required")
         return active_session, getattr(request.state, "admin_session_expires_at", None)
     store = _session_store()
@@ -697,7 +697,8 @@ def ensure_sudo_or_raise(
     """Enforce Sudo elevation when step-up is enabled; fail closed when unavailable."""
     active_session: dict[str, Any] | None = session
     expires_at: datetime | None = getattr(request.state, "admin_session_expires_at", None)
-    if fresh and active_session is None and getattr(request.state, "admin_session_id", None):
+    raw_session_id = getattr(request.state, "admin_session_id", None)
+    if fresh and active_session is None and isinstance(raw_session_id, str) and raw_session_id:
         # Always revalidate live session in SQLite after lock waits, including compat mode.
         active_session, expires_at = _reload_live_session_for_sudo(request)
     resolved_status = status if status is not None else get_step_up_status()
