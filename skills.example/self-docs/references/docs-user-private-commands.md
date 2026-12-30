@@ -56,6 +56,8 @@ provider 指 AI 的服务来源（如 Gemini、OpenAI），一个 provider 下�
 | `/llm providers`、`/llm models [provider]` | 列出可用的模型来源与其下模型 |
 | `/llm personas` | 列出可用人格 |
 | `/llm memory status` | 记忆注入与长期记忆概况 |
+| `/llm stickers [status]` | 查看当前私聊的表情包开关与可用统计 |
+| `/stickers [list [页码] \| info <标签> \| del <标签>]` | 浏览、查看或删除当前私聊私有池表情包（公共池用 `pub:<标签>` 查看，仅在 Web Admin 删除） |
 | `/llm effort status` | 思考档位概况：当前生效结果与来源说明（自动折算或未生效时会注明原因） |
 | `/llm mcp` | 外部工具（MCP）连接状态（`mcp status` 同此） |
 | `/skill list` | 查看已安装的 Skill 与当前会话已激活的项（Skill 是部署者安装的 AI 扩展能力包，见 [Skill 说明](llm-skills.md)） |
@@ -80,6 +82,8 @@ provider 指 AI 的服务来源（如 Gemini、OpenAI），一个 provider 下�
 | 子命令 | 说明 |
 |------|------|
 | `/llm reload` | 重载已发布 LLM 配置（草稿通过管理后台单独应用），并重置当前会话的上下文条数覆盖；重载后的探活会发送一条真实模型请求，可能产生费用 |
+| `/llm stickers on / off / reset` | 开关当前私聊的表情包能力，或恢复跟随全局默认（私聊不支持 `auto` 自动采集） |
+| `/llm stickers public on / off / reset` | 开关当前私聊对全局公共表情池的继承，或恢复跟随全局默认 |
 | `/llm probe` | 并发探活所有 provider（发送真实模型请求，可能产生费用；全局冷却 30 秒） |
 | `/llm mcp reload` | 拉取 MCP 镜像并重连 |
 

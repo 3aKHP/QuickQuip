@@ -120,11 +120,18 @@ class RecentMessageBuffer:
             self.messages[group_key] = queue
 
         normalized_image_urls = [u.strip() for u in (image_urls or []) if u.strip()]
-        normalized_media = tuple(
-            dict(item)
-            for item in list(media_candidates or ())[:6]
-            if isinstance(item, dict) and str(item.get("url", "") or "").strip()
-        )
+        normalized_media_list: list[dict[str, object]] = []
+        for item in list(media_candidates or ())[:6]:
+            if isinstance(item, dict):
+                entry = dict(item)
+            elif hasattr(item, "to_dict") and callable(item.to_dict):
+                converted = item.to_dict()
+                entry = dict(converted) if isinstance(converted, dict) else {}
+            else:
+                continue
+            if str(entry.get("url", "") or "").strip():
+                normalized_media_list.append(entry)
+        normalized_media = tuple(normalized_media_list)
         queue.append(
             RecentMessage(
                 user_id=str(user_id),

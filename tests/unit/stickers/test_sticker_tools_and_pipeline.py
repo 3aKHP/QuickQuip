@@ -472,3 +472,115 @@ def test_build_media_sources_and_envelope_segment_neutralization(tmp_path: Path)
     seg = render_stickers_envelope_segment(cands, max_tokens=360)
     assert "【当前提问】" not in seg
     assert "测试" in seg
+
+
+def test_private_turn_media_sources_uses_list_recent_with_cutoff_and_keeps_candidates():
+    from quickquip.common.recent_message_buffer import RecentMessageBuffer
+    from quickquip.llm.reply_chain import normalize_turn_input
+    from quickquip.llm.reply_types import ChatTurnRequest
+    from quickquip.llm.sticker_turn import build_turn_media_sources
+    from quickquip.stickers.models import InboundMediaCandidate
+
+    buf = RecentMessageBuffer(max_messages_per_group=20, ttl_seconds=600)
+    cand_old = InboundMediaCandidate(
+        url="https://qpic.cn/old.png",
+        media_key="fileid:old",
+        is_emoji_segment=True,
+        summary="旧图",
+        message_id="10",
+    )
+    cand_new = InboundMediaCandidate(
+        url="https://qpic.cn/new.png",
+        media_key="fileid:new",
+        is_emoji_segment=True,
+        summary="新图",
+        message_id="11",
+    )
+    import time as _time
+
+    now = _time.time()
+    # 同时验证直接传入 dataclass 与 to_dict() 均被 RecentMessageBuffer 保留元数据
+    buf.add_message(
+        "private:42", "42", "Alice", "Alice", "[图片]", message_id="10",
+        media_candidates=[cand_old], now_ts=now - 100.0,
+    )
+    buf.add_message(
+        "private:42", "42", "Alice", "Alice", "[图片]", message_id="11",
+        media_candidates=[cand_new.to_dict()], now_ts=now - 10.0,
+    )
+
+    req = ChatTurnRequest(
+        chat_id="42",
+        chat_type="private",
+        user_id="42",
+        sender_name="Alice",
+        prompt="存一下刚才那张表情",
+        message_id="12",
+    )
+    turn = normalize_turn_input(req, max_prompt_chars=4000)
+    sources = build_turn_media_sources(
+        allow_collect=True,
+        scope_key="private:42",
+        request=req,
+        turn=turn,
+        recent_rows=None,
+        buffer=buf,
+        moderation_cutoff=lambda: now - 50.0,
+    )
+    assert list(sources.keys()) == ["m1"]
+    assert sources["m1"].media_key == "fileid:new"
+    assert sources["m1"].is_emoji_segment is True
+    assert sources["m1"].message_id == "11"
+
+
+def test_close_loop_atomically_backfills_sticker_compat_text_and_invariants(tmp_path: Path):
+    from quickquip.llm.store import LLMStore
+    from quickquip.llm.store_parts.agent_records import (
+        LoopStatus,
+        TriggerKind,
+        TurnOutputStatus,
+        TurnResponseRecord,
+        UserTriggerPayload,
+    )
+
+    store = LLMStore(tmp_path / "llm.db")
+    gen, _ = store.agent_scope_state("g1")
+    handle = store.begin_loop(
+        "g1",
+        gen,
+        TriggerKind.GROUP_DIRECT,
+        UserTriggerPayload(
+            user_id="1001",
+            sender_name="Alice",
+            sender_role="member",
+            canonical_name="Alice",
+            content="发个表情",
+            raw_content="发个表情",
+            message_id="m1",
+        ),
+    )
+    turn_rec = store.commit_turn(
+        handle,
+        TurnResponseRecord(
+            text="",
+            text_policy="normal",
+            output_status=TurnOutputStatus.NO_VISIBLE_OUTPUT,
+            finish_reason="stop",
+            parts=(),
+        ),
+        [],
+        [],
+    )
+    store.close_loop(
+        handle,
+        LoopStatus.COMPLETED,
+        None,
+        final_turn_id=turn_rec.turn_id,
+        final_compat_text="[发送表情：绷不住]",
+    )
+    loaded = store.load_closed_loops_by_ids("g1", {handle.loop_id})
+    assert len(loaded) == 1
+    turn_loaded = loaded[0].turns[0]
+    assert turn_loaded.text == "[发送表情：绷不住]"
+    assert turn_loaded.output_status == TurnOutputStatus.VISIBLE
+    assert any(p.get("type") == "text_ref" for p in turn_loaded.parts)

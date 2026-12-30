@@ -215,6 +215,7 @@
 | `reply_split_threshold_chars` | 开启分段发送后，回复总长度超过多少个字符（Unicode code points）才触发自然分段 | `800` |
 | `reply_chunk_max_chars` | 分段发送时，单段源文本的最大字符数上限（独立于 OneBot 协议报文限制） | `1200` |
 | `reply_send_interval_ms` | 同一会话内相邻两次 LLM 发送开始时间的最小间隔毫秒数（范围 `0`～`10000`） | `800` |
+| `animated_media_collage_enabled` | 主对话图片守卫处理 GIF 与动态 WebP 时是否启用 `2×2`／`3×3` 关键帧时序拼图（关闭或超预算时均静态化为首帧 PNG） | `true` |
 | `reply_max_chunks_per_loop` | 单次对话循环最多允许向外交付的消息条目总数上限（含文本段、图片/媒体与提示通知，范围 `1`～`256`） | `64` |
 | `mention_cooldown_seconds` | 机器人出站 `@群成员` 的同目标冷却秒数：在冷却时间窗内重复 `@` 同一个人会被自动降级为纯文本称呼（范围 `0`～`86400`，设为 `0` 关闭冷却） | `600` |
 
@@ -291,6 +292,36 @@
 | `investigation_timeout_seconds` | 调查子任务总时限（1–3600 秒，含排队与报告） | `240` |
 | `investigation_max_calls` | 调查子任务模型调用数上限（1–32，最后一次预留给报告） | `10` |
 | `investigation_tool_calls` | 调查子任务内历史工具（搜索/阅读/计数）总次数上限（1–128；每轮可并行多个工具） | `30` |
+
+---
+
+### `settings.stickers` — 表情包子系统
+
+控制表情包召回、发送、显式收藏与旁路自动采集行为；全局默认关闭，单群或私聊可通过 `/llm stickers` 覆盖三态开关（私聊仅支持总开关与公共池继承，不支持自动采集）。显式 `collect_sticker` 工具同时受 `chat_rules.toml` 内置 `sticker_collect` 限流桶（按群／私聊隔离，默认每分钟 12 次、单人 4 次）保护。
+
+| 键名 | 说明 | 默认值 |
+|----|------|--------|
+| `enabled` | 全局默认总开关 | `false` |
+| `auto_collect_enabled` | 全局默认旁路自动采集开关（仅群聊生效） | `false` |
+| `use_public_pool_default` | 默认是否继承全局公共表情池 | `true` |
+| `capture_scope` | 旁路自动采集范围：`emoji_only`（仅表情段与商城表情）或 `all_images` | `"emoji_only"` |
+| `vlm_provider_id` | 旁路与后台打标 VLM 渠道 ID；留空时依次回退 `image_preprocessing` 与默认渠道（自动跳过非视觉模型） | `""` |
+| `vlm_model` | 旁路与后台打标 VLM 模型 ID（指定模型时须填写 `vlm_provider_id`，且须为视觉模型） | `""` |
+| `vlm_timeout_seconds` | 后台 VLM 单次请求超时秒数（`1.0`～`120.0`） | `25.0` |
+| `auto_min_seen_count` | 旁路热度窗口内同图最少出现次数（`1`～`20`） | `2` |
+| `auto_min_unique_senders` | 旁路热度窗口内最少不同发送者人数（`1`～`20`） | `2` |
+| `auto_seen_window_seconds` | 旁路内存热度窗口秒数（`60`～`604800`） | `86400` |
+| `auto_group_cooldown_seconds` | 单群两次旁路 VLM 送审最小间隔秒数 | `300` |
+| `auto_group_hourly_limit` / `auto_group_daily_limit` | 单群每小时 / 每日旁路 VLM 送审上限 | `6` / `20` |
+| `auto_global_daily_limit` | 全局每日旁路 VLM 送审上限（重启按近 24 小时库内活动恢复） | `50` |
+| `auto_download_concurrency` / `auto_tag_concurrency` / `auto_queue_max` | 旁路下载并发、打标并发与有界队列上限 | `3` / `2` / `32` |
+| `max_stickers_per_scope` / `max_public_stickers` | 单会话私有池与全局公共池容量上限 | `300` / `1000` |
+| `negative_ttl_days` / `max_negative_per_scope` | 旁路负库常规拒收保留天数与单群容量帽 | `30` / `1000` |
+| `envelope_candidate_limit` / `envelope_max_tokens` | 当轮信封 `stickers` 段候选数与 Token 上限 | `6` / `360` |
+| `max_inspects_per_turn` / `max_sends_per_turn` | 单轮允许检视次数上限与最多发送张数上限 | `3` / `1` |
+| `send_group_cooldown_seconds` / `send_same_sticker_cooldown_seconds` | 同群发送冷却与同图同群不重复冷却秒数 | `30` / `1800` |
+| `send_group_hourly_limit` / `send_group_daily_limit` | 单群每小时 / 每日表情发送上限 | `20` / `100` |
+| `allow_in_passive` | 是否允许被动唤醒与无聊唤醒轮次发送表情包 | `true` |
 
 <a id="settingstools--工具调用"></a>
 

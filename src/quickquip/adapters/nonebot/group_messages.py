@@ -337,7 +337,7 @@ def register_message_matcher(on_message, Message, MessageSegment):
             _remember_recent_message(
                 group_id, user_id, sender_name, canonical_name, rendered_text, message_id,
                 image_urls=rendered_message.image_urls,
-                media_candidates=list(rendered_message.media_candidates),
+                media_candidates=[cand.to_dict() for cand in rendered_message.media_candidates],
                 sender_role=message_actor_role(event).name,
                 mentioned_qq_ids=mentioned_qq_ids,
             )

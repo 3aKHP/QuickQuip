@@ -125,7 +125,7 @@ def register_private_message_matcher(on_message):
         _remember_recent_message(
             scope_key, user_id, sender_name, canonical_name, rendered_text, message_id,
             image_urls=rendered_message.image_urls,
-            media_candidates=list(rendered_message.media_candidates),
+            media_candidates=[cand.to_dict() for cand in rendered_message.media_candidates],
             sender_role=message_actor_role(event).name,
         )
         # 私聊掷骰状态与限流桶按用户隔离，避免跨私聊用户串扰

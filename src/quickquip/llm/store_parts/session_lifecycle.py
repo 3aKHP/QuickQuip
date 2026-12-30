@@ -374,14 +374,3 @@ class SessionLifecycleMixin:
                     floor_seq = publication_seq_at_row(conn, scope, int(floor_id or 0))
                 self._trim_published_rows(conn, scope, floor_seq, keep_last)
             return assistant_row_id
-
-    def update_empty_assistant_content(self, row_id: int, content: str) -> None:
-        """为纯表情回复补齐非原生回放兼容文本（仅当原行内容为空时写入）。"""
-        if self._unavailable or not content:
-            return
-        with self._session_connection(write=True) as conn:
-            conn.execute(
-                "UPDATE conversation_messages SET content = ?"
-                " WHERE id = ? AND role = 'assistant' AND COALESCE(content, '') = ''",
-                (content, int(row_id)),
-            )

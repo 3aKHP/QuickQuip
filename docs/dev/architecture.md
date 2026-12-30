@@ -32,7 +32,7 @@
 
 QuickQuip 代码组织为三层结构：
 
-1. **业务逻辑层** — `src/quickquip/` 下的 `chat`、`common`、`configuration`、`config_sync`、`config_workspace`、`environment`、`llm`、`games`、`sts`、`tieba`、`search` 和 `generation`，独立于聊天框架运行
+1. **业务逻辑层** — `src/quickquip/` 下的 `chat`、`common`、`configuration`、`config_sync`、`config_workspace`、`environment`、`llm`、`stickers`、`games`、`sts`、`tieba`、`search` 和 `generation`，独立于聊天框架运行
 2. **框架适配层** — `src/quickquip/adapters/nonebot/`（所有 NoneBot2 matcher、command、生命周期钩子与出站守卫注册在此）
 3. **插件发现薄层** — `src/plugins/`（仅通过 re-export 暴露插件对象，供 NoneBot2 加载）
 

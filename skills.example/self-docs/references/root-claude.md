@@ -85,6 +85,7 @@ src/
 │   ├── config_sync/       # qqsync 跨环境配置同步、生效与部署事务
 │   ├── environment/       # 根 .env 环境变量目录、只写更新与 env-agent 通信
 │   ├── llm/               # LLM 运行时：provider, service, config, store, mcp, skills, tool_registry, tool_loop, prompting, settings
+│   ├── stickers/          # 表情包纯业务域：store（三步租约 GC）、service、gate、retrieval、curator（五道漏斗）
 │   ├── games/             # 游戏系统：niuniu, blackjack, russian_roulette, number_bomb, economy, scores, registry
 │   ├── generation/        # 多模态生成：image, audio, music, asr, svg
 │   ├── tieba/             # 贴吧爬虫（Playwright）

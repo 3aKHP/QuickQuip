@@ -379,3 +379,108 @@ async def test_curator_reject_writes_long_negative_and_recovers_global_24h_budge
         )
     finally:
         await curator2.shutdown(timeout=2.0)
+
+
+# ── LLMStickerVlmJudge.judge_sticker 边界测试 ────────────────────────────────
+
+
+async def test_vlm_judge_uses_background_priority_yields_when_busy_and_handles_errors():
+    from quickquip.llm.provider.base import LLMProviderError, LLMResponse
+    from quickquip.llm.provider.scheduler import (
+        CallPriority,
+        current_call_priority,
+        provider_slot_pool,
+    )
+    from quickquip.llm.sticker_vlm import LLMStickerVlmJudge
+
+    provider = ProviderConfig(
+        id="vis-judge-test",
+        protocol="openai",
+        base_url="https://v.example/v1",
+        api_key_env="K",
+        default_model="v1",
+        models=["v1"],
+        max_concurrency=1,
+    )
+    cfg = LLMConfig(
+        runtime=RuntimeConfig(default_provider="vis-judge-test"),
+        stickers=StickersConfig(vlm_timeout_seconds=10.0),
+        providers={"vis-judge-test": provider},
+    )
+    seen_priorities: list[CallPriority] = []
+
+    class _FakeClient:
+        def __init__(self, outcome):
+            self._outcome = outcome
+
+        async def complete(self, req):
+            seen_priorities.append(current_call_priority())
+            if isinstance(self._outcome, Exception):
+                raise self._outcome
+            return LLMResponse(text=self._outcome, model=req.model)
+
+    # 1. 正常调用：须在 CallPriority.BACKGROUND 下执行
+    judge_ok = LLMStickerVlmJudge(
+        lambda: cfg,
+        client_builder=lambda prov, **kw: _FakeClient(
+            '{"accept": true, "label": "摸鱼猫", "desc": "摸鱼", "tags": ["摸鱼"], '
+            '"emotion": "摸鱼", "use_when": "划水"}'
+        ),
+    )
+    verdict = await judge_ok.judge_sticker(
+        scope_key="g1",
+        preview_bytes=_png_bytes(),
+        is_animated=False,
+        frame_count=1,
+        preview_truncated=False,
+        summary="[动画表情]",
+        context_lines=["上班摸鱼中"],
+    )
+    assert verdict.status == "accept"
+    assert verdict.label == "摸鱼猫"
+    assert seen_priorities == [CallPriority.BACKGROUND]
+
+    # 2. Provider 异常 → transient_error（不误写 30 天负库）
+    judge_err = LLMStickerVlmJudge(
+        lambda: cfg,
+        client_builder=lambda prov, **kw: _FakeClient(LLMProviderError("rate limited")),
+    )
+    verdict_err = await judge_err.judge_sticker(
+        scope_key="g1",
+        preview_bytes=_png_bytes(),
+        is_animated=False,
+        frame_count=1,
+        preview_truncated=False,
+        summary="",
+        context_lines=[],
+    )
+    assert verdict_err.status == "transient_error"
+    assert verdict_err.reason == "provider_error"
+
+    # 3. 并发槽已满且存在排队者 → 主动退让返回 provider_busy，不调客户端
+    pool = provider_slot_pool("vis-judge-test", 1)
+    pool.active = 1
+    pool._waiters.append(object())  # type: ignore[arg-type]
+    called = False
+    try:
+        def _fail_if_called(prov, **kw):
+            nonlocal called
+            called = True
+            return _FakeClient("{}")
+
+        judge_busy = LLMStickerVlmJudge(lambda: cfg, client_builder=_fail_if_called)
+        verdict_busy = await judge_busy.judge_sticker(
+            scope_key="g1",
+            preview_bytes=_png_bytes(),
+            is_animated=False,
+            frame_count=1,
+            preview_truncated=False,
+            summary="",
+            context_lines=[],
+        )
+        assert verdict_busy.status == "transient_error"
+        assert verdict_busy.reason == "provider_busy"
+        assert called is False
+    finally:
+        pool.active = 0
+        pool._waiters.clear()

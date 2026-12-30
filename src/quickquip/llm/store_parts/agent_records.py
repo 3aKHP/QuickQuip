@@ -1568,7 +1568,13 @@ class AgentRecordsStoreMixin:
             conn.close()
 
     def close_loop(
-        self, handle: LoopHandle, status: LoopStatus, reason: str | None
+        self,
+        handle: LoopHandle,
+        status: LoopStatus,
+        reason: str | None,
+        *,
+        final_turn_id: str | None = None,
+        final_compat_text: str | None = None,
     ) -> None:
         """Converge pending children and close once in a write transaction."""
         if self._unavailable:
@@ -1576,7 +1582,14 @@ class AgentRecordsStoreMixin:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            if self._close_loop_in_transaction(conn, handle, status, reason):
+            if self._close_loop_in_transaction(
+                conn,
+                handle,
+                status,
+                reason,
+                final_turn_id=final_turn_id,
+                final_compat_text=final_compat_text,
+            ):
                 self._trim_published_rows(
                     conn, handle.scope_key, 0, MAX_STORED_CONVERSATION_MESSAGES,
                 )
@@ -1587,9 +1600,76 @@ class AgentRecordsStoreMixin:
         finally:
             conn.close()
 
+    def _backfill_empty_turn_compat_text_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        handle: LoopHandle,
+        turn_id: str,
+        compat_text: str,
+    ) -> None:
+        """在关闭发布前的同一写事务内原子补齐纯表情末轮兼容文本与元数据不变量。"""
+        if not turn_id or not compat_text or self._loop_redacted(conn, handle):
+            return
+        turn_row = conn.execute(
+            """
+            SELECT t.message_row_id, t.parts_json, t.text_policy, m.content
+            FROM agent_turns AS t
+            JOIN conversation_messages AS m ON m.id = t.message_row_id
+            WHERE t.turn_id = ? AND t.loop_id = ?
+            """,
+            (turn_id, handle.loop_id),
+        ).fetchone()
+        if turn_row is None:
+            return
+        if turn_row["text_policy"] == "redacted" or (turn_row["content"] or ""):
+            return
+        old_parts_json = str(turn_row["parts_json"] or "")
+        version = AGENT_RECORD_VERSION
+        parts: list[dict[str, Any]] = []
+        if old_parts_json:
+            try:
+                parsed = json.loads(old_parts_json)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                version = parsed.get("version", AGENT_RECORD_VERSION)
+                raw_parts = parsed.get("parts")
+                if isinstance(raw_parts, list):
+                    parts = list(raw_parts)
+            elif isinstance(parsed, list):
+                parts = list(parsed)
+        if not any(isinstance(p, dict) and p.get("type") == "text_ref" for p in parts):
+            parts.append(
+                {"type": "text_ref", "start": 0, "end": len(compat_text), "origin": "model"}
+            )
+        new_parts_json = _dumps({"version": version, "parts": parts})
+        conn.execute(
+            "UPDATE conversation_messages SET content = ?"
+            " WHERE id = ? AND role = 'assistant' AND COALESCE(content, '') = ''",
+            (compat_text, int(turn_row["message_row_id"])),
+        )
+        conn.execute(
+            "UPDATE agent_turns SET parts_json = ?, output_status = ? WHERE turn_id = ?",
+            (new_parts_json, TurnOutputStatus.VISIBLE, turn_id),
+        )
+        delta_bytes = max(
+            0, _utf8_bytes(compat_text) + _utf8_bytes(new_parts_json) - _utf8_bytes(old_parts_json)
+        )
+        if delta_bytes:
+            conn.execute(
+                "UPDATE agent_loops SET record_bytes = record_bytes + ? WHERE loop_id = ?",
+                (delta_bytes, handle.loop_id),
+            )
+
     def _close_loop_in_transaction(
-        self, conn: sqlite3.Connection, handle: LoopHandle,
-        status: LoopStatus, reason: str | None,
+        self,
+        conn: sqlite3.Connection,
+        handle: LoopHandle,
+        status: LoopStatus,
+        reason: str | None,
+        *,
+        final_turn_id: str | None = None,
+        final_compat_text: str | None = None,
     ) -> bool:
         """Share terminal-state convergence with atomic session transitions."""
         row = conn.execute(
@@ -1600,6 +1680,10 @@ class AgentRecordsStoreMixin:
             return False
         if row["closed_at"] is not None:
             return False
+        if final_turn_id and final_compat_text:
+            self._backfill_empty_turn_compat_text_in_tx(
+                conn, handle, final_turn_id, final_compat_text
+            )
         # 收敛在途子项（§5.5）：未开始的交付 skipped、未落库回执 unknown、
         # 声明未启动的工具 not_executed、执行中未落结果的工具 indeterminate
         # （终止原因见 Loop terminal_reason）。

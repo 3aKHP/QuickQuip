@@ -69,6 +69,10 @@ AI 在对话中检索资料作答时，会自动隐藏冗长的参考来源长�
 | `/llm personas` | 列出可用人格 |
 | `/llm memory status` | 记忆注入与长期记忆概况 |
 | `/llm history status` | 查看本群群聊历史查询是否开启（详细玩法见[会话工具与群聊历史](llm-tool-discovery.md#5-群聊历史查询)） |
+| `/llm stickers [status]` | 查看本群表情包总开关、旁路自动采集、公共池继承与库内统计 |
+| `/stickers [list [页码]]` | 分页浏览本群已启用表情包列表 |
+| `/stickers info <标签>` | 查看指定表情包的画面描述、情绪、适用场景与使用次数（公共池加 `pub:` 前缀） |
+| `/stickers del <标签>` | 删除本群私有表情包（仅创建者或管理员可删；已停用条目仅全局管理员可删） |
 | `/llm recalled status` | 查看本群归档消费侧是否展示已撤回消息 |
 | `/llm effort status` | 思考档位概况：当前生效结果与来源说明（自动折算或未生效时会注明原因） |
 | `/llm mcp` | 外部工具（MCP）连接状态 |
@@ -162,6 +166,9 @@ AI 在对话中检索资料作答时，会自动隐藏冗长的参考来源长�
 | `/llm trigger at on / off` | 开关艾特触发（仅群聊有此命令） |
 | `/llm memory on / off` | 开关记忆注入 |
 | `/llm history on / off / reset` | 开启、关闭本群历史消息查询，或恢复跟随全局默认（开启后 AI 可按需只读搜索本群过往聊天记录） |
+| `/llm stickers on / off / reset` | 开启、关闭本群表情包能力，或恢复跟随全局默认 |
+| `/llm stickers auto on / off / reset` | 开启、关闭本群旁路自动采集表情包，或恢复跟随全局默认（仅群聊可用） |
+| `/llm stickers public on / off / reset` | 开启、关闭本群对全局公共表情池的继承，或恢复跟随全局默认 |
 | `/llm recalled on / off / reset` | 控制归档消费侧（历史查询、摘要、播报、词云、人物志、`/find`）是否展示已撤回消息；开启时显式标注 `[已撤回]`，关闭时隐藏；实时对话上下文在撤回时仍立即移除 |
 | `/llm effort <档位>`（`default` / `clear` 恢复跟随渠道配置） | 本群思考档位覆盖，六档：`low / medium / high / xhigh / max / ultra`；改完回复会告知实际生效档位（目标模型支持的档位较少时会自动折算，例如 `ultra` 落到 `max`）。未指定时使用模型自身默认档位；控制思考开销时可显式选择合适档位。切换后若回复报 400 等 4xx 错误，说明该渠道或模型不支持此档位，用 `default` 恢复即可 |
 | `/llm delivery intermediate / final / all <on / off / reset>` | 按群设置回复发送方式：`intermediate` 控制多轮工具调用期间是否先发送中间说明，`final` 控制是否把最终长回复按自然段拆成多条发送，`all` 同时设置这两项，默认两项均关闭；可用 `/llm delivery status`（或 `/llm delivery intermediate status`、`/llm delivery final status`）查看当前状态与全局默认 |

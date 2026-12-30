@@ -445,9 +445,31 @@ class TurnRecorder:
             status=ToolExecutionStatus.NOT_EXECUTED, skip_reason=reason,
         )
 
-    def close(self, status: LoopStatus, reason: str | None) -> None:
+    def close(
+        self,
+        status: LoopStatus,
+        reason: str | None,
+        *,
+        final_compat_text: str | None = None,
+    ) -> None:
         try:
-            self._store.close_loop(self._handle, status, reason or self._terminal_reason)
+            final_turn_id = (
+                self._final_turn_record.turn_id
+                if (final_compat_text and self._final_turn_record is not None)
+                else None
+            )
+            if final_turn_id and final_compat_text:
+                self._store.close_loop(
+                    self._handle,
+                    status,
+                    reason or self._terminal_reason,
+                    final_turn_id=final_turn_id,
+                    final_compat_text=final_compat_text,
+                )
+            else:
+                self._store.close_loop(
+                    self._handle, status, reason or self._terminal_reason
+                )
         except (LoopNotWritable, ScopeGenerationMismatch):
             logger.info(
                 "close_loop skipped for deleted or superseded loop=%s",

@@ -213,3 +213,195 @@ def test_sticky_delete_and_disabled_tombstone_permissions(tmp_path: Path):
         rec_web, actor_user_id="2001", actor_role=ActorRole.GROUP_OWNER
     )
     assert svc.can_delete_in_chat(rec_web, actor_user_id="9999", actor_role=ActorRole.GLOBAL_ADMIN)
+
+
+# ── 真实命令边界测试：/stickers 与 /llm stickers ──────────────────────────────
+
+
+class _FinishSignal(BaseException):
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
+class _HarnessCommand:
+    def __init__(self) -> None:
+        self.handler = None
+
+    def handle(self):
+        def deco(fn):
+            self.handler = fn
+            return fn
+
+        return deco
+
+    async def finish(self, message: str):
+        raise _FinishSignal(str(message))
+
+    async def send(self, message: str):
+        return None
+
+
+def _make_event(
+    text: str,
+    *,
+    user_id: int,
+    group_id: int | None = None,
+    sender_role: str = "member",
+):
+    return SimpleNamespace(
+        user_id=user_id,
+        group_id=group_id,
+        sender=SimpleNamespace(role=sender_role),
+        get_message=lambda: text,
+    )
+
+
+async def _run_cmd(cmd: _HarnessCommand, event) -> str:
+    try:
+        await cmd.handler(event)
+    except _FinishSignal as sig:
+        return sig.message
+    return ""
+
+
+async def test_stickers_and_llm_stickers_real_command_boundaries(tmp_path: Path, monkeypatch):
+    from quickquip.adapters.nonebot.command_parts import llm as llm_cmd_mod
+    from quickquip.adapters.nonebot.command_parts import stickers as stickers_cmd_mod
+    from quickquip.app import message_pipeline
+
+    store = StickerStore(tmp_path / "stickers.db", tmp_path / "stickers")
+    svc = StickerService(store)
+    cfg = StickersConfig(enabled=False, auto_collect_enabled=False, use_public_pool_default=True)
+    fake_llm_svc = SimpleNamespace(
+        config=SimpleNamespace(stickers=cfg),
+        build_chat_scope_key=lambda cid, ct="group": (
+            f"private:{cid}" if ct == "private" else str(cid)
+        ),
+    )
+
+    monkeypatch.setattr(message_pipeline, "sticker_service", svc)
+    monkeypatch.setattr(stickers_cmd_mod, "sticker_service", svc)
+    monkeypatch.setattr(stickers_cmd_mod, "_ensure_llm_bindings", lambda: None)
+    monkeypatch.setattr(stickers_cmd_mod, "get_llm_service", lambda: fake_llm_svc)
+    monkeypatch.setattr(llm_cmd_mod, "_ensure_llm_bindings", lambda: None)
+    monkeypatch.setattr(llm_cmd_mod, "get_llm_service", lambda: fake_llm_svc)
+
+    # 控制全局管理员判定：仅 9999 为全局管理员
+    monkeypatch.setattr(
+        "quickquip.common.admins.is_global_admin", lambda uid: str(uid) == "9999"
+    )
+    monkeypatch.setattr(
+        llm_cmd_mod, "_allow_global_management", lambda ev, command="": str(ev.user_id) == "9999"
+    )
+    monkeypatch.setattr(
+        llm_cmd_mod,
+        "_allow_scope_management",
+        lambda ev: str(ev.user_id) == "9999"
+        or getattr(getattr(ev, "sender", None), "role", "") in {"admin", "owner"},
+    )
+
+    cmds: dict[str, _HarnessCommand] = {}
+
+    def _on_command(name: str, **kwargs):
+        cmd = _HarnessCommand()
+        cmds[name] = cmd
+        return cmd
+
+    stickers_cmd_mod.register_stickers_commands(_on_command, _FakeMessage, _FakeSegment)
+    llm_cmd_mod.register_llm_commands(_on_command, _FakeMessage, _FakeSegment)
+
+    # 1. /llm stickers 权限矩阵（群聊 vs 私聊）
+    out_status = await _run_cmd(
+        cmds["llm"], _make_event("/llm stickers status", user_id=1001, group_id=100)
+    )
+    assert "总开关：关（继承全局）" in out_status
+
+    out_member_deny = await _run_cmd(
+        cmds["llm"], _make_event("/llm stickers on", user_id=1001, group_id=100)
+    )
+    assert "仅管理员" in out_member_deny
+
+    out_gadmin_on = await _run_cmd(
+        cmds["llm"],
+        _make_event("/llm stickers on", user_id=2001, group_id=100, sender_role="admin"),
+    )
+    assert "总开关：开（本会话覆写）" in out_gadmin_on
+    assert store.get_group_flags("100").enabled is True
+
+    out_gadmin_auto = await _run_cmd(
+        cmds["llm"],
+        _make_event("/llm stickers auto on", user_id=2001, group_id=100, sender_role="admin"),
+    )
+    assert "旁路自动采集：开（本会话覆写）" in out_gadmin_auto
+
+    # 私聊禁止 auto；非全局管理员禁止写开关；全局管理员允许写开关
+    out_priv_auto = await _run_cmd(
+        cmds["llm"], _make_event("/llm stickers auto on", user_id=9999, group_id=None)
+    )
+    assert "私聊不支持" in out_priv_auto
+
+    out_priv_deny = await _run_cmd(
+        cmds["llm"], _make_event("/llm stickers on", user_id=1001, group_id=None)
+    )
+    assert store.get_group_flags("private:1001").enabled is None
+    assert out_priv_deny
+
+    out_priv_global = await _run_cmd(
+        cmds["llm"], _make_event("/llm stickers on", user_id=9999, group_id=None)
+    )
+    assert "总开关：开（本会话覆写）" in out_priv_global
+    assert store.get_group_flags("private:9999").enabled is True
+
+    # 2. /stickers list / info / del 与粘滞位权限
+    svc.collect_from_bytes(
+        scope_key="100",
+        raw_bytes=_png_bytes((220, 40, 40)),
+        label="猫猫叹气",
+        desc="一只叹气的猫",
+        tags=["猫", "叹气"],
+        emotion="无奈",
+        use_when="无语时",
+        source_kind="tool",
+        owner_user_id="1001",
+        owner_role="member",
+    )
+    svc.collect_from_bytes(
+        scope_key="public",
+        raw_bytes=_png_bytes((40, 220, 40)),
+        label="公共图",
+        desc="公共表情",
+        tags=["公共"],
+        emotion="开心",
+        use_when="通用",
+        source_kind="admin_upload",
+    )
+
+    out_list = await _run_cmd(
+        cmds["stickers"], _make_event("/stickers list", user_id=1001, group_id=100)
+    )
+    assert "猫猫叹气" in out_list
+    assert "公共池 1 张" in out_list
+
+    out_info = await _run_cmd(
+        cmds["stickers"], _make_event("/stickers info pub:公共图", user_id=1001, group_id=100)
+    )
+    assert "公共表情" in out_info
+
+    out_del_pub = await _run_cmd(
+        cmds["stickers"], _make_event("/stickers del pub:公共图", user_id=9999, group_id=100)
+    )
+    assert "Web Admin" in out_del_pub
+
+    # 他人不可删，本人可删
+    out_del_other = await _run_cmd(
+        cmds["stickers"], _make_event("/stickers del 猫猫叹气", user_id=1002, group_id=100)
+    )
+    assert "权限不足" in out_del_other
+    assert store.get_by_label("100", "猫猫叹气") is not None
+
+    out_del_owner = await _run_cmd(
+        cmds["stickers"], _make_event("/stickers del 猫猫叹气", user_id=1001, group_id=100)
+    )
+    assert "已删除表情包：猫猫叹气" in out_del_owner
+    assert store.get_by_label("100", "猫猫叹气") is None

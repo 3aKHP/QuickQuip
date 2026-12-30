@@ -58,6 +58,7 @@ def test_register_commands_preserves_public_commands_without_duplicates():
         "defectify",
         "skill",
         "llm",
+        "stickers",
         "search",
         "draw",
         "tts",
