@@ -465,30 +465,39 @@ def _check_no_control_chars(value: str, path: str) -> None:
         reject(path, "字段包含非法控制字符")
 
 
-def _extract_env_ref_occurrences(value: Any, prefix: str = "") -> list[tuple[str, str]]:
-    """Collect location-aware (field_path, raw_expression) pairs for ${VAR}/${VAR:-default}."""
-    occurrences: list[tuple[str, str]] = []
+_PathSegment = tuple[str, str | int]
+_PathTuple = tuple[_PathSegment, ...]
+
+
+def _extract_env_ref_occurrences(
+    value: Any, prefix: _PathTuple = ()
+) -> list[tuple[_PathTuple, tuple[str, ...]]]:
+    """Collect typed-path (path_tuple, ordered_expressions) pairs for ${VAR}/${VAR:-default}."""
+    occurrences: list[tuple[_PathTuple, tuple[str, ...]]] = []
     if isinstance(value, str):
-        for match in _OCCURRENCE_REFERENCE.finditer(value):
-            occurrences.append((prefix, match.group(0)))
+        matches = tuple(match.group(0) for match in _OCCURRENCE_REFERENCE.finditer(value))
+        if matches:
+            occurrences.append((prefix, matches))
     elif isinstance(value, list):
         for idx, elem in enumerate(value):
-            occurrences.extend(_extract_env_ref_occurrences(elem, f"{prefix}[{idx}]"))
+            occurrences.extend(
+                _extract_env_ref_occurrences(elem, (*prefix, ("index", idx)))
+            )
     elif isinstance(value, dict):
         for key in sorted(value.keys(), key=str):
-            child_prefix = f"{prefix}.{key}" if prefix else str(key)
-            occurrences.extend(_extract_env_ref_occurrences(value[key], child_prefix))
+            occurrences.extend(
+                _extract_env_ref_occurrences(value[key], (*prefix, ("key", str(key))))
+            )
     return occurrences
 
 
 def _check_no_blocked_env_refs(value: Any, path: str) -> None:
-    from quickquip.environment.store import ADMIN_ONLY_SECRETS, BLOCKED_NAMES
+    from quickquip.environment.store import ADMIN_ONLY_SECRETS, is_blocked_variable
 
-    forbidden = ADMIN_ONLY_SECRETS | BLOCKED_NAMES
     if isinstance(value, str):
         for match in _OCCURRENCE_REFERENCE.finditer(value):
             ref = match.group(1)
-            if ref.upper() in forbidden:
+            if ref.upper() in ADMIN_ONLY_SECRETS or is_blocked_variable(ref):
                 reject(path, f"MCP 配置禁止引用受保护系统变量 {ref}")
     elif isinstance(value, list):
         for idx, elem in enumerate(value):
@@ -507,37 +516,84 @@ def _expand_mcp_server_for_runtime(server: dict) -> dict:
     return expanded
 
 
-def _effective_provider_style_env_refs(provider: dict, doc: dict | None) -> list[tuple[str, str]]:
-    """Collect location-aware env refs bound to this provider or its models via style_profiles."""
-    if not isinstance(doc, dict):
-        return []
-    styles = doc.get("style_profiles")
+def _effective_provider_env_refs(
+    provider: dict, doc: dict | None
+) -> list[tuple[_PathTuple, tuple[str, ...]]]:
+    """Collect typed-path env refs for provider params, per-model effective params, and styles.
+
+    Keying per-model parameters and inherited-or-overridden style profiles by stable
+    `model["model"]` identity ensures swapping model names or removing a model's plain
+    style override (activating an inherited provider style containing ${ENV}) is detected.
+    """
+    styles = doc.get("style_profiles") if isinstance(doc, dict) else None
     if not isinstance(styles, dict):
-        return []
-    refs: list[tuple[str, str]] = []
-    params = provider.get("parameters")
-    if isinstance(params, dict):
-        p_style = str(params.get("style_profile") or "").strip()
-        if p_style and p_style in styles:
+        styles = {}
+    refs: list[tuple[_PathTuple, tuple[str, ...]]] = []
+
+    raw_p_params = provider.get("parameters")
+    p_params = raw_p_params if isinstance(raw_p_params, dict) else {}
+    refs.extend(
+        _extract_env_ref_occurrences(raw_p_params, (("section", "provider_parameters"),))
+    )
+    p_style = str(p_params.get("style_profile") or "").strip()
+    if p_style and p_style in styles:
+        refs.extend(
+            _extract_env_ref_occurrences(
+                styles[p_style],
+                (("section", "provider_style_profile"), ("style_profile", p_style)),
+            )
+        )
+
+    for idx, model_entry in enumerate(provider.get("models") or []):
+        if not isinstance(model_entry, dict):
             refs.extend(
                 _extract_env_ref_occurrences(
-                    styles[p_style], f"style_profile[{p_style}]"
+                    model_entry, (("section", "model_raw"), ("index", idx))
                 )
             )
-    for model_entry in provider.get("models") or []:
-        if not isinstance(model_entry, dict):
             continue
         model_id = str(model_entry.get("model") or "")
-        m_params = model_entry.get("parameters")
-        if isinstance(m_params, dict):
-            m_style = str(m_params.get("style_profile") or "").strip()
-            if m_style and m_style in styles:
-                refs.extend(
-                    _extract_env_ref_occurrences(
-                        styles[m_style], f"models[{model_id}].style_profile[{m_style}]"
-                    )
+        model_prefix: _PathTuple = (("section", "model"), ("model", model_id))
+        # Capture any non-parameter fields carrying env refs under the stable model identity.
+        for key in sorted(model_entry.keys(), key=str):
+            if key == "parameters":
+                continue
+            refs.extend(
+                _extract_env_ref_occurrences(
+                    model_entry[key], (*model_prefix, ("field", str(key)))
                 )
-    return sorted(refs)
+            )
+        raw_m_params = model_entry.get("parameters")
+        m_params = raw_m_params if isinstance(raw_m_params, dict) else {}
+        # Compute effective parameter map for this model (provider defaults + non-None overrides).
+        effective_params: dict[str, Any] = {
+            k: v for k, v in p_params.items() if v is not None
+        }
+        for k, v in m_params.items():
+            if v is not None:
+                effective_params[k] = v
+        refs.extend(
+            _extract_env_ref_occurrences(
+                effective_params, (*model_prefix, ("section", "effective_parameters"))
+            )
+        )
+        # Resolve effective style_profile (model override or inherited provider style).
+        raw_m_style = m_params.get("style_profile")
+        effective_style = (
+            p_style if raw_m_style is None else str(raw_m_style).strip()
+        )
+        if effective_style and effective_style in styles:
+            refs.extend(
+                _extract_env_ref_occurrences(
+                    styles[effective_style],
+                    (
+                        *model_prefix,
+                        ("section", "effective_style_profile"),
+                        ("style_profile", effective_style),
+                    ),
+                )
+            )
+    return sorted(refs, key=lambda item: item[0])
 
 
 def provider_credential_delivery_fingerprint(
@@ -561,12 +617,8 @@ def provider_credential_delivery_fingerprint(
         fp["_api_key_transport"] = getattr(proto_fp, "api_key_transport", None)
     except Exception:
         fp["_api_key_transport"] = None
-    # Capture location-aware ${VAR}/${VAR:-default} refs across parameters, models, style_profiles.
-    fp["_param_env_refs"] = sorted(
-        _extract_env_ref_occurrences(provider.get("parameters"), "parameters")
-        + _extract_env_ref_occurrences(provider.get("models"), "models")
-        + _effective_provider_style_env_refs(provider, doc)
-    )
+    # Capture typed-path ${VAR}/${VAR:-default} refs across parameters, effective models, styles.
+    fp["_param_env_refs"] = _effective_provider_env_refs(provider, doc)
     return fp
 
 
@@ -589,8 +641,10 @@ def document_touches_sensitive_diff(before_doc: dict, after_doc: dict) -> bool:
     if before_mcp != after_mcp:
         return True
     if _extract_env_ref_occurrences(
-        before_doc.get("style_profiles"), "style_profiles"
-    ) != _extract_env_ref_occurrences(after_doc.get("style_profiles"), "style_profiles"):
+        before_doc.get("style_profiles"), (("section", "style_profiles"),)
+    ) != _extract_env_ref_occurrences(
+        after_doc.get("style_profiles"), (("section", "style_profiles"),)
+    ):
         return True
     before_providers = {
         p["id"]: provider_credential_delivery_fingerprint(p, before_doc)

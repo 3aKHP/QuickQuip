@@ -285,7 +285,7 @@ def test_compose_validates_pythonpath_mount_and_pauses_restarting(tmp_path):
     (tmp_path / ".env").write_text("PORT=5000\n", encoding="utf-8")
     (tmp_path / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
     controller = Compose(tmp_path)
-    controller.runner = lambda *args: "sha256:img\n"
+    controller.runner = lambda *args: "sha256:" + "1" * 64 + "\n"
 
     bad_data_def = {
         "services": {
@@ -429,7 +429,7 @@ def test_compose_call_passes_root_user_when_sync_uid_present(tmp_path):
     controller = Compose(tmp_path)
     controller.description["uid"] = 1000
     controller.description["gid"] = 1000
-    controller.helper_image = "sha256:helper"
+    controller.helper_image = "sha256:" + "2" * 64
     captured = []
 
     def fake_runner(command, environment, cwd, payload):

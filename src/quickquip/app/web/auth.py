@@ -26,7 +26,11 @@ from quickquip.app.web.auth_credentials import (
     resolve_step_up_status,
 )
 from quickquip.app.web.client_ip import get_client_ip, is_trusted_proxy_request
-from quickquip.app.web.session_store import SessionStoreBusyError, WebAdminSessionStore
+from quickquip.app.web.session_store import (
+    SessionStoreBusyError,
+    SessionStoreUnavailableError,
+    WebAdminSessionStore,
+)
 from quickquip.app.web.settings import (
     get_web_admin_cookie_secure_mode,
     get_web_admin_password,
@@ -523,8 +527,10 @@ def _build_auth_payload(
     now: datetime,
     include_ok: bool = False,
 ) -> dict[str, Any]:
+    session_ref = str(session.get("session_ref") or "")
     payload: dict[str, Any] = {
         "authenticated": True,
+        "session_ref": session_ref,
         "expires_at": _format_dt(expires_at),
         "sudo": evaluate_session_sudo(
             session, status=status, now=now, session_expires_at=expires_at
@@ -566,8 +572,8 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
     try:
         store.maybe_purge_expired(interval_seconds=300.0)
         session = store.get_session_readonly(session_id)
-    except sqlite3.Error as exc:
-        logger.warning("Session store contention during session lookup: %s", exc)
+    except (sqlite3.Error, SessionStoreUnavailableError, SessionStoreBusyError) as exc:
+        logger.warning("Session store unavailable during session lookup: %s", exc)
         raise WebAdminAuthError(
             503,
             "step_up_unavailable",
@@ -579,7 +585,7 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
     if not _session_fingerprint_matches(session):
         try:
             store.delete_session(session_id)
-        except sqlite3.Error:
+        except (sqlite3.Error, SessionStoreUnavailableError, SessionStoreBusyError):
             pass
         raise WebAdminAuthError(401, "unauthorized", "session invalid, please login again")
 
@@ -590,7 +596,7 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
     except (KeyError, ValueError):
         try:
             store.delete_session(session_id)
-        except sqlite3.Error:
+        except (sqlite3.Error, SessionStoreUnavailableError, SessionStoreBusyError):
             pass
         raise WebAdminAuthError(
             401, "unauthorized", "session invalid, please login again"
@@ -598,14 +604,14 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
     if stored_expires_at <= now:
         try:
             store.delete_session(session_id)
-        except sqlite3.Error:
+        except (sqlite3.Error, SessionStoreUnavailableError, SessionStoreBusyError):
             pass
         raise WebAdminAuthError(401, "unauthorized", "session expired, please login again")
     absolute_deadline = created_at + _session_max_age()
     if absolute_deadline <= now:
         try:
             store.delete_session(session_id)
-        except sqlite3.Error:
+        except (sqlite3.Error, SessionStoreUnavailableError, SessionStoreBusyError):
             pass
         raise WebAdminAuthError(401, "unauthorized", "session expired, please login again")
 
@@ -617,8 +623,8 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
             min_interval_seconds=60.0,
             last_seen_at=session.get("last_seen_at"),
         )
-    except sqlite3.Error as exc:
-        logger.warning("Session store contention during session touch: %s", exc)
+    except (sqlite3.Error, SessionStoreUnavailableError, SessionStoreBusyError) as exc:
+        logger.warning("Session store unavailable during session touch: %s", exc)
         raise WebAdminAuthError(
             503,
             "step_up_unavailable",
@@ -647,16 +653,16 @@ def _reload_live_session_for_sudo(
 ) -> tuple[dict[str, Any], datetime | None]:
     """Re-read the active session from SQLite so lock waits cannot reuse revoked/expired sudo."""
     session_id = getattr(request.state, "admin_session_id", None)
-    if not session_id:
+    if not isinstance(session_id, str) or not session_id:
         active_session = getattr(request.state, "admin_session", None)
-        if active_session is None:
+        if not isinstance(active_session, dict):
             raise WebAdminAuthError(401, "unauthorized", "admin login required")
         return active_session, getattr(request.state, "admin_session_expires_at", None)
     store = _session_store()
     try:
         live = store.get_session_readonly(str(session_id))
-    except sqlite3.Error as exc:
-        logger.warning("Session store contention during live sudo check: %s", exc)
+    except (sqlite3.Error, SessionStoreUnavailableError, SessionStoreBusyError) as exc:
+        logger.warning("Session store unavailable during live sudo check: %s", exc)
         raise WebAdminAuthError(
             503,
             "step_up_unavailable",
@@ -689,6 +695,12 @@ def ensure_sudo_or_raise(
     fresh: bool = False,
 ) -> None:
     """Enforce Sudo elevation when step-up is enabled; fail closed when unavailable."""
+    active_session: dict[str, Any] | None = session
+    expires_at: datetime | None = getattr(request.state, "admin_session_expires_at", None)
+    raw_session_id = getattr(request.state, "admin_session_id", None)
+    if fresh and active_session is None and isinstance(raw_session_id, str) and raw_session_id:
+        # Always revalidate live session in SQLite after lock waits, including compat mode.
+        active_session, expires_at = _reload_live_session_for_sudo(request)
     resolved_status = status if status is not None else get_step_up_status()
     if resolved_status.state in {"uninitialized", "disabled"}:
         return
@@ -705,15 +717,14 @@ def ensure_sudo_or_raise(
             "Step-up authentication credentials are unavailable; check host configuration",
             step_up=resolved_status.to_public_dict(),
         )
-    if fresh and session is None:
-        active_session, expires_at = _reload_live_session_for_sudo(request)
-    else:
-        active_session = (
-            session if session is not None else getattr(request.state, "admin_session", None)
-        )
-        if active_session is None:
-            raise WebAdminAuthError(401, "unauthorized", "admin login required")
-        expires_at = getattr(request.state, "admin_session_expires_at", None)
+    if active_session is None:
+        if fresh:
+            active_session, expires_at = _reload_live_session_for_sudo(request)
+        else:
+            active_session = getattr(request.state, "admin_session", None)
+            if active_session is None:
+                raise WebAdminAuthError(401, "unauthorized", "admin login required")
+            expires_at = getattr(request.state, "admin_session_expires_at", None)
     sudo_state = evaluate_session_sudo(
         active_session,
         status=resolved_status,
@@ -889,7 +900,12 @@ def login(body: LoginBody, request: Request, response: Response):
                         password_fingerprint=pw_fp,
                         existing_session_id=existing_session_id,
                     )
-            except (SessionStoreBusyError, FileLockTimeout):
+            except (
+                SessionStoreBusyError,
+                SessionStoreUnavailableError,
+                sqlite3.Error,
+                FileLockTimeout,
+            ):
                 raise WebAdminAuthError(
                     503,
                     "step_up_unavailable",
@@ -990,17 +1006,24 @@ def login(body: LoginBody, request: Request, response: Response):
                 include_ok=True,
             )
 
-    if existing_session_id:
-        store.delete_session(existing_session_id)
-
     now = _utc_now()
     expires_at = now + min(_session_ttl(), _session_max_age())
-    session = store.create_session(
-        expires_at=_format_dt(expires_at),
-        client_ip=client_ip,
-        user_agent=request.headers.get("user-agent", ""),
-        password_fingerprint=pw_fp,
-    )
+    try:
+        if existing_session_id:
+            store.delete_session(existing_session_id)
+        session = store.create_session(
+            expires_at=_format_dt(expires_at),
+            client_ip=client_ip,
+            user_agent=request.headers.get("user-agent", ""),
+            password_fingerprint=pw_fp,
+        )
+    except (sqlite3.Error, SessionStoreUnavailableError, SessionStoreBusyError) as exc:
+        logger.warning("Session store unavailable during login: %s", exc)
+        raise WebAdminAuthError(
+            503,
+            "step_up_unavailable",
+            "Session store temporarily unavailable; please retry",
+        ) from None
     _set_session_cookie(
         response,
         request,
@@ -1096,7 +1119,12 @@ def elevate_sudo(
                 session_max_age=_session_max_age(),
                 sudo_ttl=_sudo_ttl(),
             )
-    except (SessionStoreBusyError, FileLockTimeout):
+    except (
+        SessionStoreBusyError,
+        SessionStoreUnavailableError,
+        sqlite3.Error,
+        FileLockTimeout,
+    ):
         raise WebAdminAuthError(
             503,
             "step_up_unavailable",
@@ -1205,8 +1233,8 @@ def revoke_sudo(
     if session_id:
         try:
             _session_store().revoke_session_sudo(session_id)
-        except sqlite3.Error as exc:
-            logger.warning("Session store contention during sudo revoke: %s", exc)
+        except (sqlite3.Error, SessionStoreUnavailableError, SessionStoreBusyError) as exc:
+            logger.warning("Session store unavailable during sudo revoke: %s", exc)
             raise WebAdminAuthError(
                 503,
                 "step_up_unavailable",
@@ -1242,6 +1270,14 @@ def logout(request: Request, response: Response):
     _enforce_same_origin(request)
     session_id = request.cookies.get(COOKIE_NAME, "").strip()
     if session_id:
-        _session_store().delete_session(session_id)
+        try:
+            _session_store().delete_session(session_id)
+        except (sqlite3.Error, SessionStoreUnavailableError, SessionStoreBusyError) as exc:
+            logger.warning("Session store unavailable during logout: %s", exc)
+            raise WebAdminAuthError(
+                503,
+                "step_up_unavailable",
+                "Session store temporarily unavailable; please retry",
+            ) from None
     _clear_session_cookie(response, request)
     return {"ok": True}

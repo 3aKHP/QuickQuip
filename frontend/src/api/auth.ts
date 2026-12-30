@@ -23,6 +23,7 @@ export interface AuthOptionsResponse {
 export interface AuthStateResponse {
   ok?: boolean
   authenticated: boolean
+  session_ref?: string | null
   expires_at?: number | string | null
   sudo?: SudoStatus
   step_up?: StepUpStatus

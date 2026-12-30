@@ -23,6 +23,7 @@ export interface RequestOptions extends RequestInit {
 
 export interface RequestGuardEpochs {
   sessionEpoch: number
+  sessionRef: string | null
   navigationEpoch: number
   sudoGrantEpoch: number
   sensitiveLossEpoch: number
@@ -89,10 +90,18 @@ function readGuardEpochs(): RequestGuardEpochs {
   if (requestGuardEpochsGetter) return requestGuardEpochsGetter()
   return {
     sessionEpoch: 0,
+    sessionRef: null,
     navigationEpoch: 0,
     sudoGrantEpoch: sudoEpochGetter?.() ?? 0,
     sensitiveLossEpoch: 0,
   }
+}
+
+function isSameSession(start: RequestGuardEpochs, current: RequestGuardEpochs): boolean {
+  return (
+    current.sessionEpoch === start.sessionEpoch
+    && current.sessionRef === start.sessionRef
+  )
 }
 
 function formatErrorDetail(detail: unknown): string {
@@ -160,7 +169,7 @@ function buildAttemptSignal(callerSignal?: AbortSignal | null, timeoutMs?: numbe
 
 async function parseErrorResponse(
   res: Response,
-  opts: { skipUnauthorizedHandler?: boolean; startSessionEpoch: number },
+  opts: { skipUnauthorizedHandler?: boolean; startEpochs: RequestGuardEpochs },
 ): Promise<never> {
   const text = await res.text()
   let data: unknown
@@ -183,7 +192,7 @@ async function parseErrorResponse(
   if (res.status === 401) {
     const isSessionInvalid = !code || !NON_SESSION_401_CODES.has(code)
     if (isSessionInvalid) {
-      const sameSession = readGuardEpochs().sessionEpoch === opts.startSessionEpoch
+      const sameSession = isSameSession(opts.startEpochs, readGuardEpochs())
       if (!opts.skipUnauthorizedHandler && sameSession) {
         notifyUnauthorized()
       }
@@ -218,7 +227,11 @@ async function parseErrorResponse(
   err.code = code
   err.retryAfter = retryAfter
   err.data = data
-  if (res.status === 503 && code === 'step_up_unavailable') {
+  if (
+    res.status === 503
+    && code === 'step_up_unavailable'
+    && isSameSession(opts.startEpochs, readGuardEpochs())
+  ) {
     stepUpUnavailableHandler?.()
   }
   throw err
@@ -226,7 +239,7 @@ async function parseErrorResponse(
 
 async function parseResponse(
   res: Response,
-  opts: { skipUnauthorizedHandler?: boolean; startSessionEpoch: number },
+  opts: { skipUnauthorizedHandler?: boolean; startEpochs: RequestGuardEpochs },
 ) {
   if (!res.ok) {
     return parseErrorResponse(res, opts)
@@ -301,14 +314,14 @@ async function runAuthenticatedRequest<T>(
     if (!res.ok) {
       await parseErrorResponse(res, {
         skipUnauthorizedHandler,
-        startSessionEpoch: startEpochs.sessionEpoch,
+        startEpochs,
       })
     }
     const parsed = await parseSuccess(res)
     if (
       requireSensitiveAuth
       && (readGuardEpochs().sensitiveLossEpoch !== attemptLossEpoch
-        || readGuardEpochs().sessionEpoch !== startEpochs.sessionEpoch)
+        || !isSameSession(startEpochs, readGuardEpochs()))
     ) {
       const staleErr = new ApiError('403 Sudo authorization invalidated', 403)
       staleErr.code = 'sudo_authorization_invalidated'
@@ -336,10 +349,10 @@ async function runAuthenticatedRequest<T>(
         }
         const beforeElevateEpochs = readGuardEpochs()
         if (
-          beforeElevateEpochs.sessionEpoch !== startEpochs.sessionEpoch
+          !isSameSession(startEpochs, beforeElevateEpochs)
           || beforeElevateEpochs.navigationEpoch !== startEpochs.navigationEpoch
         ) {
-          // 会话切换或页面导航后迟到的 403 绝不弹窗，也不跨会话重放
+          // 会话切换（含跨标签页替换）或页面导航后迟到的 403 绝不弹窗，也不跨会话重放
           throw err
         }
         const elevated = await sudoRequiredHandler!(callerSignal ?? undefined, {
@@ -354,7 +367,7 @@ async function runAuthenticatedRequest<T>(
         }
         const beforeReplayEpochs = readGuardEpochs()
         if (
-          beforeReplayEpochs.sessionEpoch !== startEpochs.sessionEpoch
+          !isSameSession(startEpochs, beforeReplayEpochs)
           || beforeReplayEpochs.navigationEpoch !== startEpochs.navigationEpoch
         ) {
           throw buildAbortError(callerSignal ?? undefined)
@@ -367,8 +380,9 @@ async function runAuthenticatedRequest<T>(
             replayErr instanceof ApiError
             && replayErr.status === 403
             && replayErr.code === 'sudo_required'
+            && isSameSession(startEpochs, readGuardEpochs())
           ) {
-            // 重放仍返回 403（例如代次刚被轮换）：同步清理本地 Sudo 态与敏感缓存，但不再二次重放
+            // 重放仍返回 403（例如代次刚被轮换）：仅在同一会话内清理本地 Sudo 态与敏感缓存
             sudoLostHandler?.(replayErr.data)
           }
           throw replayErr
@@ -397,7 +411,7 @@ export async function request<T = any>(path: string, options: RequestOptions = {
   return runAuthenticatedRequest<T>(path, options, async (res) => {
     const parsed = await parseResponse(res, {
       skipUnauthorizedHandler: options.skipUnauthorizedHandler,
-      startSessionEpoch: readGuardEpochs().sessionEpoch,
+      startEpochs: readGuardEpochs(),
     })
     return parsed as T
   })

@@ -104,7 +104,8 @@ def test_invalid_compose_is_a_domain_error_before_service_mutation(tmp_path, mon
 def test_recovery_helper_uses_recorded_image_without_loading_live_compose(tmp_path):
     controller = project(tmp_path)
     (tmp_path / "docker-compose.yml").unlink()
-    controller.bind({"helper_image": "sha256:recorded", "project": "original"})
+    recorded_id = "sha256:" + "a" * 64
+    controller.bind({"helper_image": recorded_id, "project": "original"})
     calls = []
 
     def docker(command, environment, cwd, payload):
@@ -114,7 +115,8 @@ def test_recovery_helper_uses_recorded_image_without_loading_live_compose(tmp_pa
     controller.runner = docker
     assert controller.call("inspect", {"operation": "synthetic"}) == {"phase": "writing"}
     assert calls[0][:3] == ["docker", "run", "--rm"]
-    assert "sha256:recorded" in calls[0]
+    assert "--pull=never" in calls[0]
+    assert recorded_id in calls[0]
     assert "compose" not in calls[0]
 
 

@@ -312,6 +312,7 @@ class ConfigService:
         expected_revision=None,
         note=None,
         auth_ctx: AuthorizationContext | None = None,
+        always_require_sudo: bool = False,
     ):
         note = _clean_note(note)
         if not isinstance(request_id, str) or not request_id or len(request_id) > 128:
@@ -336,41 +337,47 @@ class ConfigService:
             if expected_revision is not None and revision != expected_revision:
                 raise ConfigError("revision_conflict", "Draft changed before operation enqueue")
             validate_document(document, config_dir=self.config_dir)
+            requires_sudo = False
             if kind == "probe":
                 provider = next((p for p in document["providers"]
                                  if p["id"] == payload["provider_id"]), None)
                 if not provider or not any(m["model"] == payload["model"]
                                            for m in provider["models"]):
                     raise ConfigError("invalid_reference", "Unknown probe target", "model")
-                if source != "published" and auth_ctx is not None and not auth_ctx.sudo_active:
-                    published_doc = self.read("published")["document"]
-                    published_provider = next(
-                        (
-                            p
-                            for p in published_doc.get("providers", [])
-                            if p["id"] == payload["provider_id"]
-                        ),
-                        None,
-                    )
-                    if provider_touches_credential_delivery(
-                        published_provider,
-                        provider,
-                        before_doc=published_doc,
-                        after_doc=document,
-                    ):
-                        auth_ctx.require_sudo()
+                if auth_ctx is not None and not auth_ctx.sudo_active:
+                    if always_require_sudo:
+                        requires_sudo = True
+                    elif source != "published":
+                        published_doc = self.read("published")["document"]
+                        published_provider = next(
+                            (
+                                p
+                                for p in published_doc.get("providers", [])
+                                if p["id"] == payload["provider_id"]
+                            ),
+                            None,
+                        )
+                        if provider_touches_credential_delivery(
+                            published_provider,
+                            provider,
+                            before_doc=published_doc,
+                            after_doc=document,
+                        ):
+                            requires_sudo = True
             elif kind == "apply" and auth_ctx is not None and not auth_ctx.sudo_active:
                 published_doc = self.read("published")["document"]
-                if document_touches_sensitive_diff(published_doc, document):
-                    auth_ctx.require_sudo()
+                if always_require_sudo or document_touches_sensitive_diff(published_doc, document):
+                    requires_sudo = True
+            if requires_sudo and auth_ctx is not None:
+                auth_ctx.require_sudo()
             now = time.time()
             with self.store.connect(write=True) as conn:
                 if source == "draft":
                     self._check_revision(conn, revision)
+                if requires_sudo and auth_ctx is not None:
+                    auth_ctx.require_sudo()
                 conn.execute("INSERT OR IGNORE INTO config_snapshots VALUES(?,?,?)",
                              (revision, dumps(document), now))
-                if note is not None:
-                    _set_note(conn, revision, note)
             with self.execution.connect(write=True) as conn:
                 if kind == "apply" and conn.execute(
                     "SELECT 1 FROM config_operations WHERE kind='apply' "
@@ -391,6 +398,10 @@ class ConfigService:
                             "queue_full",
                             f"Too many pending probe operations ({pending_probes})",
                         )
+                if requires_sudo and auth_ctx is not None:
+                    # Revalidate live session + sudo inside the final write transaction
+                    # immediately before committing the enqueued operation.
+                    auth_ctx.require_sudo()
                 conn.execute("INSERT OR IGNORE INTO execution_snapshots VALUES(?,?,?)",
                              (revision, dumps(document), now))
                 pinned = conn.execute(
@@ -408,6 +419,9 @@ class ConfigService:
                     "VALUES(?,?,?,?, 'queued','queued',?,?,?)",
                     (identifier, request_id, kind, revision, dumps(payload), now, now),
                 )
+            if note is not None:
+                with self.store.connect(write=True) as conn:
+                    _set_note(conn, revision, note)
             return self.tasks.get(identifier)
 
     def read_execution(self, revision):
@@ -462,6 +476,7 @@ class ConfigService:
         payload=None,
         *,
         auth_ctx: AuthorizationContext | None = None,
+        always_require_sudo: bool = False,
     ):
         if source not in ("draft", "published"):
             try:
@@ -476,6 +491,7 @@ class ConfigService:
             request_id,
             {**(payload or {}), "provider_id": provider_id, "model": model, "source": source},
             auth_ctx=auth_ctx,
+            always_require_sudo=always_require_sudo,
         )
 
     def publish(self, operation_id, token, before_publish=None, boot_id=None):

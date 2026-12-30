@@ -14,7 +14,7 @@ from quickquip.configuration.errors import ConfigError
 _CONTROL_CHARS = ("\x00", "\r", "\n")
 _SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _SAFE_RELEASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_SAFE_IMAGE_ID_RE = re.compile(r"^sha256:[A-Za-z0-9_.-]{4,128}$")
+_SAFE_IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def _validate_mount_target(target) -> str:
@@ -342,27 +342,41 @@ class Compose:
         if self.helper_image is None:
             definition = definition or json.loads(self.run(["config", "--format", "json"]))
             service = definition["services"]["web-admin"]
-            image = service["image"]
-            self.helper_pythonpath = service.get("environment", {}).get("PYTHONPATH")
-            paths = (self.helper_pythonpath or "").split(":")
+            image = service.get("image")
+            if (
+                not isinstance(image, str)
+                or not image.strip()
+                or image.startswith("-")
+                or any(ch in image for ch in _CONTROL_CHARS)
+            ):
+                raise ConfigError("invalid_compose", "Compose web-admin image is invalid")
+            raw_pythonpath = service.get("environment", {}).get("PYTHONPATH")
+            paths = _validate_pythonpath_entries(raw_pythonpath)
             mounts = []
             for volume in service.get("volumes", []):
                 if volume["type"] != "bind":
                     continue
+                target = _validate_mount_target(volume.get("target"))
                 if not any(
-                    path == volume["target"] or path.startswith(volume["target"].rstrip("/") + "/")
+                    path == target or path.startswith(target.rstrip("/") + "/")
                     for path in paths
                 ):
                     continue
                 validated_source = self._validate_helper_mount(volume["source"])
-                mounts.append({"source": validated_source, "target": volume["target"]})
-            self.helper_mounts = mounts
-            self.helper_image = self.runner(
+                mounts.append({"source": validated_source, "target": target})
+            inspected_id = self.runner(
                 ["docker", "image", "inspect", image, "--format", "{{.Id}}"],
                 {},
                 str(self.root),
                 None,
             ).strip()
+            if not _SAFE_IMAGE_ID_RE.fullmatch(inspected_id):
+                raise ConfigError(
+                    "invalid_compose", "Inspected helper image is not a canonical sha256 image ID"
+                )
+            self.helper_pythonpath = raw_pythonpath
+            self.helper_mounts = mounts
+            self.helper_image = inspected_id
         return self.helper_image
 
     def run(self, arguments, *, payload=None):
@@ -609,6 +623,10 @@ else:
                 f"QUICKQUIP_SYNC_GID={self.description['gid']}",
             ]
         image = self.image()
+        if not isinstance(image, str) or not _SAFE_IMAGE_ID_RE.fullmatch(image):
+            raise ConfigError(
+                "invalid_compose", "Helper image must be a canonical sha256 image ID"
+            )
         pythonpath_entries = _validate_pythonpath_entries(self.helper_pythonpath)
         validated_mounts = self._validate_helper_mounts(
             self.helper_mounts,
@@ -626,6 +644,7 @@ else:
                 "docker",
                 "run",
                 "--rm",
+                "--pull=never",
                 "-i",
                 "--network",
                 "none",
