@@ -242,6 +242,7 @@ class Installation:
                             "qqsync-" + operation,
                             stopped,
                             environment=environment,
+                            include_candidate_skills=bool(record.get("deployment")),
                         )
                 record["phase"] = "installed"
                 self.save(record)

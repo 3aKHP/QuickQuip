@@ -264,10 +264,25 @@ def test_readonly_write_failures_exposed_while_reads_still_succeed(tmp_path: Pat
     # Subsecond precision must be present in updated_at (Astra R6 S4)
     assert "." in (persisted_init_fail["updated_at"] or "")
     # Secondary process (Web Admin) constructing ChatArchive(corrupt_db) without
-    # enable_status_reporting() must not clobber Bot's persisted status file.
+    # enable_status_reporting() must not clobber Bot's persisted status file, AND once the
+    # DB recovers, Web Admin stats() must retry init and return available=True without
+    # touching the Bot's status file (Astra R7 S2).
     orig_raw = corrupt_status.read_text(encoding="utf-8")
-    _web_archive = ChatArchive(corrupt_db)
+    web_archive = ChatArchive(corrupt_db)
+    assert web_archive._unavailable is True
     assert corrupt_status.read_text(encoding="utf-8") == orig_raw
+    corrupt_db.unlink()
+    healthy_bot = ChatArchive(corrupt_db, status_path=corrupt_status)
+    assert healthy_bot.record_result("10001", "张三", "恢复消息", message_id="m-rec") is (
+        RecordResult.INSERTED
+    )
+    bot_recovered_raw = corrupt_status.read_text(encoding="utf-8")
+    clock[0] += 120.0
+    web_stats = web_archive.stats()
+    assert web_stats["available"] is True
+    assert web_stats["write_degraded"] is False
+    assert web_stats["messages"] == 1
+    assert corrupt_status.read_text(encoding="utf-8") == bot_recovered_raw
 
 
 def test_status_file_write_oserror_is_fail_soft(tmp_path: Path, monkeypatch):

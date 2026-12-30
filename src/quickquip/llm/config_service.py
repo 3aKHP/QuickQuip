@@ -607,6 +607,7 @@ class ConfigService:
         *,
         environment=None,
         allow_legacy_published: bool = False,
+        include_candidate_skills: bool = False,
     ):
         """Publish a validated deployment while holding the Bot lifetime lock."""
         from quickquip.llm.config_deployment import publish_offline
@@ -618,6 +619,7 @@ class ConfigService:
             stopped,
             environment=environment,
             allow_legacy_published=allow_legacy_published,
+            include_candidate_skills=include_candidate_skills,
         )
 
     def probe(

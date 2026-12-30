@@ -707,7 +707,12 @@ print(buf.getvalue().strip())
     _create_sqlite_db(corrupt_data / "llm.db", wal=True)
     valid_bytes = (corrupt_data / "llm.db").read_bytes()
     corrupt_data.chmod(0o755)
-    for bad_header in (b"corrupted header bytes", valid_bytes[:20], valid_bytes[:64]):
+    for bad_header in (
+        b"corrupted header bytes",
+        valid_bytes[:20],
+        valid_bytes[:64],
+        valid_bytes[:100],
+    ):
         (corrupt_data / "chat_archive.db").write_bytes(bad_header)
         out_corrupt = _run_storage(corrupt_remote)
         assert out_corrupt.startswith("UNKNOWN:")

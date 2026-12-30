@@ -155,6 +155,7 @@ def publish_offline(
     *,
     environment=None,
     allow_legacy_published: bool = False,
+    include_candidate_skills: bool = False,
 ):
     root = service.data_dir.parent
     if not isinstance(stopped, StoppedService):
@@ -181,7 +182,11 @@ def publish_offline(
         values = _environment(service) if environment is None else dict(environment)
         skills_root = getattr(service, "skills_root", None)
         supplemental_skills_root = None
-        if not allow_legacy_published and service.config_dir is not None:
+        if (
+            include_candidate_skills
+            and not allow_legacy_published
+            and service.config_dir is not None
+        ):
             candidate_skills = service.config_dir.parent / "skills"
             if candidate_skills != skills_root and candidate_skills.is_dir():
                 supplemental_skills_root = candidate_skills

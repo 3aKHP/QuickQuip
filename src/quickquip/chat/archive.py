@@ -644,6 +644,7 @@ class ChatArchive:
 
     def stats(self) -> dict:
         """归档规模与写入健康概览（Admin/巡检用）。"""
+        self._maybe_retry_init()
         with self._status_lock:
             write_health = {
                 "write_degraded": self._unavailable or self._consecutive_write_failures > 0,

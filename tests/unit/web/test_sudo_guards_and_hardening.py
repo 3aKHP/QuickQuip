@@ -2442,8 +2442,10 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
         )
         conn.execute("UPDATE publication SET published_revision=30 WHERE singleton=1")
 
-    # S1: Candidate-only skill in releases/<id>/skills/ (empty shared root/skills/) must fail
-    # strict publish_offline with surface_budget_exceeded before sync_shared_skills runs.
+    # S1 (R6 + R7): Candidate-only skill in releases/<id>/skills/ (empty shared root/skills/)
+    # must fail deployment-bound candidate-commit (include_candidate_skills=True) with
+    # surface_budget_exceeded, while standalone offline publication (include_candidate_skills=False)
+    # validates ONLY shared root/skills/ and succeeds cleanly.
     cand_skill_dir = rel_app / "skills" / "candidate-skill"
     cand_skill_dir.mkdir(parents=True)
     (cand_skill_dir / "SKILL.md").write_text(
@@ -2460,8 +2462,17 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
                 "strict-cand-skill-budget",
                 stopped_bot,
                 environment={"DEMO_API_KEY": "secret"},
+                include_candidate_skills=True,
             )
         assert cand_exc.value.code == "surface_budget_exceeded"
+        # Standalone qqsync push (include_candidate_skills=False) ignores obsolete release skills
+        standalone_pub = rel_svc.publish_offline(
+            prep_cand["revision"],
+            "standalone-ignores-release-skills",
+            stopped_bot,
+            environment={"DEMO_API_KEY": "secret"},
+        )
+        assert standalone_pub["published_revision"] == prep_cand["revision"]
     import shutil
 
     shutil.rmtree(rel_app / "skills")
@@ -2472,6 +2483,8 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
             (raw_budget,),
         )
         project_document(conn, budget_sparse)
+    with rel_svc.execution.connect(write=True) as conn:
+        conn.execute("UPDATE publication SET published_revision=30 WHERE singleton=1")
 
     # Now install a valid skill into shared rel_root/skills/ -> 9 tools > max_main_tools=8
     skill_dir = rel_root / "skills" / "demo-skill"

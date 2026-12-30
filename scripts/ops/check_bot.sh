@@ -253,11 +253,17 @@ def read_header_nofollow(path: Path) -> tuple[bytes | None, int | None]:
         os.close(fd)
 
 
-def is_valid_sqlite_header(header: bytes) -> bool:
+def is_valid_sqlite_header(header: bytes, file_size: int) -> bool:
     if len(header) < 100 or header[:16] != SQLITE_MAGIC:
         return False
     page_size = int.from_bytes(header[16:18], "big")
-    if page_size != 1 and not (512 <= page_size <= 32768 and (page_size & (page_size - 1)) == 0):
+    if page_size == 1:
+        effective_page_size = 65536
+    elif 512 <= page_size <= 32768 and (page_size & (page_size - 1)) == 0:
+        effective_page_size = page_size
+    else:
+        return False
+    if file_size < effective_page_size:
         return False
     if header[18] not in (1, 2) or header[19] not in (1, 2):
         return False
@@ -371,7 +377,7 @@ else:
             )
             journal_mode_known = True
             if header is not None:
-                if not is_valid_sqlite_header(header):
+                if not is_valid_sqlite_header(header, db_st.st_size):
                     if rel(entry) in KNOWN_BUSINESS_DBS:
                         incomplete_reasons.append(f"invalid SQLite header ({rel(entry)})")
                     continue
