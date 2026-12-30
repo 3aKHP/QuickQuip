@@ -1317,4 +1317,212 @@ describe('Aggregation hardening regressions (B7, B8, S3, S4, S5, S13, S15)', () 
     expect(meCalls).toBe(1)
     expect(auth.authenticated.value).toBe(true)
   })
+
+  it('R5-S3: non-JSON 503 engages reconcile backoff and empty/plain 503 login avoids TOTP credential fault copy', async () => {
+    auth.applyAuthState({
+      authenticated: true,
+      session_ref: 'session-ref-r5s3aaaaaaaa',
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+    })
+    sudoCtrl.attachSudoHandlers()
+
+    let meCalls = 0
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/auth/me')) {
+        meCalls += 1
+        return {
+          status: 503,
+          ok: false,
+          statusText: 'Service Unavailable',
+          headers: new Headers({ 'content-type': 'text/plain' }),
+          text: async () => 'upstream overloaded',
+        } as unknown as Response
+      }
+      return fakeResponse(503, {
+        code: 'step_up_unavailable',
+        detail: 'Session store temporarily unavailable; please retry',
+      })
+    })
+
+    // First 503 triggers /auth/me which returns plain-text 503 -> must record backoff
+    await request('/api/first-503').catch(() => {})
+    await flushPromises()
+    expect(meCalls).toBe(1)
+
+    // Subsequent 503 within cooldown window must NOT spam /auth/me
+    await request('/api/second-503').catch(() => {})
+    await request('/api/third-503').catch(() => {})
+    await flushPromises()
+    expect(meCalls).toBe(1)
+
+    // Empty-body and plain-text 503 on /auth/login should show generic 503 copy, not host qqtotp fault
+    auth.authenticated.value = false
+    fetchMock.mockResolvedValueOnce({
+      status: 503,
+      ok: false,
+      statusText: 'Service Unavailable',
+      headers: new Headers(),
+      text: async () => '',
+    } as unknown as Response)
+    await auth.handleLogin('pw')
+    expect(auth.authError.value).toContain('503')
+    expect(auth.authError.value).not.toContain('qqtotp')
+
+    fetchMock.mockResolvedValueOnce({
+      status: 503,
+      ok: false,
+      statusText: 'Service Unavailable',
+      headers: new Headers({ 'content-type': 'text/html' }),
+      text: async () => '<html>503 Service Unavailable</html>',
+    } as unknown as Response)
+    await auth.handleLogin('pw')
+    expect(auth.authError.value).toContain('503')
+    expect(auth.authError.value).not.toContain('qqtotp')
+
+    // Explicit step_up.state === 'unavailable' still shows host qqtotp guidance
+    fetchMock.mockResolvedValueOnce(fakeResponse(503, {
+      code: 'step_up_unavailable',
+      detail: 'Step-up authentication credentials are unavailable',
+      step_up: { state: 'unavailable', enabled: false, methods: [] },
+    }))
+    await auth.handleLogin('pw', '123456')
+    expect(auth.authError.value).toContain('qqtotp status')
+  })
+
+  it('R5-S4: DiagSampleCard hides reload button for truncated traces without global Trace and loads via guarded Trace API when persisted', async () => {
+    auth.applyAuthState({
+      authenticated: true,
+      session_ref: 'session-ref-r5s4aaaaaaaa',
+      step_up: { state: 'uninitialized', enabled: false, methods: [] },
+      sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+    })
+
+    // Case 1: oversized trace truncated with global Trace OFF (trace_call_ids: [])
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/diagnostics/providers')) {
+        return fakeResponse(200, {
+          revision: 1,
+          version: { saved_at: 1735550000, note: '' },
+          providers: [{ id: 'demo', models: ['m1'], default_model: 'm1' }],
+        })
+      }
+      if (url.endsWith('/api/diagnostics/sample-request')) {
+        return fakeResponse(202, {
+          id: 'op-trunc-no-trace',
+          status: 'succeeded',
+          stage: 'finished',
+          result: {
+            text: 'ok',
+            model: 'm1',
+            finish_reason: 'stop',
+            input_tokens: 10,
+            output_tokens: 5,
+            thinking_blocks: [],
+            duration_ms: 120,
+            trace_call_ids: [],
+            trace_calls: [{
+              call_id: 'call-trunc-1',
+              state: 'success',
+              method: 'POST',
+              url: 'https://example.test/v1/chat',
+              request_bytes: 90000,
+              response_bytes: 2000,
+              truncated: true,
+            }],
+          },
+        })
+      }
+      return fakeResponse(200, {})
+    })
+
+    const w1 = mount(DiagSampleCard)
+    await flushPromises()
+    const sendBtn1 = w1.findAll('button').find(b => b.text().includes('发送一次请求'))
+    expect(sendBtn1).toBeTruthy()
+    await sendBtn1!.trigger('click')
+    await flushPromises()
+
+    expect(w1.text()).not.toContain('加载完整 HTTP 报文')
+    expect(w1.text()).not.toContain('从全局 Trace 读取完整报文')
+    expect(w1.text()).toContain('未开启全局 Trace')
+    w1.unmount()
+
+    // Case 2: oversized trace truncated with global Trace ON (trace_call_ids populated) -> loads via /api/logs/trace/calls/{id}
+    let traceDetailCalls = 0
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/diagnostics/providers')) {
+        return fakeResponse(200, {
+          revision: 1,
+          version: { saved_at: 1735550000, note: '' },
+          providers: [{ id: 'demo', models: ['m1'], default_model: 'm1' }],
+        })
+      }
+      if (url.endsWith('/api/diagnostics/sample-request')) {
+        return fakeResponse(202, {
+          id: 'op-trunc-with-trace',
+          status: 'succeeded',
+          stage: 'finished',
+          result: {
+            text: 'ok',
+            model: 'm1',
+            finish_reason: 'stop',
+            input_tokens: 10,
+            output_tokens: 5,
+            thinking_blocks: [],
+            duration_ms: 120,
+            trace_call_ids: ['call-persisted-1'],
+            trace_calls: [{
+              call_id: 'call-persisted-1',
+              state: 'success',
+              method: 'POST',
+              url: 'https://example.test/v1/chat',
+              request_bytes: 90000,
+              response_bytes: 2000,
+              truncated: true,
+            }],
+          },
+        })
+      }
+      if (url.endsWith('/api/logs/trace/calls/call-persisted-1')) {
+        traceDetailCalls += 1
+        return fakeResponse(200, {
+          call_id: 'call-persisted-1',
+          state: 'success',
+          method: 'POST',
+          url: 'https://example.test/v1/chat',
+          request_bytes: 90000,
+          response_bytes: 2000,
+          request_text: '{"full":"persisted-request"}',
+          response_text: '{"full":"persisted-response"}',
+        })
+      }
+      return fakeResponse(200, {})
+    })
+
+    const w2 = mount(DiagSampleCard)
+    await flushPromises()
+    const sendBtn2 = w2.findAll('button').find(b => b.text().includes('发送一次请求'))
+    await sendBtn2!.trigger('click')
+    await flushPromises()
+
+    expect(w2.text()).not.toContain('加载完整 HTTP 报文')
+    const loadPersistedBtn = w2.findAll('button').find(b => b.text().includes('从全局 Trace 读取完整报文'))
+    expect(loadPersistedBtn).toBeTruthy()
+    await loadPersistedBtn!.trigger('click')
+    await flushPromises()
+
+    expect(traceDetailCalls).toBe(1)
+    expect(w2.text()).toContain('persisted-request')
+    expect(w2.text()).toContain('persisted-response')
+
+    // Clearing sensitive caches wipes loaded persisted details immediately
+    auth.clearSensitiveCaches('revoked')
+    await flushPromises()
+    expect(w2.text()).not.toContain('persisted-request')
+    w2.unmount()
+  })
 })

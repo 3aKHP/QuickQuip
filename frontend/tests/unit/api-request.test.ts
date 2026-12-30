@@ -90,10 +90,11 @@ describe('request', () => {
     expect(err.message).toBe('422 history_limit: history_limit 必须在 0 到 200 之间')
   })
 
-  it('on non-JSON error body rejects with status and statusText', async () => {
+  it('on non-JSON error body rejects with ApiError preserving status and statusText', async () => {
     fetchMock.mockResolvedValue(fakeResponse(502, '<html>bad gateway</html>', 'Bad Gateway'))
-    const err = await request('/api/x').catch((e: unknown) => e) as Error
+    const err = await request('/api/x').catch((e: unknown) => e) as { status?: number; message: string }
     expect(err.message).toBe('502: Bad Gateway')
+    expect(err.status).toBe(502)
   })
 
   it('propagates network-layer failures without invoking the unauthorized handler', async () => {

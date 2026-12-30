@@ -65,6 +65,7 @@ export interface SampleRequestResult {
   output_tokens: number | null
   thinking_blocks: Array<Record<string, unknown>>
   duration_ms: number
+  trace_call_ids?: string[]
   trace_calls: TraceCallDetail[]
 }
 

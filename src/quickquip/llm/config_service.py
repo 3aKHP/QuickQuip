@@ -7,6 +7,7 @@ from functools import wraps
 import json
 import logging
 import sqlite3
+import threading
 import time
 import uuid
 from functools import lru_cache
@@ -55,6 +56,10 @@ class AuthorizationContext:
 
 DEFAULT_CONFIG_DB = PATHS.configuration
 MAX_NOTE_LENGTH = 120
+_MAX_PENDING_NOTE_RECONCILIATIONS = 256
+_PENDING_NOTE_LOCK = threading.Lock()
+# Keyed by (resolved_db_path, request_id) -> (target_revision, baseline_note)
+_PENDING_NOTE_RECONCILIATIONS: dict[tuple[str, str], tuple[int, str]] = {}
 logger = logging.getLogger(__name__)
 
 
@@ -236,6 +241,7 @@ class ConfigService:
             if dumps(document) == meta["document"]:
                 if note is not None:
                     _set_note(conn, expected_revision, note)
+                    self._clear_pending_notes_for_revision(expected_revision)
                 return {"revision": expected_revision, "document": document}
             if auth_ctx is not None and not auth_ctx.sudo_active:
                 current_doc = upgrade_document(json.loads(meta["document"]))[0]
@@ -305,23 +311,69 @@ class ConfigService:
 
         return self.update(expected_revision, transform, auth_ctx=auth_ctx)
 
-    def _try_set_note(
-        self, revision: int, note: str, *, only_if_empty: bool = False
+    def _pending_note_db_key(self) -> str:
+        return str(self.path.resolve())
+
+    def _record_pending_note(
+        self, request_id: str, revision: int, baseline_note: str
     ) -> None:
-        """Best-effort post-commit revision note persistence (never fails a committed enqueue)."""
+        key = (self._pending_note_db_key(), request_id)
+        with _PENDING_NOTE_LOCK:
+            _PENDING_NOTE_RECONCILIATIONS.pop(key, None)
+            _PENDING_NOTE_RECONCILIATIONS[key] = (revision, baseline_note)
+            while len(_PENDING_NOTE_RECONCILIATIONS) > _MAX_PENDING_NOTE_RECONCILIATIONS:
+                oldest = next(iter(_PENDING_NOTE_RECONCILIATIONS))
+                _PENDING_NOTE_RECONCILIATIONS.pop(oldest, None)
+
+    def _get_pending_note(self, request_id: str) -> tuple[int, str] | None:
+        key = (self._pending_note_db_key(), request_id)
+        with _PENDING_NOTE_LOCK:
+            return _PENDING_NOTE_RECONCILIATIONS.get(key)
+
+    def _pop_pending_note(self, request_id: str) -> None:
+        key = (self._pending_note_db_key(), request_id)
+        with _PENDING_NOTE_LOCK:
+            _PENDING_NOTE_RECONCILIATIONS.pop(key, None)
+
+    def _clear_pending_notes_for_revision(self, revision: int) -> None:
+        db_key = self._pending_note_db_key()
+        with _PENDING_NOTE_LOCK:
+            stale = [
+                key
+                for key, (rev, _baseline) in _PENDING_NOTE_RECONCILIATIONS.items()
+                if key[0] == db_key and rev == revision
+            ]
+            for key in stale:
+                _PENDING_NOTE_RECONCILIATIONS.pop(key, None)
+
+    def _try_set_note(
+        self,
+        revision: int,
+        note: str,
+        *,
+        expected_note: str | None = None,
+    ) -> bool:
+        """Best-effort post-commit revision note persistence (never fails a committed enqueue).
+
+        Returns True when the revision note is reconciled (written, already matched, or
+        superseded by another write when ``expected_note`` is supplied), and False when
+        the database write failed transiently and may be reconciled on idempotent retry.
+        """
         try:
             with self.store.connect(write=True) as conn:
                 existing_note = _version(conn, revision)["note"]
-                if only_if_empty and existing_note:
-                    return
+                if expected_note is not None and existing_note != expected_note:
+                    return True
                 if existing_note != note:
                     _set_note(conn, revision, note)
+            return True
         except (ConfigError, sqlite3.Error) as exc:
             logger.warning(
                 "Post-commit revision note update skipped for revision %s: %s",
                 revision,
                 exc,
             )
+            return False
 
     @configuration_mutation
     def _enqueue(
@@ -353,9 +405,14 @@ class ConfigService:
                         "operation_conflict", "Request ID belongs to another operation"
                     )
                 if note is not None:
-                    self._try_set_note(
-                        existing["target_revision"], note, only_if_empty=True
-                    )
+                    pending = self._get_pending_note(request_id)
+                    if pending is not None and pending[0] == existing["target_revision"]:
+                        if self._try_set_note(
+                            existing["target_revision"],
+                            note,
+                            expected_note=pending[1],
+                        ):
+                            self._pop_pending_note(request_id)
                 return self.tasks.get(existing["id"])
             target = self.read(source)
             revision, document = target["revision"], target["document"]
@@ -396,11 +453,13 @@ class ConfigService:
             if requires_sudo and auth_ctx is not None:
                 auth_ctx.require_sudo()
             now = time.time()
+            baseline_note = ""
             with self.store.connect(write=True) as conn:
                 if source == "draft":
                     self._check_revision(conn, revision)
                 if requires_sudo and auth_ctx is not None:
                     auth_ctx.require_sudo()
+                baseline_note = _version(conn, revision)["note"]
                 conn.execute("INSERT OR IGNORE INTO config_snapshots VALUES(?,?,?)",
                              (revision, dumps(document), now))
             with self.execution.connect(write=True) as conn:
@@ -445,7 +504,10 @@ class ConfigService:
                     (identifier, request_id, kind, revision, dumps(payload), now, now),
                 )
             if note is not None:
-                self._try_set_note(revision, note)
+                if self._try_set_note(revision, note):
+                    self._pop_pending_note(request_id)
+                else:
+                    self._record_pending_note(request_id, revision, baseline_note)
             return self.tasks.get(identifier)
 
     def read_execution(self, revision):
@@ -707,7 +769,9 @@ class ConfigService:
             raise ConfigError("invalid_field", "Note must be a string", field_path="note")
         with self.shared_lock, self.store.connect(write=True) as conn:
             meta = conn.execute("SELECT * FROM config_meta WHERE singleton=1").fetchone()
-            _set_note(conn, self._revision(conn, meta, source), note)
+            target_revision = self._revision(conn, meta, source)
+            _set_note(conn, target_revision, note)
+            self._clear_pending_notes_for_revision(target_revision)
         return self.status()
 
     def _revision(self, conn, meta, source):

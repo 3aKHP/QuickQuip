@@ -220,14 +220,10 @@ async function parseErrorResponse(
     throw err
   }
 
-  if (!text) {
+  if (!text || !parsedJson) {
     const err = new ApiError(`${res.status}: ${res.statusText}`, res.status)
     err.retryAfter = retryAfter
     throw err
-  }
-
-  if (!parsedJson) {
-    throw new Error(`${res.status}: ${res.statusText}`)
   }
 
   const detail = record ? extractRecordErrorDetail(record, res.statusText) : res.statusText

@@ -536,31 +536,35 @@ function classifyLoginError(err: ApiErrorLike): { code: string; message: string 
     }
   }
   if (code === 'step_up_unavailable' || err.status === 503) {
-    const dataRecord = err.data as { step_up?: { state?: string } } | undefined
-    if (dataRecord?.step_up?.state === 'enabled') {
+    const dataRecord = err.data as { step_up?: { state?: string }; detail?: string } | undefined
+    const stepUpState = dataRecord?.step_up?.state
+    if (stepUpState === 'unavailable') {
       return {
         code: 'step_up_unavailable',
-        message: '认证存储暂时繁忙，请稍后重试。',
+        message: 'TOTP 凭据状态异常，请在宿主机执行 qqtotp status 检查修复。',
       }
     }
-    if (
-      dataRecord?.step_up?.state === 'disabled'
-      || dataRecord?.step_up?.state === 'uninitialized'
-    ) {
+    if (stepUpState === 'disabled' || stepUpState === 'uninitialized') {
       return {
         code: 'step_up_unavailable',
         message: 'TOTP 步进鉴权状态已变更，请重试登录。',
       }
     }
-    if (!dataRecord?.step_up && err.data?.detail?.includes('temporarily')) {
+    if (code === 'step_up_unavailable') {
+      if (dataRecord?.detail?.includes('credentials are unavailable')) {
+        return {
+          code: 'step_up_unavailable',
+          message: 'TOTP 凭据状态异常，请在宿主机执行 qqtotp status 检查修复。',
+        }
+      }
       return {
         code: 'step_up_unavailable',
         message: '认证存储暂时繁忙，请稍后重试。',
       }
     }
     return {
-      code: 'step_up_unavailable',
-      message: 'TOTP 凭据状态异常，请在宿主机执行 qqtotp status 检查修复。',
+      code: code || 'service_unavailable',
+      message: '服务暂时不可用（503），请稍后重试。',
     }
   }
   if (code === 'invalid_password' || err.status === 401) {

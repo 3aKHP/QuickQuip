@@ -441,7 +441,7 @@ _MCP_BLOCKED_ENV_KEYS = frozenset({
 })
 _MCP_NO_ENV_EXPAND_BY_TRANSPORT: dict[str, tuple[str, ...]] = {
     "stdio": ("command", "cwd"),
-    "docker": ("image", "docker_command", "network", "container_workdir"),
+    "docker": ("image", "docker_command", "network", "container_workdir", "cwd"),
 }
 _MCP_CONTROL_CHARS = ("\x00", "\r", "\n")
 _PROVIDER_CREDENTIAL_FIELDS = (

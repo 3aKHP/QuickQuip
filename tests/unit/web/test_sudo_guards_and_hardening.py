@@ -1772,3 +1772,104 @@ def test_r3_b2_touch_session_rejection_and_live_route_sudo_guards(
     assert sid1 == client.cookies[auth.COOKIE_NAME]
     r_deleted = client.get("/ops/api/auth/me")
     assert r_deleted.status_code == 401
+
+
+def test_r5_s1_s2_docker_mcp_cwd_and_cleared_note_idempotent_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Astra R5 S1/S2: reject Docker MCP cwd interpolation; never resurrect cleared notes."""
+    import contextlib
+
+    from quickquip.llm.config_document import ConfigError, validate_document
+    from quickquip.llm.config_service import ConfigService
+
+    # S1: enabled Docker MCP rejects ${VAR} in cwd; disabled Docker MCP still allowed
+    docker_doc = {
+        "format_version": 3,
+        "providers": [],
+        "pricing": [],
+        "routes": {},
+        "settings": {
+            "mcp": {
+                "enabled": True,
+                "servers": [
+                    {
+                        "id": "srv-docker",
+                        "enabled": True,
+                        "transport": "docker",
+                        "image": "ghcr.io/example/mcp:1.0",
+                        "cwd": "${MCP_WORK_DIR}",
+                    }
+                ],
+            }
+        },
+    }
+    with pytest.raises(ConfigError) as exc_docker_cwd:
+        validate_document(docker_doc)
+    assert "cwd" in exc_docker_cwd.value.field_path
+
+    disabled_docker = copy.deepcopy(docker_doc)
+    disabled_docker["settings"]["mcp"]["servers"][0]["enabled"] = False
+    validate_document(disabled_docker)
+
+    # S2: explicitly cleared note is NOT resurrected by idempotent apply retry
+    cfg_dir = tmp_path / "r5-s2-cfg"
+    data_dir = tmp_path / "r5-s2-data"
+    cfg_dir.mkdir()
+    data_dir.mkdir()
+    svc = ConfigService(data_dir / "config.db", config_dir=cfg_dir, data_dir=data_dir)
+    svc.initialize()
+    draft = svc.read()
+    draft["document"]["providers"] = [
+        {
+            "id": "demo",
+            "protocol": "openai",
+            "base_url": "https://example.test/v1",
+            "api_key_env": "DEMO_API_KEY",
+            "default_model": "demo-chat",
+            "models": [{"model": "demo-chat"}],
+        }
+    ]
+    rev1 = svc.replace(draft["document"], draft["revision"])["revision"]
+
+    op_ok = svc.apply(rev1, "req-r5-s2-ok", note="first")
+    assert op_ok["status"] == "queued"
+    assert svc.version(rev1)["note"] == "first"
+
+    # Manually clear the note, then retry the original apply request_id
+    svc.set_note(rev1, "")
+    assert svc.version(rev1)["note"] == ""
+    op_retry = svc.apply(rev1, "req-r5-s2-ok", note="first")
+    assert op_retry["id"] == op_ok["id"]
+    assert svc.version(rev1)["note"] == ""
+
+    # When post-commit note write fails transiently, retry reconciles unless manually cleared first
+    svc.tasks.cancel(op_ok["id"])
+    draft2 = svc.read()
+    draft2["document"]["providers"][0]["default_model"] = "demo-chat"
+    draft2["document"]["providers"][0]["models"].append({"model": "demo-chat-2"})
+    rev2 = svc.replace(draft2["document"], draft2["revision"])["revision"]
+
+    real_store_connect = svc.store.connect
+    calls = {"w": 0}
+
+    @contextlib.contextmanager
+    def fail_second_write(*, write=False):
+        if write:
+            calls["w"] += 1
+            if calls["w"] == 2:
+                raise ConfigError("database_busy", "simulated busy")
+        with real_store_connect(write=write) as conn:
+            yield conn
+
+    monkeypatch.setattr(svc.store, "connect", fail_second_write)
+    op_fail = svc.apply(rev2, "req-r5-s2-fail", note="pending-note")
+    assert op_fail["status"] == "queued"
+    monkeypatch.setattr(svc.store, "connect", real_store_connect)
+    assert svc.version(rev2)["note"] == ""
+
+    # Admin explicitly clears the revision note before retry -> retry must respect manual clear
+    svc.set_note(rev2, "")
+    op_after_clear = svc.apply(rev2, "req-r5-s2-fail", note="pending-note")
+    assert op_after_clear["id"] == op_fail["id"]
+    assert svc.version(rev2)["note"] == ""
