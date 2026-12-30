@@ -17,6 +17,8 @@ export interface RequestOptions extends RequestInit {
   skipSudoReplay?: boolean
   /** Do not trigger global unauthorized logout handler on 401 (e.g. anonymous /auth/options). */
   skipUnauthorizedHandler?: boolean
+  /** Do not trigger global step-up unavailable handler on 503 (e.g. /auth/me reconciliation). */
+  skipStepUpUnavailableHandler?: boolean
   /** Reject stale 2xx plaintext responses if Sudo authorization was lost after attempt start. */
   requireSensitiveAuth?: boolean
 }
@@ -171,7 +173,11 @@ function buildAttemptSignal(callerSignal?: AbortSignal | null, timeoutMs?: numbe
 
 async function parseErrorResponse(
   res: Response,
-  opts: { skipUnauthorizedHandler?: boolean; startEpochs: RequestGuardEpochs },
+  opts: {
+    skipUnauthorizedHandler?: boolean
+    skipStepUpUnavailableHandler?: boolean
+    startEpochs: RequestGuardEpochs
+  },
 ): Promise<never> {
   const text = await res.text()
   let data: unknown
@@ -232,6 +238,7 @@ async function parseErrorResponse(
   if (
     res.status === 503
     && code === 'step_up_unavailable'
+    && !opts.skipStepUpUnavailableHandler
     && isSameSession(opts.startEpochs, readGuardEpochs())
   ) {
     stepUpUnavailableHandler?.(data)
@@ -241,7 +248,11 @@ async function parseErrorResponse(
 
 async function parseResponse(
   res: Response,
-  opts: { skipUnauthorizedHandler?: boolean; startEpochs: RequestGuardEpochs },
+  opts: {
+    skipUnauthorizedHandler?: boolean
+    skipStepUpUnavailableHandler?: boolean
+    startEpochs: RequestGuardEpochs
+  },
 ) {
   if (!res.ok) {
     return parseErrorResponse(res, opts)
@@ -292,6 +303,7 @@ async function runAuthenticatedRequest<T>(
     timeoutMs,
     skipSudoReplay,
     skipUnauthorizedHandler,
+    skipStepUpUnavailableHandler,
     requireSensitiveAuth,
     signal: callerSignal,
     ...fetchOptions
@@ -316,6 +328,7 @@ async function runAuthenticatedRequest<T>(
     if (!res.ok) {
       await parseErrorResponse(res, {
         skipUnauthorizedHandler,
+        skipStepUpUnavailableHandler,
         startEpochs,
       })
     }
@@ -413,6 +426,7 @@ export async function request<T = any>(path: string, options: RequestOptions = {
   return runAuthenticatedRequest<T>(path, options, async (res) => {
     const parsed = await parseResponse(res, {
       skipUnauthorizedHandler: options.skipUnauthorizedHandler,
+      skipStepUpUnavailableHandler: options.skipStepUpUnavailableHandler,
       startEpochs: readGuardEpochs(),
     })
     return parsed as T

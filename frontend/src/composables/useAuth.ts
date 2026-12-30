@@ -76,6 +76,9 @@ let navigationEpoch = 0
 let sensitiveLossEpoch = 0
 let authStateSeq = 0
 let refreshReqSeq = 0
+let reconcileInFlight: Promise<void> | null = null
+let lastReconcileFailureAt = 0
+const RECONCILE_BACKOFF_MS = 2000
 let optionsRefreshSeq = 0
 let optionsInFlight: OptionsFlight | null = null
 let storageListenerAttached = false
@@ -486,10 +489,32 @@ async function refreshAuthState(opts: { force?: boolean } = {}): Promise<void> {
     ) {
       return
     }
+    lastReconcileFailureAt = 0
     applyAuthState(state, { authoritative: false })
-  } catch {
+  } catch (error: unknown) {
+    const err = error as ApiErrorLike
+    if (err?.status === 503) {
+      lastReconcileFailureAt = Date.now()
+    }
     // 401 is handled by unauthorizedHandler; transient errors keep current view intact.
   }
+}
+
+async function reconcileAuthState(): Promise<void> {
+  if (!authenticated.value) return
+  if (reconcileInFlight) return reconcileInFlight
+  const now = Date.now()
+  if (lastReconcileFailureAt > 0 && now - lastReconcileFailureAt < RECONCILE_BACKOFF_MS) {
+    return
+  }
+  let task: Promise<void> | null = null
+  task = refreshAuthState({ force: true }).finally(() => {
+    if (reconcileInFlight === task) {
+      reconcileInFlight = null
+    }
+  })
+  reconcileInFlight = task
+  return task
 }
 
 function classifyLoginError(err: ApiErrorLike): { code: string; message: string } {
@@ -511,6 +536,28 @@ function classifyLoginError(err: ApiErrorLike): { code: string; message: string 
     }
   }
   if (code === 'step_up_unavailable' || err.status === 503) {
+    const dataRecord = err.data as { step_up?: { state?: string } } | undefined
+    if (dataRecord?.step_up?.state === 'enabled') {
+      return {
+        code: 'step_up_unavailable',
+        message: '认证存储暂时繁忙，请稍后重试。',
+      }
+    }
+    if (
+      dataRecord?.step_up?.state === 'disabled'
+      || dataRecord?.step_up?.state === 'uninitialized'
+    ) {
+      return {
+        code: 'step_up_unavailable',
+        message: 'TOTP 步进鉴权状态已变更，请重试登录。',
+      }
+    }
+    if (!dataRecord?.step_up && err.data?.detail?.includes('temporarily')) {
+      return {
+        code: 'step_up_unavailable',
+        message: '认证存储暂时繁忙，请稍后重试。',
+      }
+    }
     return {
       code: 'step_up_unavailable',
       message: 'TOTP 凭据状态异常，请在宿主机执行 qqtotp status 检查修复。',
@@ -606,9 +653,9 @@ async function handleRevokeSudo(): Promise<void> {
     const err = error as ApiErrorLike
     if (err.status === 401) return
     // 撤销请求因瞬时存储/网络异常失败时，不丢失可能仍有效的服务端倒计时与手动锁定入口，
-    // 但阻塞未决敏感响应并立即与 /auth/me 对账。
+    // 但阻塞未决敏感响应并以防抖合并方式与 /auth/me 对账。
     sensitiveLossEpoch += 1
-    void refreshAuthState({ force: true })
+    void reconcileAuthState()
     toast(`锁定 Sudo 失败：${err.data?.message || err.data?.detail || err.message || '请稍后重试'}`, 'error')
   } finally {
     authBusy.value = false
@@ -657,6 +704,8 @@ function detachUnauthorizedHandler(): void {
   }
   stopSudoTimer()
   activeSessionRef = null
+  reconcileInFlight = null
+  lastReconcileFailureAt = 0
 }
 
 export function useAuth() {
@@ -682,6 +731,7 @@ export function useAuth() {
     getRequestGuardEpochs,
     initializeAuth,
     refreshAuthState,
+    reconcileAuthState,
     handleLogin,
     handleLogout,
     handleRevokeSudo,

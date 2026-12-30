@@ -156,7 +156,15 @@ class Compose:
             ):
                 raise ConfigError("invalid_compose", "Recorded release is invalid")
         pythonpath = original.get("helper_pythonpath")
-        pythonpath_entries = _validate_pythonpath_entries(pythonpath)
+        try:
+            pythonpath_entries = _validate_pythonpath_entries(pythonpath)
+        except ConfigError as exc:
+            raise ConfigError(
+                "invalid_compose",
+                "Recorded helper_pythonpath is incompatible with strict validation; "
+                "finish or recover pending synchronization with the previous client before "
+                f"upgrading ({exc.message})",
+            ) from None
         prev_release = self.helper_release
         self.helper_release = recorded_release
         try:

@@ -138,7 +138,7 @@ PowerShell 执行：
    ```
 
    使用 JSON 导入时，先导出完整配置，将示例服务对象追加到 `settings.mcp.servers`，设置 `settings.mcp.enabled` 并保留其他字段与已有服务；预览完整文件差异后再导入。`id` 在全部 server 间唯一，重复条目会被保存校验拒绝；`transport` 缺省为 `stdio`，`timeout_seconds` 缺省为 30，单个 server 的 `enabled` 缺省为 `true`，设为 `false` 可临时停用而保留配置。
-3. **凭证走环境变量**：server 条目内的 `env`、`headers`、`mounts`、`url`、`args` 与 `docker_args` 字段支持 `${ENV_VAR}` 与 `${ENV_VAR:-default}` 展开（`command`、`cwd`、`image`、`docker_command`、`network` 与 `container_workdir` 不支持环境变量展开，且全字段禁止引用受保护管理变量）；认证字段只保存 `${ENV_VAR}` 引用——未设置的 `${ENV_VAR}` 展开为空串，`${ENV_VAR:-default}` 展开为默认值。凭证一律写在仓库根 `.env`，配置数据库和 JSON 中仅保存变量引用：
+3. **凭证走环境变量**：server 条目内的 `env`、`headers`、`mounts`、`url`、`args`、`docker_args`、工具过滤／前缀（`include_tools`、`exclude_tools`、`allowed_tools`、`tool_prefix`）及协议版本字段支持 `${ENV_VAR}` 与 `${ENV_VAR:-default}` 展开（启用态下对应传输的执行字段如 `command`、`cwd`、`image`、`docker_command`、`network` 与 `container_workdir` 不支持环境变量展开，且启用服务禁止引用受保护管理变量）；认证字段只保存 `${ENV_VAR}` 引用——未设置的 `${ENV_VAR}` 展开为空串，`${ENV_VAR:-default}` 展开为默认值。凭证一律写在仓库根 `.env`，配置数据库和 JSON 中仅保存变量引用：
 
    ```json
    {

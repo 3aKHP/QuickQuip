@@ -439,14 +439,10 @@ _MCP_BLOCKED_ENV_KEYS = frozenset({
     "BASH_ENV",
     "ENV",
 })
-_MCP_NO_ENV_EXPAND_FIELDS = (
-    "command",
-    "cwd",
-    "image",
-    "docker_command",
-    "network",
-    "container_workdir",
-)
+_MCP_NO_ENV_EXPAND_BY_TRANSPORT: dict[str, tuple[str, ...]] = {
+    "stdio": ("command", "cwd"),
+    "docker": ("image", "docker_command", "network", "container_workdir"),
+}
 _MCP_CONTROL_CHARS = ("\x00", "\r", "\n")
 _PROVIDER_CREDENTIAL_FIELDS = (
     "protocol",
@@ -508,7 +504,7 @@ def _check_no_blocked_env_refs(value: Any, path: str) -> None:
 
 
 def _expand_mcp_server_for_runtime(server: dict) -> dict:
-    """Expand env references in allowed MCP fields (never command/cwd/image/network/workdir)."""
+    """Expand env refs in allowed MCP fields (never executable/container-isolation fields)."""
     expanded = deepcopy(server)
     for field_name in (
         "env",
@@ -521,6 +517,8 @@ def _expand_mcp_server_for_runtime(server: dict) -> dict:
         "exclude_tools",
         "allowed_tools",
         "tool_prefix",
+        "protocol_version",
+        "supported_protocol_versions",
     ):
         if field_name in expanded:
             expanded[field_name] = expand_env_value(expanded[field_name])
@@ -721,9 +719,10 @@ def _validate_mcp(raw: dict) -> dict:
                         reject(f"{path}.env.{k}", "MCP 环境变量名格式无效")
                     if k.upper() in _MCP_BLOCKED_ENV_KEYS:
                         reject(f"{path}.env.{k}", f"MCP 禁止覆盖受保护运行变量 {k}")
-        _check_no_blocked_env_refs(item, path)
         if result["enabled"] and item["enabled"]:
-            for no_expand_key in _MCP_NO_ENV_EXPAND_FIELDS:
+            _check_no_blocked_env_refs(item, path)
+            active_no_expand = _MCP_NO_ENV_EXPAND_BY_TRANSPORT.get(item["transport"], ())
+            for no_expand_key in active_no_expand:
                 val = item.get(no_expand_key)
                 if isinstance(val, str) and _OCCURRENCE_REFERENCE.search(val):
                     reject(
@@ -1253,7 +1252,13 @@ def compile_document(
             config.mcp = c.MCPConfig(
                 enabled=mcp["enabled"],
                 servers=[
-                    c.MCPServerConfig(**_expand_mcp_server_for_runtime(s))
+                    c.MCPServerConfig(
+                        **(
+                            _expand_mcp_server_for_runtime(s)
+                            if mcp["enabled"] and s["enabled"]
+                            else deepcopy(s)
+                        )
+                    )
                     for s in mcp["servers"]
                 ],
             )

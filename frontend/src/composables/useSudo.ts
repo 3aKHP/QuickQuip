@@ -133,6 +133,7 @@ export async function submitSudoCode(rawCode: string): Promise<boolean> {
     notifySudoGranted,
     markStepUpUnavailable,
     refreshAuthState,
+    reconcileAuthState,
   } = useAuth()
   const targetFlight = activeFlight
   const sessionEpoch = getAuthSessionEpoch()
@@ -224,7 +225,7 @@ export async function submitSudoCode(rawCode: string): Promise<boolean> {
         return false
       }
       sudoModalError.value = err.data?.message || err.data?.detail || '认证存储暂时繁忙，请稍后重试。'
-      void refreshAuthState({ force: true })
+      void reconcileAuthState()
       return false
     }
     sudoModalError.value = err.data?.message || err.data?.detail || err.message || '验证失败，请重试。'
@@ -258,7 +259,7 @@ export function attachSudoHandlers(): void {
     onSessionReplaced,
     onSudoRevoked,
     bumpSensitiveLossEpoch,
-    refreshAuthState,
+    reconcileAuthState,
     applyStepUpStatus,
     markSudoInactive,
     markStepUpUnavailable,
@@ -305,9 +306,9 @@ export function attachSudoHandlers(): void {
       return
     }
     // Transient session-store failure (no explicit step_up=unavailable): prevent stale
-    // sensitive cache writes and reconcile authoritatively with /auth/me.
+    // sensitive cache writes and reconcile authoritatively with /auth/me (bounded & coalesced).
     bumpSensitiveLossEpoch()
-    void refreshAuthState({ force: true })
+    void reconcileAuthState()
   })
 }
 
