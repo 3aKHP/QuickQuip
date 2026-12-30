@@ -1433,6 +1433,8 @@ def test_r2_s1_s2_s7_s8_compose_recovery_mcp_prefixes_and_compact_trace_budget(
     for bad_pp in ("/app/src:.", ":/app/src", "/app/src:", "/app/src::/opt/lib", " /app/src", ""):
         with pytest.raises(ValueError):
             _validate_candidate_web_admin_pythonpath({"environment": {"PYTHONPATH": bad_pp}})
+    with pytest.raises(SyncConfigError, match="previous client"):
+        ctrl.bind({"helper_pythonpath": "/app/src:"})
     recorded_img = "sha256:" + "f" * 64
     called_actions: list[tuple[str, str | None]] = []
 
@@ -1518,10 +1520,12 @@ def test_r3_b1_b3_s1_mcp_tool_expansion_whitespace_style_and_post_commit_note(
     from quickquip.llm.config_service import ConfigService
     from quickquip.llm.mcp.types import server_allows_tool
 
-    # B1: MCP include_tools/exclude_tools/allowed_tools/tool_prefix expand ${ENV} consistently
+    # B1 + R4-S2: MCP selectors, tool_prefix, protocol_version, supported_protocol_versions expand
     monkeypatch.setenv("TEST_EXCLUDED_TOOL", "danger_exec")
     monkeypatch.setenv("TEST_INCLUDED_TOOL", "safe_read")
     monkeypatch.setenv("TEST_TOOL_PREFIX", "ops")
+    monkeypatch.setenv("TEST_LEGACY_PROTO", "2025-03-26")
+    monkeypatch.setenv("TEST_MODERN_PROTO", "2026-07-28")
     doc_mcp = {
         "format_version": 3,
         "providers": [],
@@ -1541,7 +1545,23 @@ def test_r3_b1_b3_s1_mcp_tool_expansion_whitespace_style_and_post_commit_note(
                         "include_tools": ["${TEST_INCLUDED_TOOL}", "${TEST_EXCLUDED_TOOL}"],
                         "exclude_tools": ["${TEST_EXCLUDED_TOOL}"],
                         "allowed_tools": ["${TEST_INCLUDED_TOOL}"],
-                    }
+                        "protocol_version": "${TEST_LEGACY_PROTO}",
+                        "supported_protocol_versions": ["${TEST_MODERN_PROTO}"],
+                    },
+                    {
+                        "id": "srv_http_legacy",
+                        "enabled": True,
+                        "transport": "http",
+                        "url": "https://mcp.example.test/mcp",
+                        "command": "${UNUSED_LEGACY_CMD}",
+                    },
+                    {
+                        "id": "srv_disabled_legacy",
+                        "enabled": False,
+                        "transport": "stdio",
+                        "command": "${LEGACY_DISABLED}",
+                        "env": {"OLD_HOME": "${HOME}"},
+                    },
                 ],
             }
         },
@@ -1552,8 +1572,12 @@ def test_r3_b1_b3_s1_mcp_tool_expansion_whitespace_style_and_post_commit_note(
     assert srv.exclude_tools == ["danger_exec"]
     assert srv.include_tools == ["safe_read", "danger_exec"]
     assert srv.allowed_tools == ["safe_read"]
+    assert srv.protocol_version == "2025-03-26"
+    assert srv.supported_protocol_versions == ["2026-07-28"]
     assert server_allows_tool(srv, "danger_exec") is False
     assert server_allows_tool(srv, "safe_read") is True
+    # Disabled legacy server does not expand env refs into compiled MCPServerConfig
+    assert compiled.mcp.servers[2].env == {"OLD_HOME": "${HOME}"}
 
     # Blocked env vars inside tool selectors are still rejected
     bad_sel = copy.deepcopy(doc_mcp)
@@ -1646,12 +1670,19 @@ def test_r3_b1_b3_s1_mcp_tool_expansion_whitespace_style_and_post_commit_note(
     op1 = svc.apply(rev, "req-s1-note", note="important-release")
     assert op1["status"] == "queued"
 
-    # Retry identical request_id reconciles the note without queueing a duplicate op
+    # Retry identical request_id reconciles the note when still empty
     monkeypatch.setattr(svc.store, "connect", real_store_connect)
     op2 = svc.apply(rev, "req-s1-note", note="important-release")
     assert op2["id"] == op1["id"]
     history_entry = next(h for h in svc.history()["snapshots"] if h["revision"] == rev)
     assert history_entry["note"] == "important-release"
+
+    # R4-S4: subsequent manual note edit is preserved across later idempotent apply retries
+    svc.set_note(rev, "manually-edited-later")
+    op3 = svc.apply(rev, "req-s1-note", note="important-release")
+    assert op3["id"] == op1["id"]
+    history_after = next(h for h in svc.history()["snapshots"] if h["revision"] == rev)
+    assert history_after["note"] == "manually-edited-later"
 
 
 def test_r3_b2_touch_session_rejection_and_live_route_sudo_guards(

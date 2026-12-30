@@ -201,26 +201,29 @@ Web Admin 支持基于 RFC 6238 的可选 TOTP 步进鉴权（默认处于未初
 
 TOTP 的开关与元种子只能通过宿主机 CLI `qqtotp` 管理，Web Admin HTTP 接口对凭据配置严格只读。凭据保存在 `QUICKQUIP_WEB_ADMIN_STATE_DIR/auth_credentials.json`（权限 `0600`，Docker 模板下位于 `web-admin-state` 独占卷 `/var/lib/quickquip-web`）。
 
-Docker 部署推荐在 `web-admin` 容器内执行（保持与运行进程一致的 UID/GID 与卷路径）：
+Docker 部署推荐直接在运行中的 `web-admin` 容器内执行（保持与运行进程一致的 UID/GID 与状态卷路径；默认容器名为 `quickquip-web-admin`，标准 Compose 与版本化发布布局均可通用；若自定义了容器名，可改为 `docker compose -f <compose文件路径> exec web-admin qqtotp ...`）：
 
 ```bash
 # 只读查看四态状态、凭据路径、权限与代次（不创建任何文件，不输出密钥）
-docker compose -f prod/docker-compose.yml exec web-admin qqtotp status
+docker exec -it quickquip-web-admin qqtotp status
 
 # 初始化并打印终端二维码，默认要求输入一次 6 位动态码确认后生效
-docker compose -f prod/docker-compose.yml exec web-admin qqtotp init
+docker exec -it quickquip-web-admin qqtotp init
 
 # 轮换元种子（立即作废全部存量 Sudo 权限）
-docker compose -f prod/docker-compose.yml exec web-admin qqtotp rotate
+docker exec -it quickquip-web-admin qqtotp rotate
 
 # 只读校验 6 位动态码与时钟偏移（排查宿主机 NTP 同步）
-docker compose -f prod/docker-compose.yml exec web-admin qqtotp verify
+docker exec -it quickquip-web-admin qqtotp verify
 
 # 显式停用 TOTP 并清空全部存量 Sudo 权限
-docker compose -f prod/docker-compose.yml exec web-admin qqtotp disable
+docker exec -it quickquip-web-admin qqtotp disable
 ```
 
-源码部署可直接在项目环境中运行 `qqtotp <subcommand>`（可用 `--state-dir` 指定状态目录，用 `-o json` 输出结构化 JSON）。若凭据文件在启用后被误删、损坏或权限过宽，受保护路由会失败关闭返回 `503`，管理员可在宿主机运行 `qqtotp status` 核查，按需执行 `qqtotp disable --yes` 或 `qqtotp init --force` 恢复。
+源码部署可直接在项目环境中运行 `qqtotp <subcommand>`（可用 `--state-dir` 指定状态目录，用 `-o json` 输出结构化 JSON）。若凭据文件在启用后异常，受保护路由会失败关闭返回 `503`，管理员可先执行 `qqtotp status` 核查具体原因并按情况恢复：
+
+- **凭据文件缺失**：在宿主机执行 `qqtotp disable --yes`（显式停用）或 `qqtotp init --force`（重新初始化）。
+- **凭据文件损坏或权限越界**：`qqtotp disable --yes` 会拒绝读取损坏/不可读凭据以防静默绕过；若仅为权限过宽，先修正为 `0600` 即可恢复；若文件已损坏，请先在宿主机状态卷中备份并移除损坏的 `auth_credentials.json`，再执行 `qqtotp disable --yes` 或 `qqtotp init --force`。
 
 ## 环境变量
 

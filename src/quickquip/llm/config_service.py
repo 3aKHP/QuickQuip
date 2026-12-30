@@ -305,11 +305,16 @@ class ConfigService:
 
         return self.update(expected_revision, transform, auth_ctx=auth_ctx)
 
-    def _try_set_note(self, revision: int, note: str) -> None:
+    def _try_set_note(
+        self, revision: int, note: str, *, only_if_empty: bool = False
+    ) -> None:
         """Best-effort post-commit revision note persistence (never fails a committed enqueue)."""
         try:
             with self.store.connect(write=True) as conn:
-                if _version(conn, revision)["note"] != note:
+                existing_note = _version(conn, revision)["note"]
+                if only_if_empty and existing_note:
+                    return
+                if existing_note != note:
                     _set_note(conn, revision, note)
         except (ConfigError, sqlite3.Error) as exc:
             logger.warning(
@@ -348,7 +353,9 @@ class ConfigService:
                         "operation_conflict", "Request ID belongs to another operation"
                     )
                 if note is not None:
-                    self._try_set_note(existing["target_revision"], note)
+                    self._try_set_note(
+                        existing["target_revision"], note, only_if_empty=True
+                    )
                 return self.tasks.get(existing["id"])
             target = self.read(source)
             revision, document = target["revision"], target["document"]

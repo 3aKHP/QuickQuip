@@ -1282,4 +1282,39 @@ describe('Aggregation hardening regressions (B7, B8, S3, S4, S5, S13, S15)', () 
     traceWrapper.unmount()
     liveWrapper.unmount()
   })
+
+  it('R4-B1: persistent 503 on /auth/me never triggers recursive unbounded refresh loop', async () => {
+    auth.applyAuthState({
+      authenticated: true,
+      session_ref: 'session-ref-r4b1aaaaaaaa',
+      step_up: { state: 'uninitialized', enabled: false, methods: [] },
+      sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+    })
+    sudoCtrl.attachSudoHandlers()
+
+    let meCalls = 0
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/auth/me')) {
+        meCalls += 1
+      }
+      return fakeResponse(503, {
+        code: 'step_up_unavailable',
+        detail: 'Session store temporarily unavailable; please retry',
+      })
+    })
+
+    // Trigger multiple concurrent transient 503s while /auth/me itself returns 503
+    await Promise.all([
+      request('/api/one').catch(() => {}),
+      request('/api/two').catch(() => {}),
+      request('/api/three').catch(() => {}),
+    ])
+    await flushPromises()
+    await flushPromises()
+
+    // Coalesced & non-recursive: strictly 1 /auth/me reconciliation call, no loop
+    expect(meCalls).toBe(1)
+    expect(auth.authenticated.value).toBe(true)
+  })
 })

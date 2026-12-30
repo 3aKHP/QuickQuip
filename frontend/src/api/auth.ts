@@ -33,6 +33,7 @@ export async function getAuthOptions(): Promise<AuthOptionsResponse> {
   return request<AuthOptionsResponse>('/api/auth/options', {
     skipSudoReplay: true,
     skipUnauthorizedHandler: true,
+    skipStepUpUnavailableHandler: true,
   })
 }
 
@@ -57,7 +58,10 @@ export async function logout(): Promise<void> {
 }
 
 export async function getAuthState(): Promise<AuthStateResponse> {
-  return request<AuthStateResponse>('/api/auth/me', { skipSudoReplay: true })
+  return request<AuthStateResponse>('/api/auth/me', {
+    skipSudoReplay: true,
+    skipStepUpUnavailableHandler: true,
+  })
 }
 
 export async function elevateSudo(code: string): Promise<AuthStateResponse> {
