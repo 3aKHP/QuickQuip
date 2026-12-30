@@ -2397,9 +2397,12 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
         rel_svc.replace(dangling_only, rel_svc.read()["revision"])
     assert rel_exc.value.field_path == "settings.skills.catalog_dir"
 
-    # 3e) Astra R5 B1: shared skills catalog growth after initial publication must still block
-    #     strict new publication (surface_budget_exceeded) while allowing qqsync recovery of
-    #     the previously accepted snapshot and clearing maintenance.json.
+    # 3e) Astra R5 B1 + R6 S1 & S2:
+    #     - Candidate-supplied skills in releases/<id>/skills/ (when shared root/skills/ is empty)
+    #       must still be caught by strict publish_offline (surface_budget_exceeded).
+    #     - Shared skills catalog growth after initial publication must still block strict new
+    #       publication while allowing qqsync recovery of a previously accepted snapshot WITHOUT
+    #       normalizing away omitted provider.max_concurrency, and clearing maintenance.json.
     (rel_root / "skills" / "dangling").unlink()
     budget_doc = copy.deepcopy(clean_doc)
     budget_doc["settings"]["runtime"]["tool_calling_enabled"] = True
@@ -2420,14 +2423,56 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
     ]
     from quickquip.configuration.activity import stopped_service as _stopped_svc
 
-    prep_budget = rel_svc.prepare_deployment(budget_doc, rel_svc.read()["revision"])
-    with _stopped_svc(rel_root, "bot") as stopped_bot:
-        rel_svc.publish_offline(
-            prep_budget["revision"],
-            "seed-budget-ok",
-            stopped_bot,
-            environment={"DEMO_API_KEY": "secret"},
+    # Seed budget_doc with omitted provider.max_concurrency directly as previously published
+    budget_sparse = copy.deepcopy(budget_doc)
+    budget_sparse["providers"][0].pop("max_concurrency", None)
+    raw_budget = dumps(budget_sparse)
+    with rel_svc.store.connect(write=True) as conn:
+        conn.execute(
+            "UPDATE config_meta SET draft_revision=30, document=? WHERE singleton=1",
+            (raw_budget,),
         )
+        conn.execute("INSERT OR REPLACE INTO config_snapshots VALUES(30, ?, 1.0)", (raw_budget,))
+        conn.execute("INSERT OR REPLACE INTO config_revisions VALUES(30, 1.0, 'budget-seed')")
+        project_document(conn, budget_sparse)
+    with rel_svc.execution.connect(write=True) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO execution_snapshots VALUES(30, ?, 1.0)",
+            (raw_budget,),
+        )
+        conn.execute("UPDATE publication SET published_revision=30 WHERE singleton=1")
+
+    # S1: Candidate-only skill in releases/<id>/skills/ (empty shared root/skills/) must fail
+    # strict publish_offline with surface_budget_exceeded before sync_shared_skills runs.
+    cand_skill_dir = rel_app / "skills" / "candidate-skill"
+    cand_skill_dir.mkdir(parents=True)
+    (cand_skill_dir / "SKILL.md").write_text(
+        "---\nname: candidate-skill\ndescription: Candidate skill.\n---\nBody.\n",
+        encoding="utf-8",
+    )
+    cand_change = copy.deepcopy(budget_doc)
+    cand_change["style_profiles"]["cand_change"] = "cand"
+    prep_cand = rel_svc.prepare_deployment(cand_change, rel_svc.read()["revision"])
+    with _stopped_svc(rel_root, "bot") as stopped_bot:
+        with pytest.raises(ConfigError) as cand_exc:
+            rel_svc.publish_offline(
+                prep_cand["revision"],
+                "strict-cand-skill-budget",
+                stopped_bot,
+                environment={"DEMO_API_KEY": "secret"},
+            )
+        assert cand_exc.value.code == "surface_budget_exceeded"
+    import shutil
+
+    shutil.rmtree(rel_app / "skills")
+    # Restore sparse revision 30 before testing shared catalog growth + S2 omitted-field recovery
+    with rel_svc.store.connect(write=True) as conn:
+        conn.execute(
+            "UPDATE config_meta SET draft_revision=30, document=? WHERE singleton=1",
+            (raw_budget,),
+        )
+        project_document(conn, budget_sparse)
+
     # Now install a valid skill into shared rel_root/skills/ -> 9 tools > max_main_tools=8
     skill_dir = rel_root / "skills" / "demo-skill"
     skill_dir.mkdir(parents=True)
@@ -2448,7 +2493,8 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
                 environment={"DEMO_API_KEY": "secret"},
             )
         assert budget_exc.value.code == "surface_budget_exceeded"
-    # Recovery of the previously published snapshot must succeed and clear maintenance.json
+    # Recovery of the previously published sparse snapshot must succeed, clear maintenance.json,
+    # and preserve omitted provider.max_concurrency verbatim (S2).
     op_growth = "9" * 32
     rec_growth = {
         "id": op_growth,
@@ -2466,7 +2512,9 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
     )
     assert rel_inst.recovered(op_growth, running=False)["phase"] == "recovered"
     assert not (rel_root / "data" / "config-sync" / "maintenance.json").exists()
-    assert rel_svc.read("published")["document"] == before_growth["published"]
+    recovered_pub = rel_svc.read("published")["document"]
+    assert recovered_pub == before_growth["published"]
+    assert "max_concurrency" not in recovered_pub["providers"][0]
 
     # 4) S2: failed commit on set_note() and no-op replace() must NOT clear pending reconciliation
     s2_cfg = tmp_path / "s2-commit-cfg"

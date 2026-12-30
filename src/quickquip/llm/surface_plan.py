@@ -530,6 +530,7 @@ def validate_surface_budget(
     skill_names: Sequence[str] | None = None,
     config_dir: Path | None = None,
     skills_root: Path | None = None,
+    supplemental_skills_root: Path | None = None,
 ) -> None:
     from quickquip.llm.config_document import resolve_model_provider
     from quickquip.llm.config_errors import ConfigError
@@ -564,8 +565,29 @@ def validate_surface_budget(
             )
         except ValueError as exc:
             raise ConfigError("invalid_field", str(exc), "settings.skills.catalog_dir") from None
+        scanned = list(scan_skills(root)) if skill_names is None else []
+        if (
+            skill_names is None
+            and supplemental_skills_root is not None
+            and Path(supplemental_skills_root) != effective_skills_root
+        ):
+            extra_base = Path(supplemental_skills_root)
+            if extra_base.is_dir():
+                try:
+                    extra_root = resolve_catalog_dir(
+                        config.skills.catalog_dir,
+                        skills_root=extra_base,
+                    )
+                except ValueError:
+                    extra_root = None
+                if extra_root is not None and extra_root.is_dir():
+                    existing_names = {item.name for item in scanned}
+                    for item in scan_skills(extra_root):
+                        if item.name not in existing_names:
+                            scanned.append(item)
+                            existing_names.add(item.name)
         catalog = build_catalog(
-            scan_skills(root) if skill_names is None else [],
+            scanned,
             budget_bytes=config.skills.catalog_max_bytes,
         ).by_name
         names = list(catalog) if skill_names is None else sorted(set(skill_names))

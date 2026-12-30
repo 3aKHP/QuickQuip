@@ -17,6 +17,7 @@ def validate_runtime_configuration(
     known_mcp_bindings=None,
     config_dir=None,
     skills_root=None,
+    supplemental_skills_root=None,
     enforce_surface_budget: bool = True,
 ):
     if config.load_error:
@@ -29,6 +30,7 @@ def validate_runtime_configuration(
             known_mcp_bindings=known_mcp_bindings,
             config_dir=config_dir,
             skills_root=skills_root,
+            supplemental_skills_root=supplemental_skills_root,
         )
     except ConfigError as exc:
         if enforce_surface_budget or exc.code != "surface_budget_exceeded":

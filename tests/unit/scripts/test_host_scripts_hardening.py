@@ -638,3 +638,71 @@ def test_cron_check_bot_notifies_and_recovers_on_storage_degradation(tmp_path):
     )
     assert r7.returncode == 0
     assert (remote / ".deploy/storage-degraded.flag").is_file()
+
+
+def test_sync_rpc_uses_candidate_worker_against_previous_release_on_recover(tmp_path):
+    """Astra R6 B1: Protocol 2 recover runs candidate ($Id) worker code targeting $Prev layout."""
+    root = tmp_path / "server"
+    old = "20260907-010000-aaaaaaaaaaaa"
+    new = "20260907-020000-bbbbbbbbbbbb"
+    for rel in (old, new):
+        (root / "releases" / rel / "src").mkdir(parents=True)
+        (root / "releases" / rel / "prod").mkdir(parents=True)
+        (root / "releases" / rel / "prod/docker-compose.yml").write_text(
+            f"services:\n  web-admin:\n    image: quickquip-app:{rel}\n",
+            encoding="utf-8",
+        )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_file = tmp_path / "docker-calls.jsonl"
+    docker = bin_dir / "docker"
+    docker.write_text(
+        f"#!{sys.executable}\n"
+        f"import json, sys\n"
+        f"args = sys.argv[1:]\n"
+        f"with open({str(calls_file)!r}, 'a', encoding='utf-8') as fh:\n"
+        f"    fh.write(json.dumps(args) + '\\n')\n"
+        f"if args[:2] == ['compose', '--env-file']:\n"
+        f"    for rel in ({old!r}, {new!r}):\n"
+        f"        if rel in ' '.join(args):\n"
+        f"            img = f'quickquip-app:{{rel}}'\n"
+        f"            print(json.dumps({{'services': {{'web-admin': {{'image': img}}}}}}))\n"
+        f"            break\n"
+    )
+    docker.chmod(0o700)
+    script_text = DEPLOY_SH.read_text(encoding="utf-8")
+    sync_fn = script_text.split("sync_rpc() {", 1)[1].split("\ncompose_service_image() {", 1)[0]
+    img_fn = script_text.split("compose_service_image() {", 1)[1].split(
+        "\ncompose_has_service() {", 1
+    )[0]
+    harness = (
+        "set -euo pipefail\n"
+        f"Root={str(root)!r}\n"
+        f"Id={new!r}\n"
+        f"Python={sys.executable!r}\n"
+        "QUICKQUIP_ENV_FILE=/dev/null\n"
+        "ConfigSyncProtocol=2\n"
+        "SyncTargetDigest=''\n"
+        "compose() {\n"
+        '  local release="$1"; shift\n'
+        '  docker compose --env-file "$QUICKQUIP_ENV_FILE" '
+        '-f "$Root/releases/$release/prod/docker-compose.yml" "$@"\n'
+        "}\n"
+        f"sync_rpc() {{{sync_fn}\n"
+        f"compose_service_image() {{{img_fn}\n"
+        f"sync_rpc {old!r} recover --operation op123 --services-stopped\n"
+    )
+    proc = subprocess.run(
+        ["bash", "-c", harness],
+        env=dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}"),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()]
+    run_call = next(c for c in calls if c[:1] == ["run"])
+    joined = " ".join(run_call)
+    assert f"quickquip-app:{new}" in joined
+    assert f"{root}/releases/{new}/src:/app/src:ro" in joined
+    assert f"--application-release {old}" in joined

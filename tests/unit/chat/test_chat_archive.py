@@ -248,16 +248,26 @@ def test_readonly_write_failures_exposed_while_reads_still_succeed(tmp_path: Pat
     assert persisted_ok["consecutive_write_failures"] == 0
 
     # Init failure on corrupted DB must immediately flush write_degraded status
-    # without waiting for subsequent messages.
+    # without waiting for subsequent messages, AND default status_path=None (Web Admin)
+    # must NEVER overwrite an existing Bot status file.
     corrupt_db = tmp_path / "corrupt_archive.db"
     corrupt_db.write_bytes(b"not a valid sqlite file")
     corrupt_status = tmp_path / "corrupt_status.json"
-    bad_archive = ChatArchive(corrupt_db, status_path=corrupt_status)
-    assert bad_archive._unavailable is True
+    bot_archive = ChatArchive(corrupt_db)
+    assert bot_archive._unavailable is True
+    assert not corrupt_status.exists()
+    bot_archive.enable_status_reporting(corrupt_status)
     persisted_init_fail = read_archive_status_file(corrupt_status)
     assert persisted_init_fail is not None
     assert persisted_init_fail["write_degraded"] is True
     assert persisted_init_fail["last_write_error"]
+    # Subsecond precision must be present in updated_at (Astra R6 S4)
+    assert "." in (persisted_init_fail["updated_at"] or "")
+    # Secondary process (Web Admin) constructing ChatArchive(corrupt_db) without
+    # enable_status_reporting() must not clobber Bot's persisted status file.
+    orig_raw = corrupt_status.read_text(encoding="utf-8")
+    _web_archive = ChatArchive(corrupt_db)
+    assert corrupt_status.read_text(encoding="utf-8") == orig_raw
 
 
 def test_status_file_write_oserror_is_fail_soft(tmp_path: Path, monkeypatch):

@@ -40,12 +40,26 @@ def _pin(connection, document, revision, now, note):
 def _preserve_legacy_document(document, *, config_dir, skills_root=None):
     """Validate strictly when possible; otherwise preserve legacy entries verbatim."""
     try:
-        return validate_document(
+        normalized = validate_document(
             deepcopy(document),
             config_dir=config_dir,
             skills_root=skills_root,
             check_skills_filesystem=True,
         )
+        from quickquip.llm.surface_plan import validate_surface_budget
+
+        compiled = compile_document(
+            deepcopy(normalized),
+            config_dir=config_dir,
+            skills_root=skills_root,
+            check_skills_filesystem=False,
+        )
+        validate_surface_budget(
+            compiled,
+            config_dir=config_dir,
+            skills_root=skills_root,
+        )
+        return normalized
     except ConfigError:
         preserved, _ = upgrade_document(deepcopy(document))
         restore_runtime_defaults(preserved)
@@ -166,6 +180,11 @@ def publish_offline(
         target = service.read(revision)
         values = _environment(service) if environment is None else dict(environment)
         skills_root = getattr(service, "skills_root", None)
+        supplemental_skills_root = None
+        if not allow_legacy_published and service.config_dir is not None:
+            candidate_skills = service.config_dir.parent / "skills"
+            if candidate_skills != skills_root and candidate_skills.is_dir():
+                supplemental_skills_root = candidate_skills
         with expansion_environment(values):
             if allow_legacy_published:
                 stored_document = deepcopy(target["document"])
@@ -202,6 +221,7 @@ def publish_offline(
                 environment=values,
                 config_dir=service.config_dir,
                 skills_root=skills_root,
+                supplemental_skills_root=supplemental_skills_root,
                 enforce_surface_budget=not allow_legacy_published,
             )
             service.validate_group_overrides(preflight_document)

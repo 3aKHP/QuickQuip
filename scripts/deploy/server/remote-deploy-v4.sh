@@ -392,15 +392,28 @@ compose() {
 sync_rpc() {
     local release="$1"; shift
     if [ "$ConfigSyncProtocol" = 2 ]; then
-        local action="${1:-}" digest_args=() helper_image=""
+        local action="${1:-}" digest_args=() helper_image="" worker_release="$release" cand_image=""
         if [ -n "$SyncTargetDigest" ] && [[ "$action" = bind-deployment || "$action" = stage || "$action" = candidate-commit ]]; then
             digest_args=(--target-digest "$SyncTargetDigest")
         fi
-        helper_image="$(compose_service_image "$release" web-admin)"
-        helper_image="${helper_image:-quickquip-app:$release}"
+        # During rollback/recovery to an older release ($Prev), run the candidate's ($Id)
+        # deployment worker code when its release tree and image are available, targeting
+        # --application-release "$release" so rollback inherits the latest recovery fixes.
+        if [[ "$action" = recover || "$action" = recovery-verified ]] \
+            && [ -n "${Id:-}" ] && [ "$Id" != "$release" ] \
+            && [ -d "$Root/releases/$Id/src" ] \
+            && [ -f "$Root/releases/$Id/prod/docker-compose.yml" ]; then
+            cand_image="$(compose_service_image "$Id" web-admin)"
+            cand_image="${cand_image:-quickquip-app:$Id}"
+            if docker image inspect "$cand_image" >/dev/null 2>&1; then
+                worker_release="$Id"
+            fi
+        fi
+        helper_image="$(compose_service_image "$worker_release" web-admin)"
+        helper_image="${helper_image:-quickquip-app:$worker_release}"
         docker run --rm -i --network none --user 0:0 --entrypoint python \
             -v "$Root:/qqsync-host" \
-            -v "$Root/releases/$release/src:/app/src:ro" \
+            -v "$Root/releases/$worker_release/src:/app/src:ro" \
             -e PYTHONPATH=/app/src \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e QUICKQUIP_SYNC_UID="$(id -u)" \

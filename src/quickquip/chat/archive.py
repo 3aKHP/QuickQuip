@@ -44,7 +44,7 @@ _HEALTHY_STATUS_FLUSH_INTERVAL_S = 60.0
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(tz=timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(tz=timezone.utc).isoformat(timespec="microseconds")
 
 
 def _reject_json_constant(token: str) -> None:
@@ -169,6 +169,13 @@ class ChatArchive:
                 self._unavailable = True
                 self._last_write_error = str(exc)
                 self._last_write_error_at = _utc_now_iso()
+                self._flush_status_locked(monotonic())
+
+    def enable_status_reporting(self, status_path: str | Path) -> None:
+        """Bind Bot-owned persistent health reporting and flush any prior init failure."""
+        with self._status_lock:
+            self.status_path = Path(status_path)
+            if self._unavailable or self._consecutive_write_failures > 0:
                 self._flush_status_locked(monotonic())
 
     def _build_runtime_status_locked(self) -> dict:

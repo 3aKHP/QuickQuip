@@ -246,11 +246,24 @@ def read_header_nofollow(path: Path) -> tuple[bytes | None, int | None]:
     except OSError as exc:
         return None, exc.errno
     try:
-        return os.read(fd, 20), None
+        return os.read(fd, 100), None
     except OSError as exc:
         return None, exc.errno
     finally:
         os.close(fd)
+
+
+def is_valid_sqlite_header(header: bytes) -> bool:
+    if len(header) < 100 or header[:16] != SQLITE_MAGIC:
+        return False
+    page_size = int.from_bytes(header[16:18], "big")
+    if page_size != 1 and not (512 <= page_size <= 32768 and (page_size & (page_size - 1)) == 0):
+        return False
+    if header[18] not in (1, 2) or header[19] not in (1, 2):
+        return False
+    if header[21] != 64 or header[22] != 32 or header[23] != 32:
+        return False
+    return True
 
 
 def read_bytes_nofollow(path: Path, max_bytes: int = 65536) -> tuple[bytes | None, bool]:
@@ -358,7 +371,7 @@ else:
             )
             journal_mode_known = True
             if header is not None:
-                if len(header) < 20 or header[:16] != SQLITE_MAGIC:
+                if not is_valid_sqlite_header(header):
                     if rel(entry) in KNOWN_BUSINESS_DBS:
                         incomplete_reasons.append(f"invalid SQLite header ({rel(entry)})")
                     continue
@@ -381,7 +394,7 @@ else:
                     and db_st.st_uid != os.geteuid()
                     and stat.S_IMODE(db_st.st_mode) == 0o600
                     and can_access(db_st, app_uid, app_gid, r=True, w=True)
-                    and (app_uid == 0 or (parent_mode & 0o022) == 0)
+                    and (parent_mode & 0o022) == 0
                 )
                 is_wal = False
                 if not nonroot_private_db:
@@ -513,11 +526,19 @@ else:
                         ):
                             schema_valid = False
                     if write_degraded is True:
+                        has_subsecond = (
+                            isinstance(updated_raw, str)
+                            and re.search(r":\d{2}\.\d+", updated_raw) is not None
+                        )
                         stale_before_restart = (
                             schema_valid
                             and started_epoch is not None
                             and updated_epoch is not None
-                            and updated_epoch < started_epoch
+                            and (
+                                updated_epoch < started_epoch
+                                if has_subsecond
+                                else (updated_epoch + 1.0) <= started_epoch
+                            )
                         )
                         if not stale_before_restart:
                             consec = archive_status.get("consecutive_write_failures", 0)

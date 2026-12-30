@@ -700,13 +700,46 @@ print(buf.getvalue().strip())
     assert out_non_0600.startswith("UNKNOWN:")
     assert "db header unreadable" in out_non_0600
 
-    # Astra R5 S1: corrupted known business DB (chat_archive.db / llm.db) alongside a healthy DB
-    # must return UNKNOWN instead of silently skipping it and returning OK.
+    # Astra R5 S1 + R6 S5: corrupted or truncated (20B / 64B preserved-magic) known business DB
+    # alongside a healthy DB must return UNKNOWN instead of silently skipping it and returning OK.
     corrupt_remote = tmp_path / "remote_corrupt_archive"
     corrupt_data = corrupt_remote / "data"
     _create_sqlite_db(corrupt_data / "llm.db", wal=True)
-    (corrupt_data / "chat_archive.db").write_bytes(b"corrupted header bytes")
+    valid_bytes = (corrupt_data / "llm.db").read_bytes()
     corrupt_data.chmod(0o755)
-    out_corrupt = _run_storage(corrupt_remote)
-    assert out_corrupt.startswith("UNKNOWN:")
-    assert "invalid SQLite header (data/chat_archive.db)" in out_corrupt
+    for bad_header in (b"corrupted header bytes", valid_bytes[:20], valid_bytes[:64]):
+        (corrupt_data / "chat_archive.db").write_bytes(bad_header)
+        out_corrupt = _run_storage(corrupt_remote)
+        assert out_corrupt.startswith("UNKNOWN:")
+        assert "invalid SQLite header (data/chat_archive.db)" in out_corrupt
+
+    # Astra R6 S4: same-second startup failure (fractional container StartedAt vs microsecond
+    # or legacy integer-second updated_at) must NOT be discarded as stale.
+    (corrupt_data / "chat_archive.db").unlink()
+    for ts_val in ("2026-12-30T05:00:00.900000+00:00", "2026-12-30T05:00:00+00:00"):
+        (corrupt_data / "chat_archive_status.json").write_text(
+            json.dumps(
+                {
+                    "schema": "quickquip.chat-archive-status/1",
+                    "updated_at": ts_val,
+                    "write_degraded": True,
+                    "consecutive_write_failures": 1,
+                    "last_write_error": "disk full",
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc_s4 = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import sys; sys.argv=['storage', {str(corrupt_remote)!r}, "
+                f"'{os.getuid()}', '{os.getgid()}', '2026-12-30T05:00:00.100000Z', 'UTC']; "
+                f"exec(compile({py_body!r}, 'check_bot_storage', 'exec'), {{}})",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert proc_s4.returncode == 0, proc_s4.stderr
+        assert proc_s4.stdout.strip().startswith("DEGRADED:"), (ts_val, proc_s4.stdout)
