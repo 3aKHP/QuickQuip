@@ -277,6 +277,7 @@ _BUILTIN_RATE_LIMIT_RULES: dict[str, dict] = {
     "scheduled_llm": {"global_limit": 6, "user_limit": 6, "window": 60},
     "profile": {"global_limit": 4, "user_limit": 1, "window": 120},
     "find": {"global_limit": 12, "user_limit": 4, "window": 60},
+    "sticker_collect": {"global_limit": 12, "user_limit": 4, "scope": "group", "window": 60},
 }
 
 RATE_LIMIT_RULES: dict[str, dict] = dict(_BUILTIN_RATE_LIMIT_RULES)

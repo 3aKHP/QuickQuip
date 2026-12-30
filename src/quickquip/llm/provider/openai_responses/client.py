@@ -117,7 +117,10 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
             "authorization": f"Bearer {self._get_api_key()}",
             "content-type": "application/json",
         }
-        prepared_images = await self._prepare_request_images(request.messages)
+        prepared_images = await self._prepare_request_images(
+            request.messages,
+            animated_collage_enabled=request.animated_media_collage_enabled,
+        )
         payload = build_responses_payload(
             request,
             self.config,

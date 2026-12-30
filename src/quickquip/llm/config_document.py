@@ -116,9 +116,14 @@ def restore_runtime_defaults(document: dict) -> None:
     runtime = settings.get("runtime")
     if isinstance(runtime, dict):
         runtime.setdefault("group_max_concurrency", c.RuntimeConfig().group_max_concurrency)
+        runtime.setdefault(
+            "animated_media_collage_enabled",
+            c.RuntimeConfig().animated_media_collage_enabled,
+        )
     group_history = settings.get("group_history")
     if isinstance(group_history, dict) and group_history.get("recalled_visible_to_llm") is True:
         group_history.pop("recalled_visible_to_llm", None)
+    settings.setdefault("stickers", asdict(c.StickersConfig()))
     settings.setdefault("capability_packs", asdict(c.CapabilityPacksConfig()))
 
 
@@ -1102,6 +1107,37 @@ def validate_document(
                 "settings.group_history",
                 allow_default=True,
             )
+    # 表情包旁路/后台打标 VLM 路由校验：禁止空 provider_id + 非空 model，
+    # 且显式指向的模型（或该渠道默认模型）必须具备视觉能力。
+    stickers_cfg = output["settings"]["stickers"]
+    if stickers_cfg["vlm_provider_id"]:
+        _reference(
+            {
+                "provider_id": stickers_cfg["vlm_provider_id"],
+                "model": stickers_cfg["vlm_model"],
+            },
+            models,
+            "settings.stickers",
+            allow_default=True,
+        )
+        vlm_provider = next(
+            (p for p in output["providers"] if p["id"] == stickers_cfg["vlm_provider_id"]),
+            None,
+        )
+        if vlm_provider is not None:
+            target_model_name = stickers_cfg["vlm_model"] or vlm_provider["default_model"]
+            target_entry = next(
+                (m for m in vlm_provider["models"] if m["model"] == target_model_name),
+                None,
+            )
+            if target_entry is not None and not target_entry.get("vision", True):
+                reject(
+                    "settings.stickers.vlm_model",
+                    "表情包打标 VLM 须选择具备视觉能力的模型",
+                    "vision_required",
+                )
+    elif stickers_cfg["vlm_model"]:
+        reject("settings.stickers.vlm_provider_id", "指定模型需要渠道")
     capabilities = output["settings"]["capability_packs"]
     pinned = output["settings"]["tools"]["pinned_packs"]
     if len(set(pinned)) != len(pinned) or set(pinned) - {p["id"] for p in capabilities["packs"]}:
@@ -1208,6 +1244,13 @@ def dependencies(document: dict) -> list[dict]:
             "settings.group_history",
             history["investigation_provider_id"],
             history["investigation_model"] or None,
+        )
+    stickers_cfg = document["settings"].get("stickers", {})
+    if stickers_cfg.get("vlm_provider_id"):
+        edge(
+            "settings.stickers",
+            stickers_cfg["vlm_provider_id"],
+            stickers_cfg.get("vlm_model") or None,
         )
     capabilities = document["settings"].get("capability_packs", {})
     if capabilities.get("provider_id"):

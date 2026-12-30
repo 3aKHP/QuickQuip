@@ -1,6 +1,13 @@
 """QuickQuip 表情包（Stickers）纯业务域包。"""
 
 from quickquip.stickers.config import CAPTURE_SCOPES, StickersConfig
+from quickquip.stickers.curator import (
+    ObservedMediaItem,
+    RecallChecker,
+    StickerCurator,
+    StickerVlmJudge,
+    StickerVlmVerdict,
+)
 from quickquip.stickers.gate import GateDecision, StickerOutboundGate
 from quickquip.stickers.hash_util import (
     compute_dhash_from_image,
@@ -56,14 +63,17 @@ __all__ = [
     "EffectiveStickerFlags",
     "GateDecision",
     "InboundMediaCandidate",
+    "ObservedMediaItem",
     "OutboundSticker",
     "PUBLIC_LABEL_PREFIX",
     "PUBLIC_SCOPE_KEY",
     "PreparedMediaAssets",
+    "RecallChecker",
     "STICKER_ALLOWED_CONTENT_TYPES",
     "StickerBlob",
     "StickerCandidate",
     "StickerConflictError",
+    "StickerCurator",
     "StickerGroupFlags",
     "StickerNegativeRecord",
     "StickerOutboundGate",
@@ -72,6 +82,8 @@ __all__ = [
     "StickerSourceKind",
     "StickerStatus",
     "StickerStore",
+    "StickerVlmJudge",
+    "StickerVlmVerdict",
     "StickersConfig",
     "compute_dhash_from_image",
     "compute_first_frame_dhash",

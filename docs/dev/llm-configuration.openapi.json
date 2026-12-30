@@ -1252,6 +1252,9 @@
                     "minimum": 512,
                     "type": "integer"
                   },
+                  "animated_media_collage_enabled": {
+                    "type": "boolean"
+                  },
                   "auto_memory_enabled": {
                     "type": "boolean"
                   },
@@ -1431,6 +1434,152 @@
                   },
                   "search_max_results": {
                     "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "stickers": {
+                "additionalProperties": false,
+                "properties": {
+                  "allow_in_passive": {
+                    "type": "boolean"
+                  },
+                  "auto_collect_enabled": {
+                    "type": "boolean"
+                  },
+                  "auto_download_concurrency": {
+                    "maximum": 16,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "auto_global_daily_limit": {
+                    "maximum": 5000,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "auto_group_cooldown_seconds": {
+                    "maximum": 86400,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "auto_group_daily_limit": {
+                    "maximum": 1000,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "auto_group_hourly_limit": {
+                    "maximum": 200,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "auto_min_seen_count": {
+                    "maximum": 20,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "auto_min_unique_senders": {
+                    "maximum": 20,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "auto_queue_max": {
+                    "maximum": 256,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "auto_seen_window_seconds": {
+                    "maximum": 604800,
+                    "minimum": 60,
+                    "type": "integer"
+                  },
+                  "auto_tag_concurrency": {
+                    "maximum": 8,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "capture_scope": {
+                    "enum": [
+                      "emoji_only",
+                      "all_images"
+                    ],
+                    "type": "string"
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "envelope_candidate_limit": {
+                    "maximum": 12,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "envelope_max_tokens": {
+                    "maximum": 2000,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max_inspects_per_turn": {
+                    "maximum": 6,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max_negative_per_scope": {
+                    "maximum": 10000,
+                    "minimum": 10,
+                    "type": "integer"
+                  },
+                  "max_public_stickers": {
+                    "maximum": 10000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "max_sends_per_turn": {
+                    "maximum": 1,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "max_stickers_per_scope": {
+                    "maximum": 5000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "negative_ttl_days": {
+                    "maximum": 365,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "send_group_cooldown_seconds": {
+                    "maximum": 86400,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "send_group_daily_limit": {
+                    "maximum": 2000,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "send_group_hourly_limit": {
+                    "maximum": 500,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "send_same_sticker_cooldown_seconds": {
+                    "maximum": 86400,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "use_public_pool_default": {
+                    "type": "boolean"
+                  },
+                  "vlm_model": {
+                    "type": "string"
+                  },
+                  "vlm_provider_id": {
+                    "type": "string"
+                  },
+                  "vlm_timeout_seconds": {
+                    "maximum": 120.0,
+                    "minimum": 1.0,
+                    "type": "number"
                   }
                 },
                 "type": "object"
@@ -2803,6 +2952,9 @@
                         "minimum": 512,
                         "type": "integer"
                       },
+                      "animated_media_collage_enabled": {
+                        "type": "boolean"
+                      },
                       "auto_memory_enabled": {
                         "type": "boolean"
                       },
@@ -2982,6 +3134,152 @@
                       },
                       "search_max_results": {
                         "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "stickers": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "allow_in_passive": {
+                        "type": "boolean"
+                      },
+                      "auto_collect_enabled": {
+                        "type": "boolean"
+                      },
+                      "auto_download_concurrency": {
+                        "maximum": 16,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "auto_global_daily_limit": {
+                        "maximum": 5000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "auto_group_cooldown_seconds": {
+                        "maximum": 86400,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "auto_group_daily_limit": {
+                        "maximum": 1000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "auto_group_hourly_limit": {
+                        "maximum": 200,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "auto_min_seen_count": {
+                        "maximum": 20,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "auto_min_unique_senders": {
+                        "maximum": 20,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "auto_queue_max": {
+                        "maximum": 256,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "auto_seen_window_seconds": {
+                        "maximum": 604800,
+                        "minimum": 60,
+                        "type": "integer"
+                      },
+                      "auto_tag_concurrency": {
+                        "maximum": 8,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "capture_scope": {
+                        "enum": [
+                          "emoji_only",
+                          "all_images"
+                        ],
+                        "type": "string"
+                      },
+                      "enabled": {
+                        "type": "boolean"
+                      },
+                      "envelope_candidate_limit": {
+                        "maximum": 12,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "envelope_max_tokens": {
+                        "maximum": 2000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "max_inspects_per_turn": {
+                        "maximum": 6,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "max_negative_per_scope": {
+                        "maximum": 10000,
+                        "minimum": 10,
+                        "type": "integer"
+                      },
+                      "max_public_stickers": {
+                        "maximum": 10000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "max_sends_per_turn": {
+                        "maximum": 1,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "max_stickers_per_scope": {
+                        "maximum": 5000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "negative_ttl_days": {
+                        "maximum": 365,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "send_group_cooldown_seconds": {
+                        "maximum": 86400,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "send_group_daily_limit": {
+                        "maximum": 2000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "send_group_hourly_limit": {
+                        "maximum": 500,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "send_same_sticker_cooldown_seconds": {
+                        "maximum": 86400,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "use_public_pool_default": {
+                        "type": "boolean"
+                      },
+                      "vlm_model": {
+                        "type": "string"
+                      },
+                      "vlm_provider_id": {
+                        "type": "string"
+                      },
+                      "vlm_timeout_seconds": {
+                        "maximum": 120.0,
+                        "minimum": 1.0,
+                        "type": "number"
                       }
                     },
                     "type": "object"

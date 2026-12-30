@@ -190,8 +190,10 @@ def estimate_request_tokens(
             for call in message.tool_calls:
                 total += estimate_tokens(call.arguments_json)
             total += estimate_native_blocks_tokens(message.thinking_blocks, effort=message_effort)
-        # 媒体按已知协议成本粗估：每图固定档位（保守）。
-        total += NATIVE_MEDIA_FLAT_TOKENS * len(message.image_urls)
+        # 媒体按已知协议成本粗估：每图固定档位（保守），同时计入 URL 图与内联工具图。
+        total += NATIVE_MEDIA_FLAT_TOKENS * (
+            len(message.image_urls) + len(message.inline_images)
+        )
     return total
 
 
@@ -207,7 +209,7 @@ def count_wire_items(request: LLMRequest) -> int:
             count += len(message.native_content)
             continue
         count += len(message.tool_calls)
-        count += len(message.image_urls)
+        count += len(message.image_urls) + len(message.inline_images)
         count += len(message.thinking_blocks or [])
     count += len(request.tools)
     return count

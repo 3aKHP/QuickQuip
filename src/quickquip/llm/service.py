@@ -19,7 +19,7 @@ import logging
 from pathlib import Path
 import threading
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from quickquip.chat.config import BEIJING_TIMEZONE
@@ -255,6 +255,10 @@ class LLMService(
         self.group_history_service = None
         # #343 群语录存储（app 层注入；None = 未绑定，工具不执行）
         self.group_quote_store = None
+        # v1.18 表情包业务服务、撤回校验器与收藏限流器（app 层注入）
+        self.sticker_service = None
+        self._sticker_recall_checker = None
+        self._sticker_collect_rate_limiter = None
         self._init_mcp_lifecycle()
         self._session_presets: dict[str, str] = {}
         # 会话纪元锚点表（进程内）：进程重启 = 冷一次缓存，首请求按 CTX 跨度懒初始化
@@ -487,6 +491,9 @@ class LLMService(
         mention_profiles: list[dict[str, str]] | None = None,
         persona_lore: list[object] | tuple[object, ...] | None = None,
         passive_capability_forbidden: bool = False,
+        passive_sticker_collect_forbidden: bool = False,
+        passive_sticker_send_forbidden: bool = False,
+        stickers_block: str = "",
     ) -> dict[str, str]:
         # 时钟唯一注入点：信封以外的 prompt 组装全链路无时钟。返回分段分解，
         # join 由 TurnRequestAssembler 统一执行（字节口径单点）。
@@ -500,6 +507,9 @@ class LLMService(
             mention_profiles=mention_profiles,
             persona_lore=persona_lore,
             passive_capability_forbidden=passive_capability_forbidden,
+            passive_sticker_collect_forbidden=passive_sticker_collect_forbidden,
+            passive_sticker_send_forbidden=passive_sticker_send_forbidden,
+            stickers_block=stickers_block,
         )
 
     def _collect_mention_profiles(
@@ -1106,8 +1116,8 @@ class LLMService(
         )
 
         # 发送回执按群回填无记录路径的 assistant 行（无 agent_turn_row_id 时
-        # record_final_receipt 依赖此键定位）；工具外发图片（base64 PNG）由
-        # 适配层拼在文本后发送（上限见 MAX_OUTBOUND_TOOL_IMAGES）
+        # record_final_receipt 依赖此键定位）；工具外发图片（base64 PNG）与
+        # 预留表情包（仅正常路径透传）由适配层发送。
         return reply_result(
             text,
             llm_used=True,
@@ -1115,6 +1125,7 @@ class LLMService(
             model=model,
             scope_key=scope_key,
             images=outbound_images_payload(tool_context),
+            stickers=list(tool_context.outbound_stickers) or None,
             assistant_row_id=assistant_row_id,
         )
 
@@ -1396,27 +1407,39 @@ class LLMService(
                 ]
         if self.config.mcp.enabled:
             await self.ensure_mcp_ready()
+        retrieval_query = turn.analysis_prompt or turn.trimmed_prompt
+        neighbors = scene_patch or [item for item in history if item.get("role") == "user"]
+        retrieval_query = "\n".join([retrieval_query] + [
+            str(item.get("text") or item.get("content", ""))[:512]
+            for item in neighbors[-2:]
+        ])[:4096]
         memories: list[dict[str, object]] = []
         if settings.memory_enabled:
-            query = turn.analysis_prompt or turn.trimmed_prompt
-            neighbors = scene_patch or [item for item in history if item.get("role") == "user"]
-            query = "\n".join([query] + [
-                str(item.get("text") or item.get("content", ""))[:512]
-                for item in neighbors[-2:]
-            ])[:4096]
             recalled = self.store.search_memories(
-                scope_key, query=query,
+                scope_key, query=retrieval_query,
                 limit=min(self.config.runtime.memory_limit, 5))
             recalled_ids = {item['id'] for item in recalled}
             directory = self.store.list_memories(scope_key, limit=None)
-            memories = [dict(item, recalled=True, recall_query=query) for item in recalled] + [
+            memories = [
+                dict(item, recalled=True, recall_query=retrieval_query) for item in recalled
+            ] + [
                 dict(item, recalled=False) for item in directory
-                if item['id'] not in recalled_ids]
+                if item['id'] not in recalled_ids
+            ]
 
         history_enabled = self._effective_history_enabled(request.chat_id, request.chat_type)
+        stickers_flags = (
+            self.sticker_service.resolve_scope_flags(scope_key, self.config.stickers)
+            if self.sticker_service is not None
+            else None
+        )
+        stickers_enabled = bool(stickers_flags and stickers_flags.enabled)
         surface_plan = self.compile_surface_plan(
-            provider, model=settings.model, chat_type=request.chat_type,
+            provider,
+            model=settings.model,
+            chat_type=request.chat_type,
             history_enabled=history_enabled,
+            stickers_enabled=stickers_enabled,
         )
         self._epochs.bind_surface(
             epoch_key, epoch_read, surface_plan=surface_plan, store=self.store,
@@ -1456,8 +1479,11 @@ class LLMService(
             )
             else ()
         )
+        is_passive_or_scheduled = request.trigger_kind in (
+            PASSIVE_TRIGGER_KINDS | {TriggerKind.SCHEDULED_LLM}
+        )
         passive_capability_forbidden = (
-            request.trigger_kind in (PASSIVE_TRIGGER_KINDS | {TriggerKind.SCHEDULED_LLM})
+            is_passive_or_scheduled
             and not self.config.capability_packs.allow_passive
             and surface_plan.allow_tool_calls
             and any(
@@ -1465,6 +1491,77 @@ class LLMService(
                 for spec in surface_plan.tool_specs
             )
         )
+        passive_sticker_collect_forbidden = (
+            is_passive_or_scheduled
+            and surface_plan.allow_tool_calls
+            and "collect_sticker" in surface_plan.tool_names
+        )
+        passive_sticker_send_forbidden = (
+            is_passive_or_scheduled
+            and not self.config.stickers.allow_in_passive
+            and surface_plan.allow_tool_calls
+            and "send_sticker" in surface_plan.tool_names
+        )
+        allow_sticker_send_turn = (
+            stickers_enabled
+            and surface_plan.allow_tool_calls
+            and "send_sticker" in surface_plan.tool_names
+            and not passive_sticker_send_forbidden
+        )
+        allow_sticker_collect_turn = (
+            stickers_enabled
+            and surface_plan.allow_tool_calls
+            and "collect_sticker" in surface_plan.tool_names
+            and not passive_sticker_collect_forbidden
+        )
+
+        sticker_candidates: tuple[Any, ...] = ()
+        if (
+            allow_sticker_send_turn
+            and self.sticker_service is not None
+            and stickers_flags is not None
+        ):
+            recalled_stickers = await asyncio.to_thread(
+                self.sticker_service.recall_for_envelope,
+                scope_key,
+                use_public_pool=stickers_flags.use_public_pool,
+                query=retrieval_query,
+                config=self.config.stickers,
+            )
+            sticker_candidates = tuple(recalled_stickers)
+
+        from quickquip.llm.sticker_tools import build_media_sources, render_media_sources_hint
+
+        def _build_turn_media_sources(recent_rows: list[dict[str, Any]] | None):
+            if not allow_sticker_collect_turn:
+                return {}
+            cutoff = moderation_cutoff()
+            filtered_recent = recent_rows
+            if filtered_recent is None and request.chat_type == "private" and buffer is not None:
+                filtered_recent = buffer.get_recent(scope_key, limit=8)
+            if filtered_recent is not None and cutoff is not None:
+                filtered_recent = [
+                    row for row in filtered_recent
+                    if not isinstance(row.get("created_at"), (int, float))
+                    or row["created_at"] > cutoff
+                ]
+            return build_media_sources(
+                current_candidates=request.media_candidates or (),
+                current_image_urls=turn.image_urls,
+                current_message_id=str(request.message_id or ""),
+                quoted_candidates=request.quoted_media_candidates or (),
+                quoted_image_urls=turn.quoted_image_urls,
+                quoted_message_id=str(request.quoted_message_id or ""),
+                forward_candidates=request.forward_media_candidates or (),
+                forward_image_urls=turn.forward_image_urls,
+                recent_messages=filtered_recent,
+            )
+
+        turn_media_sources = _build_turn_media_sources(
+            recent_images_source if recent_images_source is not None else scene_patch_snapshot
+        )
+        media_sources_hint = render_media_sources_hint(turn_media_sources, sensitive=sensitive)
+
         # 装配对象持有当轮上下文；账本 meter 消费 assemble() 后的最终值。
         assembler = TurnRequestAssembler(
             load_history=self._load_scrubbed_history_and_participants,
@@ -1513,10 +1610,16 @@ class LLMService(
             compiled_persona=compiled_persona,
             dialogue_examples=compiled_examples,
             passive_capability_forbidden=passive_capability_forbidden,
+            sticker_candidates=sticker_candidates,
+            sticker_envelope_max_tokens=self.config.stickers.envelope_max_tokens,
+            media_sources_hint=media_sources_hint,
+            passive_sticker_collect_forbidden=passive_sticker_collect_forbidden,
+            passive_sticker_send_forbidden=passive_sticker_send_forbidden,
+            animated_media_collage_enabled=self.config.runtime.animated_media_collage_enabled,
         )
 
-        # §8.3 先降级再拒绝：超限时锚点强制缩到热水位（付费 miss 一次），
-        # 复用首轮补丁重建请求重试一次；仍超限才终止本轮。
+        # §8.3 先降级再拒绝：超限时按 stickers -> memories -> dialogue_examples ->
+        # 锚点缩到热水位的顺序降级重建；仍超限才终止本轮。
         llm_request = assembler.assemble()
         budget_retry_used = False
         while True:
@@ -1528,6 +1631,11 @@ class LLMService(
                     "request budget exceeded scope=%s provider=%s model=%s: %s",
                     scope_key, provider.id, llm_request.model, exc,
                 )
+                if assembler.sticker_candidates:
+                    assembler.sticker_candidates = ()
+                    assembler.stickers_dropped = True
+                    llm_request = assembler.assemble()
+                    continue
                 if assembler.memories:
                     assembler.memories = []
                     llm_request = assembler.assemble()
@@ -1611,6 +1719,8 @@ class LLMService(
             skill_activations=self.visible_skill_activations(
                 scope_key, skill_catalog, assembler.messages,
             ),
+            media_sources=turn_media_sources,
+            is_non_vision=is_non_vision,
             trigger_kind=request.trigger_kind,
             parent_cancel_check=check_session,
             persona_id=settings.persona_id or None,
@@ -1787,8 +1897,13 @@ class LLMService(
                     assembler.recent_images_source = []
                     assembler.recent_image_snapshot = None
                     assembler.image_descriptions = kept_descriptions
+                    turn_media_sources = _build_turn_media_sources([])
+                    assembler.media_sources_hint = render_media_sources_hint(
+                        turn_media_sources, sensitive=sensitive
+                    )
                     llm_request = assembler.assemble()
                     tool_context.memory_sources = memory_sources()
+                    tool_context.media_sources = turn_media_sources
                     tool_context.skill_activations = self.visible_skill_activations(
                         scope_key, skill_catalog, assembler.messages,
                     )
@@ -1881,14 +1996,23 @@ class LLMService(
             model=llm_request.model,
             sensitive=sensitive,
             scope_key=scope_key,
-            # 纯图响应不补占位文本；以外发通道实际存活图片为准——图片全部
+            # 纯图或纯表情响应不补占位文本；以外发通道实际存活条目为准——图片全部
             # 被超限/限流过滤时按丢弃原因返回明确提示，避免用户既无图又误报空文本。
-            allow_empty=bool(tool_context.outbound_images),
+            allow_empty=bool(tool_context.outbound_images or tool_context.outbound_stickers),
             empty_placeholder=resolve_empty_reply_placeholder(
                 tool_context.generated_image_drops,
             ),
             prepared=final_prepared,
         )
+        sticker_only_compat = ""
+        if (
+            not prepared_reply.text
+            and not tool_context.outbound_images
+            and tool_context.outbound_stickers
+        ):
+            sticker_only_compat = (
+                f"[发送表情：{tool_context.outbound_stickers[0].display_label}]"
+            )
 
         # ── persistence + auto-memory dispatch + reply assembly ──────
         try:
@@ -1903,7 +2027,7 @@ class LLMService(
                 settings=settings,
                 provider=provider,
                 model=llm_request.model,
-                text=prepared_reply.text,
+                text=sticker_only_compat or prepared_reply.text,
                 stored_prompt=turn.stored_prompt,
                 store_user_message=request.store_user_message,
                 trigger_auto_memory=request.trigger_auto_memory,
@@ -1936,6 +2060,8 @@ class LLMService(
             if recorder.final_turn_record is not None:
                 row_id = recorder.final_turn_record.message_row_id
                 if row_id is not None:
+                    if sticker_only_compat and self.store is not None:
+                        self.store.update_empty_assistant_content(row_id, sticker_only_compat)
                     result_payload["assistant_row_id"] = row_id
                     result_payload["agent_turn_row_id"] = row_id
         if recorder is not None and settings.agent_delivery_final_enabled:
@@ -1977,6 +2103,10 @@ class LLMService(
         message_id: str | None = None,
         include_recent_images: bool = False,
         mentioned_qq_ids: list[str] | None = None,
+        media_candidates: list[Any] | None = None,
+        quoted_media_candidates: list[Any] | None = None,
+        quoted_message_id: str = "",
+        forward_media_candidates: list[Any] | None = None,
     ) -> ReplyResult:
         with usage_scope("chat", group_id=str(group_id)):
             return await self._generate_reply_for_scope(ChatTurnRequest(
@@ -2004,6 +2134,10 @@ class LLMService(
                 delivery_sink=delivery_sink,
                 trigger_kind=trigger_kind,
                 mentioned_qq_ids=mentioned_qq_ids,
+                media_candidates=media_candidates,
+                quoted_media_candidates=quoted_media_candidates,
+                quoted_message_id=quoted_message_id,
+                forward_media_candidates=forward_media_candidates,
             ))
 
     async def generate_private_reply(
@@ -2031,6 +2165,10 @@ class LLMService(
         message_id: str | None = None,
         include_recent_images: bool = False,
         mentioned_qq_ids: list[str] | None = None,
+        media_candidates: list[Any] | None = None,
+        quoted_media_candidates: list[Any] | None = None,
+        quoted_message_id: str = "",
+        forward_media_candidates: list[Any] | None = None,
     ) -> ReplyResult:
         with usage_scope("chat"):
             return await self._generate_reply_for_scope(ChatTurnRequest(
@@ -2058,6 +2196,10 @@ class LLMService(
                 delivery_sink=delivery_sink,
                 trigger_kind=trigger_kind,
                 mentioned_qq_ids=mentioned_qq_ids,
+                media_candidates=media_candidates,
+                quoted_media_candidates=quoted_media_candidates,
+                quoted_message_id=quoted_message_id,
+                forward_media_candidates=forward_media_candidates,
             ))
 
 
@@ -2082,6 +2224,9 @@ def _degraded_llm_service(error: Exception) -> LLMService:
     service.recent_message_buffer = None
     service.group_history_service = None
     service.group_quote_store = None
+    service.sticker_service = None
+    service._sticker_recall_checker = None
+    service._sticker_collect_rate_limiter = None
     service._init_mcp_lifecycle()
     service._configuration_gate = asyncio.Lock()
     service._session_presets = {}

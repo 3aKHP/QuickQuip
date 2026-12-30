@@ -64,6 +64,7 @@ SUBAGENT_FORBIDDEN_TOOLS = frozenset({
     USE_CAPABILITY_TOOL_NAME, "investigate_group_history",
     "activate_skill", "read_skill_resource", "search_skill_resources", "run_skill_script",
     "write_memory", "delete_memory", "manage_scheduled_messages", "draw_svg",
+    "send_sticker", "collect_sticker",
 })
 _MAX_EVIDENCE_IMAGES = 2
 _TOOL_CAP_NOTICE = "工具调用额度已用尽，请基于已取得的资料直接完成报告。"

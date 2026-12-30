@@ -11,7 +11,7 @@ from quickquip.common.admins import ActorRole, can_mutate_sticky_item, parse_act
 from quickquip.common.animated_media import STICKER_BUDGET, AnimatedBudgetExceeded
 from quickquip.common.http_client import afetch_untrusted_bytes
 from quickquip.common.image_safety import DEFAULT_MAX_IMAGE_BYTES, ImageValidationError
-from quickquip.common.sensitive_filter import get_filter
+from quickquip.common.sensitive_filter import get_filter, log_hits
 from quickquip.stickers.config import StickersConfig
 from quickquip.stickers.gate import GateDecision, StickerOutboundGate
 from quickquip.stickers.models import (
@@ -88,7 +88,9 @@ class StickerService:
             return False
         if self._is_sensitive_blocked is not None:
             return bool(self._is_sensitive_blocked(text, scope_key))
-        result = get_filter().scan_and_log(text, scope_key=scope_key, scene=scene)
+        result = get_filter().scan(text)
+        if result.hits:
+            log_hits(scene, scope_key, result)
         return bool(result.blocked)
 
     # ── 生效开关与可见性 ──────────────────────────────────────────────────────

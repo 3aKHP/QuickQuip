@@ -11,7 +11,10 @@ from quickquip.adapters.nonebot.member_cards import fetch_mention_names
 from quickquip.llm.inputs import extract_llm_input
 from quickquip.llm.message_segments import segment_type_and_data
 from quickquip.llm.rendering import render_message_for_llm
-from quickquip.adapters.nonebot._forward import extract_forward_content
+from quickquip.adapters.nonebot._forward import (
+    extract_forward_content,
+    extract_forward_content_with_media,
+)
 from quickquip.adapters.nonebot.outbound_guard import _extract_text_parts
 from quickquip.common import sensitive_filter as _sensitive_filter
 from quickquip.adapters.nonebot._llm_reply import (
@@ -25,6 +28,7 @@ from quickquip.adapters.nonebot._llm_reply import (
     record_final_receipt,
     reply_interval_ms,
     send_final_reply,
+    send_outbound_stickers,
 )
 from quickquip.adapters.nonebot.voice import append_voice_transcripts, transcribe_message_records
 from quickquip.common.bot_action_trace import bot_action_trace
@@ -43,10 +47,13 @@ from quickquip.app.message_pipeline import (
     resolve_reply,
     rule_switch,
     stats_tracker,
+    sticker_curator,
 )
 from quickquip.app.message_pipeline import is_self_message as _is_self_message
+from quickquip.stickers.curator import ObservedMediaItem
 
 logger = logging.getLogger(__name__)
+_DEFAULT_EXTRACT_FORWARD_CONTENT = extract_forward_content
 
 
 def _remember_recent_message(
@@ -57,13 +64,14 @@ def _remember_recent_message(
     rendered_text: str,
     message_id: str = "",
     image_urls: list[str] | None = None,
+    media_candidates: list | None = None,
     sender_role: str = "unknown",
     mentioned_qq_ids: tuple[str, ...] = (),
 ) -> None:
     recent_messages.add_message(
         group_id, user_id, sender_name, canonical_name, rendered_text,
-        message_id=message_id, image_urls=image_urls, sender_role=sender_role,
-        mentioned_qq_ids=mentioned_qq_ids,
+        message_id=message_id, image_urls=image_urls, media_candidates=media_candidates,
+        sender_role=sender_role, mentioned_qq_ids=mentioned_qq_ids,
     )
 
 
@@ -303,10 +311,33 @@ def register_message_matcher(on_message, Message, MessageSegment):
             group_id, limit=20, now_ts=trigger_context_ts, include_created_at=True,
         )
 
+        # 旁路表情包自动采集漏斗（非阻塞纯内存热路径，去重与 trigger_context 就绪后挂载）
+        if rendered_message.media_candidates:
+            sticker_curator.observe_message(
+                scope_key=str(group_id),
+                user_id=str(user_id),
+                message_id=message_id,
+                candidates=[
+                    ObservedMediaItem(
+                        url=cand.url,
+                        media_key=cand.media_key,
+                        is_emoji_segment=cand.is_emoji_segment,
+                        summary=cand.summary,
+                    )
+                    for cand in rendered_message.media_candidates
+                ],
+                context_lines=[
+                    str(item.get("text", ""))
+                    for item in trigger_context[-3:]
+                    if item.get("text")
+                ],
+            )
+
         def remember_current_message() -> None:
             _remember_recent_message(
                 group_id, user_id, sender_name, canonical_name, rendered_text, message_id,
                 image_urls=rendered_message.image_urls,
+                media_candidates=list(rendered_message.media_candidates),
                 sender_role=message_actor_role(event).name,
                 mentioned_qq_ids=mentioned_qq_ids,
             )
@@ -356,17 +387,34 @@ def register_message_matcher(on_message, Message, MessageSegment):
                     interval_ms=reply_interval_ms(svc),
                 )
                 return
-            forward_text, forward_image_urls = await extract_forward_content(
-                bot=bot,
-                message=message,
-                bot_self_id=event.self_id,
-                bot_self_ids={event.self_id},
-                identity_index=identities,
-                mention_names=mention_names,
-                reply=getattr(event, "reply", None),
-            )
+            if extract_forward_content is not _DEFAULT_EXTRACT_FORWARD_CONTENT:
+                forward_text, forward_image_urls = await extract_forward_content(
+                    bot=bot,
+                    message=message,
+                    bot_self_id=event.self_id,
+                    bot_self_ids={event.self_id},
+                    identity_index=identities,
+                    mention_names=mention_names,
+                    reply=getattr(event, "reply", None),
+                )
+                forward_media_candidates = []
+            else:
+                (
+                    forward_text,
+                    forward_image_urls,
+                    forward_media_candidates,
+                ) = await extract_forward_content_with_media(
+                    bot=bot,
+                    message=message,
+                    bot_self_id=event.self_id,
+                    bot_self_ids={event.self_id},
+                    identity_index=identities,
+                    mention_names=mention_names,
+                    reply=getattr(event, "reply", None),
+                )
             llm_input.forward_text = forward_text
             llm_input.forward_image_urls = list(forward_image_urls)
+            llm_input.forward_media_candidates = list(forward_media_candidates)
             from quickquip.llm.agent_records import TriggerKind
 
             mention_resolver = build_outbound_mention_resolver(group_id, event.self_id, svc)
@@ -397,12 +445,27 @@ def register_message_matcher(on_message, Message, MessageSegment):
                 voice_text=llm_input.voice_text,
                 message_id=message_id or None,
                 mentioned_qq_ids=list(llm_input.mentioned_qq_ids),
+                media_candidates=list(llm_input.media_candidates),
+                quoted_media_candidates=list(llm_input.quoted_media_candidates),
+                quoted_message_id=llm_input.quoted_message_id,
+                forward_media_candidates=list(llm_input.forward_media_candidates),
             )
             stats_tracker.record_trigger(group_id, result.get("rule_name", "unknown"))
             awakening_state.bot_messages.add(group_id, result["reply"])
             if bool(result.get("llm_used")):
                 awakening_state.mark_awakened(group_id, user_id, source="explicit_llm")
             trigger_source = llm_input.trigger_source or "explicit"
+            sticker_preview = (
+                f"[发送表情：{result['stickers'][0].display_label}]"
+                if result.get("stickers")
+                else ""
+            )
+            has_text_reply = bool(
+                str(result.get("reply") or "").strip()
+                or (result.get("images") or [])
+                or delivery_sink.sent_texts
+                or result.get("delivered_text")
+            )
             with bot_action_trace(
                 trigger_kind="explicit_llm",
                 reason_code=f"llm_chat.{trigger_source}",
@@ -414,7 +477,8 @@ def register_message_matcher(on_message, Message, MessageSegment):
                 incoming_message_id=message_id,
                 incoming_preview=rendered_text,
                 reply_preview=result["reply"]
-                or (delivery_sink.sent_texts[-1][:120] if delivery_sink.sent_texts else ""),
+                or (delivery_sink.sent_texts[-1][:120] if delivery_sink.sent_texts else "")
+                or sticker_preview,
                 llm_used=bool(result.get("llm_used")),
                 provider_id=str(result.get("provider_id", "")),
                 model=str(result.get("model", "")),
@@ -445,6 +509,20 @@ def register_message_matcher(on_message, Message, MessageSegment):
                             cooldown_seconds=mention_cooldown_seconds(svc),
                         )
                     record_final_receipt(svc, result, sent_msg_id)
+                if result.get("stickers"):
+                    sticker_msg_ids = await send_outbound_stickers(
+                        svc,
+                        result,
+                        scope_key=str(group_id),
+                        send=matcher.send,
+                        Message=Message,
+                        MessageSegment=MessageSegment,
+                        reply_to_message_id=reply_to,
+                        has_text_reply=has_text_reply,
+                    )
+                    if not has_text_reply and sticker_msg_ids:
+                        record_final_receipt(svc, result, sticker_msg_ids[0])
+                        awakening_state.bot_messages.add(group_id, sticker_preview)
             return
 
         from quickquip.chat.awakening import (
@@ -512,11 +590,23 @@ def register_message_matcher(on_message, Message, MessageSegment):
                 ),
                 message_id=message_id or None,
                 mentioned_qq_ids=list(rendered_message.mentioned_qq_ids),
+                media_candidates=list(rendered_message.media_candidates),
             )
             if not result.get("cancelled_reason"):
                 # 静默取消的轮不计触发现值统计
                 stats_tracker.record_trigger(group_id, awakening_result.rule_name)
             awakening_state.bot_messages.add(group_id, result["reply"])
+            sticker_preview = (
+                f"[发送表情：{result['stickers'][0].display_label}]"
+                if result.get("stickers")
+                else ""
+            )
+            has_text_reply = bool(
+                str(result.get("reply") or "").strip()
+                or (result.get("images") or [])
+                or passive_sink.sent_texts
+                or result.get("delivered_text")
+            )
             with bot_action_trace(
                 trigger_kind="awakening",
                 reason_code=awakening_result.rule_name,
@@ -528,7 +618,8 @@ def register_message_matcher(on_message, Message, MessageSegment):
                 incoming_message_id=message_id,
                 incoming_preview=rendered_text,
                 reply_preview=result["reply"]
-                or (passive_sink.sent_texts[-1][:120] if passive_sink.sent_texts else ""),
+                or (passive_sink.sent_texts[-1][:120] if passive_sink.sent_texts else "")
+                or sticker_preview,
                 llm_used=bool(result.get("llm_used")),
                 provider_id=str(result.get("provider_id", "")),
                 model=str(result.get("model", "")),
@@ -557,6 +648,20 @@ def register_message_matcher(on_message, Message, MessageSegment):
                             cooldown_seconds=mention_cooldown_seconds(svc),
                         )
                     record_final_receipt(svc, result, sent_msg_id)
+                if result.get("stickers"):
+                    sticker_msg_ids = await send_outbound_stickers(
+                        svc,
+                        result,
+                        scope_key=str(group_id),
+                        send=matcher.send,
+                        Message=Message,
+                        MessageSegment=MessageSegment,
+                        reply_to_message_id=reply_to,
+                        has_text_reply=has_text_reply,
+                    )
+                    if not has_text_reply and sticker_msg_ids:
+                        record_final_receipt(svc, result, sticker_msg_ids[0])
+                        awakening_state.bot_messages.add(group_id, sticker_preview)
             return
 
         result = await resolve_reply(

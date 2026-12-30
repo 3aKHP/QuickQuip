@@ -246,13 +246,16 @@ def serialize_input_items(
         nonlocal pending_tool_images
         if not pending_tool_images:
             return
-        content: list[dict[str, Any]] = [
-            {
-                "type": "input_image",
-                "image_url": f"data:{item.media_type};base64,{item.data_base64}",
-            }
-            for item in pending_tool_images
-        ]
+        content: list[dict[str, Any]] = []
+        for item in pending_tool_images:
+            if item.source_url and item.source_url.startswith("sticker:"):
+                content.append({"type": "input_text", "text": f"[工具图片：{item.source_url}]"})
+            content.append(
+                {
+                    "type": "input_image",
+                    "image_url": f"data:{item.media_type};base64,{item.data_base64}",
+                }
+            )
         content.append({"type": "input_text", "text": TOOL_IMAGE_FLUSH_NOTICE})
         input_items.append({"role": "user", "content": content})
         pending_tool_images = []

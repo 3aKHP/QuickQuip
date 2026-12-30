@@ -78,7 +78,16 @@ class McpLifecycleMixin:
             )
             self._mcp_tool_names.add(binding.alias)
 
-    def record_mcp_surface(self, plan, *, chat_type, history_enabled, provider_id, model):
+    def record_mcp_surface(
+        self,
+        plan,
+        *,
+        chat_type,
+        history_enabled,
+        stickers_enabled=False,
+        provider_id,
+        model,
+    ):
         manager = self.mcp_manager
         live = self._live_auth
         if live.manager is not manager or self._runtime_snapshot.config is not self.config:
@@ -86,6 +95,7 @@ class McpLifecycleMixin:
         surface = {
             "revision": live.revision, "chat_type": chat_type, "provider": provider_id,
             "model": model, "history_enabled": history_enabled,
+            "stickers_enabled": stickers_enabled,
             "admitted_count": plan.admitted_count,
             "mcp_admitted_count": len(plan.mcp_bindings),
             "estimated_schema_tokens": plan.estimated_schema_tokens,

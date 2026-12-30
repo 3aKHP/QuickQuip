@@ -221,6 +221,49 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
         if tokens == ["recalled"] or tokens[:2] == ["recalled", "status"]:
             await llm_cmd.finish(svc.format_recalled_status(chat_id, chat_type=chat_type))
 
+        if tokens[:1] == ["stickers"]:
+            from quickquip.adapters.nonebot.command_parts.stickers import format_stickers_status
+            from quickquip.app.message_pipeline import sticker_service
+
+            sub_tokens = [tok.lower() for tok in tokens[1:]]
+            if not sub_tokens or sub_tokens == ["status"]:
+                await llm_cmd.finish(format_stickers_status(svc, chat_id, chat_type=chat_type))
+
+            scope_key = svc.build_chat_scope_key(chat_id, chat_type)
+            if sub_tokens[0] == "auto":
+                if chat_type != "group":
+                    await llm_cmd.finish("私聊不支持表情包自动采集，仅群聊可用。")
+                if not _allow_scope_management(event):
+                    await llm_cmd.finish("仅管理员可执行此操作")
+                if len(sub_tokens) != 2 or sub_tokens[1] not in {"on", "off", "reset"}:
+                    await llm_cmd.finish("用法：/llm stickers auto on|off|reset")
+                val = None if sub_tokens[1] == "reset" else (sub_tokens[1] == "on")
+                sticker_service.store.set_group_flags(scope_key, auto_collect_enabled=val)
+                await llm_cmd.finish(format_stickers_status(svc, chat_id, chat_type=chat_type))
+
+            if chat_type == "private":
+                if not _allow_global_management(event, command="/llm stickers"):
+                    await llm_cmd.finish(_global_management_denied_message(event))
+            elif not _allow_scope_management(event):
+                await llm_cmd.finish("仅管理员可执行此操作")
+
+            if sub_tokens[0] in {"on", "off", "reset"} and len(sub_tokens) == 1:
+                val = None if sub_tokens[0] == "reset" else (sub_tokens[0] == "on")
+                sticker_service.store.set_group_flags(scope_key, enabled=val)
+                await llm_cmd.finish(format_stickers_status(svc, chat_id, chat_type=chat_type))
+
+            if sub_tokens[0] == "public":
+                if len(sub_tokens) != 2 or sub_tokens[1] not in {"on", "off", "reset"}:
+                    await llm_cmd.finish("用法：/llm stickers public on|off|reset")
+                val = None if sub_tokens[1] == "reset" else (sub_tokens[1] == "on")
+                sticker_service.store.set_group_flags(scope_key, use_public_pool=val)
+                await llm_cmd.finish(format_stickers_status(svc, chat_id, chat_type=chat_type))
+
+            await llm_cmd.finish(
+                "用法：/llm stickers [status|on|off|reset|"
+                "auto on|off|reset|public on|off|reset]"
+            )
+
         if tokens[:1] == ["effort"]:
             # 查询无门槛；变更走内联管理门（probe 先例），早于下方的总闸门。
             action = tokens[1].lower() if len(tokens) >= 2 else "status"
@@ -450,6 +493,7 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
             "trigger prefix_mode on|off|trigger at on|off|"
             "memory status|memory on|memory off|"
             "history status|history on|off|reset|"
+            "stickers [status|on|off|reset|auto on|off|reset|public on|off|reset]|"
             "auto_memory on|off|reset|status|"
             "effort <档>|effort default|effort clear|effort status|"
             "delivery intermediate|final|all <on|off|reset>|delivery status|"

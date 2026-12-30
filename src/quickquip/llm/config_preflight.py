@@ -92,6 +92,19 @@ def validate_runtime_configuration(
                 "Image preprocessing requires a vision model",
                 "settings.image_preprocessing.model",
             )
+    stickers = config.stickers
+    if stickers.vlm_provider_id:
+        provider_id = stickers.vlm_provider_id
+        provider = config.providers.get(provider_id)
+        selected = stickers.vlm_model or (provider.default_model if provider else "")
+        effective = model(provider_id, selected, "settings.stickers")
+        wire = effective.aliases.get(selected, selected)
+        if wire in effective.non_vision_models:
+            raise ConfigError(
+                "vision_required",
+                "Stickers VLM requires a vision model",
+                "settings.stickers.vlm_model",
+            )
     active_providers = [
         {
             **provider,

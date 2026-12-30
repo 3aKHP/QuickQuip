@@ -100,7 +100,10 @@ class OpenAIProviderClient(BaseProviderClient):
         }
         messages = [{"role": "system", "content": request.system_prompt}]
 
-        prepared_images = await self._prepare_request_images(request.messages)
+        prepared_images = await self._prepare_request_images(
+            request.messages,
+            animated_collage_enabled=request.animated_media_collage_enabled,
+        )
         pending_tool_images: list[LLMImageInput] = []
 
         async def _flush_tool_images() -> None:
@@ -109,24 +112,22 @@ class OpenAIProviderClient(BaseProviderClient):
                 return
             image_inputs = pending_tool_images
             if image_inputs:
-                messages.append({
-                    "role": "user",
-                    "content": [
-                        *[
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:{item.media_type};base64,{item.data_base64}",
-                                },
-                            }
-                            for item in image_inputs
-                        ],
+                content: list[dict[str, Any]] = []
+                for item in image_inputs:
+                    if item.source_url and item.source_url.startswith("sticker:"):
+                        content.append(
+                            {"type": "text", "text": f"[工具图片：{item.source_url}]"}
+                        )
+                    content.append(
                         {
-                            "type": "text",
-                            "text": TOOL_IMAGE_FLUSH_NOTICE,
-                        },
-                    ],
-                })
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{item.media_type};base64,{item.data_base64}",
+                            },
+                        }
+                    )
+                content.append({"type": "text", "text": TOOL_IMAGE_FLUSH_NOTICE})
+                messages.append({"role": "user", "content": content})
             pending_tool_images = []
 
         for message, image_inputs in zip(request.messages, prepared_images, strict=True):

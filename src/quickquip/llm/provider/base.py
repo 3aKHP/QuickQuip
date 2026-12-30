@@ -330,6 +330,7 @@ class LLMRequest:
     epoch_id: str | None = None
     allow_hosted_tools: bool = True
     pack_cache_scope: str | None = field(default=None, repr=False)
+    animated_media_collage_enabled: bool = True
 
 
 @dataclass(slots=True)
@@ -797,7 +798,10 @@ class BaseProviderClient:
         ]
 
     async def _prepare_request_images(
-        self, messages: list[LLMConversationMessage],
+        self,
+        messages: list[LLMConversationMessage],
+        *,
+        animated_collage_enabled: bool = True,
     ) -> list[list[LLMImageInput]]:
         """预备整次请求的图片，返回与原消息逐项对齐的结果。
 
@@ -811,7 +815,10 @@ class BaseProviderClient:
         if current_user is not None:
             order.remove(current_user)
             order.insert(0, current_user)
-        budget = InlineMediaBudget(self.config.max_inline_media_bytes)
+        budget = InlineMediaBudget(
+            self.config.max_inline_media_bytes,
+            animated_collage_enabled=animated_collage_enabled,
+        )
         for index in order:
             if budget.exhausted:
                 break
