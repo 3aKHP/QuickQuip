@@ -31,6 +31,7 @@ const sudoCtrl = useSudo()
 
 beforeEach(() => {
   vi.stubGlobal('fetch', fetchMock)
+  auth.resetActiveSessionRef()
   auth.authenticated.value = true
   auth.authReady.value = true
   auth.authBusy.value = false
@@ -43,6 +44,7 @@ beforeEach(() => {
 
 afterEach(() => {
   sudoCtrl.detachSudoHandlers()
+  auth.detachUnauthorizedHandler()
   setUnauthorizedHandler(null)
   setSudoRequiredHandler(null)
   vi.restoreAllMocks()
@@ -792,5 +794,259 @@ describe('Aggregation hardening regressions (B7, B8, S3, S4, S5, S13, S15)', () 
     expect(blobCalls).toBe(2)
     expect(result.contentType).toBe('image/png')
     expect(result.blob.size).toBe(3)
+  })
+
+  it('R2-B4: cross-tab session_ref replacement blocks delayed 403 mutation replay under new session', async () => {
+    auth.applyAuthState({
+      authenticated: true,
+      session_ref: 'session-ref-aaaaaaaaaaaa',
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+    })
+    sudoCtrl.attachSudoHandlers()
+
+    let releaseSessionA403!: (res: Response) => void
+    let deleteAttempts = 0
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/skills/danger')) {
+        deleteAttempts += 1
+        return new Promise<Response>((resolve) => { releaseSessionA403 = resolve })
+      }
+      if (url.endsWith('/api/auth/me')) {
+        // Tab 2 replaced the shared browser cookie with Session B (already elevated)
+        return fakeResponse(200, {
+          authenticated: true,
+          session_ref: 'session-ref-bbbbbbbbbbbb',
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+          sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 7200, method: 'totp', ttl_seconds: 7200 },
+        })
+      }
+      return fakeResponse(200, {})
+    })
+
+    const onClear = vi.fn()
+    const unsub = auth.onSensitiveCacheClear(onClear)
+
+    // Session A issues a destructive request before Tab 2 swaps the cookie
+    const reqA = request('/api/skills/danger', { method: 'DELETE' })
+    // Focus refresh imports Session B's session_ref + active Sudo grant
+    await auth.refreshAuthState({ force: true })
+    expect(auth.getActiveSessionRef()).toBe('session-ref-bbbbbbbbbbbb')
+    expect(auth.sudo.value.active).toBe(true)
+    expect(onClear).toHaveBeenCalledWith('revoked')
+
+    // Session A's delayed 403 arrives; must NOT auto-replay under Session B or open modal
+    releaseSessionA403(fakeResponse(403, { code: 'sudo_required', message: 'Sudo required' }))
+    const err = await reqA.catch((e: unknown) => e) as { status: number }
+    unsub()
+    expect(err.status).toBe(403)
+    expect(deleteAttempts).toBe(1)
+    expect(sudoCtrl.sudoModalOpen.value).toBe(false)
+  })
+
+  it('R2-B4: cross-tab storage event cancels open SudoModal and blocks replay', async () => {
+    auth.attachUnauthorizedHandler()
+    sudoCtrl.attachSudoHandlers()
+    auth.applyAuthState({
+      authenticated: true,
+      session_ref: 'session-ref-tab1aaaaaaaa',
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+    })
+
+    const modalPromise = sudoCtrl.openSudoModal()
+    expect(sudoCtrl.sudoModalOpen.value).toBe(true)
+
+    window.dispatchEvent(new StorageEvent('storage', {
+      key: 'quickquip_web_auth_sync_v1',
+      newValue: JSON.stringify({
+        event: 'login',
+        sessionRef: 'session-ref-tab2bbbbbbbb',
+        ts: Date.now(),
+        nonce: 'n1',
+      }),
+    }))
+
+    expect(await modalPromise).toBe(false)
+    expect(sudoCtrl.sudoModalOpen.value).toBe(false)
+    expect(auth.getActiveSessionRef()).toBe('session-ref-tab2bbbbbbbb')
+  })
+
+  it('R2-B4: cross-tab login storage event during in-flight login never wedges authBusy', async () => {
+    auth.authenticated.value = false
+    auth.resetActiveSessionRef()
+    auth.attachUnauthorizedHandler()
+
+    let releaseTab1Login!: (res: Response) => void
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/auth/login')) {
+        return new Promise<Response>((resolve) => { releaseTab1Login = resolve })
+      }
+      if (url.endsWith('/api/auth/me')) {
+        return fakeResponse(200, {
+          authenticated: true,
+          session_ref: 'session-ref-tab2cccccccc',
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+          sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+        })
+      }
+      return fakeResponse(200, { step_up: { state: 'enabled', enabled: true, methods: ['totp'] } })
+    })
+
+    const loginPromise = auth.handleLogin('pw')
+    expect(auth.authBusy.value).toBe(true)
+
+    window.dispatchEvent(new StorageEvent('storage', {
+      key: 'quickquip_web_auth_sync_v1',
+      newValue: JSON.stringify({
+        event: 'login',
+        sessionRef: 'session-ref-tab2cccccccc',
+        ts: Date.now(),
+        nonce: 'n2',
+      }),
+    }))
+
+    expect(auth.authBusy.value).toBe(false)
+    releaseTab1Login(fakeResponse(200, {
+      ok: true,
+      authenticated: true,
+      session_ref: 'session-ref-tab1dddddddd',
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+    }))
+    await loginPromise
+    await flushPromises()
+    expect(auth.authBusy.value).toBe(false)
+    expect(auth.authenticated.value).toBe(true)
+    expect(auth.getActiveSessionRef()).toBe('session-ref-tab2cccccccc')
+  })
+
+  it('R2-S5: anonymous startup preserves enabled TOTP options regardless of /auth/me vs /auth/options order', async () => {
+    auth.attachUnauthorizedHandler()
+
+    // Order 1: /auth/me 401 arrives BEFORE first /auth/options completes
+    let resolveFirstOptions!: (res: Response) => void
+    let optionsCalls = 0
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/auth/me')) {
+        return fakeResponse(401, { code: 'unauthorized', detail: 'admin login required' })
+      }
+      if (url.endsWith('/api/auth/options')) {
+        optionsCalls += 1
+        if (optionsCalls === 1) {
+          return new Promise<Response>((resolve) => { resolveFirstOptions = resolve })
+        }
+        return fakeResponse(200, {
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+        })
+      }
+      return fakeResponse(200, {})
+    })
+
+    const initP = auth.initializeAuth()
+    await flushPromises()
+    resolveFirstOptions(fakeResponse(200, {
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+    }))
+    await initP
+    expect(auth.authenticated.value).toBe(false)
+    expect(auth.stepUp.value.state).toBe('enabled')
+    expect(auth.stepUp.value.enabled).toBe(true)
+
+    // Order 2: /auth/options completes BEFORE /auth/me 401 arrives
+    auth.applyStepUpStatus({ state: 'uninitialized', enabled: false, methods: [] })
+    let resolveMe401!: (res: Response) => void
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/auth/options')) {
+        return fakeResponse(200, {
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+        })
+      }
+      if (url.endsWith('/api/auth/me')) {
+        return new Promise<Response>((resolve) => { resolveMe401 = resolve })
+      }
+      return fakeResponse(200, {})
+    })
+    const initP2 = auth.initializeAuth()
+    await flushPromises()
+    resolveMe401(fakeResponse(401, { code: 'unauthorized', detail: 'admin login required' }))
+    await initP2
+    expect(auth.authenticated.value).toBe(false)
+    expect(auth.stepUp.value.state).toBe('enabled')
+  })
+
+  it('R2-S6: overlapping /auth/me refreshes and delayed 503 cannot overwrite newer state', async () => {
+    auth.applyAuthState({
+      authenticated: true,
+      session_ref: 'session-ref-s6aaaaaaaaaa',
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 3600, method: 'totp', ttl_seconds: 7200 },
+    })
+    sudoCtrl.attachSudoHandlers()
+
+    let resolveOlderMe!: (res: Response) => void
+    let meCalls = 0
+    let releaseOld503!: (res: Response) => void
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/auth/me')) {
+        meCalls += 1
+        if (meCalls === 1) {
+          return new Promise<Response>((resolve) => { resolveOlderMe = resolve })
+        }
+        return fakeResponse(200, {
+          authenticated: true,
+          session_ref: 'session-ref-s6aaaaaaaaaa',
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+          sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+        })
+      }
+      if (url.endsWith('/api/slow-503')) {
+        return new Promise<Response>((resolve) => { releaseOld503 = resolve })
+      }
+      if (url.endsWith('/api/auth/logout')) {
+        return fakeResponse(200, { ok: true })
+      }
+      if (url.endsWith('/api/auth/login')) {
+        return fakeResponse(200, {
+          ok: true,
+          authenticated: true,
+          session_ref: 'session-ref-s6bbbbbbbbbb',
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+          sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 7200, method: 'totp', ttl_seconds: 7200 },
+        })
+      }
+      return fakeResponse(200, { step_up: { state: 'enabled', enabled: true, methods: ['totp'] } })
+    })
+
+    // Overlapping refreshes: newer refresh (inactive) finishes before older refresh (active)
+    const olderRefresh = auth.refreshAuthState({ force: true })
+    const newerRefresh = auth.refreshAuthState({ force: true })
+    await newerRefresh
+    expect(auth.sudo.value.active).toBe(false)
+    resolveOlderMe(fakeResponse(200, {
+      authenticated: true,
+      session_ref: 'session-ref-s6aaaaaaaaaa',
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 3500, method: 'totp', ttl_seconds: 7200 },
+    }))
+    await olderRefresh
+    expect(auth.sudo.value.active).toBe(false)
+
+    // Delayed 503 from old session cannot clear newly logged-in session's sudo state
+    const slow503 = request('/api/slow-503')
+    await auth.handleLogout()
+    await auth.handleLogin('pw', '123456')
+    expect(auth.sudo.value.active).toBe(true)
+    expect(auth.stepUp.value.state).toBe('enabled')
+
+    releaseOld503(fakeResponse(503, { code: 'step_up_unavailable', detail: 'stale error' }))
+    await slow503.catch(() => {})
+    expect(auth.sudo.value.active).toBe(true)
+    expect(auth.stepUp.value.state).toBe('enabled')
   })
 })

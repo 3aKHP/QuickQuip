@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 from typing import Any
@@ -52,6 +53,10 @@ class SessionStoreBusyError(RuntimeError):
     """Raised when SQLite cannot acquire a write lock within busy timeout."""
 
 
+class SessionStoreUnavailableError(RuntimeError):
+    """Raised when the session database failed initialization and is in retry cooldown."""
+
+
 @dataclass(frozen=True, slots=True)
 class TotpTransactionResult:
     ok: bool
@@ -77,6 +82,13 @@ def _parse_iso_utc(value: str) -> datetime:
 def _hash_session_id(session_id: str, secret: bytes) -> str:
     """落库主键只存会话 id 的 HMAC-SHA256；明文 id 仅存在于 cookie 与内存中。"""
     return hmac.new(secret, session_id.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _session_ref_from_hash(hashed_session_id: str) -> str:
+    """Derive an opaque, non-secret session identifier from the already-hashed DB key."""
+    return hashlib.sha256(
+        f"qq-session-ref-v1:{hashed_session_id}".encode("ascii")
+    ).hexdigest()[:24]
 
 
 def load_or_create_session_secret(
@@ -121,6 +133,22 @@ def load_or_create_session_secret(
             return generated
 
 
+_SNAPSHOT_MAX_ATTEMPTS = 4
+
+
+def _stat_file_signature(path: Path, *, label: str) -> tuple[int, int, int, int] | None:
+    """Return (dev, ino, size, mtime_ns) via lstat, rejecting symlinks; None if missing."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise sqlite3.OperationalError(f"Cannot inspect {label}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise sqlite3.OperationalError(f"Refusing to read symlink for {label}")
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 def peek_step_up_state_readonly(
     db_path: Path, principal_id: str = DEFAULT_PRINCIPAL_ID
 ) -> dict[str, Any] | None:
@@ -128,26 +156,27 @@ def peek_step_up_state_readonly(
 
     Guarantees no WAL/SHM sidecars are created in the target directory even when the
     database is in WAL mode and the directory is writable:
-    - If a non-empty `-wal` exists, copies the DB + `-wal` into a private temporary
-      directory so live uncheckpointed WAL frames remain visible without writing to
-      the state directory.
-    - Otherwise opens with `mode=ro&immutable=1` so SQLite never creates `-shm`.
+    - If a non-empty `-wal` exists, copies `-wal` and the DB into a private temporary
+      directory and verifies that neither file's (dev, ino, size, mtime_ns) changed
+      during capture before reading.
+    - Otherwise opens with `mode=ro&immutable=1` and verifies the DB and `-wal` files
+      remained unchanged across the read so concurrent checkpoints cannot be missed.
 
-    Returns None only if the DB file, table, or principal row does not exist.
-    Raises sqlite3.Error on corruption, permission failure, or I/O errors so
-    callers fail closed.
+    Returns None only if the DB file, table, or principal row does not exist in a
+    verified consistent snapshot. Raises sqlite3.Error on corruption, symlinks,
+    permission failure, unstable concurrent writes, or I/O errors so callers fail closed.
     """
+    import shutil
+    import tempfile
+
     path = Path(db_path)
-    if not path.exists():
+    if _stat_file_signature(path, label="session database") is None:
         return None
-    resolved = path.resolve()
-    wal_path = Path(f"{resolved}-wal")
     try:
-        use_snapshot = wal_path.stat().st_size > 0
-    except FileNotFoundError:
-        use_snapshot = False
+        resolved = path.resolve()
     except OSError as exc:
-        raise sqlite3.OperationalError(f"Cannot inspect WAL sidecar: {exc}") from exc
+        raise sqlite3.OperationalError(f"Cannot resolve session database path: {exc}") from exc
+    wal_path = Path(f"{resolved}-wal")
 
     query = """
         SELECT
@@ -162,46 +191,79 @@ def peek_step_up_state_readonly(
         FROM auth_step_up_state
         WHERE principal_id = ?
     """
-    try:
-        if use_snapshot:
-            import shutil
-            import tempfile
 
+    for attempt in range(_SNAPSHOT_MAX_ATTEMPTS):
+        db_sig_before = _stat_file_signature(resolved, label="session database")
+        if db_sig_before is None:
+            return None
+        wal_sig_before = _stat_file_signature(wal_path, label="WAL sidecar")
+        use_snapshot = wal_sig_before is not None and wal_sig_before[2] > 0
+
+        if use_snapshot:
             try:
                 with tempfile.TemporaryDirectory(prefix="qq-stepup-ro-") as tmp_dir:
                     tmp_db = Path(tmp_dir) / resolved.name
-                    shutil.copyfile(resolved, tmp_db)
-                    if os.name == "posix":
-                        os.chmod(tmp_db, 0o600)
+                    tmp_wal = Path(f"{tmp_db}-wal")
                     try:
-                        tmp_wal = Path(f"{tmp_db}-wal")
+                        # Copy main DB before -wal (older DB + newer WAL matches SQLite recovery),
+                        # then verify neither file changed across both copies.
+                        shutil.copyfile(resolved, tmp_db)
+                        if os.name == "posix":
+                            os.chmod(tmp_db, 0o600)
                         shutil.copyfile(wal_path, tmp_wal)
                         if os.name == "posix":
                             os.chmod(tmp_wal, 0o600)
                     except FileNotFoundError:
-                        # Concurrent checkpoint cleared -wal; main DB snapshot is self-consistent.
-                        pass
-                    conn = sqlite3.connect(str(tmp_db), timeout=2.0)
-                    conn.row_factory = sqlite3.Row
-                    with contextlib.closing(conn):
-                        row = conn.execute(query, (principal_id,)).fetchone()
-                        if row is None:
+                        # Checkpoint removed -wal mid-copy; retry full capture cleanly.
+                        if attempt + 1 < _SNAPSHOT_MAX_ATTEMPTS:
+                            time.sleep(0.005 * (attempt + 1))
+                        continue
+                    db_sig_after = _stat_file_signature(resolved, label="session database")
+                    wal_sig_after = _stat_file_signature(wal_path, label="WAL sidecar")
+                    if db_sig_after != db_sig_before or wal_sig_after != wal_sig_before:
+                        if attempt + 1 < _SNAPSHOT_MAX_ATTEMPTS:
+                            time.sleep(0.005 * (attempt + 1))
+                        continue
+                    try:
+                        conn = sqlite3.connect(str(tmp_db), timeout=2.0)
+                        conn.row_factory = sqlite3.Row
+                        with contextlib.closing(conn):
+                            row = conn.execute(query, (principal_id,)).fetchone()
+                            if row is None:
+                                return None
+                            return {key: row[key] for key in row.keys()}
+                    except sqlite3.OperationalError as exc:
+                        if "no such table" in str(exc).lower():
                             return None
-                        return {key: row[key] for key in row.keys()}
+                        raise
             except OSError as exc:
                 raise sqlite3.OperationalError(f"Read-only snapshot copy failed: {exc}") from exc
-        uri = f"{resolved.as_uri()}?mode=ro&immutable=1"
-        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-        conn.row_factory = sqlite3.Row
-        with contextlib.closing(conn):
-            row = conn.execute(query, (principal_id,)).fetchone()
-            if row is None:
-                return None
-            return {key: row[key] for key in row.keys()}
-    except sqlite3.OperationalError as exc:
-        if "no such table" in str(exc).lower():
-            return None
-        raise
+        else:
+            missing_table = False
+            result_row: dict[str, Any] | None = None
+            try:
+                uri = f"{resolved.as_uri()}?mode=ro&immutable=1"
+                conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+                conn.row_factory = sqlite3.Row
+                with contextlib.closing(conn):
+                    row = conn.execute(query, (principal_id,)).fetchone()
+                    if row is not None:
+                        result_row = {key: row[key] for key in row.keys()}
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    missing_table = True
+                else:
+                    raise
+            db_sig_after = _stat_file_signature(resolved, label="session database")
+            wal_sig_after = _stat_file_signature(wal_path, label="WAL sidecar")
+            if db_sig_after == db_sig_before and wal_sig_after == wal_sig_before:
+                return None if missing_table else result_row
+            if attempt + 1 < _SNAPSHOT_MAX_ATTEMPTS:
+                time.sleep(0.005 * (attempt + 1))
+
+    raise sqlite3.OperationalError(
+        "Session database changed concurrently; could not capture consistent read-only snapshot"
+    )
 
 
 def _parse_failed_attempts(raw_json: str, now_unix: float) -> list[float]:
@@ -295,7 +357,7 @@ class WebAdminSessionStore:
         if not self._init_retry.maybe_retry(
             self._ensure_schema, label="WebAdminSessionStore"
         ):
-            raise RuntimeError("Web管理会话 数据库不可用")
+            raise SessionStoreUnavailableError("Web管理会话 数据库不可用")
 
     def _raw_connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -412,6 +474,7 @@ class WebAdminSessionStore:
         with self._purge_lock:
             self._last_purge_monotonic = time.monotonic()
         session_id = secrets.token_urlsafe(32)
+        hashed_sid = self._hash_session_id(session_id)
         now = _utc_now()
         with contextlib.closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -432,7 +495,7 @@ class WebAdminSessionStore:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    self._hash_session_id(session_id),
+                    hashed_sid,
                     now,
                     expires_at,
                     now,
@@ -447,6 +510,7 @@ class WebAdminSessionStore:
             conn.commit()
         return {
             "session_id": session_id,
+            "session_ref": _session_ref_from_hash(hashed_sid),
             "created_at": now,
             "expires_at": expires_at,
             "last_seen_at": now,
@@ -480,7 +544,9 @@ class WebAdminSessionStore:
             ).fetchone()
         if row is None:
             return None
-        return {key: row[key] for key in row.keys()}
+        result = {key: row[key] for key in row.keys()}
+        result["session_ref"] = _session_ref_from_hash(str(row["session_id"]))
+        return result
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         self._require_available()
@@ -854,6 +920,7 @@ class WebAdminSessionStore:
                 expires_at = min(effective_now + session_ttl, absolute_deadline)
                 sudo_until = min(effective_now + sudo_ttl, absolute_deadline)
                 session_id = secrets.token_urlsafe(32)
+                hashed_sid = self._hash_session_id(session_id)
                 expires_iso = expires_at.isoformat()
                 sudo_until_iso = sudo_until.isoformat()
 
@@ -874,7 +941,7 @@ class WebAdminSessionStore:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        self._hash_session_id(session_id),
+                        hashed_sid,
                         now_iso,
                         expires_iso,
                         now_iso,
@@ -899,6 +966,7 @@ class WebAdminSessionStore:
             clock_skew_warning=tx_result.clock_skew_warning,
             session={
                 "session_id": session_id,
+                "session_ref": _session_ref_from_hash(hashed_sid),
                 "created_at": now_iso,
                 "expires_at": expires_iso,
                 "last_seen_at": now_iso,
@@ -1017,6 +1085,7 @@ class WebAdminSessionStore:
                 conn.commit()
 
                 updated_session = {key: row[key] for key in row.keys()}
+                updated_session["session_ref"] = _session_ref_from_hash(str(row["session_id"]))
                 updated_session["sudo_until"] = sudo_until_iso
                 updated_session["sudo_method"] = "totp"
                 updated_session["sudo_generation"] = credentials.generation

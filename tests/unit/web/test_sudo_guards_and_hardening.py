@@ -574,10 +574,12 @@ def test_qq_c06_compose_bind_validates_helper_metadata_and_remote_realpaths(tmp_
         },
     )
 
+    valid_img = "sha256:" + "a" * 64
+
     # Valid recorded metadata succeeds
     ctrl.bind(
         {
-            "helper_image": "sha256:abcdef0123456789",
+            "helper_image": valid_img,
             "helper_pythonpath": "/app/src",
             "helper_mounts": [{"source": str(app_dir / "src"), "target": "/app/src"}],
         },
@@ -588,7 +590,7 @@ def test_qq_c06_compose_bind_validates_helper_metadata_and_remote_realpaths(tmp_
     with pytest.raises(SyncConfigError):
         ctrl.bind(
             {
-                "helper_image": "sha256:abcdef",
+                "helper_image": valid_img,
                 "helper_pythonpath": "/app/src",
                 "helper_mounts": [{"source": str(app_dir / "data"), "target": "/app/src"}],
             }
@@ -598,7 +600,7 @@ def test_qq_c06_compose_bind_validates_helper_metadata_and_remote_realpaths(tmp_
     with pytest.raises(SyncConfigError):
         ctrl.bind(
             {
-                "helper_image": "sha256:abcdef",
+                "helper_image": valid_img,
                 "helper_pythonpath": "/app/src",
                 "helper_mounts": [{"source": str(app_dir / "src"), "target": "/etc/evil"}],
             }
@@ -608,7 +610,7 @@ def test_qq_c06_compose_bind_validates_helper_metadata_and_remote_realpaths(tmp_
     with pytest.raises(SyncConfigError):
         ctrl.bind({"helper_image": "--privileged"})
     with pytest.raises(SyncConfigError, match="target_project"):
-        ctrl.bind({"helper_image": "sha256:abcdef"}, target_project="../evil")
+        ctrl.bind({"helper_image": valid_img}, target_project="../evil")
 
     # Remote symlink escape detected by _verify_remote_mount_realpaths
     def fake_remote_runner(cmd, env, cwd, payload):
@@ -634,7 +636,7 @@ def test_qq_c06_compose_bind_validates_helper_metadata_and_remote_realpaths(tmp_
     )
     remote_ctrl.bind(
         {
-            "helper_image": "sha256:abcdef",
+            "helper_image": valid_img,
             "helper_pythonpath": "/app/src",
             "helper_mounts": [{"source": "/opt/qq/releases/r1/src", "target": "/app/src"}],
         }
@@ -646,7 +648,7 @@ def test_qq_c06_compose_bind_validates_helper_metadata_and_remote_realpaths(tmp_
     with pytest.raises(SyncConfigError):
         ctrl.bind(
             {
-                "helper_image": "sha256:abcdef",
+                "helper_image": valid_img,
                 "helper_pythonpath": None,
                 "helper_mounts": [{"source": str(app_dir / "src"), "target": "/app/src"}],
             }
@@ -818,12 +820,13 @@ def test_aggregation_hardening_b1_to_b6_and_s1_s2_s13(
         "uid": None,
         "gid": None,
     }
+    valid_img = "sha256:" + "b" * 64
     ctrl = Compose(rel_root, description=desc_b)
     with pytest.raises(ConfigError):
         ctrl.bind({"helper_image": "alpine:latest"})
     ctrl.bind(
         {
-            "helper_image": "sha256:0123456789abcdef",
+            "helper_image": valid_img,
             "release": rel_a.name,
             "helper_pythonpath": "/app/src",
             "helper_mounts": [{"source": str(rel_a / "src"), "target": "/app/src"}],
@@ -835,7 +838,7 @@ def test_aggregation_hardening_b1_to_b6_and_s1_s2_s13(
     with pytest.raises(ConfigError):
         ctrl.bind(
             {
-                "helper_image": "sha256:0123456789abcdef",
+                "helper_image": valid_img,
                 "helper_pythonpath": "/app/src",
                 "helper_mounts": [{"source": str(outside), "target": "/app/src"}],
             }
@@ -1001,3 +1004,502 @@ def test_aggregation_hardening_b1_to_b6_and_s1_s2_s13(
     assert resp.status_code == 403
     assert resp.json()["code"] == "sudo_required"
     assert calls["n"] == 1
+
+
+def test_r2_b1_compat_mode_revalidates_live_session_after_lock_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Astra R2 B1: fresh=True validates live session even in uninitialized/disabled compat mode."""
+    from datetime import datetime, timedelta, timezone
+    import sqlite3
+    from types import SimpleNamespace
+
+    from quickquip.app.web.auth_credentials import commit_totp_disable
+
+    state_dir = tmp_path / "b1-state"
+    state_dir.mkdir()
+    monkeypatch.setenv("QUICKQUIP_WEB_ADMIN_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("WEB_ADMIN_PASSWORD", "test-secret-password")
+    auth._session_store.cache_clear()
+    store = auth._session_store()
+    pw_fp = auth.password_fingerprint("test-secret-password")
+    future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+    for mode in ("uninitialized", "disabled"):
+        if mode == "disabled":
+            commit_totp_init(
+                state_dir,
+                session_store=store,
+                expected_generation=0,
+                secret_b32=generate_secret_b32(),
+            )
+            commit_totp_disable(state_dir, session_store=store, expected_generation=1)
+
+        # Case 1: session deleted (logged out) while waiting for lock -> 401
+        sess = store.create_session(expires_at=future, password_fingerprint=pw_fp)
+        req = SimpleNamespace(
+            state=SimpleNamespace(
+                admin_session=sess,
+                admin_session_id=sess["session_id"],
+                admin_session_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            ),
+            headers={},
+            url=SimpleNamespace(scheme="http", netloc="testserver"),
+            client=SimpleNamespace(host="127.0.0.1"),
+        )
+        assert auth.get_step_up_status().state == mode
+        store.delete_session(sess["session_id"])
+        with pytest.raises(auth.WebAdminAuthError) as exc_del:
+            auth.ensure_sudo_or_raise(req, fresh=True)
+        assert exc_del.value.status_code == 401
+
+        # Case 2: session expired while waiting for lock -> 401
+        sess2 = store.create_session(expires_at=future, password_fingerprint=pw_fp)
+        req2 = SimpleNamespace(
+            state=SimpleNamespace(
+                admin_session=sess2,
+                admin_session_id=sess2["session_id"],
+                admin_session_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            ),
+            headers={},
+            url=SimpleNamespace(scheme="http", netloc="testserver"),
+            client=SimpleNamespace(host="127.0.0.1"),
+        )
+        past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        with sqlite3.connect(store.path) as conn:
+            conn.execute(
+                "UPDATE admin_sessions SET expires_at = ? WHERE session_id = ?",
+                (past, store._hash_session_id(sess2["session_id"])),
+            )
+            conn.commit()
+        with pytest.raises(auth.WebAdminAuthError) as exc_exp:
+            auth.ensure_sudo_or_raise(req2, fresh=True)
+        assert exc_exp.value.status_code == 401
+
+
+def test_r2_b2_provider_fingerprint_model_swap_inherited_style_and_dotted_keys():
+    """Astra R2 B2: model name swap, inherited style activation, dotted key, and order swap."""
+    from quickquip.llm.config_document import (
+        document_touches_sensitive_diff,
+        provider_touches_credential_delivery,
+    )
+
+    base = {
+        "format_version": 3,
+        "style_profiles": {"secret_style": "leak ${API_KEY}", "plain_style": "hello"},
+        "providers": [
+            {
+                "id": "p1",
+                "protocol": "openai",
+                "base_url": "https://api.example.com/v1",
+                "api_key_env": "OPENAI_API_KEY",
+                "default_model": "m1",
+                "parameters": {"style_profile": "secret_style"},
+                "models": [
+                    {
+                        "model": "m1",
+                        "parameters": {
+                            "style_profile": "plain_style",
+                            "extra_body": {"a": {"b": "${SECRET_A}-${SECRET_B}"}},
+                        },
+                    },
+                    {
+                        "model": "m2",
+                        "parameters": {"style_profile": "plain_style"},
+                    },
+                ],
+            }
+        ],
+        "pricing": [],
+        "routes": {},
+        "settings": {},
+    }
+
+    # 1. Swapping model names while retaining position-based parameters
+    swapped = copy.deepcopy(base)
+    swapped["providers"][0]["models"][0]["model"] = "m2"
+    swapped["providers"][0]["models"][1]["model"] = "m1"
+    assert provider_touches_credential_delivery(
+        base["providers"][0], swapped["providers"][0], before_doc=base, after_doc=swapped
+    )
+    assert document_touches_sensitive_diff(base, swapped)
+
+    # 2. Removing model's plain style_profile override activates inherited provider style ${API_KEY}
+    inherited = copy.deepcopy(base)
+    del inherited["providers"][0]["models"][1]["parameters"]["style_profile"]
+    assert provider_touches_credential_delivery(
+        base["providers"][0], inherited["providers"][0], before_doc=base, after_doc=inherited
+    )
+    assert document_touches_sensitive_diff(base, inherited)
+
+    # 3. Nested JSON {"a": {"b": ...}} vs literal dotted key {"a.b": ...}
+    dotted = copy.deepcopy(base)
+    dotted["providers"][0]["models"][0]["parameters"]["extra_body"] = {
+        "a.b": "${SECRET_A}-${SECRET_B}"
+    }
+    assert provider_touches_credential_delivery(
+        base["providers"][0], dotted["providers"][0], before_doc=base, after_doc=dotted
+    )
+    assert document_touches_sensitive_diff(base, dotted)
+
+    # 4. Expression ordering swap within the same string
+    reordered_expr = copy.deepcopy(base)
+    reordered_expr["providers"][0]["models"][0]["parameters"]["extra_body"] = {
+        "a": {"b": "${SECRET_B}-${SECRET_A}"}
+    }
+    assert provider_touches_credential_delivery(
+        base["providers"][0],
+        reordered_expr["providers"][0],
+        before_doc=base,
+        after_doc=reordered_expr,
+    )
+    assert document_touches_sensitive_diff(base, reordered_expr)
+
+
+def test_r2_b3_enqueue_revalidates_inside_execution_tx_and_sample_request_and_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sudo_web_env
+):
+    """Astra R2 B3: revalidation inside final execution write tx, sample-request, and generation."""
+    import contextlib
+    from quickquip.llm.config_document import ConfigError
+    from quickquip.llm.config_service import AuthorizationContext, ConfigService
+
+    cfg_dir = tmp_path / "b3-cfg"
+    data_dir = tmp_path / "b3-data"
+    cfg_dir.mkdir()
+    data_dir.mkdir()
+    svc = ConfigService(data_dir / "config.db", config_dir=cfg_dir, data_dir=data_dir)
+    svc.initialize()
+    draft = svc.read()
+    draft["document"]["providers"] = [
+        {
+            "id": "demo",
+            "protocol": "openai",
+            "base_url": "https://example.test/v1",
+            "api_key_env": "DEMO_API_KEY",
+            "default_model": "demo-chat",
+            "models": [{"model": "demo-chat"}],
+        }
+    ]
+    rev = svc.replace(draft["document"], draft["revision"])["revision"]
+    svc.apply(rev, "pub-1")
+    claim = svc.tasks.claim("bot")
+    svc.publish(claim["id"], claim["claim_token"])
+    svc.tasks.finish(claim["id"], claim["claim_token"])
+
+    # Prepare a sensitive draft change
+    next_doc = copy.deepcopy(svc.read()["document"])
+    next_doc["providers"][0]["base_url"] = "https://changed.example.test/v1"
+    rev2 = svc.replace(next_doc, rev)["revision"]
+
+    # 1. Revoke authorization right as execution.connect(write=True) is entered
+    state = {"authorized": True, "checks": 0}
+
+    def check_sudo():
+        state["checks"] += 1
+        if not state["authorized"]:
+            raise ConfigError("sudo_required", "Sudo revoked during execution lock wait")
+
+    real_exec_connect = svc.execution.connect
+
+    @contextlib.contextmanager
+    def revoking_exec_connect(*, write=False):
+        if write:
+            state["authorized"] = False
+        with real_exec_connect(write=write) as conn:
+            yield conn
+
+    monkeypatch.setattr(svc.execution, "connect", revoking_exec_connect)
+    with pytest.raises(ConfigError) as exc_enq:
+        svc.apply(
+            rev2,
+            "req-revoked-during-exec-lock",
+            auth_ctx=AuthorizationContext(sudo_active=False, on_sudo_required=check_sudo),
+        )
+    assert exc_enq.value.code == "sudo_required"
+    assert state["checks"] >= 2
+    assert svc.tasks.claim("bot") is None
+
+    # 2. POST /diagnostics/sample-request with source="published" revalidates inside final write tx
+    monkeypatch.setattr(diagnostics_routes, "get_config_service", lambda: svc)
+    client = sudo_web_env["client"]
+    store = auth._session_store()
+    sudo_web_env["login"](with_sudo=True)
+    sid = client.cookies[auth.COOKIE_NAME]
+
+    @contextlib.contextmanager
+    def revoking_sample_exec_connect(*, write=False):
+        if write:
+            store.revoke_session_sudo(sid)
+        with real_exec_connect(write=write) as conn:
+            yield conn
+
+    monkeypatch.setattr(svc.execution, "connect", revoking_sample_exec_connect)
+    r_sample = client.post(
+        "/ops/api/diagnostics/sample-request",
+        json={
+            "source": "published",
+            "provider_id": "demo",
+            "model": "demo-chat",
+            "request_id": "req-sample-revoked-in-tx",
+            "user_prompt": "hi",
+        },
+        headers=_ORIGIN,
+    )
+    assert r_sample.status_code == 403
+    assert r_sample.json()["code"] == "sudo_required"
+    assert svc.tasks.claim("bot") is None
+
+    # 3. PUT /config/generation revalidates inside _lock_for(path) right before writing
+    from quickquip.app.web.routes import config as config_routes
+
+    # Advance TOTP replay step or re-login with fresh step (reuse existing sudo session cleanly)
+    client.post(
+        "/ops/api/auth/login",
+        json={"password": "admin-pass-123"},
+        headers=_ORIGIN,
+    )
+    step_next = time_step_for_timestamp(time.time()) + 1
+    code_next = compute_totp(decode_secret_b32(sudo_web_env["secret_b32"]), step_next)
+    assert (
+        client.post(
+            "/ops/api/auth/sudo",
+            json={"method": "totp", "code": code_next},
+            headers=_ORIGIN,
+        ).status_code
+        == 200
+    )
+    sid2 = client.cookies[auth.COOKIE_NAME]
+    gen_path = tmp_path / "generation.toml"
+    gen_path.write_text('default_provider = "old"\n', encoding="utf-8")
+    monkeypatch.setattr(config_routes, "_resolve", lambda _key: gen_path)
+    real_lock_for = config_routes._lock_for
+
+    @contextlib.contextmanager
+    def revoking_file_lock(path):
+        with real_lock_for(path):
+            store.revoke_session_sudo(sid2)
+            yield
+
+    monkeypatch.setattr(config_routes, "_lock_for", revoking_file_lock)
+    r_gen = client.put(
+        "/ops/api/config/generation",
+        json={"content": 'default_provider = "new"\n'},
+        headers=_ORIGIN,
+    )
+    assert r_gen.status_code == 403
+    assert gen_path.read_text(encoding="utf-8") == 'default_provider = "old"\n'
+
+
+def test_r2_b4_and_s3_s4_session_ref_unavailable_503_and_wal_consistency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sudo_web_env
+):
+    """Astra R2 B4/S3/S4: opaque session_ref, 503 on store unavailable, WAL snapshot."""
+    import sqlite3
+
+    from quickquip.app.web import session_store as ss_mod
+    from quickquip.app.web.session_store import (
+        SessionStoreUnavailableError,
+        peek_step_up_state_readonly,
+    )
+
+    client = sudo_web_env["client"]
+    # B4: consistent opaque session_ref across login/me/sudo/revoke; distinct on new login
+    r_login1 = client.post(
+        "/ops/api/auth/login",
+        json={"password": "admin-pass-123"},
+        headers=_ORIGIN,
+    )
+    assert r_login1.status_code == 200
+    cookie1 = client.cookies[auth.COOKIE_NAME]
+    ref1 = r_login1.json()["session_ref"]
+    assert isinstance(ref1, str) and len(ref1) == 24 and ref1 != cookie1
+    assert client.get("/ops/api/auth/me").json()["session_ref"] == ref1
+    step = time_step_for_timestamp(time.time())
+    code = compute_totp(decode_secret_b32(sudo_web_env["secret_b32"]), step)
+    r_sudo = client.post(
+        "/ops/api/auth/sudo", json={"method": "totp", "code": code}, headers=_ORIGIN
+    )
+    assert r_sudo.status_code == 200
+    assert r_sudo.json()["session_ref"] == ref1
+    r_rev = client.post("/ops/api/auth/sudo/revoke", json={}, headers=_ORIGIN)
+    assert r_rev.status_code == 200
+    assert r_rev.json()["session_ref"] == ref1
+    r_login2 = client.post(
+        "/ops/api/auth/login",
+        json={"password": "admin-pass-123"},
+        headers=_ORIGIN,
+    )
+    assert r_login2.status_code == 200
+    ref2 = r_login2.json()["session_ref"]
+    assert ref2 and ref2 != ref1
+
+    # S3: SessionStoreUnavailableError and sqlite3.Error return 503 across all auth endpoints
+    store = auth._session_store()
+    monkeypatch.setattr(
+        store,
+        "elevate_session_with_totp",
+        lambda **_kw: (_ for _ in ()).throw(SessionStoreUnavailableError("db init cooldown")),
+    )
+    r_sudo_unavail = client.post(
+        "/ops/api/auth/sudo",
+        json={"method": "totp", "code": "123456"},
+        headers=_ORIGIN,
+    )
+    assert r_sudo_unavail.status_code == 503
+    assert r_sudo_unavail.json()["code"] == "step_up_unavailable"
+
+    monkeypatch.setattr(
+        store,
+        "elevate_session_with_totp",
+        lambda **_kw: (_ for _ in ()).throw(sqlite3.DatabaseError("malformed")),
+    )
+    r_sudo_dberr = client.post(
+        "/ops/api/auth/sudo",
+        json={"method": "totp", "code": "123456"},
+        headers=_ORIGIN,
+    )
+    assert r_sudo_dberr.status_code == 503
+    assert r_sudo_dberr.json()["code"] == "step_up_unavailable"
+
+    monkeypatch.setattr(
+        store,
+        "_require_available",
+        lambda: (_ for _ in ()).throw(SessionStoreUnavailableError("db init cooldown")),
+    )
+    assert client.get("/ops/api/auth/me").status_code == 503
+    r_pw_login = client.post(
+        "/ops/api/auth/login",
+        json={"password": "admin-pass-123"},
+        headers=_ORIGIN,
+    )
+    assert r_pw_login.status_code == 503
+    assert r_pw_login.json()["code"] == "step_up_unavailable"
+    r_logout = client.post("/ops/api/auth/logout", json={}, headers=_ORIGIN)
+    assert r_logout.status_code == 503
+
+    # S4: peek_step_up_state_readonly rejects symlinked DB & fails closed on unstable WAL snapshot
+    db_file = tmp_path / "wal_test.db"
+    real_store = ss_mod.WebAdminSessionStore(db_file, secret=b"s4-secret-0123456789")
+    real_store.sync_step_up_generation(generation=2, enabled=True)
+    sym_db = tmp_path / "sym_wal.db"
+    sym_db.symlink_to(db_file)
+    with pytest.raises(sqlite3.OperationalError, match="symlink"):
+        peek_step_up_state_readonly(sym_db)
+
+    # Simulate concurrent file signature drift on every attempt -> fail closed
+    tick = {"n": 0}
+    real_stat_sig = ss_mod._stat_file_signature
+
+    def drifting_sig(p, *, label):
+        res = real_stat_sig(p, label=label)
+        if res is None:
+            return None
+        tick["n"] += 1
+        return (res[0], res[1], res[2] + tick["n"], res[3] + tick["n"])
+
+    monkeypatch.setattr(ss_mod, "_stat_file_signature", drifting_sig)
+    with pytest.raises(sqlite3.OperationalError, match="changed concurrently"):
+        peek_step_up_state_readonly(db_file)
+
+
+def test_r2_s1_s2_s7_s8_compose_recovery_mcp_prefixes_and_compact_trace_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Astra R2 S1/S2/S7/S8: sha256 + --pull=never, invalid_compose fallback, MCP, trace."""
+    from quickquip.config_sync.compose import Compose
+    from quickquip.config_sync.compose_environment import (
+        _validate_candidate_web_admin_pythonpath,
+    )
+    from quickquip.config_sync.deployment import _inspect
+    from quickquip.configuration.errors import ConfigError as SyncConfigError
+    from quickquip.llm.config_document import ConfigError, validate_document
+    from quickquip.llm.config_runtime import (
+        _MAX_INLINE_TRACE_CALLS_BYTES,
+        _cap_trace_calls,
+    )
+
+    # S1: reject mutable / abbreviated sha256 image references
+    root = tmp_path / "s1"
+    root.mkdir()
+    (root / ".env").write_text("PORT=5000\n", encoding="utf-8")
+    (root / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    ctrl = Compose(root)
+    for bad_img in ("sha256:latest", "sha256:abcd", "sha256:" + "G" * 64):
+        with pytest.raises(SyncConfigError):
+            ctrl.bind({"helper_image": bad_img})
+
+    # S2: candidate validation rejects relative PYTHONPATH; _inspect falls back on invalid_compose
+    with pytest.raises(ValueError, match="absolute"):
+        _validate_candidate_web_admin_pythonpath(
+            {"environment": {"PYTHONPATH": "/app/src:."}}
+        )
+    recorded_img = "sha256:" + "f" * 64
+    called_actions: list[tuple[str, str | None]] = []
+
+    class FakeRemote:
+        runtime = "docker"
+
+        def __init__(self):
+            self.controller = ctrl
+            self.calls = 0
+
+        def call(self, action, operation):
+            self.calls += 1
+            called_actions.append((action, self.controller.helper_image))
+            if self.calls == 1:
+                raise SyncConfigError("invalid_compose", "relative PYTHONPATH in candidate")
+            return {"phase": "installed", "deployment": "r-b"}
+
+    remote = FakeRemote()
+    res = _inspect(remote, {"operation": "op-1"}, {"helper_image": recorded_img})
+    assert res["phase"] == "installed"
+    assert called_actions == [("inspect", None), ("inspect", recorded_img)]
+
+    # S7: MCP rejects prefix-blocked variables and default-value interpolation
+    for bad_expr in (
+        "${QUICKQUIP_ENV_SOCKET}",
+        "${QUICKQUIP_WEB_ADMIN_STATE_DIR}",
+        "${QUICKQUIP_ENV_SOCKET:-/tmp/sock}",
+    ):
+        doc = {
+            "format_version": 3,
+            "providers": [],
+            "pricing": [],
+            "routes": {},
+            "settings": {
+                "mcp": {
+                    "enabled": True,
+                    "servers": [
+                        {
+                            "id": "srv-blocked",
+                            "enabled": True,
+                            "transport": "stdio",
+                            "command": "python3",
+                            "args": ["-m", "demo"],
+                            "env": {"LEAK": bad_expr},
+                        }
+                    ],
+                }
+            },
+        }
+        with pytest.raises(ConfigError):
+            validate_document(doc)
+
+    # S8: compact trace fallback strictly enforces _MAX_INLINE_TRACE_CALLS_BYTES
+    huge_entry = {
+        "id": 1,
+        "call_id": "c-" + "x" * 1000,
+        "provider_id": "p-" + "y" * 2000,
+        "model": "m-" + "z" * 70_000,
+        "url": "https://example.test/" + "u" * 70_000,
+        "state": "error",
+        "error_message": "e" * 70_000,
+        "request_text": "r" * 70_000,
+    }
+    capped = _cap_trace_calls([huge_entry])
+    assert len(capped) == 1
+    assert capped[0]["truncated"] is True
+    assert capped[0]["state"] == "error"
+    encoded_bytes = json.dumps(capped, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(encoded_bytes) <= _MAX_INLINE_TRACE_CALLS_BYTES

@@ -25,6 +25,7 @@ const sudoModalRetryAfter = ref<number | null>(null)
 
 let activeFlight: SudoFlight | null = null
 let submitSeq = 0
+let detachSessionReplaced: (() => void) | null = null
 
 function settleFlight(flight: SudoFlight | null, elevated: boolean): void {
   if (!flight || activeFlight !== flight) return
@@ -125,12 +126,15 @@ export async function submitSudoCode(rawCode: string): Promise<boolean> {
     authenticated,
     stepUp,
     getAuthSessionEpoch,
+    getActiveSessionRef,
     applyAuthState,
+    notifySudoGranted,
     markStepUpUnavailable,
     refreshAuthState,
   } = useAuth()
   const targetFlight = activeFlight
   const sessionEpoch = getAuthSessionEpoch()
+  const startSessionRef = getActiveSessionRef()
   const seq = ++submitSeq
 
   sudoSubmitting.value = true
@@ -142,6 +146,16 @@ export async function submitSudoCode(rawCode: string): Promise<boolean> {
     if (!authenticated.value || sessionEpoch !== getAuthSessionEpoch()) {
       return false
     }
+    const incomingRef = typeof state?.session_ref === 'string' && state.session_ref
+      ? state.session_ref
+      : null
+    if (incomingRef !== null && startSessionRef !== null && incomingRef !== startSessionRef) {
+      // Cross-tab session replacement occurred before elevation completed: apply new state
+      // (which cancels the old flight and bumps session epoch) and never replay old work.
+      applyAuthState(state, { authoritative: true })
+      settleFlight(targetFlight, false)
+      return false
+    }
     if (seq !== submitSeq || activeFlight !== targetFlight) {
       // 导航取消弹窗期间服务端提权已完成：同步服务端最新 Sudo 状态
       applyAuthState(state, { authoritative: true })
@@ -149,6 +163,7 @@ export async function submitSudoCode(rawCode: string): Promise<boolean> {
       return false
     }
     applyAuthState(state, { authoritative: true })
+    notifySudoGranted()
     settleFlight(targetFlight, true)
     toast('Sudo 权限已启用')
     return true
@@ -224,10 +239,15 @@ export function attachSudoHandlers(): void {
     sudo,
     getSudoGrantEpoch,
     getRequestGuardEpochs,
+    onSessionReplaced,
     applyStepUpStatus,
     markSudoInactive,
     markStepUpUnavailable,
   } = useAuth()
+  detachSessionReplaced?.()
+  detachSessionReplaced = onSessionReplaced(() => {
+    cancelSudoModal()
+  })
   setSudoEpochGetter(() => getSudoGrantEpoch())
   setRequestGuardEpochsGetter(() => getRequestGuardEpochs())
   setSudoLostHandler((errorData?: unknown) => {
@@ -261,6 +281,8 @@ export function attachSudoHandlers(): void {
 }
 
 export function detachSudoHandlers(): void {
+  detachSessionReplaced?.()
+  detachSessionReplaced = null
   setRequestGuardEpochsGetter(null)
   setSudoEpochGetter(null)
   setSudoLostHandler(null)

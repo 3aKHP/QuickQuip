@@ -112,10 +112,14 @@ def test_confirmed_deployment_resumes_after_new_configuration_edit(
     (roots[1] / 'docker-compose.yml').write_text('services: {}\n')
     remote.runtime = 'docker'
     remote.controller = Compose(roots[1])
-    remote.controller.helper_image = 'sha256:current' if helper_mode == 'current' else None
+    current_id = 'sha256:' + 'c' * 64
+    deleted_id = 'sha256:' + 'd' * 64
+    recorded_id = 'sha256:' + 'e' * 64
+    expected_id = current_id if helper_mode == 'current' else recorded_id
+    remote.controller.helper_image = current_id if helper_mode == 'current' else None
     pending = session.pending()
     pending['remote_original']['helper_image'] = (
-        'sha256:deleted' if helper_mode == 'current' else 'sha256:recorded'
+        deleted_id if helper_mode == 'current' else recorded_id
     )
     session.state.write('qqsync/client.json', pending)
     helper_calls = []
@@ -123,8 +127,8 @@ def test_confirmed_deployment_resumes_after_new_configuration_edit(
     def docker(command, environment, cwd, payload):
         if command[:2] == ['docker', 'compose']:
             raise ConfigError('compose_failed', 'Interrupted environment prevents discovery')
-        assert 'sha256:deleted' not in command, 'Old helper was garbage collected'
-        assert 'sha256:' + helper_mode in command
+        assert deleted_id not in command, 'Old helper was garbage collected'
+        assert expected_id in command
         helper_calls.append(command[-3])
         return json.dumps(execute(roots[1], command[-3], payload))
 

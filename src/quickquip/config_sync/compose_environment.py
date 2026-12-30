@@ -3,10 +3,31 @@
 import base64
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import subprocess
 import sys
 import tempfile
+
+
+def _validate_candidate_web_admin_pythonpath(service):
+    env = service.get("environment")
+    if not isinstance(env, dict):
+        return
+    raw_pythonpath = env.get("PYTHONPATH")
+    if raw_pythonpath is None:
+        return
+    if not isinstance(raw_pythonpath, str) or any(
+        ch in raw_pythonpath for ch in ("\x00", "\r", "\n")
+    ):
+        raise ValueError("Candidate web-admin PYTHONPATH is invalid")
+    for part in raw_pythonpath.split(":"):
+        stripped = part.strip()
+        if not stripped:
+            continue
+        norm = PurePosixPath(posixpath.normpath(stripped))
+        if not norm.is_absolute() or str(norm) == "/":
+            raise ValueError("Candidate web-admin PYTHONPATH entries must be absolute paths")
 
 
 def resolve(description, files):
@@ -56,13 +77,15 @@ def resolve(description, files):
         )
         if result.returncode:
             raise ValueError("Candidate Compose validation failed")
-        services = json.loads(result.stdout)["services"]
+        parsed = json.loads(result.stdout)
+        services = parsed["services"]
         if "web-admin" not in services:
             raise ValueError("Configuration helper requires the web-admin service")
+        _validate_candidate_web_admin_pythonpath(services["web-admin"])
         return {
             "environment": services["quickquip"].get("environment", {}),
             "services": list(services),
-            "project": json.loads(result.stdout)["name"],
+            "project": parsed["name"],
         }
 
 

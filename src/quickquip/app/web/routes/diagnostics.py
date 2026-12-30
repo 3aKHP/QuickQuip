@@ -161,7 +161,7 @@ def get_chat_archive_diagnostics():
     status_code=202,
     dependencies=auth.sudo_dependencies,
 )
-def run_sample_request(body: SampleRequest):
+def run_sample_request(body: SampleRequest, request: Request):
     service = get_config_service()
     document = service.read(body.source)["document"]
     provider = next((p for p in document["providers"] if p["id"] == body.provider_id), None)
@@ -175,6 +175,8 @@ def run_sample_request(body: SampleRequest):
         body.model or provider["default_model"],
         body.request_id,
         body.model_dump(exclude={"source", "request_id"}),
+        auth_ctx=auth.web_authorization_context(request),
+        always_require_sudo=True,
     )
     sanitized = sanitize_operation_for_response(result, include_trace_details=False) or result
     return {**sanitized, "may_charge": True, "automatic_retry": False}

@@ -27,6 +27,78 @@ from quickquip.llm.usage import configuration_pricing
 
 _MAX_INLINE_TRACE_CALLS = 20
 _MAX_INLINE_TRACE_CALLS_BYTES = 64 * 1024
+_COMPACT_SHORT_FIELD_BYTES = 256
+_COMPACT_LONG_FIELD_BYTES = 1024
+
+
+def _truncate_utf8(value: str, max_bytes: int) -> str:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value
+    if max_bytes <= 3:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return encoded[: max_bytes - 3].decode("utf-8", errors="ignore") + "..."
+
+
+def _compact_trace_entry(entry: dict) -> dict:
+    """Build a strictly byte-bounded summary when even one trace entry exceeds budget."""
+    short_str_fields = (
+        "id",
+        "call_id",
+        "provider",
+        "provider_id",
+        "model",
+        "method",
+        "state",
+        "error_type",
+    )
+    long_str_fields = ("url", "error", "error_message")
+    numeric_fields = (
+        "request_bytes",
+        "response_status",
+        "response_bytes",
+        "response_raw_bytes",
+        "duration_ms",
+    )
+    compact: dict = {}
+    for key in short_str_fields:
+        if key not in entry or entry[key] is None:
+            continue
+        val = entry[key]
+        if isinstance(val, str):
+            compact[key] = _truncate_utf8(val, _COMPACT_SHORT_FIELD_BYTES)
+        elif isinstance(val, (int, float, bool)):
+            compact[key] = val
+    for key in long_str_fields:
+        if key not in entry or entry[key] is None:
+            continue
+        val = entry[key]
+        if isinstance(val, str):
+            compact[key] = _truncate_utf8(val, _COMPACT_LONG_FIELD_BYTES)
+    for key in numeric_fields:
+        if key in entry and isinstance(entry[key], (int, float, bool)):
+            compact[key] = entry[key]
+    compact["truncated"] = True
+    try:
+        encoded_len = len(
+            json.dumps(compact, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+    except (TypeError, ValueError):
+        encoded_len = _MAX_INLINE_TRACE_CALLS_BYTES + 1
+    if 2 + encoded_len <= _MAX_INLINE_TRACE_CALLS_BYTES:
+        return compact
+    minimal: dict = {"truncated": True}
+    for key in ("id", "call_id", "state"):
+        val = entry.get(key)
+        if isinstance(val, str):
+            minimal[key] = _truncate_utf8(val, 128)
+        elif isinstance(val, bool):
+            minimal[key] = val
+        elif isinstance(val, int) and abs(val) < 10**18:
+            minimal[key] = val
+        elif isinstance(val, float) and val == val and abs(val) < 1e18:
+            minimal[key] = val
+    return minimal
 
 
 def _cap_trace_calls(trace_calls: list[dict]) -> list[dict]:
@@ -42,31 +114,7 @@ def _cap_trace_calls(trace_calls: list[dict]) -> list[dict]:
         sep = 1 if capped else 0
         if total_bytes + sep + encoded_len > _MAX_INLINE_TRACE_CALLS_BYTES:
             if not capped:
-                # Keep a compact summary if even the first entry exceeds budget.
-                compact = {
-                    k: v
-                    for k, v in entry.items()
-                    if k in (
-                        "id",
-                        "call_id",
-                        "provider",
-                        "provider_id",
-                        "model",
-                        "method",
-                        "url",
-                        "state",
-                        "request_bytes",
-                        "response_status",
-                        "response_bytes",
-                        "response_raw_bytes",
-                        "duration_ms",
-                        "error",
-                        "error_type",
-                        "error_message",
-                    )
-                }
-                compact["truncated"] = True
-                capped.append(compact)
+                capped.append(_compact_trace_entry(entry))
             break
         capped.append(entry)
         total_bytes += sep + encoded_len

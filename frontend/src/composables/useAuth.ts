@@ -47,16 +47,124 @@ const stepUp: Ref<StepUpStatus> = ref(defaultStepUp())
 const sudo: Ref<SudoStatus> = ref(defaultSudo())
 const sudoRemainingSeconds: Ref<number> = ref(0)
 
+const AUTH_SYNC_STORAGE_KEY = 'quickquip_web_auth_sync_v1'
+
+interface OptionsFlight {
+  stateSeq: number
+  reqSeq: number
+  promise: Promise<void>
+}
+
+interface AuthSyncMessage {
+  event: 'login' | 'logout' | 'sudo_revoked' | 'sudo_granted'
+  sessionRef: string | null
+  ts: number
+  nonce: string
+}
+
 const sensitiveCacheListeners = new Set<(reason: SensitiveCacheClearReason) => void>()
+const sessionReplacedListeners = new Set<() => void>()
 let sudoDeadlineMs: number | null = null
 let sudoTimer: ReturnType<typeof setInterval> | null = null
 let lastFocusRefreshAt = 0
 let sudoGrantEpoch = 0
 let authSessionEpoch = 0
+let activeSessionRef: string | null = null
 let navigationEpoch = 0
 let sensitiveLossEpoch = 0
 let authStateSeq = 0
-let optionsRefreshInFlight: Promise<void> | null = null
+let refreshReqSeq = 0
+let optionsRefreshSeq = 0
+let optionsInFlight: OptionsFlight | null = null
+let storageListenerAttached = false
+
+function notifySessionReplaced(): void {
+  for (const listener of [...sessionReplacedListeners]) {
+    try {
+      listener()
+    } catch {
+      // Keep notifying remaining listeners.
+    }
+  }
+}
+
+function broadcastAuthSync(
+  event: AuthSyncMessage['event'],
+  sessionRef: string | null,
+): void {
+  if (typeof window === 'undefined') return
+  try {
+    const storage = window.localStorage
+    if (!storage || typeof storage.setItem !== 'function') return
+    const payload: AuthSyncMessage = {
+      event,
+      sessionRef,
+      ts: Date.now(),
+      nonce: Math.random().toString(36).slice(2),
+    }
+    storage.setItem(AUTH_SYNC_STORAGE_KEY, JSON.stringify(payload))
+  } catch {
+    // Ignore storage quota or private-mode restrictions; server session_ref still enforces isolation.
+  }
+}
+
+function handleCrossTabStorageEvent(ev: StorageEvent): void {
+  if (ev.key !== AUTH_SYNC_STORAGE_KEY || !ev.newValue) return
+  let msg: Partial<AuthSyncMessage>
+  try {
+    msg = JSON.parse(ev.newValue) as Partial<AuthSyncMessage>
+  } catch {
+    return
+  }
+  const incomingRef = typeof msg.sessionRef === 'string' && msg.sessionRef ? msg.sessionRef : null
+  if (msg.event === 'logout') {
+    if (authenticated.value || activeSessionRef !== null) {
+      authSessionEpoch += 1
+      authStateSeq += 1
+      activeSessionRef = null
+      authenticated.value = false
+      authReady.value = true
+      authBusy.value = false
+      resetSudoState('revoked')
+      notifySessionReplaced()
+      void fetchOptionsSilently()
+    }
+    return
+  }
+  if (msg.event === 'login') {
+    if (incomingRef !== null && incomingRef !== activeSessionRef) {
+      authSessionEpoch += 1
+      authStateSeq += 1
+      authBusy.value = false
+      resetSudoState('revoked')
+      notifySessionReplaced()
+      if (authenticated.value) {
+        activeSessionRef = incomingRef
+        void refreshAuthState({ force: true })
+      } else {
+        activeSessionRef = null
+        void initializeAuth()
+      }
+    }
+    return
+  }
+  if (msg.event === 'sudo_revoked') {
+    if (
+      authenticated.value
+      && (incomingRef === null || activeSessionRef === null || incomingRef === activeSessionRef)
+    ) {
+      markSudoInactive()
+      clearSensitiveCaches('revoked')
+      void refreshAuthState({ force: true })
+    }
+    return
+  }
+  if (msg.event === 'sudo_granted') {
+    if (authenticated.value) {
+      void refreshAuthState({ force: true })
+    }
+  }
+}
 
 function stopSudoTimer(): void {
   if (sudoTimer !== null) {
@@ -73,6 +181,25 @@ export function getAuthSessionEpoch(): number {
   return authSessionEpoch
 }
 
+export function getActiveSessionRef(): string | null {
+  return activeSessionRef
+}
+
+export function resetActiveSessionRef(): void {
+  activeSessionRef = null
+}
+
+export function notifySudoGranted(): void {
+  broadcastAuthSync('sudo_granted', activeSessionRef)
+}
+
+export function onSessionReplaced(listener: () => void): () => void {
+  sessionReplacedListeners.add(listener)
+  return () => {
+    sessionReplacedListeners.delete(listener)
+  }
+}
+
 export function bumpNavigationEpoch(): void {
   navigationEpoch += 1
 }
@@ -84,6 +211,7 @@ export function bumpSensitiveLossEpoch(): void {
 export function getRequestGuardEpochs(): RequestGuardEpochs {
   return {
     sessionEpoch: authSessionEpoch,
+    sessionRef: activeSessionRef,
     navigationEpoch,
     sudoGrantEpoch,
     sensitiveLossEpoch,
@@ -185,12 +313,28 @@ export function applyAuthState(
   options: { authoritative?: boolean } = {},
 ): void {
   if (!data) return
-  if (options.authoritative !== false) {
+  let sessionSwapped = false
+  const incomingRef = typeof data.session_ref === 'string' && data.session_ref
+    ? data.session_ref
+    : null
+  if (incomingRef !== null) {
+    if (activeSessionRef !== null && incomingRef !== activeSessionRef) {
+      sessionSwapped = true
+      authSessionEpoch += 1
+      authStateSeq += 1
+      activeSessionRef = incomingRef
+      clearSensitiveCaches('revoked')
+      notifySessionReplaced()
+    } else if (activeSessionRef === null) {
+      activeSessionRef = incomingRef
+    }
+  }
+  if (options.authoritative !== false && !sessionSwapped) {
     authStateSeq += 1
   }
   let nextSudoActive = sudo.value.active
   if (data.sudo) {
-    const wasActive = sudo.value.active
+    const wasActive = sessionSwapped ? false : sudo.value.active
     const remaining = data.sudo.active
       ? Math.max(0, Math.floor(Number(data.sudo.remaining_seconds || 0)))
       : 0
@@ -217,6 +361,8 @@ export function applyAuthState(
         clearSensitiveCaches('revoked')
       }
     }
+  } else if (sessionSwapped) {
+    resetSudoState(false)
   }
   if (data.step_up) {
     applyStepUpStatus(data.step_up)
@@ -236,31 +382,36 @@ export function markStepUpUnavailable(): void {
 
 async function fetchOptionsSilently(): Promise<void> {
   if (typeof getAuthOptions !== 'function') return
-  if (optionsRefreshInFlight) return optionsRefreshInFlight
-  const seq = authStateSeq
-  let task: Promise<void> | null = null
-  task = (async () => {
+  const stateSeq = authStateSeq
+  if (optionsInFlight && optionsInFlight.stateSeq === stateSeq) {
+    return optionsInFlight.promise
+  }
+  const reqSeq = ++optionsRefreshSeq
+  let flight: OptionsFlight | null = null
+  const promise = (async () => {
     try {
       const options = await getAuthOptions()
-      if (options?.step_up && seq === authStateSeq) {
+      if (options?.step_up && reqSeq === optionsRefreshSeq && stateSeq === authStateSeq) {
         applyStepUpStatus(options.step_up, { clearReason: false })
       }
     } catch {
       // /auth/options failure should not block checking /auth/me or rendering login.
     } finally {
-      if (optionsRefreshInFlight === task) {
-        optionsRefreshInFlight = null
+      if (optionsInFlight === flight) {
+        optionsInFlight = null
       }
     }
   })()
-  optionsRefreshInFlight = task
-  return task
+  flight = { stateSeq, reqSeq, promise }
+  optionsInFlight = flight
+  return promise
 }
 
 async function initializeAuth(): Promise<void> {
   authReady.value = false
   authError.value = ''
   authErrorCode.value = ''
+  activeSessionRef = null
   const sessionEpoch = ++authSessionEpoch
   const stateSeq = ++authStateSeq
   const optionsPromise = fetchOptionsSilently()
@@ -268,7 +419,7 @@ async function initializeAuth(): Promise<void> {
     const state = await getAuthState()
     if (sessionEpoch !== authSessionEpoch || stateSeq !== authStateSeq) return
     authenticated.value = true
-    applyAuthState(state, { authoritative: false })
+    applyAuthState(state, { authoritative: true })
   } catch (error: unknown) {
     if (sessionEpoch !== authSessionEpoch) return
     const err = error as ApiErrorLike
@@ -277,9 +428,13 @@ async function initializeAuth(): Promise<void> {
       authErrorCode.value = err.code || err.data?.code || ''
     }
     authenticated.value = false
+    activeSessionRef = null
     resetSudoState(false)
   } finally {
     await optionsPromise
+    if (optionsInFlight) {
+      await optionsInFlight.promise
+    }
     authReady.value = true
   }
 }
@@ -289,11 +444,17 @@ async function refreshAuthState(opts: { force?: boolean } = {}): Promise<void> {
   const now = Date.now()
   if (!opts.force && now - lastFocusRefreshAt < 3000) return
   lastFocusRefreshAt = now
+  const reqSeq = ++refreshReqSeq
   const sessionEpoch = authSessionEpoch
   const stateSeq = authStateSeq
   try {
     const state = await getAuthState()
-    if (!authenticated.value || sessionEpoch !== authSessionEpoch || stateSeq !== authStateSeq) {
+    if (
+      !authenticated.value
+      || reqSeq !== refreshReqSeq
+      || sessionEpoch !== authSessionEpoch
+      || stateSeq !== authStateSeq
+    ) {
       return
     }
     applyAuthState(state, { authoritative: false })
@@ -342,6 +503,7 @@ async function handleLogin(password: string, totpCode?: string): Promise<void> {
   authBusy.value = true
   authError.value = ''
   authErrorCode.value = ''
+  activeSessionRef = null
   const sessionEpoch = ++authSessionEpoch
   authStateSeq += 1
   try {
@@ -350,6 +512,7 @@ async function handleLogin(password: string, totpCode?: string): Promise<void> {
     if (sessionEpoch !== authSessionEpoch) return
     authenticated.value = true
     applyAuthState(state, { authoritative: true })
+    broadcastAuthSync('login', activeSessionRef)
     // 登录解锁瞬间触发星海跃迁与中心能量环，配合工作台空间展开
     triggerRouteWarp('forward', 1.9)
     triggerLightFieldSonar({ kind: 'success', scale: 1.45 })
@@ -358,6 +521,7 @@ async function handleLogin(password: string, totpCode?: string): Promise<void> {
     if (sessionEpoch !== authSessionEpoch) return
     const err = error as ApiErrorLike
     authenticated.value = false
+    activeSessionRef = null
     const classified = classifyLoginError(err)
     authErrorCode.value = classified.code
     authError.value = classified.message
@@ -379,8 +543,11 @@ async function handleLogout(): Promise<void> {
     await apiLogout()
     authSessionEpoch += 1
     authStateSeq += 1
+    activeSessionRef = null
     authenticated.value = false
     resetSudoState('revoked')
+    notifySessionReplaced()
+    broadcastAuthSync('logout', null)
     void fetchOptionsSilently()
   } catch (error: unknown) {
     const err = error as ApiErrorLike
@@ -402,6 +569,7 @@ async function handleRevokeSudo(): Promise<void> {
     if (!authenticated.value || sessionEpoch !== authSessionEpoch) return
     applyAuthState(state, { authoritative: true })
     clearSensitiveCaches('revoked')
+    broadcastAuthSync('sudo_revoked', activeSessionRef)
     toast('已锁定 Sudo 权限')
   } catch (error: unknown) {
     const err = error as ApiErrorLike
@@ -418,21 +586,40 @@ function attachUnauthorizedHandler(): void {
     const wasAuthenticated = authenticated.value
     authSessionEpoch += 1
     authStateSeq += 1
+    activeSessionRef = null
     authenticated.value = false
     authReady.value = true
     authBusy.value = false
     resetSudoState('revoked')
+    notifySessionReplaced()
     if (wasAuthenticated) {
       authError.value = '登录状态已失效，请重新登录。'
       authErrorCode.value = 'unauthorized'
     }
     void fetchOptionsSilently()
   })
+  if (
+    !storageListenerAttached
+    && typeof window !== 'undefined'
+    && typeof window.addEventListener === 'function'
+  ) {
+    window.addEventListener('storage', handleCrossTabStorageEvent)
+    storageListenerAttached = true
+  }
 }
 
 function detachUnauthorizedHandler(): void {
   setUnauthorizedHandler(null)
+  if (
+    storageListenerAttached
+    && typeof window !== 'undefined'
+    && typeof window.removeEventListener === 'function'
+  ) {
+    window.removeEventListener('storage', handleCrossTabStorageEvent)
+    storageListenerAttached = false
+  }
   stopSudoTimer()
+  activeSessionRef = null
 }
 
 export function useAuth() {
@@ -447,6 +634,10 @@ export function useAuth() {
     sudoRemainingSeconds,
     getSudoGrantEpoch,
     getAuthSessionEpoch,
+    getActiveSessionRef,
+    resetActiveSessionRef,
+    notifySudoGranted,
+    onSessionReplaced,
     bumpNavigationEpoch,
     bumpSensitiveLossEpoch,
     getRequestGuardEpochs,

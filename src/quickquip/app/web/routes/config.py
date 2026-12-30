@@ -142,6 +142,8 @@ def put_config(key: str, body: ConfigBody, request: Request):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with _lock_for(path):
+        if key == "generation":
+            auth.ensure_sudo_or_raise(request, fresh=True)
         try:
             tmp.write_text(body.content, encoding="utf-8")
             tmp.replace(path)
