@@ -65,11 +65,11 @@ def _register_root_redirect(app: FastAPI) -> None:
         return RedirectResponse(f"{_OPS_PREFIX}/")
 
 
-# 全站安全响应头：CSP 允许同源 + data:/https: 图片（词云 base64、贴吧 imgproxy、
-# 总结外链图）与内联样式（组件 style 绑定）；SSE 走同源 connect-src。
+# 全站安全响应头：CSP 允许同源 + data:/blob:/https: 图片（词云 base64、本地上传预览
+# ObjectURL、贴吧 imgproxy、总结外链图）与内联样式（组件 style 绑定）；SSE 走同源 connect-src。
 _SECURITY_HEADERS = {
     "Content-Security-Policy": (
-        "default-src 'self'; img-src 'self' data: https:; "
+        "default-src 'self'; img-src 'self' data: blob: https:; "
         "style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
         "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'none'"
     ),

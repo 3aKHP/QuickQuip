@@ -494,3 +494,72 @@ class TestGroupSettingsStickerFlags:
         cleared = gs_routes.get_group_settings("10001")
         assert cleared["stickers_enabled"] is None
         assert cleared["stickers_use_public_pool"] is None
+
+    def test_options_and_list_group_settings_sticker_flags(self, monkeypatch, tmp_path):
+        store = StickerStore(tmp_path / "stickers.db", tmp_path / "stickers")
+        store.set_group_flags(
+            "10088",
+            enabled=True,
+            auto_collect_enabled=True,
+            use_public_pool=False,
+            replace=True,
+        )
+        # Seed a private scope with a stray auto_collect flag in DB to confirm list suppresses it
+        store.set_group_flags(
+            "private:20088",
+            enabled=True,
+            auto_collect_enabled=True,
+            use_public_pool=True,
+            replace=True,
+        )
+        monkeypatch.setattr(gs_routes, "_sticker_store", lambda: store)
+        monkeypatch.setattr(gs_routes, "_DB", tmp_path / "llm.db")
+
+        import quickquip.app.message_pipeline as message_pipeline
+
+        monkeypatch.setattr(
+            message_pipeline,
+            "stats_tracker",
+            type("T", (), {"to_dict": staticmethod(lambda: {})})(),
+        )
+        monkeypatch.setattr(gs_routes._store(), "list", lambda: [])
+
+        listed = gs_routes.list_group_settings()["groups"]
+        by_id = {entry["group_id"]: entry for entry in listed}
+        assert "10088" in by_id
+        assert by_id["10088"]["stickers_enabled"] is True
+        assert by_id["10088"]["stickers_auto_collect_enabled"] is True
+        assert by_id["10088"]["stickers_use_public_pool"] is False
+
+        assert "private:20088" in by_id
+        assert by_id["private:20088"]["stickers_enabled"] is True
+        assert by_id["private:20088"]["stickers_auto_collect_enabled"] is None
+        assert by_id["private:20088"]["stickers_use_public_pool"] is True
+
+        fake_cfg = types.SimpleNamespace(
+            runtime=types.SimpleNamespace(
+                enabled=True,
+                memory_enabled=True,
+                auto_memory_enabled=False,
+                agent_delivery_intermediate_enabled=False,
+                agent_delivery_final_enabled=False,
+                default_provider="p1",
+                default_persona=None,
+                history_limit=10,
+            ),
+            providers={},
+            personas={},
+            triggers=types.SimpleNamespace(default_prefix="/ai", allow_prefix=True, allow_at=True),
+            group_history=types.SimpleNamespace(enabled=False, recalled_visible_to_llm=True),
+            stickers=StickersConfig(
+                enabled=True, auto_collect_enabled=True, use_public_pool_default=False
+            ),
+            load_error=None,
+        )
+        monkeypatch.setattr(
+            gs_routes, "compile_published_document", lambda document, **kwargs: fake_cfg
+        )
+        opts = gs_routes.get_options()
+        assert opts["defaults"]["stickers_enabled"] is True
+        assert opts["defaults"]["stickers_auto_collect_enabled"] is True
+        assert opts["defaults"]["stickers_use_public_pool"] is False
