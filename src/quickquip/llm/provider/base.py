@@ -724,8 +724,11 @@ class BaseProviderClient:
                 f"图片下载失败：{sanitize_error_message(str(exc))}"
             ) from exc
 
-        media_type = response.media_type or "image/jpeg"
-        if not media_type.startswith("image/"):
+        media_type = (response.media_type or "image/jpeg").strip().lower()
+        if not media_type.startswith("image/") and media_type not in (
+            "application/octet-stream",
+            "binary/octet-stream",
+        ):
             raise LLMProviderError(
                 f"图片 URL 不是受支持的图片类型：{sanitize_url(image_url)}"
             )

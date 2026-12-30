@@ -173,6 +173,7 @@ KNOWN_BUSINESS_DBS = frozenset(
         "data/offline_messages.db",
         "data/period_reports.db",
         "data/quotes.db",
+        "data/stickers.db",
         "data/tieba/pool.db",
         "data/web_admin_actions.db",
         "data/web_admin_sessions.db",
@@ -455,6 +456,34 @@ else:
                     )
 
     started_epoch = parse_iso_epoch(started_at_raw)
+    stickers_root = root / "data" / "stickers"
+    for st_dir in (
+        stickers_root,
+        stickers_root / "originals",
+        stickers_root / "previews",
+        stickers_root / "thumbs",
+    ):
+        try:
+            st_dir_stat = st_dir.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            incomplete_reasons.append(
+                f"dir stat failed ({rel(st_dir)}: {exc.strerror or exc})"
+            )
+            continue
+        if stat.S_ISLNK(st_dir_stat.st_mode):
+            issues.append(f"symlink storage dir {rel(st_dir)}")
+            continue
+        if not stat.S_ISDIR(st_dir_stat.st_mode):
+            issues.append(f"storage path not a directory {rel(st_dir)}")
+            continue
+        if not can_access(st_dir_stat, app_uid, app_gid, w=True, x=True):
+            issues.append(
+                f"dir {rel(st_dir)} not writable by {app_uid}:{app_gid} "
+                f"(owner {st_dir_stat.st_uid}:{st_dir_stat.st_gid} mode {stat.S_IMODE(st_dir_stat.st_mode):04o})"
+            )
+
     status_file = root / "data" / "chat_archive_status.json"
     try:
         status_st = status_file.lstat()

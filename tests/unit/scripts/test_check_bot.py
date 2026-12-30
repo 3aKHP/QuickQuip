@@ -748,3 +748,16 @@ print(buf.getvalue().strip())
         )
         assert proc_s4.returncode == 0, proc_s4.stderr
         assert proc_s4.stdout.strip().startswith("DEGRADED:"), (ts_val, proc_s4.stdout)
+
+    # v1.18 Stickers: stickers.db is in KNOWN_BUSINESS_DBS and data/stickers/* rejects symlinks
+    (corrupt_data / "chat_archive_status.json").unlink()
+    (corrupt_data / "stickers.db").write_bytes(b"corrupt")
+    out_st_bad = _run_storage(corrupt_remote)
+    assert out_st_bad.startswith("UNKNOWN:")
+    assert "invalid SQLite header (data/stickers.db)" in out_st_bad
+    (corrupt_data / "stickers.db").unlink()
+    (corrupt_data / "stickers").mkdir()
+    (corrupt_data / "stickers" / "originals").symlink_to(tmp_path)
+    out_st_sym = _run_storage(corrupt_remote)
+    assert out_st_sym.startswith("DEGRADED:")
+    assert "symlink storage dir data/stickers/originals" in out_st_sym

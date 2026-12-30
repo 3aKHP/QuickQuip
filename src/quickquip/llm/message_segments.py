@@ -4,6 +4,8 @@ from collections.abc import Iterable, Mapping
 
 from quickquip.common.http_client import UnsafeUrlError, validate_http_url
 from quickquip.llm.identity import IdentityIndex
+from quickquip.stickers.hash_util import extract_media_key
+from quickquip.stickers.models import InboundMediaCandidate
 
 
 def _safe_http_image_url(candidate: str) -> str | None:
@@ -13,6 +15,99 @@ def _safe_http_image_url(candidate: str) -> str | None:
         return validate_http_url(candidate).url
     except UnsafeUrlError:
         return None
+
+
+def _is_emoji_image_data(data: Mapping[str, object]) -> bool:
+    for key in ("sub_type", "subType"):
+        raw = data.get(key)
+        if raw is None:
+            continue
+        try:
+            if int(str(raw).strip()) == 1:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return bool(str(data.get("emoji_id", "") or "").strip())
+
+
+def extract_segment_media_candidate(
+    segment,
+    *,
+    message_id: str = "",
+    sender_id: str = "",
+) -> InboundMediaCandidate | None:
+    """从单个 OneBot 段提取可信图片/商城表情元数据（仅放行安全 HTTP(S) URL）。"""
+    segment_type, data = segment_type_and_data(segment)
+    if segment_type == "image":
+        url = str(data.get("url", "") or "").strip()
+        file_value = str(data.get("file", "") or "").strip()
+        validated = _safe_http_image_url(url) or _safe_http_image_url(file_value)
+        if validated is None:
+            return None
+        emoji_id = str(data.get("emoji_id", "") or "").strip()
+        emoji_pkg = str(data.get("emoji_package_id", "") or "").strip()
+        summary = str(data.get("summary", "") or "").strip()
+        media_key = extract_media_key(
+            validated,
+            segment_type="image",
+            file_value=file_value,
+            emoji_id=emoji_id,
+            emoji_package_id=emoji_pkg,
+        )
+        return InboundMediaCandidate(
+            url=validated,
+            media_key=media_key,
+            is_emoji_segment=_is_emoji_image_data(data),
+            summary=summary,
+            segment_type="image",
+            message_id=str(message_id or "").strip(),
+            sender_id=str(sender_id or "").strip(),
+        )
+
+    if segment_type == "mface":
+        url = str(data.get("url", "") or "").strip()
+        validated = _safe_http_image_url(url)
+        if validated is None:
+            return None
+        emoji_id = str(data.get("emoji_id", "") or "").strip()
+        emoji_pkg = str(data.get("emoji_package_id", "") or "").strip()
+        summary = str(data.get("summary", "") or "").strip()
+        media_key = extract_media_key(
+            validated,
+            segment_type="mface",
+            emoji_id=emoji_id,
+            emoji_package_id=emoji_pkg,
+        )
+        return InboundMediaCandidate(
+            url=validated,
+            media_key=media_key,
+            is_emoji_segment=True,
+            summary=summary,
+            segment_type="mface",
+            message_id=str(message_id or "").strip(),
+            sender_id=str(sender_id or "").strip(),
+        )
+
+    return None
+
+
+def extract_message_media_candidates(
+    message,
+    *,
+    message_id: str = "",
+    sender_id: str = "",
+) -> list[InboundMediaCandidate]:
+    """提取整条 OneBot 消息中的全部可信图片/表情候选列表。"""
+    if isinstance(message, str) or not message_has_segments(message):
+        return []
+    out: list[InboundMediaCandidate] = []
+    for segment in list(message):
+        candidate = extract_segment_media_candidate(
+            segment, message_id=message_id, sender_id=sender_id
+        )
+        if candidate is not None:
+            out.append(candidate)
+    return out
 
 
 def normalize_bot_self_ids(
@@ -93,6 +188,15 @@ def render_segment_leaf(
         if validated is not None:
             image_urls.append(validated)
         text = "[图片]" if include_image_placeholder else ""
+        return text, image_urls, False
+
+    if segment_type == "mface":
+        url = str(data.get("url", "")).strip()
+        image_urls = []
+        validated = _safe_http_image_url(url)
+        if validated is not None:
+            image_urls.append(validated)
+        text = "[商城表情]" if include_image_placeholder else ""
         return text, image_urls, False
 
     if segment_type == "forward" and include_image_placeholder:

@@ -6,18 +6,21 @@ from urllib.parse import urlsplit
 
 from quickquip.llm.identity import IdentityIndex
 from quickquip.llm.message_segments import (
+    extract_segment_media_candidate,
     message_has_segments,
     normalize_bot_self_ids,
     render_segment_leaf,
     segment_type_and_data,
 )
 from quickquip.llm.provider.base import LLMWebSearchReport
+from quickquip.stickers.models import InboundMediaCandidate
 
 
 @dataclass(slots=True)
 class RenderedMessage:
     text: str
     image_urls: list[str] = field(default_factory=list)
+    media_candidates: list[InboundMediaCandidate] = field(default_factory=list)
     mentioned_bot: bool = False
     # 消息内 @ 提及的 QQ 号（bot 自身除外，按出现顺序、去重）——供信封档案注入
     mentioned_qq_ids: list[str] = field(default_factory=list)
@@ -27,6 +30,7 @@ class RenderedMessage:
 class RenderedReply:
     text: str
     image_urls: list[str] = field(default_factory=list)
+    media_candidates: list[InboundMediaCandidate] = field(default_factory=list)
     mentioned_bot: bool = False
     is_bot_self: bool = False
     sender_name: str = ""
@@ -105,6 +109,8 @@ def render_message_for_llm(
     identity_index: IdentityIndex | None = None,
     include_image_placeholder: bool = False,
     mention_names: Mapping[str, str] | None = None,
+    message_id: str = "",
+    sender_id: str = "",
 ) -> RenderedMessage:
     if isinstance(message, str):
         return RenderedMessage(text=message.strip())
@@ -118,6 +124,7 @@ def render_message_for_llm(
 
     plain_parts: list[str] = []
     image_urls: list[str] = []
+    media_candidates: list[InboundMediaCandidate] = []
     mentioned_bot = False
     mentioned_qq_ids: list[str] = []
     bot_keys = normalize_bot_self_ids(bot_self_id=bot_self_id, bot_self_ids=bot_self_ids)
@@ -135,6 +142,13 @@ def render_message_for_llm(
             plain_parts.append(text)
         if segment_images:
             image_urls.extend(segment_images)
+        candidate = extract_segment_media_candidate(
+            segment,
+            message_id=message_id,
+            sender_id=sender_id,
+        )
+        if candidate is not None:
+            media_candidates.append(candidate)
         mentioned_bot = mentioned_bot or was_bot
         if was_bot:
             continue
@@ -147,6 +161,7 @@ def render_message_for_llm(
     return RenderedMessage(
         text="".join(plain_parts).strip(),
         image_urls=image_urls,
+        media_candidates=media_candidates,
         mentioned_bot=mentioned_bot,
         mentioned_qq_ids=mentioned_qq_ids,
     )
@@ -170,6 +185,8 @@ def render_reply_for_llm(
         reply_message = raw_reply_message
     elif reply_message is None:
         reply_message = raw_reply_message
+    user_id = str(getattr(reply, "user_id", "") or "").strip()
+    reply_msg_id = str(getattr(reply, "message_id", "") or "").strip()
     rendered = render_message_for_llm(
         reply_message,
         bot_self_id=bot_self_id,
@@ -177,8 +194,9 @@ def render_reply_for_llm(
         identity_index=identity_index,
         include_image_placeholder=include_image_placeholder,
         mention_names=mention_names,
+        message_id=reply_msg_id,
+        sender_id=user_id,
     )
-    user_id = str(getattr(reply, "user_id", "") or "").strip()
     sender_name = _get_sender_name(getattr(reply, "sender", None))
     if not sender_name:
         sender_name = str(getattr(reply, "nickname", "") or "").strip()
@@ -191,9 +209,10 @@ def render_reply_for_llm(
     return RenderedReply(
         text=rendered.text,
         image_urls=rendered.image_urls,
+        media_candidates=rendered.media_candidates,
         mentioned_bot=rendered.mentioned_bot,
         is_bot_self=is_bot_self,
         sender_name=sender_name,
         user_id=user_id,
-        message_id=str(getattr(reply, "message_id", "") or "").strip(),
+        message_id=reply_msg_id,
     )

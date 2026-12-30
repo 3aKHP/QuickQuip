@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from quickquip.llm.agent_records import TriggerKind
     from quickquip.llm.session import SessionIdentity
     from quickquip.llm.service_parts.agent_runtime import DeliverySink
+    from quickquip.stickers.models import InboundMediaCandidate, OutboundSticker
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +43,7 @@ class ReplyResult(TypedDict, total=False):
     provider_id: str
     model: str
     images: list[str]
+    stickers: list["OutboundSticker"]
     scope_key: str
     assistant_row_id: int
     agent_turn_row_id: int
@@ -65,14 +67,18 @@ class ChatTurnRequest:
     prompt: str
     sender_role: str = "unknown"
     image_urls: list[str] | None = None
-    recent_messages: list[dict[str, str]] | None = None
+    media_candidates: list["InboundMediaCandidate"] | None = None
+    recent_messages: list[dict[str, object]] | None = None
     quoted_text: str = ""
     quoted_image_urls: list[str] | None = None
+    quoted_media_candidates: list["InboundMediaCandidate"] | None = None
     quoted_sender_name: str = ""
     quoted_user_id: str = ""
+    quoted_message_id: str = ""
     quoted_is_bot_self: bool = False
     forward_text: str = ""
     forward_image_urls: list[str] | None = None
+    forward_media_candidates: list["InboundMediaCandidate"] | None = None
     voice_text: str = ""
     raw_user_text: str | None = None
     store_user_message: bool = True

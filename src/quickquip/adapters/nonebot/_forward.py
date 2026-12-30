@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import logging
 
 from quickquip.llm.message_segments import (
+    extract_segment_media_candidate,
     message_has_segments,
     normalize_bot_self_ids,
     render_segment_leaf,
@@ -13,6 +14,7 @@ from quickquip.llm.message_segments import (
 from quickquip.llm.forward_rendering import ForwardBlock, render_forward_block
 from quickquip.llm.identity import IdentityIndex
 from quickquip.llm.prompting import format_participant_label
+from quickquip.stickers.models import InboundMediaCandidate
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,7 @@ class _ForwardBudget:
     api_calls_used: int = 0
     images_used: int = 0
     fetched_cache: dict[str, list[object]] = field(default_factory=dict)
+    media_candidates: list[InboundMediaCandidate] = field(default_factory=list)
     nodes_truncated: bool = False
     api_calls_truncated: bool = False
     images_truncated: bool = False
@@ -182,6 +185,7 @@ async def _render_forward_nodes(
             mention_names=mention_names,
             anonymous_senders=anonymous_senders,
             budget=budget,
+            sender_id=user_id,
         )
 
         speaker_label = _format_forward_sender(
@@ -212,6 +216,7 @@ async def _render_forward_content(
     mention_names: Mapping[str, str] | None = None,
     anonymous_senders: list[bool],
     budget: _ForwardBudget,
+    sender_id: str = "",
 ) -> tuple[ForwardBlock, list[str]]:
     if isinstance(content, str):
         return ForwardBlock([content.strip()]), []
@@ -300,13 +305,18 @@ async def _render_forward_content(
                 kept = segment_images[:remaining_images]
                 image_urls.extend(kept)
                 budget.images_used += len(kept)
+                candidate = extract_segment_media_candidate(
+                    segment, sender_id=sender_id
+                )
+                if candidate is not None:
+                    budget.media_candidates.append(candidate)
             if len(segment_images) > max(0, remaining_images):
                 budget.images_truncated = True
 
     return ForwardBlock(plain_parts), image_urls
 
 
-async def extract_forward_content(
+async def extract_forward_content_with_media(
     bot,
     message,
     bot_self_id,
@@ -315,7 +325,7 @@ async def extract_forward_content(
     bot_self_ids: Iterable[int | str] | None = None,
     reply=None,
     mention_names: Mapping[str, str] | None = None,
-):
+) -> tuple[str, list[str], list[InboundMediaCandidate]]:
     bot_keys = normalize_bot_self_ids(bot_self_id=bot_self_id, bot_self_ids=bot_self_ids)
     identities = identity_index or IdentityIndex()
 
@@ -329,14 +339,14 @@ async def extract_forward_content(
                 break
 
     if not forward_id and not raw_nodes:
-        return "", []
+        return "", [], []
 
     budget = _ForwardBudget()
     if not raw_nodes and forward_id:
         raw_nodes, _ = await _fetch_forward_nodes(bot, forward_id, budget)
 
     if not raw_nodes:
-        return "", []
+        return "", [], []
 
     anonymous_senders: list[bool] = []
     block, image_urls = await _render_forward_nodes(
@@ -356,5 +366,27 @@ async def extract_forward_content(
     notice = FORWARD_IDENTITY_NOTICE + "\n" if anonymous_senders else ""
     rendered_text = notice + render_forward_block(
         block, max(0, MAX_FORWARD_TEXT_CHARS - len(notice)), outer=True,
+    )
+    return rendered_text, image_urls, list(budget.media_candidates)
+
+
+async def extract_forward_content(
+    bot,
+    message,
+    bot_self_id,
+    identity_index=None,
+    *,
+    bot_self_ids: Iterable[int | str] | None = None,
+    reply=None,
+    mention_names: Mapping[str, str] | None = None,
+):
+    rendered_text, image_urls, _ = await extract_forward_content_with_media(
+        bot,
+        message,
+        bot_self_id,
+        identity_index=identity_index,
+        bot_self_ids=bot_self_ids,
+        reply=reply,
+        mention_names=mention_names,
     )
     return rendered_text, image_urls
