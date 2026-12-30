@@ -312,6 +312,54 @@ elif args[0] == "inspect":
     assert ((root / "data").stat().st_mode & 0o777) == 0o775
     assert ((root / "config" / "managed").stat().st_mode & 0o777) == 0o775
 
+    # Interrupted deployment with --config-sync off (empty sync_operation serialized as "_")
+    # must also pass recovery check and reload persisted tightened_modes.
+    (root / "data").chmod(0o755)
+    (root / "config" / "managed").chmod(0o755)
+    rec_inbox.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(STATE_PATH, rec_inbox / "deploy-state.py")
+    shutil.copy2(DEPLOY_SH, rec_inbox / "remote-deploy-v4.sh")
+    tx_off = subprocess.run(
+        [
+            sys.executable,
+            str(STATE_PATH),
+            "transaction",
+            str(root),
+            new,
+            old,
+            "",
+            old,
+            "0",
+            "0",
+            "0",
+            "",
+            "0",
+            tightened_spec,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert tx_off.returncode == 0, tx_off.stderr
+    rec_off = subprocess.run(
+        ["bash", str(rec_inbox / "remote-deploy-v4.sh"), str(root), new, "4", "recover"],
+        env=dict(
+            os.environ,
+            PATH=f"{bin_dir}:{os.environ['PATH']}",
+            SYNC_OPERATION="",
+            CONFIG_SYNC="off",
+            DEPLOY_HEALTH_TIMEOUT="5",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert rec_off.returncode != 0
+    assert "recovering interrupted deployment" in rec_off.stdout
+    assert "recovery operation mismatch" not in rec_off.stderr
+    assert ((root / "data").stat().st_mode & 0o777) == 0o775
+    assert ((root / "config" / "managed").stat().st_mode & 0o777) == 0o775
+
 
 def test_cron_check_bot_uses_pure_parser_curl_config_and_private_flag(tmp_path):
     remote = tmp_path / "remote"
@@ -334,6 +382,7 @@ def test_cron_check_bot_uses_pure_parser_curl_config_and_private_flag(tmp_path):
         f"import json, sys\n"
         f"with open({str(curl_log)!r}, 'a', encoding='utf-8') as log:\n"
         f"    log.write(json.dumps({{'args': sys.argv[1:], 'stdin': sys.stdin.read()}}) + '\\n')\n"
+        f"print('{{\"code\":0}}\\n200', end='')\n"
     )
     curl.chmod(0o700)
 
@@ -471,6 +520,7 @@ def test_cron_check_bot_skips_curl_for_unset_target(tmp_path):
         f"import json, sys\n"
         f"with open({str(curl_log)!r}, 'a', encoding='utf-8') as log:\n"
         f"    log.write(json.dumps({{'args': sys.argv[1:], 'stdin': sys.stdin.read()}}) + '\\n')\n"
+        f"print('{{\"code\":0}}\\n200', end='')\n"
     )
     curl.chmod(0o700)
 
@@ -519,6 +569,7 @@ def test_cron_check_bot_notifies_and_recovers_on_storage_degradation(tmp_path):
         f"import json, sys\n"
         f"with open({str(curl_log)!r}, 'a', encoding='utf-8') as log:\n"
         f"    log.write(json.dumps({{'args': sys.argv[1:], 'stdin': sys.stdin.read()}}) + '\\n')\n"
+        f"print('{{\"code\":0}}\\n200', end='')\n"
     )
     curl.chmod(0o700)
 
@@ -558,3 +609,32 @@ def test_cron_check_bot_notifies_and_recovers_on_storage_degradation(tmp_path):
     )
     assert r4.returncode == 0
     assert not (remote / ".deploy/storage-degraded.flag").exists()
+
+    # HTTP 302 redirect (curl exits 0 without delivering) must NOT create flag
+    curl.write_text(f"#!{sys.executable}\nprint('\\n302', end='')\n")
+    curl.chmod(0o700)
+    r5 = subprocess.run(
+        ["bash", str(CRON_CHECK)], env=env, text=True, capture_output=True, timeout=10
+    )
+    assert r5.returncode == 0
+    assert not (remote / ".deploy/storage-degraded.flag").exists()
+
+    # HTTP 200 with provider rejection JSON {"code": 40001} must NOT create flag
+    curl.write_text(
+        f"#!{sys.executable}\nprint('{{\"code\":40001,\"message\":\"bad key\"}}\\n200', end='')\n"
+    )
+    curl.chmod(0o700)
+    r6 = subprocess.run(
+        ["bash", str(CRON_CHECK)], env=env, text=True, capture_output=True, timeout=10
+    )
+    assert r6.returncode == 0
+    assert not (remote / ".deploy/storage-degraded.flag").exists()
+
+    # HTTP 200 plain text / valid ack succeeds and creates flag
+    curl.write_text(f"#!{sys.executable}\nprint('OK\\n200', end='')\n")
+    curl.chmod(0o700)
+    r7 = subprocess.run(
+        ["bash", str(CRON_CHECK)], env=env, text=True, capture_output=True, timeout=10
+    )
+    assert r7.returncode == 0
+    assert (remote / ".deploy/storage-degraded.flag").is_file()

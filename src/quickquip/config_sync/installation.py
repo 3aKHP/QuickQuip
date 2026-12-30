@@ -17,13 +17,12 @@ from quickquip.configuration.merge import reconcile, same
 from quickquip.configuration.snapshot import validate
 from quickquip.llm.config_document import (
     restore_runtime_defaults,
-    sanitize_legacy_published_document,
     validate_document,
 )
 from quickquip.llm.config_service import ConfigService
 
 
-def _same_document(left, right, *, config_dir=None, allow_legacy: bool = False) -> bool:
+def _same_document(left, right, *, config_dir=None) -> bool:
     """Compare stored and captured LLM documents across additive schema defaults."""
     if same(left, right):
         return True
@@ -34,10 +33,9 @@ def _same_document(left, right, *, config_dir=None, allow_legacy: bool = False) 
         restore_runtime_defaults(right_doc)
         if same(left_doc, right_doc):
             return True
-        validator = sanitize_legacy_published_document if allow_legacy else validate_document
         return same(
-            validator(left_doc, config_dir=config_dir),
-            validator(right_doc, config_dir=config_dir),
+            validate_document(left_doc, config_dir=config_dir),
+            validate_document(right_doc, config_dir=config_dir),
         )
     except ConfigError:
         return False
@@ -360,7 +358,6 @@ class Installation:
                         current["document"],
                         expected,
                         config_dir=self.layout.config_dir,
-                        allow_legacy=True,
                     )
                     for expected in (before["draft"], record["draft"])
                 ):
@@ -400,15 +397,23 @@ class Installation:
     def _finalize_recovered(self, operation, record):
         actual = capture.read(self.layout, "published" if record["publish"] else "draft")
         actual_snap = actual["snapshot"]
-        before_snap = record["before"]["snapshot"]
-        if not _same_document(
-            actual_snap["document"],
-            before_snap["document"],
-            config_dir=self.layout.config_dir,
-            allow_legacy=True,
-        ) or any(
-            not same(actual_snap[key], before_snap[key])
-            for key in ("scopes", "text_modes", "files")
+        before = record["before"]
+        before_snap = before["snapshot"]
+        if (
+            not _same_document(
+                actual["published"],
+                before["published"],
+                config_dir=self.layout.config_dir,
+            )
+            or not _same_document(
+                actual["draft"],
+                before["draft"],
+                config_dir=self.layout.config_dir,
+            )
+            or any(
+                not same(actual_snap[key], before_snap[key])
+                for key in ("scopes", "text_modes", "files")
+            )
         ):
             raise ConfigError(
                 "revision_conflict", "Configuration recovery differs from original"

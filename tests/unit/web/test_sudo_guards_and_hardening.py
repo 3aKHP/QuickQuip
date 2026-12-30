@@ -2153,6 +2153,11 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
             "aliases": [],
         }
     ]
+    legacy_doc["settings"]["runtime"]["tool_calling_enabled"] = True
+    legacy_doc["settings"]["skills"]["enabled"] = True
+    legacy_doc["settings"]["skills"]["catalog_dir"] = "skills/dangling"
+    (root / "skills").mkdir(parents=True, exist_ok=True)
+    (root / "skills" / "dangling").symlink_to(root / "skills" / "missing-target")
     legacy_doc["settings"]["mcp"] = {
         "enabled": True,
         "servers": [
@@ -2162,26 +2167,36 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
                 "transport": "docker",
                 "image": "ghcr.io/example/mcp:1.0",
                 "cwd": "${MCP_WORK_DIR}",
-            }
+            },
+            {
+                "id": "legacy-disabled-env",
+                "enabled": False,
+                "transport": "stdio",
+                "command": "python3",
+                "env": {"PYTHONPATH": "/tmp/legacy"},
+            },
         ],
     }
+    legacy_draft = copy.deepcopy(legacy_doc)
+    legacy_draft["style_profiles"]["unpublished_draft"] = "keep-me-verbatim"
     # Seed config.db and config_runtime.db directly as if upgraded in-place from v1.17.6
-    raw_legacy = dumps(legacy_doc)
+    raw_legacy_pub = dumps(legacy_doc)
+    raw_legacy_draft = dumps(legacy_draft)
     with svc.store.connect(write=True) as conn:
         conn.execute(
             "UPDATE config_meta SET draft_revision=2, document=? WHERE singleton=1",
-            (raw_legacy,),
+            (raw_legacy_draft,),
         )
         conn.execute(
             "INSERT OR REPLACE INTO config_snapshots VALUES(2, ?, 1.0)",
-            (raw_legacy,),
+            (raw_legacy_pub,),
         )
         conn.execute("INSERT OR REPLACE INTO config_revisions VALUES(2, 1.0, 'v1.17.6')")
-        project_document(conn, legacy_doc)
+        project_document(conn, legacy_draft)
     with svc.execution.connect(write=True) as conn:
         conn.execute(
             "INSERT OR REPLACE INTO execution_snapshots VALUES(2, ?, 1.0)",
-            (raw_legacy,),
+            (raw_legacy_pub,),
         )
         conn.execute("UPDATE publication SET published_revision=2 WHERE singleton=1")
 
@@ -2194,40 +2209,72 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
     assert probe_op["status"] == "queued"
     svc.tasks.cancel(probe_op["id"])
 
-    # 2) B1 backup restore: paired 1.17.6 backup restores cleanly
+    # 2) B1 backup restore: paired 1.17.6 backup restores cleanly and preserves legacy docs
     backup_path = tmp_path / "paired-backup.db"
     svc.backup(backup_path)
     restored_backup = svc.restore_database(backup_path, stopped=True)
     assert restored_backup["published_revision"] == 2
+    assert svc.read("published")["document"] == legacy_doc
+    assert svc.read("draft")["document"] == legacy_draft
 
-    # 3) B1 Blocking: qqsync Installation.restore() succeeds (and is idempotent on repeat)
+    # 3) B1 Blocking + Carbon S1: failed push (publish=True) recovery preserves published & draft
+    #    verbatim (including Docker cwd=${...}, disabled env.PYTHONPATH, dangling skills symlink,
+    #    and independent unpublished draft), and rebuilds consistent relational projections.
+    from quickquip.llm.config_store import projection_consistent
+
     inst = Installation(root)
-    before_snap = capture.read(inst.layout, "published")["snapshot"]
-    op_id = "a" * 32
-    clean_doc = sanitize_legacy_published_document(legacy_doc, config_dir=root / "config")
-    rec_payload = {
-        "id": op_id,
+    before_push = capture.read(inst.layout, "published")
+    op_push = "a" * 32
+    clean_doc = sanitize_legacy_published_document(
+        legacy_doc, config_dir=root / "config", check_skills_filesystem=True
+    )
+    # Simulate install having already written clean_doc as draft before failing in publish_offline
+    svc.replace(clean_doc, svc.read()["revision"])
+    rec_push = {
+        "id": op_push,
         "application": str(inst.layout.application),
-        "phase": "applying",
+        "phase": "writing",
         "publish": True,
         "draft": clean_doc,
-        "before": {
-            "published": legacy_doc,
-            "draft": legacy_doc,
-            "snapshot": before_snap,
-        },
+        "before": before_push,
         "target": {"files": {}},
     }
-    inst.save(rec_payload)
-    inst._marker(rec_payload, allow_start=False)
-    r1 = inst.restore(op_id, environment={"DEMO_API_KEY": "secret"})
+    inst.save(rec_push)
+    inst._marker(rec_push, allow_start=False)
+    r1 = inst.restore(op_push, environment={"DEMO_API_KEY": "secret"})
     assert r1["phase"] == "restored"
     # Repeat restore (idempotent) + finalize recovered
-    r2 = inst.restore(op_id, environment={"DEMO_API_KEY": "secret"})
+    r2 = inst.restore(op_push, environment={"DEMO_API_KEY": "secret"})
     assert r2["phase"] == "restored"
-    rec = inst.recovered(op_id, running=False)
+    rec = inst.recovered(op_push, running=False)
     assert rec["phase"] == "recovered"
     assert not (root / "data" / "config-sync" / "maintenance.json").exists()
+    assert svc.read("published")["document"] == legacy_doc
+    assert svc.read("draft")["document"] == legacy_draft
+    with svc.store.connect() as conn:
+        projection_consistent(conn)
+
+    # 3b) Failed pull (publish=False) recovery also preserves both draft & published verbatim
+    before_pull = capture.read(inst.layout, "draft")
+    op_pull = "c" * 32
+    svc.replace(clean_doc, svc.read()["revision"])
+    rec_pull = {
+        "id": op_pull,
+        "application": str(inst.layout.application),
+        "phase": "writing",
+        "publish": False,
+        "draft": clean_doc,
+        "before": before_pull,
+        "target": {"files": {}},
+    }
+    inst.save(rec_pull)
+    inst._marker(rec_pull, allow_start=False)
+    assert inst.restore(op_pull, environment={"DEMO_API_KEY": "secret"})["phase"] == "restored"
+    assert inst.recovered(op_pull, running=False)["phase"] == "recovered"
+    assert svc.read("published")["document"] == legacy_doc
+    assert svc.read("draft")["document"] == legacy_draft
+    with svc.store.connect() as conn:
+        projection_consistent(conn)
 
     # 4) S2: failed commit on set_note() and no-op replace() must NOT clear pending reconciliation
     s2_cfg = tmp_path / "s2-commit-cfg"

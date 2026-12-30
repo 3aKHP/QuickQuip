@@ -130,6 +130,7 @@ if [ "$ACTION" = storage ]; then
     app_gid="${app_gid:-$app_uid}"
     python3 - "$REMOTE_DIR" "$app_uid" "$app_gid" "$container_started_at" "$container_tz" <<'PY'
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
@@ -218,16 +219,36 @@ def can_access(st_obj, uid: int, gid: int, *, r: bool = False, w: bool = False, 
     return True
 
 
-def read_header_nofollow(path: Path) -> bytes | None:
+def read_header_nofollow(path: Path) -> tuple[bytes | None, int | None]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        return None, exc.errno
+    try:
+        return os.read(fd, 20), None
+    except OSError as exc:
+        return None, exc.errno
+    finally:
+        os.close(fd)
+
+
+def read_bytes_nofollow(path: Path, max_bytes: int = 65536) -> tuple[bytes | None, bool]:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
-        return None
+        return None, False
     try:
-        return os.read(fd, 20)
+        st_obj = os.fstat(fd)
+        if not stat.S_ISREG(st_obj.st_mode):
+            return None, False
+        data = os.read(fd, max_bytes + 1)
+        if len(data) > max_bytes:
+            return None, True
+        return data, False
     except OSError:
-        return None
+        return None, False
     finally:
         os.close(fd)
 
@@ -310,7 +331,7 @@ else:
                 continue
             if not stat.S_ISREG(db_st.st_mode):
                 continue
-            header = read_header_nofollow(entry)
+            header, header_errno = read_header_nofollow(entry)
             has_sidecars = any(
                 Path(str(entry) + suffix).exists() or Path(str(entry) + suffix).is_symlink()
                 for suffix in ("-wal", "-shm", "-journal")
@@ -326,9 +347,22 @@ else:
                     or Path(str(entry) + "-shm").exists()
                 )
             else:
+                parent_mode = stat.S_IMODE(parent_st.st_mode)
+                # Non-root host checks cannot read 0600 app-owned DBs (e.g. llm_trace.db,
+                # llm_usage.db) when sidecars are absent. If the DB is app-accessible and
+                # its parent dir already blocks group/other write, the WAL parent-dir risk
+                # cannot apply even if the DB uses WAL.
+                nonroot_private_db = (
+                    header_errno == errno.EACCES
+                    and os.geteuid() != 0
+                    and db_st.st_uid != os.geteuid()
+                    and can_access(db_st, app_uid, app_gid, r=True, w=True)
+                    and (app_uid == 0 or (parent_mode & 0o022) == 0)
+                )
                 is_wal = False
-                journal_mode_known = False
-                incomplete_reasons.append(f"db header unreadable ({rel(entry)})")
+                if not nonroot_private_db:
+                    journal_mode_known = False
+                    incomplete_reasons.append(f"db header unreadable ({rel(entry)})")
             if journal_mode_known:
                 inspected_dbs += 1
             if scan_dir not in checked_unwritable_dirs and not can_access(
@@ -386,28 +420,83 @@ else:
     except OSError as exc:
         status_st = None
         incomplete_reasons.append(f"archive status unreadable ({exc.strerror or exc})")
-    if status_st is not None and not stat.S_ISLNK(status_st.st_mode):
-        raw_status = read_tail_nofollow(status_file, max_bytes=65536)
-        if raw_status is None:
-            incomplete_reasons.append("chat_archive_status.json unreadable")
-        elif raw_status:
-            try:
-                archive_status = json.loads(raw_status)
-            except json.JSONDecodeError:
-                archive_status = None
-            if isinstance(archive_status, dict) and archive_status.get("write_degraded") is True:
-                updated_epoch = parse_iso_epoch(str(archive_status.get("updated_at") or ""))
-                stale_before_restart = (
-                    started_epoch is not None
-                    and updated_epoch is not None
-                    and updated_epoch < started_epoch
-                )
-                if not stale_before_restart:
-                    consec = archive_status.get("consecutive_write_failures", 0)
-                    err = str(archive_status.get("last_write_error") or "unknown").replace("\n", " ")[:120]
-                    issues.append(
-                        f"chat_archive write_degraded (consecutive={consec}, error={err})"
+    if status_st is not None:
+        if stat.S_ISLNK(status_st.st_mode):
+            issues.append("symlink chat_archive_status.json")
+        elif not stat.S_ISREG(status_st.st_mode):
+            incomplete_reasons.append("chat_archive_status.json not a regular file")
+        else:
+            raw_bytes, too_large = read_bytes_nofollow(status_file, max_bytes=65536)
+            if too_large:
+                incomplete_reasons.append("chat_archive_status.json malformed")
+            elif raw_bytes is None:
+                incomplete_reasons.append("chat_archive_status.json unreadable")
+            elif not raw_bytes.strip():
+                incomplete_reasons.append("chat_archive_status.json malformed")
+            else:
+                try:
+                    archive_status = json.loads(raw_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    archive_status = None
+                if not isinstance(archive_status, dict):
+                    incomplete_reasons.append("chat_archive_status.json malformed")
+                else:
+                    write_degraded = archive_status.get("write_degraded")
+                    updated_raw = archive_status.get("updated_at")
+                    updated_epoch = (
+                        parse_iso_epoch(updated_raw)
+                        if isinstance(updated_raw, str)
+                        else None
                     )
+                    schema_valid = (
+                        isinstance(write_degraded, bool)
+                        and isinstance(updated_raw, str)
+                        and updated_epoch is not None
+                    )
+                    if schema_valid:
+                        for ckey in (
+                            "write_failures",
+                            "consecutive_write_failures",
+                            "recall_write_failures",
+                        ):
+                            if ckey in archive_status:
+                                cval = archive_status[ckey]
+                                if not isinstance(cval, int) or isinstance(cval, bool) or cval < 0:
+                                    schema_valid = False
+                                    break
+                    if schema_valid:
+                        for skey in (
+                            "last_write_error",
+                            "last_write_error_at",
+                            "last_write_ok_at",
+                        ):
+                            sval = archive_status.get(skey)
+                            if sval is not None and not isinstance(sval, str):
+                                schema_valid = False
+                                break
+                    if schema_valid:
+                        pid_val = archive_status.get("pid")
+                        if pid_val is not None and (
+                            not isinstance(pid_val, int)
+                            or isinstance(pid_val, bool)
+                            or pid_val <= 0
+                        ):
+                            schema_valid = False
+                    if write_degraded is True:
+                        stale_before_restart = (
+                            schema_valid
+                            and started_epoch is not None
+                            and updated_epoch is not None
+                            and updated_epoch < started_epoch
+                        )
+                        if not stale_before_restart:
+                            consec = archive_status.get("consecutive_write_failures", 0)
+                            err = str(archive_status.get("last_write_error") or "unknown").replace("\n", " ")[:120]
+                            issues.append(
+                                f"chat_archive write_degraded (consecutive={consec}, error={err})"
+                            )
+                    elif not schema_valid:
+                        incomplete_reasons.append("chat_archive_status.json malformed")
 
     logs_dir = root / "data" / "logs"
     try:

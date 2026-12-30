@@ -541,3 +541,131 @@ def test_storage_check_parses_explicit_tz_offsets_and_container_tz(tmp_path):
         extra_env={"TZ": "UTC", "QUICKQUIP_STORAGE_LOG_TZ": "Asia/Shanghai"},
     )
     assert out_tz.startswith("DEGRADED:")
+
+
+def test_storage_check_reports_unknown_on_malformed_archive_status_and_handles_private_app_db(
+    tmp_path,
+):
+    from datetime import datetime, timezone
+
+    remote = tmp_path / "remote_malformed"
+    data_dir = remote / "data"
+    _create_sqlite_db(data_dir / "chat_archive.db", wal=True)
+    data_dir.chmod(0o755)
+    status_file = data_dir / "chat_archive_status.json"
+
+    # Valid healthy status -> OK
+    status_file.write_text(
+        json.dumps(
+            {
+                "schema": "quickquip.chat-archive-status/1",
+                "updated_at": datetime.now(tz=timezone.utc).isoformat(timespec="seconds"),
+                "write_degraded": False,
+                "consecutive_write_failures": 0,
+                "pid": 1234,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _run_storage(remote) == "OK"
+
+    # Malformed / empty / invalid UTF-8 / incomplete status -> UNKNOWN (never false OK)
+    for bad_payload in (
+        b"",
+        b"{broken json",
+        b"\xff\xfe\xfd",
+        b"[]",
+        json.dumps({"write_degraded": "false", "updated_at": "2026-12-30T00:00:00Z"}).encode(),
+        json.dumps({"write_degraded": False}).encode(),
+        json.dumps({"write_degraded": False, "updated_at": "not-a-timestamp"}).encode(),
+        json.dumps(
+            {
+                "write_degraded": False,
+                "updated_at": "2026-12-30T00:00:00Z",
+                "consecutive_write_failures": True,
+            }
+        ).encode(),
+        json.dumps(
+            {"write_degraded": False, "updated_at": "2026-12-30T00:00:00Z", "pid": 0}
+        ).encode(),
+    ):
+        status_file.write_bytes(bad_payload)
+        out = _run_storage(remote)
+        assert out.startswith("UNKNOWN:"), f"expected UNKNOWN for {bad_payload!r}, got {out!r}"
+        assert "chat_archive_status.json malformed" in out
+
+    # Symlink status file -> DEGRADED
+    status_file.unlink()
+    target = tmp_path / "elsewhere.json"
+    target.write_text("{}", encoding="utf-8")
+    status_file.symlink_to(target)
+    out_sym = _run_storage(remote)
+    assert out_sym.startswith("DEGRADED:")
+    assert "symlink chat_archive_status.json" in out_sym
+    status_file.unlink()
+
+    # Carbon B1: non-root host user hitting EACCES on 0600 app-owned DB (llm_usage.db)
+    # without sidecars must return OK when parent dir is 0755, and UNKNOWN when 0775.
+    script_text = CHECK_BOT.read_text(encoding="utf-8")
+    marker = (
+        'python3 - "$REMOTE_DIR" "$app_uid" "$app_gid" '
+        '"$container_started_at" "$container_tz" <<\'PY\'\n'
+    )
+    py_body = script_text.split(marker, 1)[1].split("\nPY\n", 1)[0]
+
+    def _run_simulated_private_db(parent_mode: int) -> str:
+        sim_remote = tmp_path / f"sim_{parent_mode:o}"
+        sim_data = sim_remote / "data"
+        _create_sqlite_db(sim_data / "llm_usage.db", wal=True)
+        for suffix in ("-wal", "-shm"):
+            Path(str(sim_data / "llm_usage.db") + suffix).unlink(missing_ok=True)
+        sim_data.chmod(parent_mode)
+        harness = f"""
+import errno, io, os, stat, sys
+from contextlib import redirect_stdout
+from pathlib import Path
+
+orig_lstat = Path.lstat
+orig_open = os.open
+target_db = Path({str(sim_data / "llm_usage.db")!r})
+target_dir = Path({str(sim_data)!r})
+
+class _FakeStat:
+    def __init__(self, st, *, mode=None, uid=None, gid=None):
+        self.st_mode = st.st_mode if mode is None else mode
+        self.st_uid = st.st_uid if uid is None else uid
+        self.st_gid = st.st_gid if gid is None else gid
+        self.st_size = st.st_size
+
+def fake_lstat(self):
+    st = orig_lstat(self)
+    if self == target_db:
+        return _FakeStat(st, mode=stat.S_IFREG | 0o600, uid=10001, gid=10001)
+    if self == target_dir:
+        return _FakeStat(st, mode=stat.S_IFDIR | {parent_mode}, uid=10001, gid=10001)
+    return st
+
+def fake_open(path, flags, *args, **kwargs):
+    if Path(path) == target_db:
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+    return orig_open(path, flags, *args, **kwargs)
+
+Path.lstat = fake_lstat
+os.open = fake_open
+os.geteuid = lambda: 1000
+sys.argv = ["storage", {str(sim_remote)!r}, "10001", "10001", "", "UTC"]
+buf = io.StringIO()
+with redirect_stdout(buf):
+    exec(compile({py_body!r}, "check_bot_storage", "exec"), {{}})
+print(buf.getvalue().strip())
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", harness], capture_output=True, text=True, timeout=10
+        )
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout.strip()
+
+    assert _run_simulated_private_db(0o755) == "OK"
+    out_unsafe_dir = _run_simulated_private_db(0o775)
+    assert out_unsafe_dir.startswith("UNKNOWN:")
+    assert "db header unreadable" in out_unsafe_dir

@@ -81,7 +81,7 @@ fi
 _send_target() {
     local target_kind="$1" title="$2" desp="$3"
     python3 - "$SENDKEY_FILE" "$target_kind" "$title" "$desp" <<'PY'
-import os, subprocess, sys
+import json, os, subprocess, sys
 _ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
 def parse_value(raw_val, is_literal):
     v = raw_val.lstrip()
@@ -160,12 +160,51 @@ if url:
         f"data-urlencode = {q('desp=' + desp)}",
     ]) + "\n"
     proc = subprocess.run(
-        ["curl", "--silent", "--show-error", "--fail", "--max-time", "15", "--config", "-", "-o", "/dev/null"],
+        [
+            "curl",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--max-time",
+            "15",
+            "--config",
+            "-",
+            "--write-out",
+            "\n%{http_code}",
+        ],
         input=cfg,
         text=True,
+        capture_output=True,
         check=False,
     )
-    sys.exit(0 if proc.returncode == 0 else 1)
+    if proc.returncode != 0:
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        sys.exit(1)
+    body, _, code_str = proc.stdout.rpartition("\n")
+    try:
+        status_code = int(code_str.strip())
+    except ValueError:
+        sys.exit(1)
+    if not (200 <= status_code < 300):
+        sys.stderr.write(f"notify {kind} failed with HTTP {status_code}\n")
+        sys.exit(1)
+    stripped_body = body.strip()
+    if stripped_body:
+        try:
+            payload = json.loads(stripped_body)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            code = payload.get("code")
+            if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+                sys.stderr.write(f"notify {kind} rejected by provider (code={code})\n")
+                sys.exit(1)
+            errno_val = payload.get("errno")
+            if isinstance(errno_val, int) and not isinstance(errno_val, bool) and errno_val != 0:
+                sys.stderr.write(f"notify {kind} rejected by provider (errno={errno_val})\n")
+                sys.exit(1)
+    sys.exit(0)
 sys.exit(1)
 PY
 }

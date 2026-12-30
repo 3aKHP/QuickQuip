@@ -930,7 +930,9 @@ PrevPrevious="$(release_id previous)"
 if [ "$Action" = recover ]; then
     Saved="$("$Python" "$StateTool" read-transaction "$Root" "$Id")" || fail "recovery journal unavailable"
     mapfile -t Fields <<<"$Saved"
-    [ "${Fields[6]}" = "$SyncOperation" ] || fail "recovery operation mismatch"
+    RecordedSyncOp="${Fields[6]}"
+    [ "$RecordedSyncOp" = "_" ] && RecordedSyncOp=""
+    [ "$RecordedSyncOp" = "$SyncOperation" ] || fail "recovery operation mismatch"
     Prev=${Fields[0]#_}
     PrevPrevious=${Fields[1]#_}
     OriginalCurrent=${Fields[2]#_}

@@ -119,7 +119,9 @@
 |------|------|
 | `MCP_ARXIV_PAPERS_MOUNT` | arXiv MCP Server 论文保存目录的容器卷挂载，格式为 `host-path:container-path`（默认值为 `arxiv-papers:/root/.arxiv-mcp-server/papers`） |
 
-> **MCP 环境变量插值规则**：配置 MCP Server 时，`env`、`headers`、`mounts`、`url`、`args`、`docker_args`、工具过滤／前缀及协议版本等允许展开的字段支持 `${ENV_VAR}` 与 `${ENV_VAR:-default}` 语法，涉密认证字段仅保存 `${ENV_VAR}` 引用；启用态下对应传输的执行字段（`stdio` 的 `command`、`cwd` 与 `docker` 的 `image`、`docker_command`、`network`、`container_workdir`、`cwd`）不支持环境变量展开，且启用服务禁止引用受保护管理变量，真实密钥明文统一在根目录 `.env` 中维护。
+> **MCP 字段校验与环境变量插值规则**：
+> - **全部条目（含已停用条目及 MCP 总开关关闭时）**：各字符串、数组与映射字段均禁止包含控制字符（`NUL`／`\r`／`\n`）；`env` 键名须为合法环境变量标识符，且禁止覆盖受保护运行变量（`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_INSERT_LIBRARIES`、`DYLD_LIBRARY_PATH`、`PYTHONPATH`、`BASH_ENV`、`ENV`）。
+> - **启用态条目**：`env`、`headers`、`mounts`、`url`、`args`、`docker_args`、工具过滤／前缀及协议版本等允许展开的字段支持 `${ENV_VAR}` 与 `${ENV_VAR:-default}` 语法，涉密认证字段仅保存 `${ENV_VAR}` 引用；对应传输的执行字段（`stdio` 的 `command`、`cwd` 与 `docker` 的 `image`、`docker_command`、`network`、`container_workdir`、`cwd`）不支持环境变量展开，且禁止引用受保护管理变量，真实密钥明文统一在根目录 `.env` 中维护。
 
 ### Web Admin 管理后台
 
@@ -619,7 +621,7 @@ QuickQuip 内部统一的 6 个思考档位（`low` → `ultra`）在发送给�
 | `supported_protocol_versions` | 仅 `http` | 当 `negotiation` 设为 `auto` 或 `modern` 时，客户端声明可接受的协议版本列表（这两种模式下**必填**） | — |
 | `command` | `stdio` | 本地子进程启动命令 | — |
 | `args` | `stdio` / `docker` | 启动命令参数数组 | `[]` |
-| `cwd` | `stdio` | 本地子进程工作目录（留空使用默认目录） | — |
+| `cwd` | `stdio` / `docker` | 本地子进程或 `docker` 客户端命令的宿主机工作目录（留空使用默认目录；启用态不支持 `${ENV_VAR}` 展开） | — |
 | `env` | `stdio` / `docker` | 注入给子进程或容器的环境变量键值对（支持 `${ENV_VAR}` / `${ENV_VAR:-default}`） | `{}` |
 | `image` | `docker` | 要运行的 Docker 镜像名称 | — |
 | `mounts` | `docker` | 容器卷挂载列表，格式为 `host:container` 或 `host:container:ro` | `[]` |
