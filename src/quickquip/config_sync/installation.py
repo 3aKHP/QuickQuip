@@ -34,8 +34,8 @@ def _same_document(left, right, *, config_dir=None) -> bool:
         if same(left_doc, right_doc):
             return True
         return same(
-            validate_document(left_doc, config_dir=config_dir),
-            validate_document(right_doc, config_dir=config_dir),
+            validate_document(left_doc, config_dir=config_dir, check_skills_filesystem=False),
+            validate_document(right_doc, config_dir=config_dir, check_skills_filesystem=False),
         )
     except ConfigError:
         return False

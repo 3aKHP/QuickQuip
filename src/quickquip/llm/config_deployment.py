@@ -43,7 +43,7 @@ def _preserve_legacy_document(document, *, config_dir):
         return validate_document(
             deepcopy(document),
             config_dir=config_dir,
-            check_skills_filesystem=False,
+            check_skills_filesystem=True,
         )
     except ConfigError:
         preserved, _ = upgrade_document(deepcopy(document))

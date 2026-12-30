@@ -17,7 +17,7 @@
 >
 > 1. **TOTP 步进鉴权默认处于未初始化兼容态（`uninitialized`）**：升级后既有口令登录与后台操作保持零摩擦不变；需要启用时在宿主机执行 `docker exec -it quickquip-web-admin qqtotp init`（或源码环境 `qqtotp init`）即可开启。参考 `prod.example/docker-compose.yml`，生产 Compose 建议为 `quickquip` 容器显式置空 `WEB_ADMIN_SUDO_TTL_MINUTES` 与 `WEB_ADMIN_STEP_UP_REQUIRED`，仅由 `web-admin` 读取。
 > 2. **宿主机指标目录与预置 Skill 同步**：`scripts/ops/host_metrics_collector.py` 默认输出已迁至 `data/host_metrics/host_metrics.json`（`host-healthcheck` 兼容回退旧文件）；升级后建议通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py --apply` 同步 `host-healthcheck` 与 `self-docs` 预置 Skill 副本，并清理旧 `data/host_metrics.json`。
-> 3. **MCP 配置校验与执行字段收紧**：无论 MCP 总开关或单条服务是否启用，所有 MCP 条目均禁止控制字符（`NUL`／`\r`／`\n`）、非法 `env` 键名及危险运行环境变量键（`PYTHONPATH`、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_INSERT_LIBRARIES`、`DYLD_LIBRARY_PATH`、`BASH_ENV`、`ENV`）；启用态下，`stdio`（`command`、`cwd`）与 `docker`（`image`、`docker_command`、`network`、`container_workdir`、`cwd`）执行字段不支持 `${ENV_VAR}` 展开，且禁止引用受保护管理环境变量。若升级前已发布配置包含上述旧写法，Bot 启动、只读渠道查询／已发布探测、备份恢复与失败 `qqsync` 回滚仅在运行态副本中按服务降级禁用或跳过异常条目（保留存储快照原样，不阻塞主服务与配置回滚）；如需保存新草稿、重新发布或继续执行 `qqsync` 同步，请先清理所有 MCP 条目（含已停用条目）中的受限 `env` 键与控制字符，并将启用服务的执行字段替换为字面量后重新发布。
+> 3. **MCP 配置校验与执行字段收紧**：无论 MCP 总开关或单条服务是否启用，所有 MCP 条目的传输与执行相关字段（`command`、`cwd`、`url`、`image`、`docker_command`、`network`、`container_workdir`、`args`、`docker_args`、`mounts`、`env`、`headers`）均禁止控制字符（`NUL`／`\r`／`\n`），且 `env` 禁止非法键名与危险运行环境变量键（`PYTHONPATH`、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_INSERT_LIBRARIES`、`DYLD_LIBRARY_PATH`、`BASH_ENV`、`ENV`）；启用态下，`stdio`（`command`、`cwd`）与 `docker`（`image`、`docker_command`、`network`、`container_workdir`、`cwd`）执行字段不支持 `${ENV_VAR}` 展开，且禁止引用受保护管理环境变量。若升级前已发布配置包含上述旧写法，Bot 启动、只读渠道查询／已发布探测、备份恢复与失败 `qqsync` 回滚仅在运行态副本中按服务降级禁用或跳过异常条目（保留存储快照原样，不阻塞主服务与配置回滚）；如需保存新草稿、重新发布或继续执行 `qqsync` 同步，请先清理所有 MCP 条目（含已停用条目）中的受限 `env` 键与控制字符，并将启用服务的执行字段替换为字面量后重新发布。
 
 ### 新增
 
@@ -28,7 +28,7 @@
 ### 安全
 
 - **Trace 读侧白名单摘要投影与高危操作 Sudo 门禁**：Trace 列表、SSE 实时流与默认诊断操作响应统一经读侧白名单投影剥离 URL 查询参数、认证 Header、请求／响应正文与上游错误正文片段；原始 Trace 详情与附件下载、按需加载诊断完整 HTTP 报文（`?include_trace_details=true`）、全局 Trace 开关与清空、样本请求、环境变量修改与重试、`settings.mcp` 及渠道凭据投递字段变更／发布／草稿探测、LLM／MCP 运行时重载、可执行脚本 Skill 变更以及 `config/generation.toml` 写入在启用 TOTP 时均要求实时 Sudo 授权。关闭全局 Trace 时，已发布样例请求不写入 `data/llm_trace.db`，但诊断任务记录（含单独留存的提示词／回复正文及受 64 KiB 体积上限约束的内联脱敏 `trace_calls`）仍随操作历史保存在 `data/config_runtime.db` 中；默认 API 响应剥离提示词并仅返回摘要投影，启用 TOTP 时仅在 Sudo 态通过 `?include_trace_details=true` 展开原始报文与提示词。
-- **MCP 传输字段校验、展开收口与配置同步恢复边界加固**：补齐 `MCPServerConfig` 按传输模式（`stdio`／`docker`／`http`）的真实字段校验，对全部条目（含已停用条目）无条件拦截控制字符（`NUL`／`\r`／`\n`）、非法 `env` 键名与危险运行环境变量键（如 `PYTHONPATH`、`LD_PRELOAD` 等），对启用条目拦截非法 Docker 参数、受保护管理环境变量引用及活跃执行字段（含 `stdio` 与 `docker` 的 `cwd`）的 `${ENV_VAR}` 展开，并为升级前已发布的不合规 MCP 条目提供运行态按服务降级启动兼容（存储快照保持原样）；加固 `config_sync` `Compose` 恢复元数据（`helper_image` 64 位 `sha256` 校验与 `--pull=never`、`helper_pythonpath` 严格绝对路径校验、`helper_mounts` 与 `target_project` 校验）与远端宿主机 `realpath` 路径核验。
+- **MCP 传输字段校验、展开收口与配置同步恢复边界加固**：补齐 `MCPServerConfig` 按传输模式（`stdio`／`docker`／`http`）的真实字段校验，对全部条目（含已停用条目）无条件拦截传输与执行相关字段中的控制字符（`NUL`／`\r`／`\n`）、非法 `env` 键名与危险运行环境变量键（如 `PYTHONPATH`、`LD_PRELOAD` 等），对启用条目拦截非法 Docker 参数、受保护管理环境变量引用及活跃执行字段（含 `stdio` 与 `docker` 的 `cwd`）的 `${ENV_VAR}` 展开，并为升级前已发布的不合规 MCP 条目提供运行态按服务降级启动兼容（存储快照保持原样）；加固 `config_sync` `Compose` 恢复元数据（`helper_image` 64 位 `sha256` 校验与 `--pull=never`、`helper_pythonpath` 严格绝对路径校验、`helper_mounts` 与 `target_project` 校验）与远端宿主机 `realpath` 路径核验。
 
 ### 修复
 
@@ -37,7 +37,7 @@
 
 ### 预置 Skill 变动
 
-`host-healthcheck` 更新指标采集读取路径（优先 `data/host_metrics/host_metrics.json` 并兼容回退旧文件）；`self-docs` 同步 `ROADMAP.md`、`CHANGELOG.md`、`docs/admin/deployment.md`、`docs/admin/environment.md`、`docs/admin/mcp-servers.md`、`docs/admin/web-admin.md`、`docs/dev/branching.md`、`docs/dev/web-admin.md`、`docs/dev/workflow.md`、`scripts/deploy/README.md` 与 `scripts/ops/README.md` 快照及索引。已安装副本可通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py` 检查，再加 `--apply` 更新；操作见 [Skill 管理](docs/admin/skills.md)。
+`host-healthcheck` 更新指标采集读取路径（优先 `data/host_metrics/host_metrics.json` 并兼容回退旧文件）；`self-docs` 同步 `ROADMAP.md`、`CHANGELOG.md`、`docs/admin/configuration.md`、`docs/admin/deployment.md`、`docs/admin/environment.md`、`docs/admin/mcp-servers.md`、`docs/admin/web-admin.md`、`docs/dev/branching.md`、`docs/dev/web-admin.md`、`docs/dev/workflow.md`、`scripts/deploy/README.md` 与 `scripts/ops/README.md` 快照及索引。已安装副本可通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py` 检查，再加 `--apply` 更新；操作见 [Skill 管理](docs/admin/skills.md)。
 
 ## [1.17.6] - 2026-12-26
 

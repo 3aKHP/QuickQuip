@@ -2276,6 +2276,47 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
     with svc.store.connect() as conn:
         projection_consistent(conn)
 
+    # 3c) Dangling skills.catalog_dir symlink (no MCP error) + omitted additive default
+    #     (provider.max_concurrency) must also recover verbatim without revision_conflict.
+    dangling_only = copy.deepcopy(clean_doc)
+    dangling_only["settings"]["runtime"]["tool_calling_enabled"] = True
+    dangling_only["settings"]["skills"]["enabled"] = True
+    dangling_only["settings"]["skills"]["catalog_dir"] = "skills/dangling"
+    dangling_only["providers"][0].pop("max_concurrency", None)
+    raw_dangling = dumps(dangling_only)
+    with svc.store.connect(write=True) as conn:
+        conn.execute(
+            "UPDATE config_meta SET draft_revision=20, document=? WHERE singleton=1",
+            (raw_dangling,),
+        )
+        conn.execute("INSERT OR REPLACE INTO config_snapshots VALUES(20, ?, 1.0)", (raw_dangling,))
+        conn.execute("INSERT OR REPLACE INTO config_revisions VALUES(20, 1.0, 'dangling-only')")
+        project_document(conn, dangling_only)
+    with svc.execution.connect(write=True) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO execution_snapshots VALUES(20, ?, 1.0)",
+            (raw_dangling,),
+        )
+        conn.execute("UPDATE publication SET published_revision=20 WHERE singleton=1")
+    before_dangling = capture.read(inst.layout, "published")
+    op_dangling = "d" * 32
+    svc.replace(clean_doc, svc.read()["revision"])
+    rec_dangling = {
+        "id": op_dangling,
+        "application": str(inst.layout.application),
+        "phase": "writing",
+        "publish": True,
+        "draft": clean_doc,
+        "before": before_dangling,
+        "target": {"files": {}},
+    }
+    inst.save(rec_dangling)
+    inst._marker(rec_dangling, allow_start=False)
+    assert inst.restore(op_dangling, environment={"DEMO_API_KEY": "secret"})["phase"] == "restored"
+    assert inst.recovered(op_dangling, running=False)["phase"] == "recovered"
+    assert svc.read("published")["document"] == dangling_only
+    assert svc.read("draft")["document"] == dangling_only
+
     # 4) S2: failed commit on set_note() and no-op replace() must NOT clear pending reconciliation
     s2_cfg = tmp_path / "s2-commit-cfg"
     s2_data = tmp_path / "s2-commit-data"

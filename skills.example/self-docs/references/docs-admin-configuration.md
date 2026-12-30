@@ -122,7 +122,7 @@
 | `MCP_ARXIV_PAPERS_MOUNT` | arXiv MCP Server 论文保存目录的容器卷挂载，格式为 `host-path:container-path`（默认值为 `arxiv-papers:/root/.arxiv-mcp-server/papers`） |
 
 > **MCP 字段校验与环境变量插值规则**：
-> - **全部条目（含已停用条目及 MCP 总开关关闭时）**：各字符串、数组与映射字段均禁止包含控制字符（`NUL`／`\r`／`\n`）；`env` 键名须为合法环境变量标识符，且禁止覆盖受保护运行变量（`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_INSERT_LIBRARIES`、`DYLD_LIBRARY_PATH`、`PYTHONPATH`、`BASH_ENV`、`ENV`）。
+> - **全部条目（含已停用条目及 MCP 总开关关闭时）**：传输与执行相关的字符串、数组与映射字段（`command`、`cwd`、`url`、`image`、`docker_command`、`network`、`container_workdir`、`args`、`docker_args`、`mounts`、`env`、`headers`）均禁止包含控制字符（`NUL`／`\r`／`\n`）；`env` 键名须为合法环境变量标识符，且禁止覆盖受保护运行变量（`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_INSERT_LIBRARIES`、`DYLD_LIBRARY_PATH`、`PYTHONPATH`、`BASH_ENV`、`ENV`）。
 > - **启用态条目**：`env`、`headers`、`mounts`、`url`、`args`、`docker_args`、工具过滤／前缀及协议版本等允许展开的字段支持 `${ENV_VAR}` 与 `${ENV_VAR:-default}` 语法，涉密认证字段仅保存 `${ENV_VAR}` 引用；对应传输的执行字段（`stdio` 的 `command`、`cwd` 与 `docker` 的 `image`、`docker_command`、`network`、`container_workdir`、`cwd`）不支持环境变量展开，且禁止引用受保护管理变量，真实密钥明文统一在根目录 `.env` 中维护。
 
 ### Web Admin 管理后台
