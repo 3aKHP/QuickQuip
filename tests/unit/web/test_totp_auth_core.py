@@ -968,4 +968,3 @@ def test_aggregation_hardening_s6_to_s12(isolated_web_env: Path):
         headers={**_same_origin_headers(), "Content-Type": "application/json"},
     )
     assert streamed.status_code == 413
-

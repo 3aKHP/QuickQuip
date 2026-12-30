@@ -171,6 +171,91 @@ def test_remote_deploy_tightens_existing_group_writable_sqlite_dirs(tmp_path):
     assert ((root / "data" / "host_metrics").stat().st_mode & 0o777) == 0o755
 
 
+def test_remote_deploy_restores_preexisting_dir_modes_on_failed_upgrade(tmp_path):
+    """Rolling back a failed upgrade restores pre-existing data/ mode for legacy collector."""
+    root = tmp_path / "server"
+    old = "20260907-010000-aaaaaaaaaaaa"
+    new = "20260907-020000-bbbbbbbbbbbb"
+    (root / "releases" / old / "prod").mkdir(parents=True)
+    (root / "releases" / old / "prod/docker-compose.yml").write_text("services: {}\n")
+    (root / "current").symlink_to(f"releases/{old}")
+    (root / ".env").write_text("PORT=5000\n")
+    (root / "prod").mkdir()
+    (root / "prod/docker-compose.yml").write_text("services: {}\n")
+    (root / "scripts/ops").mkdir(parents=True)
+    (root / "scripts/ops/host_metrics_collector.py").write_text("# legacy 1.17.6 collector\n")
+    (root / "data").mkdir(parents=True)
+    (root / "data").chmod(0o775)
+    (root / "config" / "managed").mkdir(parents=True)
+    (root / "config" / "managed").chmod(0o775)
+    (root / "skills").mkdir()
+
+    inbox = root / ".deploy/incoming" / new
+    (inbox / "tree/prod").mkdir(parents=True)
+    (inbox / "tree/prod/docker-compose.yml").write_text("services: {}\n")
+    (inbox / "shared/scripts/ops").mkdir(parents=True)
+    (inbox / "shared/prod").mkdir(parents=True)
+    (inbox / "shared/.env").write_text("PORT=5000\n")
+    (inbox / "shared/prod/docker-compose.yml").write_text("services: {}\n")
+    (inbox / "shared/scripts/ops/host_metrics_collector.py").write_text("# new 1.17.7 collector\n")
+    shutil.copy2(STATE_PATH, inbox / "deploy-state.py")
+    shutil.copy2(DEPLOY_SH, inbox / "remote-deploy-v4.sh")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    compose_cfg = json.dumps(
+        {
+            "services": {
+                "quickquip": {
+                    "image": "quickquip-app:test",
+                    "build": {"context": "."},
+                    "environment": {},
+                },
+                "web-admin": {"image": "quickquip-app:test", "environment": {}},
+            }
+        }
+    )
+    # Fail up on candidate while succeeding on previous release so rollback completes.
+    docker.write_text(
+        f"""#!{sys.executable}
+import sys
+args = sys.argv[1:]
+if args[:1] == ["compose"]:
+    if "config" in args:
+        if "--images" in args:
+            print("quickquip-app:test")
+        elif "--services" in args:
+            print("quickquip\\nweb-admin")
+        elif "--format" in args:
+            print({compose_cfg!r})
+    elif "up" in args and "{new}" in " ".join(args):
+        sys.exit(1)
+    elif "ps" in args:
+        print("cid")
+    elif "logs" in args:
+        print("Bot 123456 connected")
+elif args[0] == "inspect":
+    print("true")
+"""
+    )
+    docker.chmod(0o700)
+    result = subprocess.run(
+        ["bash", str(inbox / "remote-deploy-v4.sh"), str(root), new, "4", "deploy"],
+        env=dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", DEPLOY_HEALTH_TIMEOUT="5"),
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+    assert result.returncode != 0
+    assert "RECOVERY SUCCEEDED" in result.stdout
+    assert "legacy 1.17.6 collector" in (
+        root / "scripts/ops/host_metrics_collector.py"
+    ).read_text(encoding="utf-8")
+    assert ((root / "data").stat().st_mode & 0o777) == 0o775
+    assert ((root / "config" / "managed").stat().st_mode & 0o777) == 0o775
+
+
 def test_cron_check_bot_uses_pure_parser_curl_config_and_private_flag(tmp_path):
     remote = tmp_path / "remote"
     (remote / "prod").mkdir(parents=True)

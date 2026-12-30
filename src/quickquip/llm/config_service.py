@@ -58,8 +58,9 @@ DEFAULT_CONFIG_DB = PATHS.configuration
 MAX_NOTE_LENGTH = 120
 _MAX_PENDING_NOTE_RECONCILIATIONS = 256
 _PENDING_NOTE_LOCK = threading.Lock()
-# Keyed by (resolved_db_path, request_id) -> (target_revision, baseline_note)
-_PENDING_NOTE_RECONCILIATIONS: dict[tuple[str, str], tuple[int, str]] = {}
+# Process-local, bounded reconciliation state for transient post-commit note failures.
+# Keyed by (resolved_db_path, target_revision) -> (request_id, intended_note, baseline_note).
+_PENDING_NOTE_RECONCILIATIONS: dict[tuple[str, int], tuple[str, str, str]] = {}
 logger = logging.getLogger(__name__)
 
 
@@ -315,31 +316,25 @@ class ConfigService:
         return str(self.path.resolve())
 
     def _record_pending_note(
-        self, request_id: str, revision: int, baseline_note: str
+        self, request_id: str, revision: int, intended_note: str, baseline_note: str
     ) -> None:
-        key = (self._pending_note_db_key(), request_id)
+        key = (self._pending_note_db_key(), revision)
         with _PENDING_NOTE_LOCK:
             _PENDING_NOTE_RECONCILIATIONS.pop(key, None)
-            _PENDING_NOTE_RECONCILIATIONS[key] = (revision, baseline_note)
+            _PENDING_NOTE_RECONCILIATIONS[key] = (request_id, intended_note, baseline_note)
             while len(_PENDING_NOTE_RECONCILIATIONS) > _MAX_PENDING_NOTE_RECONCILIATIONS:
                 oldest = next(iter(_PENDING_NOTE_RECONCILIATIONS))
                 _PENDING_NOTE_RECONCILIATIONS.pop(oldest, None)
 
-    def _get_pending_note(self, request_id: str) -> tuple[int, str] | None:
-        key = (self._pending_note_db_key(), request_id)
+    def _get_pending_note(self, revision: int) -> tuple[str, str, str] | None:
+        key = (self._pending_note_db_key(), revision)
         with _PENDING_NOTE_LOCK:
             return _PENDING_NOTE_RECONCILIATIONS.get(key)
 
     def _clear_pending_notes_for_revision(self, revision: int) -> None:
-        db_key = self._pending_note_db_key()
+        key = (self._pending_note_db_key(), revision)
         with _PENDING_NOTE_LOCK:
-            stale = [
-                key
-                for key, (rev, _baseline) in _PENDING_NOTE_RECONCILIATIONS.items()
-                if key[0] == db_key and rev == revision
-            ]
-            for key in stale:
-                _PENDING_NOTE_RECONCILIATIONS.pop(key, None)
+            _PENDING_NOTE_RECONCILIATIONS.pop(key, None)
 
     def _try_set_note(
         self,
@@ -399,17 +394,22 @@ class ConfigService:
                     raise ConfigError(
                         "operation_conflict", "Request ID belongs to another operation"
                     )
-                if note is not None:
-                    pending = self._get_pending_note(request_id)
-                    if pending is not None and pending[0] == existing["target_revision"]:
-                        if self._try_set_note(
-                            existing["target_revision"],
-                            note,
-                            expected_note=pending[1],
-                        ):
-                            self._clear_pending_notes_for_revision(
-                                existing["target_revision"]
-                            )
+                pending = self._get_pending_note(existing["target_revision"])
+                if pending is not None and pending[0] == request_id:
+                    _, intended_note, baseline_note = pending
+                    if note is not None and note != intended_note:
+                        raise ConfigError(
+                            "operation_conflict",
+                            "Request ID belongs to another operation",
+                        )
+                    if note == intended_note and self._try_set_note(
+                        existing["target_revision"],
+                        intended_note,
+                        expected_note=baseline_note,
+                    ):
+                        self._clear_pending_notes_for_revision(
+                            existing["target_revision"]
+                        )
                 return self.tasks.get(existing["id"])
             target = self.read(source)
             revision, document = target["revision"], target["document"]
@@ -504,7 +504,11 @@ class ConfigService:
                 if self._try_set_note(revision, note):
                     self._clear_pending_notes_for_revision(revision)
                 else:
-                    self._record_pending_note(request_id, revision, baseline_note)
+                    self._record_pending_note(request_id, revision, note, baseline_note)
+            elif kind == "apply":
+                # A newer apply omitting note supersedes any older failed pending note write
+                # on the same revision so historical retries cannot backfill stale notes.
+                self._clear_pending_notes_for_revision(revision)
             return self.tasks.get(identifier)
 
     def read_execution(self, revision):

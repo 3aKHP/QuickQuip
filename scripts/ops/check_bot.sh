@@ -98,12 +98,19 @@ fi
 if [ "$ACTION" = storage ]; then
     container_user=""
     container_started_at=""
+    container_tz="${QUICKQUIP_STORAGE_LOG_TZ:-}"
     if command -v docker >/dev/null 2>&1 && [ -f "$compose_file" ]; then
         container=$(docker compose --env-file "$QUICKQUIP_ENV_FILE" -f "$compose_file" ps --all -q quickquip 2>/dev/null || true)
         if [ -n "$container" ]; then
             container_user=$(docker inspect --format '{{.Config.User}}' "$container" 2>/dev/null || true)
             container_started_at=$(docker inspect --format '{{.State.StartedAt}}' "$container" 2>/dev/null || true)
+            if [ -z "$container_tz" ]; then
+                container_tz=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$container" 2>/dev/null | sed -n 's/^TZ=//p' | head -n 1 || true)
+            fi
         fi
+    fi
+    if [ -z "$container_tz" ] && [ -f "$QUICKQUIP_ENV_FILE" ]; then
+        container_tz="$(read_env_key "$QUICKQUIP_ENV_FILE" TZ)"
     fi
     app_uid="${QUICKQUIP_STORAGE_APP_UID:-}"
     app_gid="${QUICKQUIP_STORAGE_APP_GID:-}"
@@ -121,7 +128,7 @@ if [ "$ACTION" = storage ]; then
     fi
     app_uid="${app_uid:-10001}"
     app_gid="${app_gid:-$app_uid}"
-    python3 - "$REMOTE_DIR" "$app_uid" "$app_gid" "$container_started_at" <<'PY'
+    python3 - "$REMOTE_DIR" "$app_uid" "$app_gid" "$container_started_at" "$container_tz" <<'PY'
 from datetime import datetime, timezone
 import json
 import os
@@ -130,6 +137,11 @@ import re
 import stat
 import sys
 import time
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
+    ZoneInfoNotFoundError = Exception  # type: ignore[assignment,misc]
 
 root = Path(sys.argv[1])
 try:
@@ -139,6 +151,7 @@ except ValueError:
     print("UNKNOWN")
     sys.exit(0)
 started_at_raw = sys.argv[4].strip() if len(sys.argv) > 4 else ""
+container_tz_name = sys.argv[5].strip() if len(sys.argv) > 5 else ""
 try:
     window_minutes = max(1, int(os.environ.get("QUICKQUIP_STORAGE_LOG_WINDOW_MINUTES", "15")))
 except ValueError:
@@ -146,17 +159,34 @@ except ValueError:
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
 LOG_FILE_RE = re.compile(r"^quickquip_(\d{4})-(\d{2})-(\d{2})\.log$")
-FULL_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
+FULL_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)"
+)
 SHORT_TS_RE = re.compile(r"^(\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 READONLY_MARKER = "attempt to write a readonly database"
+MAX_FUTURE_SKEW_SECONDS = 300
 
 
-def parse_iso_epoch(value: str) -> float | None:
+def _resolve_log_tz(tz_name: str):
+    if tz_name and ZoneInfo is not None:
+        try:
+            return ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            pass
+    return datetime.now().astimezone().tzinfo
+
+
+log_tz = _resolve_log_tz(container_tz_name)
+
+
+def parse_iso_epoch(value: str, *, default_tz=timezone.utc) -> float | None:
     if not value:
         return None
     normalized = value.strip()
     if normalized.endswith("Z"):
         normalized = normalized[:-1] + "+00:00"
+    # Normalize compact UTC offset like +0800 -> +08:00
+    normalized = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", normalized)
     # Truncate sub-microsecond Docker timestamps (nanoseconds) for Python 3.11+
     normalized = re.sub(r"(\.\d{6})\d+", r"\1", normalized)
     try:
@@ -164,7 +194,7 @@ def parse_iso_epoch(value: str) -> float | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=default_tz)
     return dt.timestamp()
 
 
@@ -230,160 +260,211 @@ def rel(path: Path) -> str:
 
 
 issues: list[str] = []
+incomplete_reasons: list[str] = []
+inspected_dbs = 0
 checked_wal_dirs: set[Path] = set()
 checked_unwritable_dirs: set[Path] = set()
 
-for scan_dir in (root / "data", root / "data" / "tieba", root / "config" / "managed"):
-    if not scan_dir.is_dir() or scan_dir.is_symlink():
-        continue
-    try:
-        parent_st = scan_dir.lstat()
-    except OSError:
-        continue
-    try:
-        entries = sorted(scan_dir.iterdir(), key=lambda p: p.name)
-    except OSError:
-        continue
-    for entry in entries:
-        if not entry.name.endswith(".db"):
+if not root.is_dir() or root.is_symlink():
+    incomplete_reasons.append(f"deployment root unavailable ({root})")
+else:
+    scan_specs = (
+        (root / "data", True),
+        (root / "data" / "tieba", False),
+        (root / "config" / "managed", False),
+    )
+    for scan_dir, required in scan_specs:
+        try:
+            parent_st = scan_dir.lstat()
+        except FileNotFoundError:
+            if required:
+                incomplete_reasons.append(f"required dir missing ({rel(scan_dir)})")
+            continue
+        except OSError as exc:
+            incomplete_reasons.append(f"dir stat failed ({rel(scan_dir)}: {exc.strerror or exc})")
+            continue
+        if stat.S_ISLNK(parent_st.st_mode):
+            issues.append(f"symlink storage dir {rel(scan_dir)}")
+            continue
+        if not stat.S_ISDIR(parent_st.st_mode):
+            if required:
+                incomplete_reasons.append(f"required dir not a directory ({rel(scan_dir)})")
             continue
         try:
-            db_st = entry.lstat()
-        except OSError:
+            entries = sorted(scan_dir.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            incomplete_reasons.append(f"dir unreadable ({rel(scan_dir)}: {exc.strerror or exc})")
             continue
-        if stat.S_ISLNK(db_st.st_mode):
-            issues.append(f"symlink db {rel(entry)}")
-            continue
-        if not stat.S_ISREG(db_st.st_mode):
-            continue
-        header = read_header_nofollow(entry)
-        has_sidecars = any(
-            Path(str(entry) + suffix).exists() or Path(str(entry) + suffix).is_symlink()
-            for suffix in ("-wal", "-shm", "-journal")
-        )
-        if header is not None:
-            if len(header) < 20 or header[:16] != SQLITE_MAGIC:
+        for entry in entries:
+            if not entry.name.endswith(".db"):
                 continue
-            is_wal = header[18:20] == b"\x02\x02"
-        elif has_sidecars:
-            is_wal = (
-                Path(str(entry) + "-wal").exists()
-                or Path(str(entry) + "-shm").exists()
-            )
-        else:
-            is_wal = False
-        if scan_dir not in checked_unwritable_dirs and not can_access(
-            parent_st, app_uid, app_gid, w=True, x=True
-        ):
-            checked_unwritable_dirs.add(scan_dir)
-            issues.append(
-                f"dir {rel(scan_dir)} not writable by {app_uid}:{app_gid} "
-                f"(owner {parent_st.st_uid}:{parent_st.st_gid} mode {stat.S_IMODE(parent_st.st_mode):04o})"
-            )
-        if not can_access(db_st, app_uid, app_gid, r=True, w=True):
-            issues.append(
-                f"{rel(entry)} not writable by {app_uid}:{app_gid} "
-                f"(owner {db_st.st_uid}:{db_st.st_gid} mode {stat.S_IMODE(db_st.st_mode):04o})"
-            )
-        if is_wal and app_uid != 0 and scan_dir not in checked_wal_dirs:
-            checked_wal_dirs.add(scan_dir)
-            parent_mode = stat.S_IMODE(parent_st.st_mode)
-            if parent_mode & 0o022:
-                issues.append(
-                    f"WAL parent dir {rel(scan_dir)} allows group/other write "
-                    f"(mode {parent_mode:04o})"
-                )
-        for suffix in ("-wal", "-shm", "-journal"):
-            sidecar = Path(str(entry) + suffix)
             try:
-                sc_st = sidecar.lstat()
+                db_st = entry.lstat()
             except FileNotFoundError:
                 continue
-            except OSError:
+            except OSError as exc:
+                incomplete_reasons.append(f"db stat failed ({rel(entry)}: {exc.strerror or exc})")
                 continue
-            if stat.S_ISLNK(sc_st.st_mode):
-                issues.append(f"symlink sidecar {rel(sidecar)}")
+            if stat.S_ISLNK(db_st.st_mode):
+                issues.append(f"symlink db {rel(entry)}")
                 continue
-            if not can_access(sc_st, app_uid, app_gid, r=True, w=True):
-                issues.append(
-                    f"sidecar {rel(sidecar)} not writable by {app_uid}:{app_gid} "
-                    f"(owner {sc_st.st_uid}:{sc_st.st_gid} mode {stat.S_IMODE(sc_st.st_mode):04o})"
-                )
-            elif app_uid != 0 and sc_st.st_uid != app_uid:
-                issues.append(
-                    f"cross-UID sidecar {rel(sidecar)} "
-                    f"(owner {sc_st.st_uid}:{sc_st.st_gid}, expected uid {app_uid})"
-                )
-
-started_epoch = parse_iso_epoch(started_at_raw)
-status_file = root / "data" / "chat_archive_status.json"
-if status_file.exists() and not status_file.is_symlink():
-    raw_status = read_tail_nofollow(status_file, max_bytes=65536)
-    if raw_status:
-        try:
-            archive_status = json.loads(raw_status)
-        except json.JSONDecodeError:
-            archive_status = None
-        if isinstance(archive_status, dict) and archive_status.get("write_degraded") is True:
-            updated_epoch = parse_iso_epoch(str(archive_status.get("updated_at") or ""))
-            stale_before_restart = (
-                started_epoch is not None
-                and updated_epoch is not None
-                and updated_epoch < started_epoch
+            if not stat.S_ISREG(db_st.st_mode):
+                continue
+            header = read_header_nofollow(entry)
+            has_sidecars = any(
+                Path(str(entry) + suffix).exists() or Path(str(entry) + suffix).is_symlink()
+                for suffix in ("-wal", "-shm", "-journal")
             )
-            if not stale_before_restart:
-                consec = archive_status.get("consecutive_write_failures", 0)
-                err = str(archive_status.get("last_write_error") or "unknown").replace("\n", " ")[:120]
-                issues.append(
-                    f"chat_archive write_degraded (consecutive={consec}, error={err})"
+            if header is not None:
+                if len(header) < 20 or header[:16] != SQLITE_MAGIC:
+                    continue
+                is_wal = header[18:20] == b"\x02\x02"
+            elif has_sidecars:
+                is_wal = (
+                    Path(str(entry) + "-wal").exists()
+                    or Path(str(entry) + "-shm").exists()
                 )
-
-logs_dir = root / "data" / "logs"
-if logs_dir.is_dir() and not logs_dir.is_symlink():
-    now_epoch = time.time()
-    cutoff = now_epoch - window_minutes * 60
-    log_files = []
-    try:
-        for child in logs_dir.iterdir():
-            m = LOG_FILE_RE.match(child.name)
-            if m and not child.is_symlink():
-                log_files.append((child.name, int(m.group(1)), child))
-    except OSError:
-        log_files = []
-    log_files.sort(key=lambda item: item[0], reverse=True)
-    readonly_hits = 0
-    for _, file_year, log_path in log_files[:2]:
-        tail = read_tail_nofollow(log_path)
-        if not tail:
-            continue
-        for line in tail.splitlines():
-            if READONLY_MARKER not in line.lower():
-                continue
-            line_epoch = None
-            m_full = FULL_TS_RE.match(line)
-            if m_full:
-                try:
-                    dt = datetime.strptime(m_full.group(1).replace("T", " "), "%Y-%m-%d %H:%M:%S")
-                    line_epoch = dt.timestamp()
-                except ValueError:
-                    line_epoch = None
             else:
-                m_short = SHORT_TS_RE.match(line)
-                if m_short:
-                    try:
-                        dt = datetime.strptime(f"{file_year}-{m_short.group(1)}", "%Y-%m-%d %H:%M:%S")
-                        line_epoch = dt.timestamp()
-                    except ValueError:
-                        line_epoch = None
-            if line_epoch is not None and line_epoch >= cutoff:
-                readonly_hits += 1
-    if readonly_hits > 0:
-        issues.append(
-            f"recent readonly SQLite errors in logs ({readonly_hits} hits in last {window_minutes}m)"
-        )
+                is_wal = False
+            inspected_dbs += 1
+            if scan_dir not in checked_unwritable_dirs and not can_access(
+                parent_st, app_uid, app_gid, w=True, x=True
+            ):
+                checked_unwritable_dirs.add(scan_dir)
+                issues.append(
+                    f"dir {rel(scan_dir)} not writable by {app_uid}:{app_gid} "
+                    f"(owner {parent_st.st_uid}:{parent_st.st_gid} mode {stat.S_IMODE(parent_st.st_mode):04o})"
+                )
+            if not can_access(db_st, app_uid, app_gid, r=True, w=True):
+                issues.append(
+                    f"{rel(entry)} not writable by {app_uid}:{app_gid} "
+                    f"(owner {db_st.st_uid}:{db_st.st_gid} mode {stat.S_IMODE(db_st.st_mode):04o})"
+                )
+            if is_wal and app_uid != 0 and scan_dir not in checked_wal_dirs:
+                checked_wal_dirs.add(scan_dir)
+                parent_mode = stat.S_IMODE(parent_st.st_mode)
+                if parent_mode & 0o022:
+                    issues.append(
+                        f"WAL parent dir {rel(scan_dir)} allows group/other write "
+                        f"(mode {parent_mode:04o})"
+                    )
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(str(entry) + suffix)
+                try:
+                    sc_st = sidecar.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    incomplete_reasons.append(
+                        f"sidecar stat failed ({rel(sidecar)}: {exc.strerror or exc})"
+                    )
+                    continue
+                if stat.S_ISLNK(sc_st.st_mode):
+                    issues.append(f"symlink sidecar {rel(sidecar)}")
+                    continue
+                if not can_access(sc_st, app_uid, app_gid, r=True, w=True):
+                    issues.append(
+                        f"sidecar {rel(sidecar)} not writable by {app_uid}:{app_gid} "
+                        f"(owner {sc_st.st_uid}:{sc_st.st_gid} mode {stat.S_IMODE(sc_st.st_mode):04o})"
+                    )
+                elif app_uid != 0 and sc_st.st_uid != app_uid:
+                    issues.append(
+                        f"cross-UID sidecar {rel(sidecar)} "
+                        f"(owner {sc_st.st_uid}:{sc_st.st_gid}, expected uid {app_uid})"
+                    )
+
+    started_epoch = parse_iso_epoch(started_at_raw)
+    status_file = root / "data" / "chat_archive_status.json"
+    try:
+        status_st = status_file.lstat()
+    except FileNotFoundError:
+        status_st = None
+    except OSError as exc:
+        status_st = None
+        incomplete_reasons.append(f"archive status unreadable ({exc.strerror or exc})")
+    if status_st is not None and not stat.S_ISLNK(status_st.st_mode):
+        raw_status = read_tail_nofollow(status_file, max_bytes=65536)
+        if raw_status is None:
+            incomplete_reasons.append("chat_archive_status.json unreadable")
+        elif raw_status:
+            try:
+                archive_status = json.loads(raw_status)
+            except json.JSONDecodeError:
+                archive_status = None
+            if isinstance(archive_status, dict) and archive_status.get("write_degraded") is True:
+                updated_epoch = parse_iso_epoch(str(archive_status.get("updated_at") or ""))
+                stale_before_restart = (
+                    started_epoch is not None
+                    and updated_epoch is not None
+                    and updated_epoch < started_epoch
+                )
+                if not stale_before_restart:
+                    consec = archive_status.get("consecutive_write_failures", 0)
+                    err = str(archive_status.get("last_write_error") or "unknown").replace("\n", " ")[:120]
+                    issues.append(
+                        f"chat_archive write_degraded (consecutive={consec}, error={err})"
+                    )
+
+    logs_dir = root / "data" / "logs"
+    try:
+        logs_st = logs_dir.lstat()
+    except FileNotFoundError:
+        logs_st = None
+    except OSError as exc:
+        logs_st = None
+        incomplete_reasons.append(f"logs dir unreadable ({exc.strerror or exc})")
+    if logs_st is not None and stat.S_ISDIR(logs_st.st_mode) and not stat.S_ISLNK(logs_st.st_mode):
+        now_epoch = time.time()
+        cutoff = now_epoch - window_minutes * 60
+        max_allowed = now_epoch + MAX_FUTURE_SKEW_SECONDS
+        log_files = []
+        try:
+            for child in logs_dir.iterdir():
+                m = LOG_FILE_RE.match(child.name)
+                if m and not child.is_symlink():
+                    log_files.append((child.name, int(m.group(1)), child))
+        except OSError as exc:
+            incomplete_reasons.append(f"logs dir unreadable ({exc.strerror or exc})")
+            log_files = []
+        log_files.sort(key=lambda item: item[0], reverse=True)
+        readonly_hits = 0
+        for _, file_year, log_path in log_files[:2]:
+            tail = read_tail_nofollow(log_path)
+            if tail is None:
+                incomplete_reasons.append(f"log unreadable ({rel(log_path)})")
+                continue
+            if not tail:
+                continue
+            for line in tail.splitlines():
+                if READONLY_MARKER not in line.lower():
+                    continue
+                line_epoch = None
+                m_full = FULL_TS_RE.match(line)
+                if m_full:
+                    line_epoch = parse_iso_epoch(m_full.group(1), default_tz=log_tz)
+                else:
+                    m_short = SHORT_TS_RE.match(line)
+                    if m_short:
+                        try:
+                            dt = datetime.strptime(
+                                f"{file_year}-{m_short.group(1)}", "%Y-%m-%d %H:%M:%S"
+                            ).replace(tzinfo=log_tz)
+                            line_epoch = dt.timestamp()
+                        except ValueError:
+                            line_epoch = None
+                if line_epoch is not None and cutoff <= line_epoch <= max_allowed:
+                    readonly_hits += 1
+        if readonly_hits > 0:
+            issues.append(
+                f"recent readonly SQLite errors in logs ({readonly_hits} hits in last {window_minutes}m)"
+            )
 
 if issues:
     print("DEGRADED: " + "; ".join(issues[:6]))
+elif incomplete_reasons:
+    print("UNKNOWN: " + "; ".join(incomplete_reasons[:4]))
+elif inspected_dbs == 0:
+    print("UNKNOWN: no SQLite databases inspected")
 else:
     print("OK")
 PY

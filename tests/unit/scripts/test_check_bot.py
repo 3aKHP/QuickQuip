@@ -437,3 +437,87 @@ def test_storage_check_detects_archive_status_and_recent_readonly_logs(tmp_path)
     out_log = _run_storage(remote)
     assert out_log.startswith("DEGRADED:")
     assert "recent readonly SQLite errors" in out_log
+
+
+def test_storage_check_reports_unknown_on_incomplete_or_unreadable_roots(tmp_path):
+    # 1) Missing deployment root / missing data/ dir -> UNKNOWN (never false OK)
+    missing = tmp_path / "does-not-exist"
+    out_missing = _run_storage(missing)
+    assert out_missing.startswith("UNKNOWN:")
+
+    # 2) Existing data/ dir with zero SQLite databases -> UNKNOWN
+    empty_remote = tmp_path / "empty_remote"
+    (empty_remote / "data").mkdir(parents=True)
+    out_empty = _run_storage(empty_remote)
+    assert out_empty.startswith("UNKNOWN:")
+    assert "no SQLite databases" in out_empty
+
+    # 3) Unreadable data/ dir (non-root) -> UNKNOWN
+    if os.geteuid() != 0:
+        unreadable_remote = tmp_path / "unreadable_remote"
+        data_dir = unreadable_remote / "data"
+        _create_sqlite_db(data_dir / "chat_archive.db", wal=True)
+        data_dir.chmod(0o000)
+        try:
+            out_unreadable = _run_storage(unreadable_remote)
+            assert out_unreadable.startswith("UNKNOWN:")
+        finally:
+            data_dir.chmod(0o755)
+
+
+def test_storage_check_parses_explicit_tz_offsets_and_container_tz(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    remote = tmp_path / "remote_tz"
+    data_dir = remote / "data"
+    _create_sqlite_db(data_dir / "chat_archive.db", wal=True)
+    data_dir.chmod(0o755)
+    logs_dir = data_dir / "logs"
+    logs_dir.mkdir()
+
+    now_utc = datetime.now(tz=timezone.utc)
+    log_file = logs_dir / f"quickquip_{now_utc.strftime('%Y-%m-%d')}.log"
+
+    # 1) Old error 120 minutes ago formatted in UTC+8 under a UTC host must NOT alert
+    tz_plus8 = timezone(timedelta(hours=8))
+    old_plus8 = (now_utc - timedelta(minutes=120)).astimezone(tz_plus8)
+    log_file.write_text(
+        f"{old_plus8.isoformat(timespec='seconds')} [WARNING] logging | "
+        "attempt to write a readonly database\n",
+        encoding="utf-8",
+    )
+    assert _run_storage(remote, extra_env={"TZ": "UTC"}) == "OK"
+
+    # 2) Implausibly future timestamp (+2h) must be ignored rather than triggering alert
+    future_utc = now_utc + timedelta(hours=2)
+    log_file.write_text(
+        f"{future_utc.isoformat(timespec='seconds')} [WARNING] logging | "
+        "attempt to write a readonly database\n",
+        encoding="utf-8",
+    )
+    assert _run_storage(remote, extra_env={"TZ": "UTC"}) == "OK"
+
+    # 3) Recent error 2 minutes ago formatted in UTC-5 under a UTC host MUST alert DEGRADED
+    tz_minus5 = timezone(timedelta(hours=-5))
+    recent_minus5 = (now_utc - timedelta(minutes=2)).astimezone(tz_minus5)
+    log_file.write_text(
+        f"{recent_minus5.isoformat(timespec='seconds')} [WARNING] logging | "
+        "attempt to write a readonly database\n",
+        encoding="utf-8",
+    )
+    out_minus5 = _run_storage(remote, extra_env={"TZ": "UTC"})
+    assert out_minus5.startswith("DEGRADED:")
+    assert "recent readonly SQLite errors" in out_minus5
+
+    # 4) Short/naive timestamp interpreted via QUICKQUIP_STORAGE_LOG_TZ on UTC host
+    recent_plus8 = (now_utc - timedelta(minutes=2)).astimezone(tz_plus8)
+    log_file.write_text(
+        f"{recent_plus8.strftime('%m-%d %H:%M:%S')} [WARNING] logging | "
+        "attempt to write a readonly database\n",
+        encoding="utf-8",
+    )
+    out_tz = _run_storage(
+        remote,
+        extra_env={"TZ": "UTC", "QUICKQUIP_STORAGE_LOG_TZ": "Asia/Shanghai"},
+    )
+    assert out_tz.startswith("DEGRADED:")

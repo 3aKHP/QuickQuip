@@ -602,8 +602,9 @@ class ChatArchive:
             }
         if self._unavailable:
             return {"available": False, **write_health}
-        conn = self._connect()
+        conn: sqlite3.Connection | None = None
         try:
+            conn = self._connect()
             total = conn.execute("SELECT COUNT(*) AS n FROM archive_messages").fetchone()["n"]
             groups = conn.execute(
                 "SELECT COUNT(DISTINCT group_id) AS n FROM archive_messages"
@@ -614,7 +615,8 @@ class ChatArchive:
                 "groups": groups,
                 **write_health,
             }
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             return {"available": False, **{**write_health, "write_degraded": True}}
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()

@@ -1340,44 +1340,93 @@ def compile_document(
     return config
 
 
+_PUBLISHED_MCP_SERVER_PATH_RE = re.compile(r"^settings\.mcp\.servers\[(\d+)\](?:\.|$)")
+
+
 def compile_published_document(
     document: dict,
     *,
     config_dir: Path | str | None = None,
     revision=0,
 ) -> c.LLMConfig:
-    """Compile a published snapshot, degrading invalid ``skills.catalog_dir``.
+    """Compile a published snapshot, degrading legacy-incompatible skills or MCP entries.
 
     Published configurations written by older versions may contain a
-    ``catalog_dir`` outside the controlled ``skills/`` root or a dangling
-    symlink. Skipping filesystem checks avoids breaking boot, reload, and
-    read-only Web Admin endpoints; structurally invalid paths are reset with
-    Skills disabled until the operator updates the configuration.
+    ``skills.catalog_dir`` outside the controlled ``skills/`` root, a dangling
+    symlink, or an enabled MCP server relying on deprecated execution-field
+    interpolation or newly disallowed fields. Skipping filesystem checks and
+    disabling (or dropping if still structurally invalid) only the offending
+    entries avoids breaking boot, reload, and read-only Web Admin endpoints
+    until the operator updates and republishes the configuration.
     """
-    try:
-        return compile_document(
-            document,
-            config_dir=config_dir,
-            revision=revision,
-            check_skills_filesystem=False,
-        )
-    except ConfigError as exc:
-        if exc.field_path != "settings.skills.catalog_dir":
+    working_document = deepcopy(document)
+    mcp_servers = (
+        working_document.get("settings", {}).get("mcp", {}).get("servers")
+        if isinstance(working_document, dict)
+        else None
+    )
+    max_attempts = (len(mcp_servers) * 2 if isinstance(mcp_servers, list) else 0) + 3
+    for _ in range(max_attempts):
+        try:
+            return compile_document(
+                working_document,
+                config_dir=config_dir,
+                revision=revision,
+                check_skills_filesystem=False,
+            )
+        except ConfigError as exc:
+            if exc.field_path == "settings.skills.catalog_dir":
+                logger.warning(
+                    "已发布配置中的 skills.catalog_dir 无效（%s），将以禁用 Skill 降级启动",
+                    exc.message,
+                )
+                skills_section = working_document.setdefault("settings", {}).setdefault(
+                    "skills", {}
+                )
+                skills_section["enabled"] = False
+                skills_section["catalog_dir"] = ""
+                continue
+            mcp_match = _PUBLISHED_MCP_SERVER_PATH_RE.match(exc.field_path or "")
+            if mcp_match:
+                idx = int(mcp_match.group(1))
+                servers = (
+                    working_document.setdefault("settings", {})
+                    .setdefault("mcp", {})
+                    .get("servers")
+                )
+                if isinstance(servers, list) and 0 <= idx < len(servers):
+                    entry = servers[idx]
+                    srv_id = (
+                        entry.get("id")
+                        if isinstance(entry, dict) and entry.get("id")
+                        else f"#{idx}"
+                    )
+                    if isinstance(entry, dict) and entry.get("enabled", True):
+                        logger.warning(
+                            "已发布配置中的 MCP 服务 %s（%s）不符合当前安全校验规则（%s），"
+                            "将以禁用该服务降级启动；请更新配置并重新发布",
+                            srv_id,
+                            exc.field_path,
+                            exc.message,
+                        )
+                        entry["enabled"] = False
+                        continue
+                    logger.warning(
+                        "已发布配置中的 MCP 服务 %s（%s）结构无效（%s），"
+                        "已在本次运行态降级跳过该条目；请更新配置并重新发布",
+                        srv_id,
+                        exc.field_path,
+                        exc.message,
+                    )
+                    servers.pop(idx)
+                    continue
             raise
-        logger.warning(
-            "已发布配置中的 skills.catalog_dir 无效（%s），将以禁用 Skill 降级启动",
-            exc.message,
-        )
-        fallback_document = deepcopy(document)
-        skills_section = fallback_document.setdefault("settings", {}).setdefault("skills", {})
-        skills_section["enabled"] = False
-        skills_section["catalog_dir"] = ""
-        return compile_document(
-            fallback_document,
-            config_dir=config_dir,
-            revision=revision,
-            check_skills_filesystem=False,
-        )
+    return compile_document(
+        working_document,
+        config_dir=config_dir,
+        revision=revision,
+        check_skills_filesystem=False,
+    )
 
 
 def _style(config: c.LLMConfig, profile: str, append: str) -> str:

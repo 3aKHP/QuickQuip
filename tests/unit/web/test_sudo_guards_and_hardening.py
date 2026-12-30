@@ -1927,3 +1927,137 @@ def test_r5_s1_s2_docker_mcp_cwd_and_cleared_note_idempotent_retry(
     op_sib1_retry = svc.apply(rev3, "req-r5-s2-sib1", note="old-note")
     assert op_sib1_retry["id"] == op_sib1["id"]
     assert svc.version(rev3)["note"] == ""
+
+
+def test_release_cr_b1_and_s2_legacy_published_mcp_and_out_of_order_note_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Astra Release CR B1/S2: legacy published MCP fallback & deterministic note retries."""
+    import contextlib
+
+    from quickquip.llm.config_document import (
+        ConfigError,
+        compile_published_document,
+        validate_document,
+    )
+    from quickquip.llm.config_service import ConfigService
+
+    # B1: 1.17.6-valid published snapshot with enabled docker/stdio cwd="${MCP_WORK_DIR}"
+    # must boot cleanly by disabling only the offending MCP servers while keeping healthy ones.
+    monkeypatch.setenv("MCP_WORK_DIR", "/should/not/expand")
+    legacy_published = {
+        "format_version": 3,
+        "providers": [
+            {
+                "id": "demo",
+                "protocol": "openai",
+                "base_url": "https://example.test/v1",
+                "api_key_env": "DEMO_API_KEY",
+                "default_model": "demo-chat",
+                "models": [{"model": "demo-chat"}],
+            }
+        ],
+        "pricing": [],
+        "routes": {},
+        "settings": {
+            "mcp": {
+                "enabled": True,
+                "servers": [
+                    {
+                        "id": "legacy-docker",
+                        "enabled": True,
+                        "transport": "docker",
+                        "image": "ghcr.io/example/mcp:1.0",
+                        "cwd": "${MCP_WORK_DIR}",
+                    },
+                    {
+                        "id": "legacy-stdio",
+                        "enabled": True,
+                        "transport": "stdio",
+                        "command": "python3",
+                        "cwd": "${MCP_WORK_DIR}",
+                    },
+                    {
+                        "id": "healthy-http",
+                        "enabled": True,
+                        "transport": "http",
+                        "url": "https://mcp.example.test/mcp",
+                    },
+                ],
+            }
+        },
+    }
+    # Strict validation still rejects saving/publishing new invalid MCP configs
+    with pytest.raises(ConfigError):
+        validate_document(legacy_published, config_dir=tmp_path)
+
+    compiled = compile_published_document(legacy_published, config_dir=tmp_path, revision=42)
+    by_id = {srv.id: srv for srv in compiled.mcp.servers}
+    assert by_id["healthy-http"].enabled is True
+    assert by_id["legacy-docker"].enabled is False
+    assert by_id["legacy-docker"].cwd == "${MCP_WORK_DIR}"
+    assert by_id["legacy-stdio"].enabled is False
+    assert by_id["legacy-stdio"].cwd == "${MCP_WORK_DIR}"
+    assert "demo" in compiled.providers
+
+    # S2: out-of-order pending failures, conflicting retry note, and omitted-note apply supersession
+    cfg_dir = tmp_path / "rel-s2-cfg"
+    data_dir = tmp_path / "rel-s2-data"
+    cfg_dir.mkdir()
+    data_dir.mkdir()
+    svc = ConfigService(data_dir / "config.db", config_dir=cfg_dir, data_dir=data_dir)
+    svc.initialize()
+    draft = svc.read()
+    draft["document"]["providers"] = legacy_published["providers"]
+    rev = svc.replace(draft["document"], draft["revision"])["revision"]
+    real_store_connect = svc.store.connect
+
+    def _run_with_failed_post_commit(fn):
+        calls = {"w": 0}
+
+        @contextlib.contextmanager
+        def _fail_second(*, write=False):
+            if write:
+                calls["w"] += 1
+                if calls["w"] == 2:
+                    raise ConfigError("database_busy", "simulated busy")
+            with real_store_connect(write=write) as conn:
+                yield conn
+
+        monkeypatch.setattr(svc.store, "connect", _fail_second)
+        try:
+            return fn()
+        finally:
+            monkeypatch.setattr(svc.store, "connect", real_store_connect)
+
+    # Case 1: A fails, newer B fails -> retrying A does not win or wipe B -> retrying B reconciles B
+    op_a = _run_with_failed_post_commit(lambda: svc.apply(rev, "req-ord-a", note="note-a"))
+    svc.tasks.cancel(op_a["id"])
+    op_b = _run_with_failed_post_commit(lambda: svc.apply(rev, "req-ord-b", note="note-b"))
+    assert svc.version(rev)["note"] == ""
+    assert svc.apply(rev, "req-ord-a", note="note-a")["id"] == op_a["id"]
+    assert svc.version(rev)["note"] == ""
+    assert svc.apply(rev, "req-ord-b", note="note-b")["id"] == op_b["id"]
+    assert svc.version(rev)["note"] == "note-b"
+
+    # Case 2: A fails -> retrying A with a different note raises operation_conflict
+    svc.tasks.cancel(op_b["id"])
+    svc.set_note(rev, "")
+    op_c = _run_with_failed_post_commit(lambda: svc.apply(rev, "req-ord-c", note="original"))
+    with pytest.raises(ConfigError) as exc_conflict:
+        svc.apply(rev, "req-ord-c", note="tampered")
+    assert exc_conflict.value.code == "operation_conflict"
+    assert svc.version(rev)["note"] == ""
+    # Original note retry still succeeds
+    assert svc.apply(rev, "req-ord-c", note="original")["id"] == op_c["id"]
+    assert svc.version(rev)["note"] == "original"
+
+    # Case 3: A fails -> newer apply omits note (note=None) -> retrying A cannot backfill stale note
+    svc.tasks.cancel(op_c["id"])
+    svc.set_note(rev, "")
+    op_d = _run_with_failed_post_commit(lambda: svc.apply(rev, "req-ord-d", note="stale-note"))
+    svc.tasks.cancel(op_d["id"])
+    op_e = svc.apply(rev, "req-ord-e", note=None)
+    assert op_e["status"] == "queued"
+    assert svc.apply(rev, "req-ord-d", note="stale-note")["id"] == op_d["id"]
+    assert svc.version(rev)["note"] == ""

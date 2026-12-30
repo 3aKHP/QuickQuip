@@ -155,3 +155,19 @@ def test_chat_archive_diagnostics_merges_cross_process_runtime_status(tmp_path, 
         assert d2["recall_write_failures"] == 1
         assert d2["last_write_error"] == "attempt to write a readonly database"
         assert d2["runtime_pid"] == 42
+
+        # Post-initialization SQLite connect failure must still return HTTP 200 with degraded status
+        import sqlite3
+
+        def _failing_connect():
+            raise sqlite3.OperationalError("unable to open database file")
+
+        monkeypatch.setattr(archive, "_connect", _failing_connect)
+        r3 = client.get("/ops/api/diagnostics/chat-archive")
+        assert r3.status_code == 200
+        d3 = r3.json()
+        assert d3["available"] is False
+        assert d3["write_degraded"] is True
+        assert d3["runtime_status_available"] is True
+        assert d3["write_failures"] == 12
+        assert d3["last_write_error"] == "attempt to write a readonly database"

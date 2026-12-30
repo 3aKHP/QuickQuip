@@ -85,6 +85,7 @@ SharedSudo=0
 ServicesStopped=0
 StorageBackup=""
 RecoveryReady=0
+TightenedDirModes=()
 
 record_transaction() {
     "$Python" "$StateTool" transaction "$Root" "$Id" \
@@ -284,10 +285,12 @@ prepare_runtime_dirs() {
             if [ "$dir_uid" = "$target_uid" ] && [ -n "$dir_mode" ] && (( (8#$dir_mode & 8#022) != 0 )); then
                 if chmod go-w "$dir" 2>/dev/null; then
                     tightened+=("$dir")
+                    TightenedDirModes+=("$dir:$dir_mode")
                 elif [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
                     sudo -n chmod go-w "$dir" \
                         || fail "failed tightening SQLite directory mode on $dir; run: sudo chmod go-w $dir"
                     tightened+=("$dir")
+                    TightenedDirModes+=("$dir:$dir_mode")
                 fi
             fi
         done
@@ -814,6 +817,20 @@ finish() {
                 exit 2
             fi
         fi
+    fi
+    if [ "$Succeeded" = 0 ] && [ "${#TightenedDirModes[@]}" -gt 0 ]; then
+        local entry orig_dir orig_mode
+        for entry in "${TightenedDirModes[@]}"; do
+            orig_mode="${entry##*:}"
+            orig_dir="${entry%:*}"
+            [ -d "$orig_dir" ] && [ ! -L "$orig_dir" ] || continue
+            if ! chmod "$orig_mode" "$orig_dir" 2>/dev/null; then
+                if [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
+                    sudo -n chmod "$orig_mode" "$orig_dir" 2>/dev/null \
+                        || step "cleanup pending: restore mode $orig_mode on $orig_dir"
+                fi
+            fi
+        done
     fi
     if [ "$Succeeded" = 0 ] && [ "$Changed" = 1 ]; then
         step "restoring shared files and previous release: ${Prev:-none}"
