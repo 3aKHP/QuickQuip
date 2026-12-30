@@ -2391,6 +2391,12 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
         assert conflicts == []
         assert merged["providers"][0]["max_concurrency"] == 4
 
+    # Direct ConfigService calls in release layout must also resolve root/skills and reject
+    # the dangling symlink rather than silently checking nonexistent releases/<id>/skills.
+    with pytest.raises(ConfigError) as rel_exc:
+        rel_svc.replace(dangling_only, rel_svc.read()["revision"])
+    assert rel_exc.value.field_path == "settings.skills.catalog_dir"
+
     # 4) S2: failed commit on set_note() and no-op replace() must NOT clear pending reconciliation
     s2_cfg = tmp_path / "s2-commit-cfg"
     s2_data = tmp_path / "s2-commit-data"

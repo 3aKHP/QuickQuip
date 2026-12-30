@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -29,8 +30,6 @@ from quickquip.llm.token_estimate import estimate_tokens
 from quickquip.llm.tools import LLMToolSpec
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from quickquip.llm.skills import LoadedSkill
     from quickquip.llm.tool_registry import ToolRegistry
 

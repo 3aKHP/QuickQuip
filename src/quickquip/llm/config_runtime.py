@@ -179,10 +179,7 @@ class ConfigRuntimeWorker:
         published = service.read("published")
         if published["revision"] != runtime.config.revision:
             current = runtime.config
-            config = self.compiler(
-                published["document"], revision=published["revision"],
-                config_dir=service.config_dir,
-            )
+            config = self._compile(published["document"], revision=published["revision"])
             snapshot = runtime.prepare_configuration(config)
             if schedules is not None:
                 with runtime.configuration_view(snapshot):
@@ -191,6 +188,20 @@ class ConfigRuntimeWorker:
             if snapshot.resources.dirty:
                 with runtime.configuration_view(snapshot):
                     runtime.start_mcp_background()
+
+    def _compile(self, document, *, revision):
+        if self.compiler is compile_document:
+            return self.compiler(
+                document,
+                revision=revision,
+                config_dir=self.service.config_dir,
+                skills_root=getattr(self.service, "skills_root", None),
+            )
+        return self.compiler(
+            document,
+            revision=revision,
+            config_dir=self.service.config_dir,
+        )
 
     def _capture_runtime_component_snapshot(self) -> dict:
         """Capture event-loop-owned runtime & MCP status into an immutable snapshot."""
@@ -289,7 +300,11 @@ class ConfigRuntimeWorker:
             else self._known_surface_bindings(config)
         )
         validate_runtime_configuration(
-            config, document, known_mcp_bindings=bindings, config_dir=self.service.config_dir,
+            config,
+            document,
+            known_mcp_bindings=bindings,
+            config_dir=self.service.config_dir,
+            skills_root=getattr(self.service, "skills_root", None),
         )
         return self._surface_binding_versions(bindings)
 
@@ -561,6 +576,7 @@ class ConfigRuntimeWorker:
                 )
                 await asyncio.to_thread(self._verify, operation)
                 target_doc = target["document"]
+                skills_root = getattr(self.service, "skills_root", None)
                 if (
                     operation["kind"] == "probe"
                     and (operation.get("payload") or {}).get("source") != "draft"
@@ -568,12 +584,10 @@ class ConfigRuntimeWorker:
                     target_doc = sanitize_legacy_published_document(
                         target_doc,
                         config_dir=self.service.config_dir,
+                        skills_root=skills_root,
                         check_skills_filesystem=True,
                     )
-                config = self.compiler(
-                    target_doc, revision=target["revision"],
-                    config_dir=self.service.config_dir,
-                )
+                config = self._compile(target_doc, revision=target["revision"])
                 execution = asyncio.create_task(
                     self._apply(operation, config, target["document"])
                     if operation["kind"] == "apply"

@@ -181,7 +181,9 @@ class ConfigService:
                 document, report = migrate_legacy(legacy)
             else:
                 document = empty_document()
-            document = validate_document(document, config_dir=self.config_dir)
+            document = validate_document(
+                document, config_dir=self.config_dir, skills_root=self.skills_root
+            )
             self.store.create(document, report, str(legacy or ""))
             try:
                 self.execution.create(1, dumps(document), time.time())
@@ -252,7 +254,9 @@ class ConfigService:
         """Save a draft revision. Without an explicit note an unpublished draft keeps its
         note across saves; the first save after publishing starts unlabeled."""
         note = _clean_note(note)
-        document = validate_document(copy.deepcopy(document), config_dir=self.config_dir)
+        document = validate_document(
+            copy.deepcopy(document), config_dir=self.config_dir, skills_root=self.skills_root
+        )
         with self.shared_lock:
             cleared_revision: int | None = None
             same_doc_unchanged = False
@@ -441,9 +445,13 @@ class ConfigService:
             if expected_revision is not None and revision != expected_revision:
                 raise ConfigError("revision_conflict", "Draft changed before operation enqueue")
             if kind == "probe" and source != "draft":
-                sanitize_legacy_published_document(document, config_dir=self.config_dir)
+                sanitize_legacy_published_document(
+                    document, config_dir=self.config_dir, skills_root=self.skills_root
+                )
             else:
-                validate_document(document, config_dir=self.config_dir)
+                validate_document(
+                    document, config_dir=self.config_dir, skills_root=self.skills_root
+                )
             requires_sudo = False
             if kind == "probe":
                 provider = next((p for p in document["providers"]
@@ -863,8 +871,11 @@ class ConfigService:
         )
 
     def validate(self, document=None):
-        return validation_report(self.read()["document"] if document is None else document,
-                                 config_dir=self.config_dir)
+        return validation_report(
+            self.read()["document"] if document is None else document,
+            config_dir=self.config_dir,
+            skills_root=self.skills_root,
+        )
 
     def preview_import(self, document, expected_revision):
         draft = self.read()
@@ -875,8 +886,15 @@ class ConfigService:
                 details={"actual": draft["revision"]},
             )
         upgraded, changes = upgrade_document(document)
-        normalized = validate_document(upgraded, config_dir=self.config_dir)
-        report = validation_report(normalized, draft["document"], config_dir=self.config_dir)
+        normalized = validate_document(
+            upgraded, config_dir=self.config_dir, skills_root=self.skills_root
+        )
+        report = validation_report(
+            normalized,
+            draft["document"],
+            config_dir=self.config_dir,
+            skills_root=self.skills_root,
+        )
         report["warnings"] = [
             {
                 "code": ("tools_upgraded" if change["kind"] in TOOL_UPGRADE_KINDS
@@ -894,8 +912,12 @@ class ConfigService:
         }
 
     def diff(self, source="draft", target="published"):
-        return validation_report(self.read(source)["document"], self.read(target)["document"],
-                                 config_dir=self.config_dir)
+        return validation_report(
+            self.read(source)["document"],
+            self.read(target)["document"],
+            config_dir=self.config_dir,
+            skills_root=self.skills_root,
+        )
 
     def backup(self, destination):
         from quickquip.llm.config_backup import backup

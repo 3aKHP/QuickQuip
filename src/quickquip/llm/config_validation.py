@@ -17,8 +17,8 @@ def document_diff(before, after, path=""):
     return changes
 
 
-def validation_report(document, before=None, *, config_dir=None):
-    normalized = validate_document(document, config_dir=config_dir)
+def validation_report(document, before=None, *, config_dir=None, skills_root=None):
+    normalized = validate_document(document, config_dir=config_dir, skills_root=skills_root)
     prices = {(p["provider_id"], p["model"]) for p in normalized["pricing"]}
     warnings = [
         {
