@@ -700,11 +700,11 @@ print(buf.getvalue().strip())
     assert out_non_0600.startswith("UNKNOWN:")
     assert "db header unreadable" in out_non_0600
 
-    # Astra R5 S1: corrupted known business DB (chat_archive.db) alongside a healthy DB
+    # Astra R5 S1: corrupted known business DB (chat_archive.db / llm.db) alongside a healthy DB
     # must return UNKNOWN instead of silently skipping it and returning OK.
     corrupt_remote = tmp_path / "remote_corrupt_archive"
     corrupt_data = corrupt_remote / "data"
-    _create_sqlite_db(corrupt_data / "llm_data.db", wal=True)
+    _create_sqlite_db(corrupt_data / "llm.db", wal=True)
     (corrupt_data / "chat_archive.db").write_bytes(b"corrupted header bytes")
     corrupt_data.chmod(0o755)
     out_corrupt = _run_storage(corrupt_remote)

@@ -161,11 +161,20 @@ except ValueError:
 SQLITE_MAGIC = b"SQLite format 3\x00"
 KNOWN_BUSINESS_DBS = frozenset(
     {
+        "data/audit.db",
         "data/chat_archive.db",
         "data/config_runtime.db",
-        "data/llm_data.db",
+        "data/daily_summaries.db",
+        "data/game_economy.db",
+        "data/llm.db",
         "data/llm_trace.db",
         "data/llm_usage.db",
+        "data/niuniu.db",
+        "data/offline_messages.db",
+        "data/period_reports.db",
+        "data/quotes.db",
+        "data/tieba/pool.db",
+        "data/web_admin_actions.db",
         "data/web_admin_sessions.db",
         "config/managed/config.db",
     }
