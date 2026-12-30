@@ -150,7 +150,7 @@ export const MODEL_FIELD_LABELS: Record<string, FieldLabel> = {
 /** settings 各 section 的中文名 */
 export const SETTINGS_SECTION_LABELS: Record<string, string> = {
   runtime: '总开关与默认', triggers: '触发与回复', auto_search: '自动搜索', quick_judge: '快速判定',
-  tools: '工具', skills: 'Skill', group_history: '群历史查询', mcp: 'MCP 服务', daily_summary: '每日总结', daily_briefing: '每日播报',
+  tools: '工具', skills: 'Skill', group_history: '群历史查询', stickers: '表情包子系统', mcp: 'MCP 服务', daily_summary: '每日总结', daily_briefing: '每日播报',
   weekly_report: '每周报告', monthly_report: '每月报告', image_preprocessing: '图片预处理',
 }
 
@@ -160,6 +160,10 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
     claude_code_device_id: { label: 'Claude Code 设备标识', hint: '可选的 64 位十六进制 ID；所有 CC 渠道共用。留空使用持久随机身份，可填写已有 CC 的 userID。' },
     gemini_cli_install_id: { label: 'Gemini CLI 安装标识', hint: '可选 UUIDv4；所有 Gemini CLI 渠道共用。留空使用持久随机身份，可填写已有客户端的安装 ID。' },
     enabled: { label: '启用 LLM 功能', hint: '总开关。开启前至少需要一个可用渠道。' },
+    animated_media_collage_enabled: {
+      label: '动图多帧关键帧拼图',
+      hint: '开启后，用户发送的多帧 GIF / 动态 WebP 在送入模型前会采样为 2×2 或 3×3 带角标的关键帧拼图；关闭时退回单帧静态首帧。',
+    },
     group_max_concurrency: { label: '单群并发轮次上限', hint: '范围为 1–16，默认 3。私聊固定为 1。' },
     memory_enabled: { label: '启用记忆', hint: '关闭后不再读写群记忆。' },
     default_provider: { label: '默认渠道', hint: '留空自动使用第一个启用的渠道。' },
@@ -317,6 +321,38 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
     temperature: { label: '温度' },
     prompt: { label: '预处理提示词' },
   },
+  stickers: {
+    enabled: { label: '启用表情包子系统', hint: '总默认开关（出厂关）。开启后可在群设置或 /llm stickers 按群覆盖。' },
+    auto_collect_enabled: { label: '启用旁路自动采集', hint: '仅群聊生效。达到热度门槛的高频表情会由后台低优 VLM 自动筛选并打标入库。' },
+    use_public_pool_default: { label: '默认继承公共表情池', hint: '开启后各会话默认可使用管理员维护的全局公共池（pub: 前缀）。' },
+    capture_scope: { label: '旁路捕获范围', hint: 'emoji_only 仅捕获动画表情与商城表情；all_images 同时覆盖普通群图。' },
+    vlm_provider_id: { label: '后台打标视觉渠道', hint: '留空时依次回退至图片预处理渠道与默认对话渠道，自动跳过非视觉模型。' },
+    vlm_model: { label: '后台打标视觉模型', hint: '留空使用该渠道默认模型；须支持视觉输入。' },
+    vlm_timeout_seconds: { label: '后台打标单次超时', unit: '秒', hint: '建议不超过 28 秒，防止低优后台任务老化抢占主对话。' },
+    auto_min_seen_count: { label: '热度门槛：最少出现次数', unit: '次' },
+    auto_min_unique_senders: { label: '热度门槛：最少独立发送者', unit: '人' },
+    auto_seen_window_seconds: { label: '热度统计滑动窗口', unit: '秒' },
+    auto_group_cooldown_seconds: { label: '单群自动采集冷却', unit: '秒' },
+    auto_group_hourly_limit: { label: '单群每小时采集上限', unit: '张' },
+    auto_group_daily_limit: { label: '单群每日采集上限', unit: '张' },
+    auto_global_daily_limit: { label: '全局每日采集上限', unit: '张' },
+    auto_download_concurrency: { label: '旁路下载并发上限' },
+    auto_tag_concurrency: { label: '旁路打标并发上限' },
+    auto_queue_max: { label: '旁路待处理队列容量' },
+    max_stickers_per_scope: { label: '单域表情库容量上限', unit: '张' },
+    max_public_stickers: { label: '全局公共池容量上限', unit: '张' },
+    negative_ttl_days: { label: '旁路负库屏蔽天数', unit: '天' },
+    max_negative_per_scope: { label: '单域负库容量上限', unit: '条' },
+    envelope_candidate_limit: { label: '每轮候选表情索引上限', unit: '张' },
+    envelope_max_tokens: { label: '信封表情段 token 上限', unit: 'token' },
+    max_inspects_per_turn: { label: '单轮最多检视表情数', unit: '张' },
+    max_sends_per_turn: { label: '单轮最多发送表情数', unit: '张' },
+    send_group_cooldown_seconds: { label: '同会话发表情冷却', unit: '秒' },
+    send_same_sticker_cooldown_seconds: { label: '同一张表情冷却', unit: '秒' },
+    send_group_hourly_limit: { label: '同会话每小时发表情上限', unit: '张' },
+    send_group_daily_limit: { label: '同会话每日发表情上限', unit: '张' },
+    allow_in_passive: { label: '允许被动/定时轮次发表情', hint: '关闭后无聊唤醒、接话等被动轮次禁止主动发表情包。' },
+  },
 }
 
 export const ROUTE_LABELS: Record<string, FieldLabel> = {
@@ -333,6 +369,7 @@ export const MCP_NEGOTIATION_OPTIONS = ['legacy', 'auto', 'modern']
 /** 枚举值的中文显示名（提交仍用后端枚举值） */
 export const ENUM_OPTION_LABELS: Record<string, Record<string, string>> = {
   'tools.enabled_mode': { append: '追加（默认集合之上追加）', replace: '替换（只用列表内工具）' },
+  'stickers.capture_scope': { emoji_only: '仅表情段（动画表情与商城表情）', all_images: '全部群图片（含普通图片）' },
 }
 
 /* ────────────────────────────────────────────────────────────────────────

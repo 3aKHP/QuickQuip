@@ -30,7 +30,7 @@ export const NAV_SECTIONS: NavSection[] = [
   { key: 'overview', label: '总览',     icon: 'LayoutDashboard', description: '运行态、全局入口与核心指标大盘' },
   { key: 'ops',      label: '群聊运营', icon: 'MessagesSquare',  description: '功能群组、群 LLM 覆盖、规则开关与定时消息' },
   { key: 'llm',      label: 'LLM 工坊', icon: 'BrainCircuit',    description: '全局配置、人格与技能、群语境资产与对话记录' },
-  { key: 'content',  label: '内容流',   icon: 'Newspaper',       description: '群聊总结、名言语录、群词云与贴吧帖子池' },
+  { key: 'content',  label: '内容流',   icon: 'Newspaper',       description: '群聊总结、名言语录、群词云、表情包与贴吧帖子池' },
   { key: 'observe',  label: '观测诊断', icon: 'Radar',           description: 'LLM 排障追踪、运行日志与实时监控' },
   { key: 'games',    label: '游戏',     icon: 'Gamepad2',        description: '金币经济、牛牛大作战与群内玩法' },
   { key: 'system',   label: '系统安全', icon: 'ServerCog',       description: '环境变量、底层 TOML 配置与后台审计' },
@@ -61,6 +61,7 @@ export const NAV_ITEMS: NavItem[] = [
   { key: 'summary',            path: '/summary',            label: '群聊总结',   icon: 'FileText',          section: 'content',  component: () => import('../views/SummaryView.vue') },
   { key: 'quotes',             path: '/quotes',             label: '名言语录',   icon: 'Quote',             section: 'content',  component: () => import('../views/QuotesView.vue') },
   { key: 'wordcloud',          path: '/wordcloud',          label: '群词云',     icon: 'Cloud',             section: 'content',  component: () => import('../views/WordcloudView.vue') },
+  { key: 'stickers',           path: '/stickers',           label: '表情包',     icon: 'Smile',             section: 'content',  component: () => import('../views/StickersView.vue') },
   { key: 'tieba',              path: '/tieba',              label: '贴吧帖子',   icon: 'BookOpen',          section: 'content',  component: () => import('../views/TiebaView.vue') },
 
   // 观测诊断

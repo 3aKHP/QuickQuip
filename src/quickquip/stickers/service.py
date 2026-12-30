@@ -298,6 +298,7 @@ class StickerService:
         use_public_pool: bool = True,
         config: StickersConfig | None = None,
         status: StickerStatus = "active",
+        pinned: bool = False,
         allow_truncated_animated: bool = False,
         now: float | None = None,
     ) -> CollectOutcome:
@@ -469,6 +470,7 @@ class StickerService:
                 owner_user_id=norm_owner_id,
                 owner_role=norm_owner_role,
                 media_key=media_key,
+                pinned=pinned,
                 allow_auto_disambiguate=True,
                 max_scope_capacity=capacity,
                 evict_auto_lru=(source_kind == "auto"),

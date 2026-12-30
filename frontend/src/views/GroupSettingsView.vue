@@ -198,6 +198,42 @@
                     <option :value="false">关</option>
                   </select>
                 </div>
+                <div class="field" :class="{ 'field--overridden': draftTriState.stickers_enabled !== null }">
+                  <label>
+                    表情包功能
+                    <span v-if="draftTriState.stickers_enabled !== null" class="override-badge">已覆盖</span>
+                    <UiInfoTip text="开启后该会话可由主模型在回复时检索、检视、发送与显式收藏表情包，等效 /llm stickers on|off|reset；全局默认在 LLM 配置 的表情包面板中设置。" />
+                  </label>
+                  <select v-model="draftTriState.stickers_enabled">
+                    <option :value="null">跟随默认（{{ defaultHint('stickers_enabled') }}）</option>
+                    <option :value="true">开</option>
+                    <option :value="false">关</option>
+                  </select>
+                </div>
+                <div v-if="!selectedIsPrivate" class="field" :class="{ 'field--overridden': draftTriState.stickers_auto_collect_enabled !== null }">
+                  <label>
+                    表情包自动采集
+                    <span v-if="draftTriState.stickers_auto_collect_enabled !== null" class="override-badge">已覆盖</span>
+                    <UiInfoTip text="仅群聊可用（等效 /llm stickers auto on|off|reset）。开启后旁路会按热度门槛筛选群内高频表情并由低优 VLM 自动打标入库。" />
+                  </label>
+                  <select v-model="draftTriState.stickers_auto_collect_enabled">
+                    <option :value="null">跟随默认（{{ defaultHint('stickers_auto_collect_enabled') }}）</option>
+                    <option :value="true">开</option>
+                    <option :value="false">关</option>
+                  </select>
+                </div>
+                <div class="field" :class="{ 'field--overridden': draftTriState.stickers_use_public_pool !== null }">
+                  <label>
+                    表情包公共池继承
+                    <span v-if="draftTriState.stickers_use_public_pool !== null" class="override-badge">已覆盖</span>
+                    <UiInfoTip text="控制该会话是否能使用管理员维护的全局公共表情池（pub: 前缀），等效 /llm stickers public on|off|reset。" />
+                  </label>
+                  <select v-model="draftTriState.stickers_use_public_pool">
+                    <option :value="null">跟随默认（{{ defaultHint('stickers_use_public_pool') }}）</option>
+                    <option :value="true">开</option>
+                    <option :value="false">关</option>
+                  </select>
+                </div>
                 <div class="field" :class="{ 'field--overridden': draftTriState.agent_delivery_intermediate_enabled !== null }">
                   <label>
                     中间轮发送
@@ -558,6 +594,7 @@ async function onSave() {
     delete diff.enabled
     delete diff.history_enabled
     delete diff.recalled_visible_to_llm
+    delete diff.stickers_auto_collect_enabled
   }
   if (!Object.keys(diff).length) return
   saving.value = true

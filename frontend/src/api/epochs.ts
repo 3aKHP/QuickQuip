@@ -104,6 +104,7 @@ export const ENVELOPE_SEGMENTS: ReadonlyArray<{ key: string; name: string }> = [
   { key: 'memories', name: '持久记忆' },
   { key: 'vocab', name: '词表命中' },
   { key: 'lore', name: '角色百科' },
+  { key: 'stickers', name: '表情包' },
   { key: 'tools', name: '工具公告' },
 ]
 

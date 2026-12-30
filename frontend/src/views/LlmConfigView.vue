@@ -242,6 +242,7 @@
               </div>
             </UiCard>
             <SettingsGroup v-show="activeSubTab === 'all' || activeSubTab === 'skills'" :blocks="SETTINGS_BLOCKS.skills" />
+            <StickersConfigPanel v-show="activeSubTab === 'all' || activeSubTab === 'stickers'" />
           </template>
           <template v-else-if="section === 'reports'">
             <RoutesPanel />
@@ -309,6 +310,7 @@ import SettingsGroup, { type SettingsBlock } from '../components/llm-config/Sett
 import EpochPanel from '../components/llm-config/EpochPanel.vue'
 import McpPanel from '../components/llm-config/McpPanel.vue'
 import CapabilityPacksPanel from '../components/llm-config/CapabilityPacksPanel.vue'
+import StickersConfigPanel from '../components/llm-config/StickersConfigPanel.vue'
 import ReportsPanel from '../components/llm-config/ReportsPanel.vue'
 import PublishPanel from '../components/llm-config/PublishPanel.vue'
 import ExchangePanel from '../components/llm-config/ExchangePanel.vue'
@@ -352,6 +354,7 @@ const SECTION_ALIASES: Record<string, { section: string; subTab?: string }> = {
   packs: { section: 'tools', subTab: 'packs' },
   capability_packs: { section: 'tools', subTab: 'packs' },
   skills: { section: 'tools', subTab: 'skills' },
+  stickers: { section: 'tools', subTab: 'stickers' },
   group_history: { section: 'tools', subTab: 'tools' },
   routes: { section: 'reports' },
   exchange: { section: 'publish', subTab: 'exchange' },
@@ -379,6 +382,7 @@ const SUB_TABS: Record<string, { key: string; label: string }[]> = {
     { key: 'packs', label: '能力包' },
     { key: 'tools', label: '工具与搜索' },
     { key: 'skills', label: 'Skill 运行时' },
+    { key: 'stickers', label: '表情包' },
     { key: 'all', label: '全部视图' },
   ],
   publish: [
@@ -423,6 +427,7 @@ const SIDEBAR_WORKSHOP_LINKS = [
   { label: '群 LLM 覆盖', path: '/group-settings', icon: 'SlidersHorizontal', desc: '按群开关 LLM、切换模型与人格' },
   { label: '人格管理', path: '/personas', icon: 'Drama', desc: '编辑 config/personas/*.toml 角色设定' },
   { label: 'Skill 仓库', path: '/skills', icon: 'Sparkles', desc: '在线编辑 skills/ 目录下的技能文档与脚本' },
+  { label: '表情包管理', path: '/stickers', icon: 'Smile', desc: '管理公共与各群表情包库、上传与负库清理' },
   { label: '身份与词表', path: '/llm-about', icon: 'BookUser', desc: '编辑群友身份与群内黑话 YAML' },
   { label: '长期记忆', path: '/memory', icon: 'Brain', desc: '按群查看与编辑长期记忆条目' },
   { label: '纪元看板', path: '/epochs', icon: 'Hourglass', desc: '查看各群上下文压缩水位与锚点时间轴' },
@@ -531,7 +536,7 @@ const currentSubTabs = computed(() => SUB_TABS[section.value] || [])
 
 const SETTINGS_BLOCKS: Record<string, SettingsBlock[]> = {
   conversation: [
-    { title: '总开关与全局默认', section: 'runtime', fields: ['enabled', 'memory_enabled', 'default_provider', 'default_persona', 'client_cluster', 'claude_code_device_id', 'gemini_cli_install_id'], tip: 'LLM 功能总开关；默认渠道留空时自动使用第一个启用的渠道。' },
+    { title: '总开关与全局默认', section: 'runtime', fields: ['enabled', 'memory_enabled', 'animated_media_collage_enabled', 'default_provider', 'default_persona', 'client_cluster', 'claude_code_device_id', 'gemini_cli_install_id'], tip: 'LLM 功能总开关；默认渠道留空时自动使用第一个启用的渠道。' },
     { title: '群聊触发规则', section: 'triggers' },
     { title: '回复拆分与发送节奏', section: 'runtime', fields: ['group_max_concurrency', 'max_prompt_chars', 'reply_split_threshold_chars', 'reply_chunk_max_chars', 'reply_send_interval_ms', 'reply_max_chunks_per_loop', 'mention_cooldown_seconds'] },
     { title: '全局失败重试策略', section: 'runtime', fields: ['retry_max_attempts', 'retry_base_delay', 'retry_jitter'], tip: '这是全局默认；渠道与模型可以在各自的「参数覆盖」里单独覆盖。' },
