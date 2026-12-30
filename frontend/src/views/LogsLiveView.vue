@@ -77,6 +77,9 @@ import UiEmpty from '../components/ui/UiEmpty.vue'
 import UiInfoTip from '../components/ui/UiInfoTip.vue'
 import { notifyUnauthorized } from '../api'
 import { buildLogDownloadUrl, buildLogStreamUrl, fetchLogIndex } from '../api/logs'
+import { getAuthSessionEpoch, onSessionReplaced, useAuth } from '../composables/useAuth'
+
+const { authenticated } = useAuth()
 
 type LevelKey = 'all' | 'error' | 'warning' | 'success' | 'info'
 interface LogLine { id: number; text: string; cls: string; level: LevelKey }
@@ -105,6 +108,7 @@ const lines = ref<LogLine[]>([])
 const logEl = ref<HTMLElement | null>(null)
 let source: EventSource | null = null
 let disposed = false
+let unsubscribeSessionReplaced: (() => void) | null = null
 let nextId = 0
 let rafId: number | null = null
 let fallbackTimerId: number | null = null
@@ -261,37 +265,58 @@ function flushPending() {
 }
 
 function connect() {
-  if (disposed) return
+  if (disposed || !authenticated.value) return
   source?.close()
-  source = new EventSource(buildLogStreamUrl(MAX_PENDING_LINES))
-  source.onopen = () => {
+  const streamSessionEpoch = getAuthSessionEpoch()
+  const currentSource = new EventSource(buildLogStreamUrl(MAX_PENDING_LINES))
+  source = currentSource
+  currentSource.onopen = () => {
+    if (disposed || source !== currentSource || getAuthSessionEpoch() !== streamSessionEpoch) return
     connected.value = true
   }
-  source.onerror = () => {
+  currentSource.onerror = () => {
+    if (disposed || source !== currentSource || getAuthSessionEpoch() !== streamSessionEpoch) return
     connected.value = false
   }
-  source.addEventListener('session_expired', () => {
-    connected.value = false
-    source?.close()
-    source = null
-    notifyUnauthorized()
+  currentSource.addEventListener('session_expired', () => {
+    if (source === currentSource) {
+      connected.value = false
+      source.close()
+      source = null
+    }
+    if (!disposed && getAuthSessionEpoch() === streamSessionEpoch) {
+      notifyUnauthorized()
+    }
   })
-  source.addEventListener('file', (event: MessageEvent) => {
+  currentSource.addEventListener('file', (event: MessageEvent) => {
+    if (disposed || source !== currentSource || getAuthSessionEpoch() !== streamSessionEpoch) return
     if (event.data) currentFile.value = String(event.data)
   })
-  source.onmessage = (event) => {
+  currentSource.onmessage = (event) => {
+    if (disposed || source !== currentSource || getAuthSessionEpoch() !== streamSessionEpoch) return
     if (!event.data) return
     enqueueLine(event.data)
   }
 }
 
 onMounted(async () => {
+  unsubscribeSessionReplaced = onSessionReplaced(() => {
+    if (disposed) return
+    source?.close()
+    source = null
+    connected.value = false
+    if (authenticated.value) {
+      connect()
+    }
+  })
   await loadCurrent()
   if (!disposed) connect()
 })
 
 onBeforeUnmount(() => {
   disposed = true
+  unsubscribeSessionReplaced?.()
+  unsubscribeSessionReplaced = null
   source?.close()
   source = null
   cancelScheduledFlush()

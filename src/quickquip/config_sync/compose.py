@@ -33,14 +33,15 @@ def _validate_pythonpath_entries(raw_pythonpath) -> list[str]:
         return []
     if not isinstance(raw_pythonpath, str):
         raise ConfigError("invalid_compose", "helper_pythonpath must be a string")
-    if any(ch in raw_pythonpath for ch in _CONTROL_CHARS):
-        raise ConfigError("invalid_compose", "helper_pythonpath contains control chars")
+    if not raw_pythonpath or any(ch in raw_pythonpath for ch in _CONTROL_CHARS):
+        raise ConfigError("invalid_compose", "helper_pythonpath must be non-empty without controls")
     entries: list[str] = []
     for part in raw_pythonpath.split(":"):
-        stripped = part.strip()
-        if not stripped:
-            continue
-        norm = PurePosixPath(posixpath.normpath(stripped))
+        if not part or part != part.strip():
+            raise ConfigError(
+                "invalid_compose", "helper_pythonpath must not contain empty or padded entries"
+            )
+        norm = PurePosixPath(posixpath.normpath(part))
         if not norm.is_absolute() or str(norm) == "/":
             raise ConfigError("invalid_compose", "helper_pythonpath entries must be absolute paths")
         entries.append(str(norm))

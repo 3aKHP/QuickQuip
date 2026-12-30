@@ -26,6 +26,7 @@ const sudoModalRetryAfter = ref<number | null>(null)
 let activeFlight: SudoFlight | null = null
 let submitSeq = 0
 let detachSessionReplaced: (() => void) | null = null
+let detachSudoRevoked: (() => void) | null = null
 
 function settleFlight(flight: SudoFlight | null, elevated: boolean): void {
   if (!flight || activeFlight !== flight) return
@@ -126,6 +127,7 @@ export async function submitSudoCode(rawCode: string): Promise<boolean> {
     authenticated,
     stepUp,
     getAuthSessionEpoch,
+    getSudoRevocationEpoch,
     getActiveSessionRef,
     applyAuthState,
     notifySudoGranted,
@@ -134,6 +136,7 @@ export async function submitSudoCode(rawCode: string): Promise<boolean> {
   } = useAuth()
   const targetFlight = activeFlight
   const sessionEpoch = getAuthSessionEpoch()
+  const startRevocationEpoch = getSudoRevocationEpoch()
   const startSessionRef = getActiveSessionRef()
   const seq = ++submitSeq
 
@@ -144,6 +147,13 @@ export async function submitSudoCode(rawCode: string): Promise<boolean> {
   try {
     const state = await elevateSudo(code)
     if (!authenticated.value || sessionEpoch !== getAuthSessionEpoch()) {
+      return false
+    }
+    if (startRevocationEpoch !== getSudoRevocationEpoch()) {
+      // Sudo was revoked (e.g. in another tab) while this elevation was in flight:
+      // discard the delayed elevation response and reconcile with /auth/me.
+      settleFlight(targetFlight, false)
+      void refreshAuthState({ force: true })
       return false
     }
     const incomingRef = typeof state?.session_ref === 'string' && state.session_ref
@@ -206,9 +216,15 @@ export async function submitSudoCode(rawCode: string): Promise<boolean> {
       return disabledNow
     }
     if (errCode === 'step_up_unavailable' || err.status === 503) {
-      markStepUpUnavailable()
-      settleFlight(targetFlight, false)
-      toast('TOTP 凭据状态异常，请在宿主机执行 qqtotp status 检查修复。', 'error')
+      const stepUpFromError = extractStepUpFromError(err.data)
+      if (stepUpFromError?.state === 'unavailable') {
+        markStepUpUnavailable()
+        settleFlight(targetFlight, false)
+        toast('TOTP 凭据状态异常，请在宿主机执行 qqtotp status 检查修复。', 'error')
+        return false
+      }
+      sudoModalError.value = err.data?.message || err.data?.detail || '认证存储暂时繁忙，请稍后重试。'
+      void refreshAuthState({ force: true })
       return false
     }
     sudoModalError.value = err.data?.message || err.data?.detail || err.message || '验证失败，请重试。'
@@ -240,12 +256,19 @@ export function attachSudoHandlers(): void {
     getSudoGrantEpoch,
     getRequestGuardEpochs,
     onSessionReplaced,
+    onSudoRevoked,
+    bumpSensitiveLossEpoch,
+    refreshAuthState,
     applyStepUpStatus,
     markSudoInactive,
     markStepUpUnavailable,
   } = useAuth()
   detachSessionReplaced?.()
   detachSessionReplaced = onSessionReplaced(() => {
+    cancelSudoModal()
+  })
+  detachSudoRevoked?.()
+  detachSudoRevoked = onSudoRevoked(() => {
     cancelSudoModal()
   })
   setSudoEpochGetter(() => getSudoGrantEpoch())
@@ -274,15 +297,25 @@ export function attachSudoHandlers(): void {
     markSudoInactive()
     return ensureSudo(signal)
   })
-  setStepUpUnavailableHandler(() => {
-    markStepUpUnavailable()
-    cancelSudoModal()
+  setStepUpUnavailableHandler((errorData?: unknown) => {
+    const stepUpFromError = extractStepUpFromError(errorData)
+    if (stepUpFromError?.state === 'unavailable') {
+      markStepUpUnavailable()
+      cancelSudoModal()
+      return
+    }
+    // Transient session-store failure (no explicit step_up=unavailable): prevent stale
+    // sensitive cache writes and reconcile authoritatively with /auth/me.
+    bumpSensitiveLossEpoch()
+    void refreshAuthState({ force: true })
   })
 }
 
 export function detachSudoHandlers(): void {
   detachSessionReplaced?.()
   detachSessionReplaced = null
+  detachSudoRevoked?.()
+  detachSudoRevoked = null
   setRequestGuardEpochsGetter(null)
   setSudoEpochGetter(null)
   setSudoLostHandler(null)

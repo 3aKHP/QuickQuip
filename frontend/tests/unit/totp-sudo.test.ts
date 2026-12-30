@@ -12,6 +12,7 @@ import StatusBar from '@/components/layout/StatusBar.vue'
 import EnvironmentView from '@/views/EnvironmentView.vue'
 import DiagSampleCard from '@/components/diagnostics/DiagSampleCard.vue'
 import LogsTraceView from '@/views/LogsTraceView.vue'
+import LogsLiveView from '@/views/LogsLiveView.vue'
 
 vi.mock('vue-router', () => ({
   onBeforeRouteLeave: vi.fn(),
@@ -1044,9 +1045,241 @@ describe('Aggregation hardening regressions (B7, B8, S3, S4, S5, S13, S15)', () 
     expect(auth.sudo.value.active).toBe(true)
     expect(auth.stepUp.value.state).toBe('enabled')
 
-    releaseOld503(fakeResponse(503, { code: 'step_up_unavailable', detail: 'stale error' }))
+    releaseOld503(fakeResponse(503, {
+      code: 'step_up_unavailable',
+      detail: 'stale error',
+      step_up: { state: 'unavailable', enabled: false, methods: [] },
+    }))
     await slow503.catch(() => {})
     expect(auth.sudo.value.active).toBe(true)
     expect(auth.stepUp.value.state).toBe('enabled')
+  })
+
+  it('R3-S3: transient 503 during sudo revoke keeps countdown active, blocks stale sensitive 2xx, and reconciles', async () => {
+    auth.applyAuthState({
+      authenticated: true,
+      session_ref: 'session-ref-s3aaaaaaaaaa',
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 3600, method: 'totp', ttl_seconds: 7200 },
+    })
+    sudoCtrl.attachSudoHandlers()
+
+    let releasePendingDetail!: (res: Response) => void
+    let meCalls = 0
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.includes('/api/logs/trace/calls/c-s3')) {
+        return new Promise<Response>((resolve) => { releasePendingDetail = resolve })
+      }
+      if (url.endsWith('/api/auth/sudo/revoke')) {
+        return fakeResponse(503, {
+          code: 'step_up_unavailable',
+          detail: 'Session store temporarily unavailable; please retry',
+        })
+      }
+      if (url.endsWith('/api/auth/me')) {
+        meCalls += 1
+        return fakeResponse(200, {
+          authenticated: true,
+          session_ref: 'session-ref-s3aaaaaaaaaa',
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+          sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 3590, method: 'totp', ttl_seconds: 7200 },
+        })
+      }
+      return fakeResponse(200, {})
+    })
+
+    const pendingDetail = fetchTraceCall('c-s3')
+    await auth.handleRevokeSudo()
+    await flushPromises()
+
+    // Local Sudo countdown & stepUp stay intact (not turned into unavailable) and /auth/me reconciled
+    expect(auth.sudo.value.active).toBe(true)
+    expect(auth.stepUp.value.state).toBe('enabled')
+    expect(meCalls).toBeGreaterThanOrEqual(1)
+
+    // In-flight sensitive 2xx response from before transient failure is rejected
+    releasePendingDetail(fakeResponse(200, { call_id: 'c-s3', request_text: 'secret' }))
+    const err = await pendingDetail.catch((e: unknown) => e) as { status: number; code?: string }
+    expect(err.status).toBe(403)
+    expect(err.code).toBe('sudo_authorization_invalidated')
+
+    // Transient 503 when sudo.active is false or during submitSudoCode keeps stepUp enabled
+    auth.markSudoInactive()
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/auth/sudo')) {
+        return fakeResponse(503, {
+          code: 'step_up_unavailable',
+          detail: 'Authentication storage temporarily busy, please retry',
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+        })
+      }
+      if (url.endsWith('/api/auth/me')) {
+        return fakeResponse(200, {
+          authenticated: true,
+          session_ref: 'session-ref-s3aaaaaaaaaa',
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+          sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+        })
+      }
+      return fakeResponse(503, {
+        code: 'step_up_unavailable',
+        detail: 'Session store temporarily unavailable; please retry',
+      })
+    })
+    await request('/api/any-protected').catch(() => {})
+    await flushPromises()
+    expect(auth.stepUp.value.state).toBe('enabled')
+
+    const modalP = sudoCtrl.openSudoModal()
+    expect(await sudoCtrl.submitSudoCode('123456')).toBe(false)
+    expect(auth.stepUp.value.state).toBe('enabled')
+    expect(sudoCtrl.sudoModalOpen.value).toBe(true)
+    expect(sudoCtrl.sudoModalError.value).toContain('busy')
+    sudoCtrl.cancelSudoModal()
+    expect(await modalP).toBe(false)
+  })
+
+  it('R3-S4: cross-tab sudo_revoked cancels open modal and discards delayed elevation response', async () => {
+    auth.attachUnauthorizedHandler()
+    sudoCtrl.attachSudoHandlers()
+    auth.applyAuthState({
+      authenticated: true,
+      session_ref: 'session-ref-s4aaaaaaaaaa',
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+    })
+
+    let releaseDelayedElevate!: (res: Response) => void
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/auth/sudo')) {
+        return new Promise<Response>((resolve) => { releaseDelayedElevate = resolve })
+      }
+      if (url.endsWith('/api/auth/me')) {
+        return fakeResponse(200, {
+          authenticated: true,
+          session_ref: 'session-ref-s4aaaaaaaaaa',
+          step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+          sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+        })
+      }
+      return fakeResponse(200, {})
+    })
+
+    const modalPromise = sudoCtrl.openSudoModal()
+    const submitPromise = sudoCtrl.submitSudoCode('123456')
+
+    // Tab 2 revokes Sudo before Tab 1's elevateSudo HTTP response returns
+    window.dispatchEvent(new StorageEvent('storage', {
+      key: 'quickquip_web_auth_sync_v1',
+      newValue: JSON.stringify({
+        event: 'sudo_revoked',
+        sessionRef: 'session-ref-s4aaaaaaaaaa',
+        ts: Date.now(),
+        nonce: 'rev1',
+      }),
+    }))
+
+    expect(await modalPromise).toBe(false)
+    expect(sudoCtrl.sudoModalOpen.value).toBe(false)
+
+    // Delayed elevation response arrives: must NOT restore active Sudo badge
+    releaseDelayedElevate(fakeResponse(200, {
+      ok: true,
+      authenticated: true,
+      session_ref: 'session-ref-s4aaaaaaaaaa',
+      step_up: { state: 'enabled', enabled: true, methods: ['totp'] },
+      sudo: { active: true, expires_at: '2026-12-30T12:00:00+00:00', remaining_seconds: 7200, method: 'totp', ttl_seconds: 7200 },
+    }))
+    expect(await submitPromise).toBe(false)
+    await flushPromises()
+    expect(auth.sudo.value.active).toBe(false)
+  })
+
+  it('R3-S5: old SSE EventSource session_expired cannot log out a replacement session', async () => {
+    auth.attachUnauthorizedHandler()
+    auth.applyAuthState({
+      authenticated: true,
+      session_ref: 'session-ref-s5aaaaaaaaaa',
+      step_up: { state: 'uninitialized', enabled: false, methods: [] },
+      sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+    })
+
+    class FakeEventSource {
+      static instances: FakeEventSource[] = []
+      url: string
+      closed = false
+      onopen: (() => void) | null = null
+      onerror: (() => void) | null = null
+      onmessage: ((ev: MessageEvent) => void) | null = null
+      private listeners = new Map<string, Array<(ev: MessageEvent) => void>>()
+
+      constructor(url: string) {
+        this.url = url
+        FakeEventSource.instances.push(this)
+      }
+
+      addEventListener(type: string, fn: (ev: MessageEvent) => void) {
+        const list = this.listeners.get(type) || []
+        list.push(fn)
+        this.listeners.set(type, list)
+      }
+
+      emit(type: string, data = '') {
+        for (const fn of this.listeners.get(type) || []) {
+          fn({ data } as MessageEvent)
+        }
+      }
+
+      close() {
+        this.closed = true
+      }
+    }
+
+    vi.stubGlobal('EventSource', FakeEventSource)
+    fetchMock.mockResolvedValue(fakeResponse(200, {
+      calls: [],
+      next_before_id: null,
+      total_count: 0,
+      storage_bytes: 0,
+      active: false,
+      flag_file: '',
+      current_file: 'quickquip.log',
+      files: [],
+    }))
+
+    const traceWrapper = mount(LogsTraceView)
+    const liveWrapper = mount(LogsLiveView)
+    await flushPromises()
+
+    expect(FakeEventSource.instances.length).toBeGreaterThanOrEqual(2)
+    const oldSources = [...FakeEventSource.instances]
+
+    // Adopt replacement session B (simulating cross-tab login)
+    auth.applyAuthState({
+      authenticated: true,
+      session_ref: 'session-ref-s5bbbbbbbbbb',
+      step_up: { state: 'uninitialized', enabled: false, methods: [] },
+      sudo: { active: false, expires_at: null, remaining_seconds: 0, method: null, ttl_seconds: 7200 },
+    })
+    await flushPromises()
+
+    // Old EventSources were closed and new ones connected
+    for (const src of oldSources) {
+      expect(src.closed).toBe(true)
+    }
+    expect(FakeEventSource.instances.length).toBeGreaterThan(oldSources.length)
+
+    // Firing session_expired on the obsolete EventSources must NOT log out Session B
+    for (const src of oldSources) {
+      src.emit('session_expired')
+    }
+    expect(auth.authenticated.value).toBe(true)
+    expect(auth.getActiveSessionRef()).toBe('session-ref-s5bbbbbbbbbb')
+
+    traceWrapper.unmount()
+    liveWrapper.unmount()
   })
 })

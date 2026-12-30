@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 from functools import wraps
 import json
+import logging
+import sqlite3
 import time
 import uuid
 from functools import lru_cache
@@ -53,6 +55,7 @@ class AuthorizationContext:
 
 DEFAULT_CONFIG_DB = PATHS.configuration
 MAX_NOTE_LENGTH = 120
+logger = logging.getLogger(__name__)
 
 
 def _clean_note(note):
@@ -302,6 +305,19 @@ class ConfigService:
 
         return self.update(expected_revision, transform, auth_ctx=auth_ctx)
 
+    def _try_set_note(self, revision: int, note: str) -> None:
+        """Best-effort post-commit revision note persistence (never fails a committed enqueue)."""
+        try:
+            with self.store.connect(write=True) as conn:
+                if _version(conn, revision)["note"] != note:
+                    _set_note(conn, revision, note)
+        except (ConfigError, sqlite3.Error) as exc:
+            logger.warning(
+                "Post-commit revision note update skipped for revision %s: %s",
+                revision,
+                exc,
+            )
+
     @configuration_mutation
     def _enqueue(
         self,
@@ -331,6 +347,8 @@ class ConfigService:
                     raise ConfigError(
                         "operation_conflict", "Request ID belongs to another operation"
                     )
+                if note is not None:
+                    self._try_set_note(existing["target_revision"], note)
                 return self.tasks.get(existing["id"])
             target = self.read(source)
             revision, document = target["revision"], target["document"]
@@ -420,8 +438,7 @@ class ConfigService:
                     (identifier, request_id, kind, revision, dumps(payload), now, now),
                 )
             if note is not None:
-                with self.store.connect(write=True) as conn:
-                    _set_note(conn, revision, note)
+                self._try_set_note(revision, note)
             return self.tasks.get(identifier)
 
     def read_execution(self, revision):

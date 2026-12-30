@@ -107,7 +107,7 @@ def get_config(key: str):
 @router.put("/config/{key}")
 def put_config(key: str, body: ConfigBody, request: Request):
     if key == "generation":
-        auth.ensure_sudo_or_raise(request)
+        auth.ensure_sudo_or_raise(request, fresh=True)
     path = _resolve(key)
     try:
         parsed_toml = tomllib.loads(body.content)

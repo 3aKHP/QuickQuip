@@ -617,7 +617,7 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
 
     expires_at = min(now + _session_ttl(), absolute_deadline)
     try:
-        store.touch_session(
+        touched = store.touch_session(
             session_id,
             expires_at=_format_dt(expires_at),
             min_interval_seconds=60.0,
@@ -630,6 +630,10 @@ def _load_fresh_session(request: Request, response: Response) -> tuple[dict[str,
             "step_up_unavailable",
             "Session store temporarily unavailable; please retry",
         ) from None
+    if not touched:
+        raise WebAdminAuthError(
+            401, "unauthorized", "session invalid, please login again"
+        )
     _set_session_cookie(
         response,
         request,
@@ -743,8 +747,15 @@ def ensure_sudo_or_raise(
 def is_request_sudo_active(request: Request) -> bool:
     """Return True if step-up is inactive (compat) or current session holds valid Sudo.
 
-    Raises WebAdminAuthError(503) if step-up credentials are in the unavailable state.
+    Revalidates the live session from SQLite when a real admin_session_id is bound.
+    Raises WebAdminAuthError(401) if the live session was deleted/expired, or
+    WebAdminAuthError(503) if step-up credentials or session store are unavailable.
     """
+    raw_session_id = getattr(request.state, "admin_session_id", None)
+    active_session: dict[str, Any] | None = None
+    expires_at: datetime | None = getattr(request.state, "admin_session_expires_at", None)
+    if isinstance(raw_session_id, str) and raw_session_id:
+        active_session, expires_at = _reload_live_session_for_sudo(request)
     status = get_step_up_status()
     if status.state in {"uninitialized", "disabled"}:
         return True
@@ -761,10 +772,10 @@ def is_request_sudo_active(request: Request) -> bool:
             "Step-up authentication credentials are unavailable; check host configuration",
             step_up=status.to_public_dict(),
         )
-    active_session = getattr(request.state, "admin_session", None)
     if active_session is None:
+        active_session = getattr(request.state, "admin_session", None)
+    if not isinstance(active_session, dict):
         return False
-    expires_at = getattr(request.state, "admin_session_expires_at", None)
     sudo_state = evaluate_session_sudo(
         active_session,
         status=status,
@@ -776,7 +787,7 @@ def is_request_sudo_active(request: Request) -> bool:
 
 def require_sudo_session(request: Request) -> None:
     """Route-level Sudo guard (stacked inside router-level protected_dependencies)."""
-    ensure_sudo_or_raise(request)
+    ensure_sudo_or_raise(request, fresh=True)
 
 
 def web_authorization_context(request: Request) -> Any:
