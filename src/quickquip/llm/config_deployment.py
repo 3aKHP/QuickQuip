@@ -202,6 +202,7 @@ def publish_offline(
                 environment=values,
                 config_dir=service.config_dir,
                 skills_root=skills_root,
+                enforce_surface_budget=not allow_legacy_published,
             )
             service.validate_group_overrides(preflight_document)
         stopped.verify(root, "bot")

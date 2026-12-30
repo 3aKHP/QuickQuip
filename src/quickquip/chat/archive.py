@@ -165,9 +165,11 @@ class ChatArchive:
             self._init_db()
         except sqlite3.Error as exc:
             logger.error("ChatArchive 数据库初始化失败 (%s)：%s", self.db_path, exc)
-            self._unavailable = True
-            self._last_write_error = str(exc)
-            self._last_write_error_at = _utc_now_iso()
+            with self._status_lock:
+                self._unavailable = True
+                self._last_write_error = str(exc)
+                self._last_write_error_at = _utc_now_iso()
+                self._flush_status_locked(monotonic())
 
     def _build_runtime_status_locked(self) -> dict:
         return {
@@ -260,12 +262,18 @@ class ChatArchive:
         self._retry_init_after = now + 60.0
         try:
             self._init_db()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            with self._status_lock:
+                self._last_write_error = str(exc)
+                self._last_write_error_at = _utc_now_iso()
+                self._flush_status_locked(now)
             return
         logger.info("ChatArchive 数据库恢复可用（此前静默丢弃 %d 条消息）",
                     self._dropped_since_unavailable)
-        self._unavailable = False
-        self._dropped_since_unavailable = 0
+        with self._status_lock:
+            self._unavailable = False
+            self._dropped_since_unavailable = 0
+            self._flush_status_locked(now)
 
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)

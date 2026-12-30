@@ -637,8 +637,10 @@ def test_storage_check_reports_unknown_on_malformed_archive_status_and_handles_p
     )
     py_body = script_text.split(marker, 1)[1].split("\nPY\n", 1)[0]
 
-    def _run_simulated_private_db(parent_mode: int) -> str:
-        sim_remote = tmp_path / f"sim_{parent_mode:o}"
+    def _run_simulated_private_db(
+        parent_mode: int, *, db_mode: int = 0o600, db_uid: int = 10001
+    ) -> str:
+        sim_remote = tmp_path / f"sim_{parent_mode:o}_{db_mode:o}_{db_uid}"
         sim_data = sim_remote / "data"
         _create_sqlite_db(sim_data / "llm_usage.db", wal=True)
         for suffix in ("-wal", "-shm"):
@@ -664,7 +666,7 @@ class _FakeStat:
 def fake_lstat(self):
     st = orig_lstat(self)
     if self == target_db:
-        return _FakeStat(st, mode=stat.S_IFREG | 0o600, uid=10001, gid=10001)
+        return _FakeStat(st, mode=stat.S_IFREG | {db_mode}, uid={db_uid}, gid=10001)
     if self == target_dir:
         return _FakeStat(st, mode=stat.S_IFDIR | {parent_mode}, uid=10001, gid=10001)
     return st
@@ -693,3 +695,18 @@ print(buf.getvalue().strip())
     out_unsafe_dir = _run_simulated_private_db(0o775)
     assert out_unsafe_dir.startswith("UNKNOWN:")
     assert "db header unreadable" in out_unsafe_dir
+    # 0660 DB owned by a different UID (accessible only via GID) must NOT qualify as 0600 private DB
+    out_non_0600 = _run_simulated_private_db(0o755, db_mode=0o660, db_uid=20002)
+    assert out_non_0600.startswith("UNKNOWN:")
+    assert "db header unreadable" in out_non_0600
+
+    # Astra R5 S1: corrupted known business DB (chat_archive.db) alongside a healthy DB
+    # must return UNKNOWN instead of silently skipping it and returning OK.
+    corrupt_remote = tmp_path / "remote_corrupt_archive"
+    corrupt_data = corrupt_remote / "data"
+    _create_sqlite_db(corrupt_data / "llm_data.db", wal=True)
+    (corrupt_data / "chat_archive.db").write_bytes(b"corrupted header bytes")
+    corrupt_data.chmod(0o755)
+    out_corrupt = _run_storage(corrupt_remote)
+    assert out_corrupt.startswith("UNKNOWN:")
+    assert "invalid SQLite header (data/chat_archive.db)" in out_corrupt

@@ -1,8 +1,12 @@
 """Local-only runtime prerequisites, shared by Bot application and deployment planning."""
 
+import logging
+
 from quickquip.common.runtime_environment import get as runtime_env_get
 from quickquip.llm.config_document import resolve_model_provider, environment_references
 from quickquip.llm.config_errors import ConfigError
+
+logger = logging.getLogger(__name__)
 
 
 def validate_runtime_configuration(
@@ -13,17 +17,26 @@ def validate_runtime_configuration(
     known_mcp_bindings=None,
     config_dir=None,
     skills_root=None,
+    enforce_surface_budget: bool = True,
 ):
     if config.load_error:
         raise ConfigError("configuration_failed", "Configuration could not be compiled")
     from quickquip.llm.surface_plan import validate_surface_budget
 
-    validate_surface_budget(
-        config,
-        known_mcp_bindings=known_mcp_bindings,
-        config_dir=config_dir,
-        skills_root=skills_root,
-    )
+    try:
+        validate_surface_budget(
+            config,
+            known_mcp_bindings=known_mcp_bindings,
+            config_dir=config_dir,
+            skills_root=skills_root,
+        )
+    except ConfigError as exc:
+        if enforce_surface_budget or exc.code != "surface_budget_exceeded":
+            raise
+        logger.warning(
+            "已发布配置恢复时主面工具预算超限（%s），将按 Bot 启动兼容模式保留并记录告警",
+            exc.message,
+        )
     required_providers = set()
     required_models = set()
 

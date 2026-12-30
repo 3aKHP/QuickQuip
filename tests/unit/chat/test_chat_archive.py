@@ -247,6 +247,18 @@ def test_readonly_write_failures_exposed_while_reads_still_succeed(tmp_path: Pat
     assert persisted_ok["write_degraded"] is False
     assert persisted_ok["consecutive_write_failures"] == 0
 
+    # Init failure on corrupted DB must immediately flush write_degraded status
+    # without waiting for subsequent messages.
+    corrupt_db = tmp_path / "corrupt_archive.db"
+    corrupt_db.write_bytes(b"not a valid sqlite file")
+    corrupt_status = tmp_path / "corrupt_status.json"
+    bad_archive = ChatArchive(corrupt_db, status_path=corrupt_status)
+    assert bad_archive._unavailable is True
+    persisted_init_fail = read_archive_status_file(corrupt_status)
+    assert persisted_init_fail is not None
+    assert persisted_init_fail["write_degraded"] is True
+    assert persisted_init_fail["last_write_error"]
+
 
 def test_status_file_write_oserror_is_fail_soft(tmp_path: Path, monkeypatch):
     import quickquip.chat.archive as archive_module

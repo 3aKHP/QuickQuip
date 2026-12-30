@@ -159,6 +159,17 @@ except ValueError:
     window_minutes = 15
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
+KNOWN_BUSINESS_DBS = frozenset(
+    {
+        "data/chat_archive.db",
+        "data/config_runtime.db",
+        "data/llm_data.db",
+        "data/llm_trace.db",
+        "data/llm_usage.db",
+        "data/web_admin_sessions.db",
+        "config/managed/config.db",
+    }
+)
 LOG_FILE_RE = re.compile(r"^quickquip_(\d{4})-(\d{2})-(\d{2})\.log$")
 FULL_TS_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)"
@@ -339,6 +350,8 @@ else:
             journal_mode_known = True
             if header is not None:
                 if len(header) < 20 or header[:16] != SQLITE_MAGIC:
+                    if rel(entry) in KNOWN_BUSINESS_DBS:
+                        incomplete_reasons.append(f"invalid SQLite header ({rel(entry)})")
                     continue
                 is_wal = header[18:20] == b"\x02\x02"
             elif has_sidecars:
@@ -349,13 +362,15 @@ else:
             else:
                 parent_mode = stat.S_IMODE(parent_st.st_mode)
                 # Non-root host checks cannot read 0600 app-owned DBs (e.g. llm_trace.db,
-                # llm_usage.db) when sidecars are absent. If the DB is app-accessible and
-                # its parent dir already blocks group/other write, the WAL parent-dir risk
-                # cannot apply even if the DB uses WAL.
+                # llm_usage.db) when sidecars are absent. If the DB is owned by app_uid
+                # with mode 0600, app-accessible, and its parent dir already blocks
+                # group/other write, the WAL parent-dir risk cannot apply even if WAL.
                 nonroot_private_db = (
                     header_errno == errno.EACCES
                     and os.geteuid() != 0
+                    and db_st.st_uid == app_uid
                     and db_st.st_uid != os.geteuid()
+                    and stat.S_IMODE(db_st.st_mode) == 0o600
                     and can_access(db_st, app_uid, app_gid, r=True, w=True)
                     and (app_uid == 0 or (parent_mode & 0o022) == 0)
                 )

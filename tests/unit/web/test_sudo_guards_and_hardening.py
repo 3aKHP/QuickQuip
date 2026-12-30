@@ -2397,6 +2397,77 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
         rel_svc.replace(dangling_only, rel_svc.read()["revision"])
     assert rel_exc.value.field_path == "settings.skills.catalog_dir"
 
+    # 3e) Astra R5 B1: shared skills catalog growth after initial publication must still block
+    #     strict new publication (surface_budget_exceeded) while allowing qqsync recovery of
+    #     the previously accepted snapshot and clearing maintenance.json.
+    (rel_root / "skills" / "dangling").unlink()
+    budget_doc = copy.deepcopy(clean_doc)
+    budget_doc["settings"]["runtime"]["tool_calling_enabled"] = True
+    budget_doc["settings"]["skills"]["enabled"] = True
+    budget_doc["settings"]["skills"]["catalog_dir"] = "skills"
+    budget_doc["settings"]["tools"]["enabled_mode"] = "replace"
+    budget_doc["settings"]["tools"]["max_main_tools"] = 8
+    budget_doc["settings"]["tools"]["enabled"] = [
+        "get_identity",
+        "list_memories",
+        "read_memory",
+        "write_memory",
+        "delete_memory",
+        "activate_skill",
+        "read_skill_resource",
+        "search_skill_resources",
+        "run_skill_script",
+    ]
+    from quickquip.configuration.activity import stopped_service as _stopped_svc
+
+    prep_budget = rel_svc.prepare_deployment(budget_doc, rel_svc.read()["revision"])
+    with _stopped_svc(rel_root, "bot") as stopped_bot:
+        rel_svc.publish_offline(
+            prep_budget["revision"],
+            "seed-budget-ok",
+            stopped_bot,
+            environment={"DEMO_API_KEY": "secret"},
+        )
+    # Now install a valid skill into shared rel_root/skills/ -> 9 tools > max_main_tools=8
+    skill_dir = rel_root / "skills" / "demo-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: Demo skill for budget growth recovery.\n---\nBody.\n",
+        encoding="utf-8",
+    )
+    before_growth = capture.read(rel_inst.layout, "published")
+    new_candidate = copy.deepcopy(budget_doc)
+    new_candidate["style_profiles"]["new_change"] = "updated"
+    prep_new = rel_svc.prepare_deployment(new_candidate, rel_svc.read()["revision"])
+    with _stopped_svc(rel_root, "bot") as stopped_bot:
+        with pytest.raises(ConfigError) as budget_exc:
+            rel_svc.publish_offline(
+                prep_new["revision"],
+                "strict-over-budget",
+                stopped_bot,
+                environment={"DEMO_API_KEY": "secret"},
+            )
+        assert budget_exc.value.code == "surface_budget_exceeded"
+    # Recovery of the previously published snapshot must succeed and clear maintenance.json
+    op_growth = "9" * 32
+    rec_growth = {
+        "id": op_growth,
+        "application": str(rel_inst.layout.application),
+        "phase": "writing",
+        "publish": True,
+        "draft": new_candidate,
+        "before": before_growth,
+        "target": {"files": {}},
+    }
+    rel_inst.save(rec_growth)
+    rel_inst._marker(rec_growth, allow_start=False)
+    assert (
+        rel_inst.restore(op_growth, environment={"DEMO_API_KEY": "secret"})["phase"] == "restored"
+    )
+    assert rel_inst.recovered(op_growth, running=False)["phase"] == "recovered"
+    assert not (rel_root / "data" / "config-sync" / "maintenance.json").exists()
+    assert rel_svc.read("published")["document"] == before_growth["published"]
+
     # 4) S2: failed commit on set_note() and no-op replace() must NOT clear pending reconciliation
     s2_cfg = tmp_path / "s2-commit-cfg"
     s2_data = tmp_path / "s2-commit-data"
