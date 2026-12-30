@@ -295,9 +295,20 @@ prepare_runtime_dirs() {
                 if chmod go-w "$dir" 2>/dev/null; then
                     tightened+=("$dir")
                 elif [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
-                    sudo -n chmod go-w "$dir" \
-                        || fail "failed tightening SQLite directory mode on $dir; run: sudo chmod go-w $dir"
-                    tightened+=("$dir")
+                    if sudo -n chmod go-w "$dir"; then
+                        tightened+=("$dir")
+                    else
+                        unset 'TightenedDirModes[-1]'
+                        if declare -F record_transaction >/dev/null 2>&1; then
+                            record_transaction
+                        fi
+                        fail "failed tightening SQLite directory mode on $dir; run: sudo chmod go-w $dir"
+                    fi
+                else
+                    unset 'TightenedDirModes[-1]'
+                    if declare -F record_transaction >/dev/null 2>&1; then
+                        record_transaction
+                    fi
                 fi
             fi
         done
@@ -827,11 +838,15 @@ finish() {
     fi
     local mode_restored=1
     if [ "$Succeeded" = 0 ] && [ "${#TightenedDirModes[@]}" -gt 0 ]; then
-        local entry orig_dir orig_mode
+        local entry orig_dir orig_mode cur_mode
         for entry in "${TightenedDirModes[@]}"; do
             orig_mode="${entry##*:}"
             orig_dir="${entry%:*}"
             [ -d "$orig_dir" ] && [ ! -L "$orig_dir" ] || continue
+            cur_mode="$(stat -c '%a' "$orig_dir" 2>/dev/null || true)"
+            if [[ "$cur_mode" =~ ^[0-7]{3,4}$ ]] && (( 8#$cur_mode == 8#$orig_mode )); then
+                continue
+            fi
             if ! chmod "$orig_mode" "$orig_dir" 2>/dev/null; then
                 if [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
                     if ! sudo -n chmod "$orig_mode" "$orig_dir" 2>/dev/null; then
@@ -870,12 +885,12 @@ finish() {
             exit 2
         fi
     fi
+    if [ "$Succeeded" = 0 ] && [ "$ServicesStopped" = 1 ] && [ "$Activated" = 0 ] && [ -n "$Prev" ]; then
+        up "$Prev" && health "$Prev" || { step "RECOVERY FAILED: previous services unavailable"; exit 2; }
+    fi
     if [ "$Succeeded" = 0 ] && [ "$Changed" = 0 ] && [ "$mode_restored" = 0 ]; then
         step "RECOVERY FAILED: could not restore pre-existing directory permissions; preserve $Incoming"
         exit 2
-    fi
-    if [ "$Succeeded" = 0 ] && [ "$ServicesStopped" = 1 ] && [ "$Activated" = 0 ] && [ -n "$Prev" ]; then
-        up "$Prev" && health "$Prev" || { step "RECOVERY FAILED: previous services unavailable"; exit 2; }
     fi
     if [ "$Succeeded" = 0 ] && [ -n "$SyncOperation" ] && [ -n "$Prev" ]; then
         sync_rpc "$Prev" recovery-verified --operation "$SyncOperation" || { step "CONFIG RECOVERY UNVERIFIED"; exit 2; }

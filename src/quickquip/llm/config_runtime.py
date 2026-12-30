@@ -566,7 +566,9 @@ class ConfigRuntimeWorker:
                     and (operation.get("payload") or {}).get("source") != "draft"
                 ):
                     target_doc = sanitize_legacy_published_document(
-                        target_doc, config_dir=self.service.config_dir
+                        target_doc,
+                        config_dir=self.service.config_dir,
+                        check_skills_filesystem=True,
                     )
                 config = self.compiler(
                     target_doc, revision=target["revision"],

@@ -32,6 +32,8 @@ def _same_document(left, right, *, config_dir=None, allow_legacy: bool = False) 
         right_doc = deepcopy(right)
         restore_runtime_defaults(left_doc)
         restore_runtime_defaults(right_doc)
+        if same(left_doc, right_doc):
+            return True
         validator = sanitize_legacy_published_document if allow_legacy else validate_document
         return same(
             validator(left_doc, config_dir=config_dir),

@@ -62,6 +62,7 @@ __all__ = [
     "restore_runtime_defaults",
     "upgrade_document",
     "validate_document",
+    "sanitize_legacy_published_document",
     "compile_document",
     "compile_published_document",
     "metadata",
