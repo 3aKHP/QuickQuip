@@ -861,7 +861,6 @@ finish() {
         done
     fi
     if [ "$Succeeded" = 0 ] && [ "$Changed" = 1 ]; then
-        restored="$mode_restored"
         step "restoring shared files and previous release: ${Prev:-none}"
         shared_state restore "$Root" "$Backup" || restored=0
         if [ "$Activated" = 1 ]; then
@@ -879,7 +878,9 @@ finish() {
             fi
         fi
         if [ "$restored" = 1 ]; then
-            step "RECOVERY SUCCEEDED; requested action failed"
+            if [ "$mode_restored" = 1 ]; then
+                step "RECOVERY SUCCEEDED; requested action failed"
+            fi
         else
             step "RECOVERY FAILED; containers may be unavailable; preserve $Incoming"
             exit 2
@@ -888,7 +889,7 @@ finish() {
     if [ "$Succeeded" = 0 ] && [ "$ServicesStopped" = 1 ] && [ "$Activated" = 0 ] && [ -n "$Prev" ]; then
         up "$Prev" && health "$Prev" || { step "RECOVERY FAILED: previous services unavailable"; exit 2; }
     fi
-    if [ "$Succeeded" = 0 ] && [ "$Changed" = 0 ] && [ "$mode_restored" = 0 ]; then
+    if [ "$Succeeded" = 0 ] && [ "$mode_restored" = 0 ]; then
         step "RECOVERY FAILED: could not restore pre-existing directory permissions; preserve $Incoming"
         exit 2
     fi
