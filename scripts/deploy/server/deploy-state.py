@@ -557,9 +557,10 @@ def main() -> None:
         root, release, *values = args
         names = ("previous", "previous_previous", "original", "changed", "activated",
                  "stopped", "sync_operation", "shared_sudo")
-        if len(values) != len(names):
+        if len(values) not in (len(names), len(names) + 1):
             raise ValueError("invalid deployment journal")
-        payload = dict(zip(names, values))
+        payload = dict(zip(names, values[: len(names)]))
+        tightened_modes_arg = values[len(names)] if len(values) == len(names) + 1 else None
         for name in names[:3]:
             if payload[name] and not re.fullmatch(
                 r"[0-9]{8}-[0-9]{6}(?:-[a-f0-9]{12})?(?:-baseline)?", payload[name]
@@ -575,6 +576,23 @@ def main() -> None:
             raise ValueError("invalid synchronization id")
         path = Path(root) / ".deploy" / f"{release}.transaction.json"
         previous = json.loads(path.read_text()) if path.exists() else {}
+        if tightened_modes_arg is None:
+            tightened_modes = previous.get("tightened_modes", "")
+        else:
+            tightened_modes = "" if tightened_modes_arg in ("", "_") else tightened_modes_arg
+            if tightened_modes:
+                for item in tightened_modes.split(","):
+                    if ":" not in item:
+                        raise ValueError("invalid tightened directory mode entry")
+                    dir_path, mode_str = item.rsplit(":", 1)
+                    if (
+                        not re.fullmatch(r"/[a-zA-Z0-9_./-]+", dir_path)
+                        or "/../" in dir_path
+                        or dir_path.endswith("/..")
+                        or not re.fullmatch(r"[0-7]{3,4}", mode_str)
+                    ):
+                        raise ValueError("invalid tightened directory mode entry")
+        payload["tightened_modes"] = tightened_modes
         payload["committed"] = previous.get("committed", False)
         atomic_write(path, json.dumps(payload).encode(), 0o600)
         return
@@ -586,8 +604,8 @@ def main() -> None:
         if payload.get("committed"):
             raise ValueError("committed deployment cannot be recovered")
         for name in ("previous", "previous_previous", "original", "changed", "activated",
-                     "stopped", "sync_operation", "shared_sudo"):
-            print(payload[name] or "_")
+                     "stopped", "sync_operation", "shared_sudo", "tightened_modes"):
+            print(payload.get(name) or "_")
         return
     paths = [Path(arg).absolute() for arg in args]
     actions = {

@@ -13,7 +13,7 @@
 
 巡检输出包含四种状态：`ONLINE` 表示 Bot 已连上配置的协议端且协议端回报 QQ 账号在线（配置了 `QQ_ACCOUNT` 时还会核对登录账号是否匹配）；`OFFLINE` 表示连接断开或账号离线，定时巡检会触发告警通知；`UNKNOWN` 表示无法完成状态判定（例如 HTTP API 拒绝鉴权）；`UNCONFIGURED` 表示尚未设置 `ONEBOT_STATUS_API_URL`。协议端自身的登录与重连请按所用协议端文档操作。
 
-执行 `bash scripts/ops/check_bot.sh storage` 可在宿主机侧只读核查 SQLite 存储健康，输出 `OK` 或 `DEGRADED: <原因>`（不调用 `sqlite3` 打开业务库）：按数据库文件头实际日志模式检查 `data/`、`data/tieba/` 与 `config/managed/` 下主库、父目录及 `-wal` / `-shm` / `-journal` 侧车文件对应用 UID/GID 的有效写权限、跨 UID 侧车属主、WAL 目录是否残留组/其他写权限，同时读取 `data/chat_archive_status.json` 的归档写降级状态并扫描近期日志中的 `attempt to write a readonly database` 报错。`cron_check_bot.sh` 每次运行都会同步执行存储巡检并使用独立标记去重告警。
+执行 `bash scripts/ops/check_bot.sh storage` 可在宿主机侧只读核查 SQLite 存储健康，输出 `OK`、`DEGRADED: <原因>` 或 `UNKNOWN: <原因>`（不调用 `sqlite3` 打开业务库）：按数据库文件头实际日志模式检查 `data/`、`data/tieba/` 与 `config/managed/` 下主库、父目录及 `-wal` / `-shm` / `-journal` 侧车文件对应用 UID/GID 的有效写权限、跨 UID 侧车属主、WAL 目录是否残留组/其他写权限，同时读取 `data/chat_archive_status.json` 的归档写降级状态并扫描近期日志中的 `attempt to write a readonly database` 报错（当必查目录缺失、目录或库头不可读或未检出任何数据库时返回 `UNKNOWN` 以保留既有告警）。`cron_check_bot.sh` 每次运行都会同步执行存储巡检并使用独立标记去重告警。
 
 在本地电脑查看远端状态时，在项目根目录执行以下命令（默认从根目录 `.env` 读取 SSH 连接设置，也可显式传入 `-Server` 与 `-RemoteDir`）：
 

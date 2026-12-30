@@ -55,13 +55,41 @@ def read_archive_status_file(
     try:
         raw = path.read_text(encoding="utf-8")
         data = json.loads(raw)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):
         return None
     if not isinstance(data, dict):
         return None
-    if not isinstance(data.get("write_degraded"), bool):
+    write_degraded = data.get("write_degraded")
+    if not isinstance(write_degraded, bool):
         return None
-    return data
+    normalized: dict = {"write_degraded": write_degraded}
+    for counter_key in (
+        "write_failures",
+        "consecutive_write_failures",
+        "recall_write_failures",
+    ):
+        if counter_key in data:
+            val = data[counter_key]
+            if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                return None
+            normalized[counter_key] = val
+        else:
+            normalized[counter_key] = 0
+    for str_key in (
+        "last_write_error",
+        "last_write_error_at",
+        "last_write_ok_at",
+        "updated_at",
+    ):
+        val = data.get(str_key)
+        if val is not None and not isinstance(val, str):
+            return None
+        normalized[str_key] = val
+    pid = data.get("pid")
+    if pid is not None and (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0):
+        return None
+    normalized["pid"] = pid
+    return normalized
 
 
 class RecordResult(str, Enum):

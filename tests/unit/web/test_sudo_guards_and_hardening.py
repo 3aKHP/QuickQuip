@@ -2095,3 +2095,181 @@ def test_release_cr_b1_and_s2_legacy_published_mcp_and_out_of_order_note_retries
     assert op_e["status"] == "queued"
     assert svc.apply(rev, "req-ord-d", note="stale-note")["id"] == op_d["id"]
     assert svc.version(rev)["note"] == ""
+
+
+def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Astra Release CR R2: qqsync recovery, backup restore, published provider ops, S2 commit."""
+    import contextlib
+    import sqlite3
+
+    from quickquip.config_sync import capture
+    from quickquip.config_sync.installation import Installation
+    from quickquip.llm.config_document import (
+        ConfigError,
+        effective_parameters,
+        sanitize_legacy_published_document,
+    )
+    from quickquip.llm.config_service import ConfigService
+    from quickquip.llm.config_store import dumps, project_document
+
+    # Prepare a 1.17.6-valid published snapshot with enabled docker cwd="${MCP_WORK_DIR}"
+    root = tmp_path / "sync-root"
+    (root / "config" / "managed").mkdir(parents=True)
+    (root / "data").mkdir(parents=True)
+    (root / ".env").write_text("DEMO_API_KEY=secret\n", encoding="utf-8")
+    svc = ConfigService(
+        root / "config" / "managed" / "config.db",
+        config_dir=root / "config",
+        data_dir=root / "data",
+    )
+    svc.initialize()
+    legacy_doc = copy.deepcopy(svc.read()["document"])
+    legacy_doc["providers"] = [
+        {
+            "id": "demo",
+            "protocol": "openai",
+            "base_url": "https://example.test/v1",
+            "api_key_env": "DEMO_API_KEY",
+            "default_model": "demo-chat",
+            "enabled": True,
+            "client_fingerprint": "default",
+            "headers": {},
+            "fallback_urls": [],
+            "max_concurrency": 2,
+            "proxy": "",
+            "auth_method": "bearer",
+            "parameters": {},
+            "models": [
+                {
+                    "model": "demo-chat",
+                    "enabled": True,
+                    "vision": False,
+                    "context_window": None,
+                    "parameters": {},
+                }
+            ],
+            "aliases": [],
+        }
+    ]
+    legacy_doc["settings"]["mcp"] = {
+        "enabled": True,
+        "servers": [
+            {
+                "id": "legacy-docker",
+                "enabled": True,
+                "transport": "docker",
+                "image": "ghcr.io/example/mcp:1.0",
+                "cwd": "${MCP_WORK_DIR}",
+            }
+        ],
+    }
+    # Seed config.db and config_runtime.db directly as if upgraded in-place from v1.17.6
+    raw_legacy = dumps(legacy_doc)
+    with svc.store.connect(write=True) as conn:
+        conn.execute(
+            "UPDATE config_meta SET draft_revision=2, document=? WHERE singleton=1",
+            (raw_legacy,),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO config_snapshots VALUES(2, ?, 1.0)",
+            (raw_legacy,),
+        )
+        conn.execute("INSERT OR REPLACE INTO config_revisions VALUES(2, 1.0, 'v1.17.6')")
+        project_document(conn, legacy_doc)
+    with svc.execution.connect(write=True) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO execution_snapshots VALUES(2, ?, 1.0)",
+            (raw_legacy,),
+        )
+        conn.execute("UPDATE publication SET published_revision=2 WHERE singleton=1")
+
+    # 1) B1 provider ops: effective_parameters and published probe succeed despite legacy MCP
+    eff = effective_parameters(
+        svc.read("published")["document"], "demo", "demo-chat", config_dir=root / "config"
+    )
+    assert "temperature" in eff
+    probe_op = svc.probe("published", "demo", "demo-chat", "req-r2-pub-probe")
+    assert probe_op["status"] == "queued"
+    svc.tasks.cancel(probe_op["id"])
+
+    # 2) B1 backup restore: paired 1.17.6 backup restores cleanly
+    backup_path = tmp_path / "paired-backup.db"
+    svc.backup(backup_path)
+    restored_backup = svc.restore_database(backup_path, stopped=True)
+    assert restored_backup["published_revision"] == 2
+
+    # 3) B1 Blocking: qqsync Installation.restore() succeeds (and is idempotent on repeat)
+    inst = Installation(root)
+    before_snap = capture.read(inst.layout, "published")["snapshot"]
+    op_id = "a" * 32
+    clean_doc = sanitize_legacy_published_document(legacy_doc, config_dir=root / "config")
+    rec_payload = {
+        "id": op_id,
+        "application": str(inst.layout.application),
+        "phase": "applying",
+        "publish": True,
+        "draft": clean_doc,
+        "before": {
+            "published": legacy_doc,
+            "draft": legacy_doc,
+            "snapshot": before_snap,
+        },
+        "target": {"files": {}},
+    }
+    inst.save(rec_payload)
+    inst._marker(rec_payload, allow_start=False)
+    r1 = inst.restore(op_id, environment={"DEMO_API_KEY": "secret"})
+    assert r1["phase"] == "restored"
+    # Repeat restore (idempotent) + finalize recovered
+    r2 = inst.restore(op_id, environment={"DEMO_API_KEY": "secret"})
+    assert r2["phase"] == "restored"
+    rec = inst.recovered(op_id, running=False)
+    assert rec["phase"] == "recovered"
+    assert not (root / "data" / "config-sync" / "maintenance.json").exists()
+
+    # 4) S2: failed commit on set_note() and no-op replace() must NOT clear pending reconciliation
+    s2_cfg = tmp_path / "s2-commit-cfg"
+    s2_data = tmp_path / "s2-commit-data"
+    s2_cfg.mkdir()
+    s2_data.mkdir()
+    svc2 = ConfigService(s2_data / "config.db", config_dir=s2_cfg, data_dir=s2_data)
+    svc2.initialize()
+    d = svc2.read()
+    d["document"]["providers"] = legacy_doc["providers"]
+    rev = svc2.replace(d["document"], d["revision"])["revision"]
+    real_connect = svc2.store.connect
+
+    calls = {"w": 0}
+
+    @contextlib.contextmanager
+    def _fail_post_commit_note(*, write=False):
+        if write:
+            calls["w"] += 1
+            if calls["w"] == 2:
+                raise ConfigError("database_busy", "busy")
+        with real_connect(write=write) as conn:
+            yield conn
+
+    monkeypatch.setattr(svc2.store, "connect", _fail_post_commit_note)
+    op_pending = svc2.apply(rev, "req-s2-commit-guard", note="keep-me")
+    assert op_pending["status"] == "queued"
+
+    @contextlib.contextmanager
+    def _fail_on_commit(*, write=False):
+        with real_connect(write=write) as conn:
+            yield conn
+            if write:
+                raise sqlite3.OperationalError("simulated commit failure")
+
+    monkeypatch.setattr(svc2.store, "connect", _fail_on_commit)
+    with pytest.raises(ConfigError):
+        svc2.set_note(rev, "")
+    with pytest.raises(ConfigError):
+        svc2.replace(svc2.read()["document"], rev, note="")
+
+    # Pending reconciliation must still be intact and succeed on retry
+    monkeypatch.setattr(svc2.store, "connect", real_connect)
+    assert svc2.apply(rev, "req-s2-commit-guard", note="keep-me")["id"] == op_pending["id"]
+    assert svc2.version(rev)["note"] == "keep-me"

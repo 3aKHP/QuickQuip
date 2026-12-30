@@ -17,7 +17,10 @@ import uuid
 from quickquip.common.http_client import UnsafeUrlError
 from quickquip.common.sanitize import sanitize_error_message
 from quickquip.llm.config_document import (
-    compile_document, environment_references, resolve_model_provider,
+    compile_document,
+    environment_references,
+    resolve_model_provider,
+    sanitize_legacy_published_document,
 )
 from quickquip.llm.config_errors import ConfigError
 from quickquip.llm.provider.scheduler import CallPriority, provider_call_priority
@@ -557,8 +560,16 @@ class ConfigRuntimeWorker:
                     self.service.read_execution, operation["target_revision"]
                 )
                 await asyncio.to_thread(self._verify, operation)
+                target_doc = target["document"]
+                if (
+                    operation["kind"] == "probe"
+                    and (operation.get("payload") or {}).get("source") != "draft"
+                ):
+                    target_doc = sanitize_legacy_published_document(
+                        target_doc, config_dir=self.service.config_dir
+                    )
                 config = self.compiler(
-                    target["document"], revision=target["revision"],
+                    target_doc, revision=target["revision"],
                     config_dir=self.service.config_dir,
                 )
                 execution = asyncio.create_task(

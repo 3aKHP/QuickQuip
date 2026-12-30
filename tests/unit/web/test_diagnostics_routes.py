@@ -171,3 +171,17 @@ def test_chat_archive_diagnostics_merges_cross_process_runtime_status(tmp_path, 
         assert d3["runtime_status_available"] is True
         assert d3["write_failures"] == 12
         assert d3["last_write_error"] == "attempt to write a readonly database"
+
+        # Malformed status JSON (null counter) & corrupt UTF-8 must fall back cleanly to HTTP 200
+        status_file.write_text(
+            json.dumps({"write_degraded": True, "write_failures": None}),
+            encoding="utf-8",
+        )
+        r4 = client.get("/ops/api/diagnostics/chat-archive")
+        assert r4.status_code == 200
+        assert r4.json()["runtime_status_available"] is False
+
+        status_file.write_bytes(b"\xff\xfe\x00invalid-utf8")
+        r5 = client.get("/ops/api/diagnostics/chat-archive")
+        assert r5.status_code == 200
+        assert r5.json()["runtime_status_available"] is False

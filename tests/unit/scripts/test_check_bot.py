@@ -464,6 +464,23 @@ def test_storage_check_reports_unknown_on_incomplete_or_unreadable_roots(tmp_pat
         finally:
             data_dir.chmod(0o755)
 
+        # 4) Unreadable DB header without sidecars under 0775 dir must report UNKNOWN (not OK)
+        hdr_remote = tmp_path / "unreadable_hdr_remote"
+        hdr_data = hdr_remote / "data"
+        hdr_db = hdr_data / "chat_archive.db"
+        _create_sqlite_db(hdr_db, wal=True)
+        for suffix in ("-wal", "-shm"):
+            Path(str(hdr_db) + suffix).unlink(missing_ok=True)
+        hdr_data.chmod(0o775)
+        hdr_db.chmod(0o000)
+        try:
+            out_hdr = _run_storage(hdr_remote, app_uid=0, app_gid=0)
+            assert out_hdr.startswith("UNKNOWN:")
+            assert "db header unreadable" in out_hdr
+        finally:
+            hdr_db.chmod(0o644)
+            hdr_data.chmod(0o755)
+
 
 def test_storage_check_parses_explicit_tz_offsets_and_container_tz(tmp_path):
     from datetime import datetime, timedelta, timezone

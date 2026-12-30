@@ -255,6 +255,63 @@ elif args[0] == "inspect":
     assert ((root / "data").stat().st_mode & 0o777) == 0o775
     assert ((root / "config" / "managed").stat().st_mode & 0o777) == 0o775
 
+    # Interrupted deployment recovery reads persisted tightened_modes from transaction.json
+    (root / "data").chmod(0o755)
+    (root / "config" / "managed").chmod(0o755)
+    (root / ".deploy").mkdir(parents=True, exist_ok=True)
+    sync_op = "b" * 32
+    rec_inbox = root / ".deploy/incoming" / new
+    rec_inbox.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(STATE_PATH, rec_inbox / "deploy-state.py")
+    shutil.copy2(DEPLOY_SH, rec_inbox / "remote-deploy-v4.sh")
+    tightened_spec = f"{root / 'data'}:775,{root / 'config' / 'managed'}:775"
+    tx = subprocess.run(
+        [
+            sys.executable,
+            str(STATE_PATH),
+            "transaction",
+            str(root),
+            new,
+            old,
+            "",
+            old,
+            "0",
+            "0",
+            "0",
+            sync_op,
+            "0",
+            tightened_spec,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert tx.returncode == 0, tx.stderr
+    read_tx = subprocess.run(
+        [sys.executable, str(STATE_PATH), "read-transaction", str(root), new],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert read_tx.returncode == 0, read_tx.stderr
+    assert read_tx.stdout.splitlines()[8] == tightened_spec
+    rec = subprocess.run(
+        ["bash", str(rec_inbox / "remote-deploy-v4.sh"), str(root), new, "4", "recover"],
+        env=dict(
+            os.environ,
+            PATH=f"{bin_dir}:{os.environ['PATH']}",
+            SYNC_OPERATION=sync_op,
+            CONFIG_SYNC="push",
+            DEPLOY_HEALTH_TIMEOUT="5",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert rec.returncode != 0
+    assert ((root / "data").stat().st_mode & 0o777) == 0o775
+    assert ((root / "config" / "managed").stat().st_mode & 0o777) == 0o775
+
 
 def test_cron_check_bot_uses_pure_parser_curl_config_and_private_flag(tmp_path):
     remote = tmp_path / "remote"
@@ -490,4 +547,14 @@ def test_cron_check_bot_notifies_and_recovers_on_storage_degradation(tmp_path):
         ["bash", str(CRON_CHECK)], env=env, text=True, capture_output=True, timeout=10
     )
     assert r3.returncode == 0
+    assert not (remote / ".deploy/storage-degraded.flag").exists()
+
+    # Delivery failure must NOT create storage-degraded.flag so subsequent runs retry
+    state_file.write_text("DEGRADED: cross-UID sidecar\n", encoding="utf-8")
+    curl.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(22)\n")
+    curl.chmod(0o700)
+    r4 = subprocess.run(
+        ["bash", str(CRON_CHECK)], env=env, text=True, capture_output=True, timeout=10
+    )
+    assert r4.returncode == 0
     assert not (remote / ".deploy/storage-degraded.flag").exists()

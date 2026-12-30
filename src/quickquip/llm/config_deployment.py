@@ -11,7 +11,13 @@ from dotenv.main import DotEnv
 from quickquip.common.config_utils import expansion_environment
 from quickquip.configuration.activity import StoppedService
 from quickquip.configuration.errors import ConfigError
-from quickquip.llm.config_document import compile_document, upgrade_document, validate_document
+from quickquip.llm.config_document import (
+    compile_document,
+    compile_published_document,
+    sanitize_legacy_published_document,
+    upgrade_document,
+    validate_document,
+)
 from quickquip.llm.config_preflight import validate_runtime_configuration
 from quickquip.llm.config_store import dumps, next_revision, project_document
 
@@ -31,13 +37,26 @@ def _pin(connection, document, revision, now, note):
     )
 
 
-def prepare(service, document, expected_revision, *, draft=None, note="qqsync"):
+def prepare(
+    service,
+    document,
+    expected_revision,
+    *,
+    draft=None,
+    note="qqsync",
+    allow_legacy_published: bool = False,
+):
     from quickquip.llm.client_fingerprints.catalog import _load_catalog
 
     _load_catalog.cache_clear()
-    document = validate_document(deepcopy(document), config_dir=service.config_dir)
-    draft = document if draft is None else validate_document(
-        deepcopy(draft), config_dir=service.config_dir
+    validator = (
+        sanitize_legacy_published_document if allow_legacy_published else validate_document
+    )
+    document = validator(deepcopy(document), config_dir=service.config_dir)
+    draft = (
+        document
+        if draft is None
+        else validator(deepcopy(draft), config_dir=service.config_dir)
     )
     now = time.time()
     with service.shared_lock, service.store.connect(write=True) as connection:
@@ -79,7 +98,15 @@ def _environment(service):
     return values
 
 
-def publish_offline(service, revision, request_id, stopped, *, environment=None):
+def publish_offline(
+    service,
+    revision,
+    request_id,
+    stopped,
+    *,
+    environment=None,
+    allow_legacy_published: bool = False,
+):
     root = service.data_dir.parent
     if not isinstance(stopped, StoppedService):
         raise ConfigError("services_running", "A stopped Bot lease is required")
@@ -104,8 +131,18 @@ def publish_offline(service, revision, request_id, stopped, *, environment=None)
         target = service.read(revision)
         values = _environment(service) if environment is None else dict(environment)
         with expansion_environment(values):
-            document = validate_document(target["document"], config_dir=service.config_dir)
-            compiled = compile_document(document, revision=revision, config_dir=service.config_dir)
+            if allow_legacy_published:
+                document = sanitize_legacy_published_document(
+                    target["document"], config_dir=service.config_dir
+                )
+                compiled = compile_published_document(
+                    document, revision=revision, config_dir=service.config_dir
+                )
+            else:
+                document = validate_document(target["document"], config_dir=service.config_dir)
+                compiled = compile_document(
+                    document, revision=revision, config_dir=service.config_dir
+                )
             validate_runtime_configuration(
                 compiled, document, environment=values, config_dir=service.config_dir,
             )

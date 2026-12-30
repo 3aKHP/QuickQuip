@@ -15,7 +15,7 @@
 >
 > 1. **TOTP 步进鉴权默认处于未初始化兼容态（`uninitialized`）**：升级后既有口令登录与后台操作保持零摩擦不变；需要启用时在宿主机执行 `docker exec -it quickquip-web-admin qqtotp init`（或源码环境 `qqtotp init`）即可开启。参考 `prod.example/docker-compose.yml`，生产 Compose 建议为 `quickquip` 容器显式置空 `WEB_ADMIN_SUDO_TTL_MINUTES` 与 `WEB_ADMIN_STEP_UP_REQUIRED`，仅由 `web-admin` 读取。
 > 2. **宿主机指标目录与预置 Skill 同步**：`scripts/ops/host_metrics_collector.py` 默认输出已迁至 `data/host_metrics/host_metrics.json`（`host-healthcheck` 兼容回退旧文件）；升级后建议通过 Web Admin 或 `python scripts/maintenance/sync_preset_skills.py --apply` 同步 `host-healthcheck` 与 `self-docs` 预置 Skill 副本，并清理旧 `data/host_metrics.json`。
-> 3. **启用态 MCP 执行字段校验收紧**：启用态 `stdio`（`command`、`cwd`）与 `docker`（`image`、`docker_command`、`network`、`container_workdir`、`cwd`）MCP 服务不再支持 `${ENV_VAR}` 展开，且启用服务禁止引用受保护管理环境变量。若既有已发布配置包含上述旧写法，Bot 启动时会自动禁用对应 MCP 服务并记录告警（不阻塞主服务与配置热更新），在后台修正配置后重新发布即可恢复。
+> 3. **启用态 MCP 执行字段校验收紧**：启用态 `stdio`（`command`、`cwd`）与 `docker`（`image`、`docker_command`、`network`、`container_workdir`、`cwd`）MCP 服务不再支持 `${ENV_VAR}` 展开，且启用服务禁止引用受保护管理环境变量。若既有已发布配置包含上述旧写法，Bot 启动、只读渠道查询／已发布探测、备份恢复与失败配置同步回滚会自动降级禁用对应 MCP 服务并记录告警（不阻塞主服务与配置热更新）；如需继续执行 `qqsync` 同步或修改发布，先将旧 MCP 执行字段改为字面量并重新发布即可恢复。
 
 ### 新增
 
@@ -25,7 +25,7 @@
 
 ### 安全
 
-- **Trace 读侧白名单摘要投影与高危操作 Sudo 门禁**：Trace 列表、SSE 实时流与默认诊断操作响应统一经读侧白名单投影剥离 URL 查询参数、认证 Header、请求／响应正文与上游错误正文片段；原始 Trace 详情与附件下载、按需加载诊断完整 HTTP 报文（`?include_trace_details=true`）、全局 Trace 开关与清空、样本请求、环境变量修改与重试、`settings.mcp` 及渠道凭据投递字段变更／发布／草稿探测、LLM／MCP 运行时重载、可执行脚本 Skill 变更以及 `config/generation.toml` 写入在启用 TOTP 时均要求实时 Sudo 授权。关闭全局 Trace 时，已发布样例请求不写入 `data/llm_trace.db`，其单条不超过 64 KiB 的内联脱敏任务结果随诊断操作历史保存在 `data/config_runtime.db` 中，默认经读侧摘要投影隐藏原始报文，仅在 Sudo 态通过按需详情接口展开。
+- **Trace 读侧白名单摘要投影与高危操作 Sudo 门禁**：Trace 列表、SSE 实时流与默认诊断操作响应统一经读侧白名单投影剥离 URL 查询参数、认证 Header、请求／响应正文与上游错误正文片段；原始 Trace 详情与附件下载、按需加载诊断完整 HTTP 报文（`?include_trace_details=true`）、全局 Trace 开关与清空、样本请求、环境变量修改与重试、`settings.mcp` 及渠道凭据投递字段变更／发布／草稿探测、LLM／MCP 运行时重载、可执行脚本 Skill 变更以及 `config/generation.toml` 写入在启用 TOTP 时均要求实时 Sudo 授权。关闭全局 Trace 时，已发布样例请求不写入 `data/llm_trace.db`，但诊断任务记录（含单独留存的提示词／回复正文及受 64 KiB 体积上限约束的内联脱敏 `trace_calls`）仍随操作历史保存在 `data/config_runtime.db` 中；默认 API 响应剥离提示词并仅返回摘要投影，启用 TOTP 时仅在 Sudo 态通过 `?include_trace_details=true` 展开原始报文与提示词。
 - **MCP 传输字段校验、展开收口与配置同步恢复边界加固**：补齐 `MCPServerConfig` 按传输模式（`stdio`／`docker`／`http`）的真实字段校验，拦截控制字符、危险 `env` 键、非法 Docker 参数与受保护管理环境变量引用，收紧活跃传输执行字段（含 `stdio` 与 `docker` 的 `cwd`）的环境变量展开边界，并为升级前已发布的不合规 MCP 条目提供按服务禁用降级启动兼容；加固 `config_sync` `Compose` 恢复元数据（`helper_image` 64 位 `sha256` 校验与 `--pull=never`、`helper_pythonpath` 严格绝对路径校验、`helper_mounts` 与 `target_project` 校验）与远端宿主机 `realpath` 路径核验。
 
 ### 修复

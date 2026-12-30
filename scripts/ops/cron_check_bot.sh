@@ -80,7 +80,7 @@ fi
 
 _send_target() {
     local target_kind="$1" title="$2" desp="$3"
-    python3 - "$SENDKEY_FILE" "$target_kind" "$title" "$desp" <<'PY' || true
+    python3 - "$SENDKEY_FILE" "$target_kind" "$title" "$desp" <<'PY'
 import os, subprocess, sys
 _ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
 def parse_value(raw_val, is_literal):
@@ -159,19 +159,22 @@ if url:
         f"data-urlencode = {q('title=' + title)}",
         f"data-urlencode = {q('desp=' + desp)}",
     ]) + "\n"
-    subprocess.run(
+    proc = subprocess.run(
         ["curl", "--silent", "--show-error", "--fail", "--max-time", "15", "--config", "-", "-o", "/dev/null"],
         input=cfg,
         text=True,
         check=False,
     )
+    sys.exit(0 if proc.returncode == 0 else 1)
+sys.exit(1)
 PY
 }
 
 _notify() {
-    local title="$1" desp="$2"
-    _send_target sendkey "$title" "$desp"
-    _send_target server3 "$title" "$desp"
+    local title="$1" desp="$2" sent=0
+    if _send_target sendkey "$title" "$desp"; then sent=1; fi
+    if _send_target server3 "$title" "$desp"; then sent=1; fi
+    [ "$sent" = 1 ]
 }
 
 STATE_DIR="$REMOTE_DIR/.deploy"
@@ -207,10 +210,13 @@ case "$STATUS" in
         ;;
     OFFLINE)
         if [ ! -f "$FLAG_FILE" ]; then
-            _notify "QuickQuip Bot offline" "The Bot container or its OneBot connection is offline. Check QuickQuip and the configured OneBot service. $(date '+%Y-%m-%d %H:%M:%S')"
-            : > "$FLAG_FILE"
-            chmod 600 "$FLAG_FILE" 2>/dev/null || true
-            log "Bot offline, notification sent"
+            if _notify "QuickQuip Bot offline" "The Bot container or its OneBot connection is offline. Check QuickQuip and the configured OneBot service. $(date '+%Y-%m-%d %H:%M:%S')"; then
+                : > "$FLAG_FILE"
+                chmod 600 "$FLAG_FILE" 2>/dev/null || true
+                log "Bot offline, notification sent"
+            else
+                log "Bot offline, notification delivery failed; will retry next run"
+            fi
         fi
         ;;
     *)
@@ -230,10 +236,13 @@ case "$STORAGE_STATUS" in
         ;;
     DEGRADED*)
         if [ ! -f "$STORAGE_FLAG_FILE" ]; then
-            _notify "QuickQuip storage degraded" "$STORAGE_STATUS ($(date '+%Y-%m-%d %H:%M:%S'))"
-            : > "$STORAGE_FLAG_FILE"
-            chmod 600 "$STORAGE_FLAG_FILE" 2>/dev/null || true
-            log "Storage degraded, notification sent"
+            if _notify "QuickQuip storage degraded" "$STORAGE_STATUS ($(date '+%Y-%m-%d %H:%M:%S'))"; then
+                : > "$STORAGE_FLAG_FILE"
+                chmod 600 "$STORAGE_FLAG_FILE" 2>/dev/null || true
+                log "Storage degraded, notification sent"
+            else
+                log "Storage degraded, notification delivery failed; will retry next run"
+            fi
         fi
         ;;
     *)

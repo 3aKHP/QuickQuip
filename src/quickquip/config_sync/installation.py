@@ -15,11 +15,15 @@ from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.images import write_settings
 from quickquip.configuration.merge import reconcile, same
 from quickquip.configuration.snapshot import validate
-from quickquip.llm.config_document import restore_runtime_defaults, validate_document
+from quickquip.llm.config_document import (
+    restore_runtime_defaults,
+    sanitize_legacy_published_document,
+    validate_document,
+)
 from quickquip.llm.config_service import ConfigService
 
 
-def _same_document(left, right, *, config_dir=None) -> bool:
+def _same_document(left, right, *, config_dir=None, allow_legacy: bool = False) -> bool:
     """Compare stored and captured LLM documents across additive schema defaults."""
     if same(left, right):
         return True
@@ -28,9 +32,10 @@ def _same_document(left, right, *, config_dir=None) -> bool:
         right_doc = deepcopy(right)
         restore_runtime_defaults(left_doc)
         restore_runtime_defaults(right_doc)
+        validator = sanitize_legacy_published_document if allow_legacy else validate_document
         return same(
-            validate_document(left_doc, config_dir=config_dir),
-            validate_document(right_doc, config_dir=config_dir),
+            validator(left_doc, config_dir=config_dir),
+            validator(right_doc, config_dir=config_dir),
         )
     except ConfigError:
         return False
@@ -350,7 +355,10 @@ class Installation:
                 current = service.read()
                 if not any(
                     _same_document(
-                        current["document"], expected, config_dir=self.layout.config_dir
+                        current["document"],
+                        expected,
+                        config_dir=self.layout.config_dir,
+                        allow_legacy=True,
                     )
                     for expected in (before["draft"], record["draft"])
                 ):
@@ -368,6 +376,7 @@ class Installation:
                         current["revision"],
                         draft=before["draft"],
                         note="qqsync recovery",
+                        allow_legacy_published=True,
                     )
                     record["recovery_revision"] = restored["revision"]
                     self.save(record)
@@ -379,6 +388,7 @@ class Installation:
                         "qqsync-recovery-" + operation,
                         stopped,
                         environment=environment,
+                        allow_legacy_published=True,
                     )
                 record["phase"] = "restored"
                 self.save(record)
@@ -393,6 +403,7 @@ class Installation:
             actual_snap["document"],
             before_snap["document"],
             config_dir=self.layout.config_dir,
+            allow_legacy=True,
         ) or any(
             not same(actual_snap[key], before_snap[key])
             for key in ("scopes", "text_modes", "files")

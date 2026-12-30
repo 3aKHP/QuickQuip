@@ -88,9 +88,14 @@ RecoveryReady=0
 TightenedDirModes=()
 
 record_transaction() {
+    local tightened_serialized=""
+    if [ "${#TightenedDirModes[@]}" -gt 0 ]; then
+        local IFS=","
+        tightened_serialized="${TightenedDirModes[*]}"
+    fi
     "$Python" "$StateTool" transaction "$Root" "$Id" \
         "$Prev" "$PrevPrevious" "$OriginalCurrent" "$Changed" "$Activated" \
-        "$ServicesStopped" "$SyncOperation" "$SharedSudo"
+        "$ServicesStopped" "$SyncOperation" "$SharedSudo" "$tightened_serialized"
 }
 
 shared_state() {
@@ -283,14 +288,16 @@ prepare_runtime_dirs() {
             dir_uid="$(stat -c '%u' "$dir" 2>/dev/null || true)"
             dir_mode="$(stat -c '%a' "$dir" 2>/dev/null || true)"
             if [ "$dir_uid" = "$target_uid" ] && [ -n "$dir_mode" ] && (( (8#$dir_mode & 8#022) != 0 )); then
+                TightenedDirModes+=("$dir:$dir_mode")
+                if declare -F record_transaction >/dev/null 2>&1; then
+                    record_transaction
+                fi
                 if chmod go-w "$dir" 2>/dev/null; then
                     tightened+=("$dir")
-                    TightenedDirModes+=("$dir:$dir_mode")
                 elif [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
                     sudo -n chmod go-w "$dir" \
                         || fail "failed tightening SQLite directory mode on $dir; run: sudo chmod go-w $dir"
                     tightened+=("$dir")
-                    TightenedDirModes+=("$dir:$dir_mode")
                 fi
             fi
         done
@@ -818,6 +825,7 @@ finish() {
             fi
         fi
     fi
+    local mode_restored=1
     if [ "$Succeeded" = 0 ] && [ "${#TightenedDirModes[@]}" -gt 0 ]; then
         local entry orig_dir orig_mode
         for entry in "${TightenedDirModes[@]}"; do
@@ -826,13 +834,19 @@ finish() {
             [ -d "$orig_dir" ] && [ ! -L "$orig_dir" ] || continue
             if ! chmod "$orig_mode" "$orig_dir" 2>/dev/null; then
                 if [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ]; then
-                    sudo -n chmod "$orig_mode" "$orig_dir" 2>/dev/null \
-                        || step "cleanup pending: restore mode $orig_mode on $orig_dir"
+                    if ! sudo -n chmod "$orig_mode" "$orig_dir" 2>/dev/null; then
+                        step "failed restoring mode $orig_mode on $orig_dir"
+                        mode_restored=0
+                    fi
+                else
+                    step "failed restoring mode $orig_mode on $orig_dir"
+                    mode_restored=0
                 fi
             fi
         done
     fi
     if [ "$Succeeded" = 0 ] && [ "$Changed" = 1 ]; then
+        restored="$mode_restored"
         step "restoring shared files and previous release: ${Prev:-none}"
         shared_state restore "$Root" "$Backup" || restored=0
         if [ "$Activated" = 1 ]; then
@@ -855,6 +869,10 @@ finish() {
             step "RECOVERY FAILED; containers may be unavailable; preserve $Incoming"
             exit 2
         fi
+    fi
+    if [ "$Succeeded" = 0 ] && [ "$Changed" = 0 ] && [ "$mode_restored" = 0 ]; then
+        step "RECOVERY FAILED: could not restore pre-existing directory permissions; preserve $Incoming"
+        exit 2
     fi
     if [ "$Succeeded" = 0 ] && [ "$ServicesStopped" = 1 ] && [ "$Activated" = 0 ] && [ -n "$Prev" ]; then
         up "$Prev" && health "$Prev" || { step "RECOVERY FAILED: previous services unavailable"; exit 2; }
@@ -904,6 +922,10 @@ if [ "$Action" = recover ]; then
     [[ "$Current" = "$Id" || "$Current" = "$Prev" ]] || fail "another release replaced the interrupted operation"
     Changed=${Fields[3]}
     SharedSudo=${Fields[7]}
+    TightenedDirModes=()
+    if [ "${#Fields[@]}" -ge 9 ] && [ -n "${Fields[8]}" ] && [ "${Fields[8]}" != "_" ]; then
+        IFS="," read -r -a TightenedDirModes <<<"${Fields[8]}"
+    fi
     Activated=0
     [ "$Current" != "$Id" ] || Activated=1
     ServicesStopped=1

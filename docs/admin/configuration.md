@@ -119,7 +119,7 @@
 |------|------|
 | `MCP_ARXIV_PAPERS_MOUNT` | arXiv MCP Server 论文保存目录的容器卷挂载，格式为 `host-path:container-path`（默认值为 `arxiv-papers:/root/.arxiv-mcp-server/papers`） |
 
-> **MCP 环境变量插值规则**：在配置 MCP Server 时，普通非涉密字段支持 `${ENV_VAR}` 与带默认值的 `${ENV_VAR:-default}` 语法；而涉密认证字段仅支持使用 `${ENV_VAR}` 保存变量引用，真实密钥明文统一在根目录 `.env` 中维护。
+> **MCP 环境变量插值规则**：配置 MCP Server 时，`env`、`headers`、`mounts`、`url`、`args`、`docker_args`、工具过滤／前缀及协议版本等允许展开的字段支持 `${ENV_VAR}` 与 `${ENV_VAR:-default}` 语法，涉密认证字段仅保存 `${ENV_VAR}` 引用；启用态下对应传输的执行字段（`stdio` 的 `command`、`cwd` 与 `docker` 的 `image`、`docker_command`、`network`、`container_workdir`、`cwd`）不支持环境变量展开，且启用服务禁止引用受保护管理变量，真实密钥明文统一在根目录 `.env` 中维护。
 
 ### Web Admin 管理后台
 

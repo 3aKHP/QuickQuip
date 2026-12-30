@@ -315,6 +315,7 @@ else:
                 Path(str(entry) + suffix).exists() or Path(str(entry) + suffix).is_symlink()
                 for suffix in ("-wal", "-shm", "-journal")
             )
+            journal_mode_known = True
             if header is not None:
                 if len(header) < 20 or header[:16] != SQLITE_MAGIC:
                     continue
@@ -326,7 +327,10 @@ else:
                 )
             else:
                 is_wal = False
-            inspected_dbs += 1
+                journal_mode_known = False
+                incomplete_reasons.append(f"db header unreadable ({rel(entry)})")
+            if journal_mode_known:
+                inspected_dbs += 1
             if scan_dir not in checked_unwritable_dirs and not can_access(
                 parent_st, app_uid, app_gid, w=True, x=True
             ):

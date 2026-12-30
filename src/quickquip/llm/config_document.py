@@ -1343,21 +1343,21 @@ def compile_document(
 _PUBLISHED_MCP_SERVER_PATH_RE = re.compile(r"^settings\.mcp\.servers\[(\d+)\](?:\.|$)")
 
 
-def compile_published_document(
+def sanitize_legacy_published_document(
     document: dict,
     *,
     config_dir: Path | str | None = None,
-    revision=0,
-) -> c.LLMConfig:
-    """Compile a published snapshot, degrading legacy-incompatible skills or MCP entries.
+    check_skills_filesystem: bool = False,
+) -> dict:
+    """Validate an already-accepted/published snapshot, degrading legacy-incompatible entries.
 
     Published configurations written by older versions may contain a
     ``skills.catalog_dir`` outside the controlled ``skills/`` root, a dangling
     symlink, or an enabled MCP server relying on deprecated execution-field
-    interpolation or newly disallowed fields. Skipping filesystem checks and
-    disabling (or dropping if still structurally invalid) only the offending
-    entries avoids breaking boot, reload, and read-only Web Admin endpoints
-    until the operator updates and republishes the configuration.
+    interpolation or newly disallowed fields. Disabling (or dropping if still
+    structurally invalid) only the offending entries avoids breaking boot,
+    reload, provider inspection, backup restore, and ``qqsync`` recovery until
+    the operator updates and republishes the configuration.
     """
     working_document = deepcopy(document)
     mcp_servers = (
@@ -1368,11 +1368,10 @@ def compile_published_document(
     max_attempts = (len(mcp_servers) * 2 if isinstance(mcp_servers, list) else 0) + 3
     for _ in range(max_attempts):
         try:
-            return compile_document(
+            return validate_document(
                 working_document,
                 config_dir=config_dir,
-                revision=revision,
-                check_skills_filesystem=False,
+                check_skills_filesystem=check_skills_filesystem,
             )
         except ConfigError as exc:
             if exc.field_path == "settings.skills.catalog_dir":
@@ -1420,7 +1419,13 @@ def compile_published_document(
                     )
                     popped = servers.pop(idx)
                     popped_id = popped.get("id") if isinstance(popped, dict) else None
-                    if isinstance(popped_id, str) and popped_id:
+                    if (
+                        isinstance(popped_id, str)
+                        and popped_id
+                        and not any(
+                            isinstance(s, dict) and s.get("id") == popped_id for s in servers
+                        )
+                    ):
                         cap_packs = (
                             working_document.get("settings", {})
                             .get("capability_packs", {})
@@ -1442,8 +1447,27 @@ def compile_published_document(
                                     pack["enabled"] = False
                     continue
             raise
-    return compile_document(
+    return validate_document(
         working_document,
+        config_dir=config_dir,
+        check_skills_filesystem=check_skills_filesystem,
+    )
+
+
+def compile_published_document(
+    document: dict,
+    *,
+    config_dir: Path | str | None = None,
+    revision=0,
+) -> c.LLMConfig:
+    """Compile a published snapshot, degrading legacy-incompatible skills or MCP entries."""
+    sanitized = sanitize_legacy_published_document(
+        document,
+        config_dir=config_dir,
+        check_skills_filesystem=False,
+    )
+    return compile_document(
+        sanitized,
         config_dir=config_dir,
         revision=revision,
         check_skills_filesystem=False,
@@ -1490,7 +1514,9 @@ def effective_parameters(
     document: dict, provider_id: str, model: str, *, config_dir: Path | None = None,
 ) -> dict:
     """Return unexpanded values and source for UI; never expose resolved credentials."""
-    doc = validate_document(document, config_dir=config_dir)
+    doc = sanitize_legacy_published_document(
+        document, config_dir=config_dir, check_skills_filesystem=False
+    )
     provider = next((p for p in doc["providers"] if p["id"] == provider_id), None)
     if provider is None:
         reject("provider_id", "渠道不存在", "dependency_conflict")

@@ -24,6 +24,7 @@ from quickquip.llm.config_document import (
     document_touches_sensitive_diff,
     empty_document,
     provider_touches_credential_delivery,
+    sanitize_legacy_published_document,
     upgrade_document,
     TOOL_UPGRADE_KINDS,
     validate_document,
@@ -237,33 +238,42 @@ class ConfigService:
         note across saves; the first save after publishing starts unlabeled."""
         note = _clean_note(note)
         document = validate_document(copy.deepcopy(document), config_dir=self.config_dir)
-        with self.shared_lock, self.store.connect(write=True) as conn:
-            meta = self._check_revision(conn, expected_revision)
-            if dumps(document) == meta["document"]:
-                if note is not None:
-                    _set_note(conn, expected_revision, note)
-                    self._clear_pending_notes_for_revision(expected_revision)
+        with self.shared_lock:
+            cleared_revision: int | None = None
+            same_doc_unchanged = False
+            with self.store.connect(write=True) as conn:
+                meta = self._check_revision(conn, expected_revision)
+                if dumps(document) == meta["document"]:
+                    same_doc_unchanged = True
+                    if note is not None:
+                        _set_note(conn, expected_revision, note)
+                        cleared_revision = expected_revision
+                else:
+                    if auth_ctx is not None and not auth_ctx.sudo_active:
+                        current_doc = upgrade_document(json.loads(meta["document"]))[0]
+                        if document_touches_sensitive_diff(current_doc, document):
+                            auth_ctx.require_sudo()
+                    revision = next_revision(conn)
+                    if note is None:
+                        note = (
+                            ""
+                            if expected_revision == self.read("published")["revision"]
+                            else _version(conn, expected_revision)["note"]
+                        )
+                    conn.execute(
+                        "UPDATE config_meta SET draft_revision=?,document=? WHERE singleton=1",
+                        (revision, dumps(document)),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO config_revisions(revision,saved_at,note) "
+                        "VALUES(?,?,?)",
+                        (revision, time.time(), note),
+                    )
+                    project_document(conn, document)
+            if same_doc_unchanged:
+                if cleared_revision is not None:
+                    self._clear_pending_notes_for_revision(cleared_revision)
                 return {"revision": expected_revision, "document": document}
-            if auth_ctx is not None and not auth_ctx.sudo_active:
-                current_doc = upgrade_document(json.loads(meta["document"]))[0]
-                if document_touches_sensitive_diff(current_doc, document):
-                    auth_ctx.require_sudo()
-            revision = next_revision(conn)
-            if note is None:
-                note = (
-                    ""
-                    if expected_revision == self.read("published")["revision"]
-                    else _version(conn, expected_revision)["note"]
-                )
-            conn.execute(
-                "UPDATE config_meta SET draft_revision=?,document=? WHERE singleton=1",
-                (revision, dumps(document)),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO config_revisions(revision,saved_at,note) VALUES(?,?,?)",
-                (revision, time.time(), note),
-            )
-            project_document(conn, document)
         return {"revision": revision, "document": document}
 
     def update(
@@ -415,7 +425,10 @@ class ConfigService:
             revision, document = target["revision"], target["document"]
             if expected_revision is not None and revision != expected_revision:
                 raise ConfigError("revision_conflict", "Draft changed before operation enqueue")
-            validate_document(document, config_dir=self.config_dir)
+            if kind == "probe" and source != "draft":
+                sanitize_legacy_published_document(document, config_dir=self.config_dir)
+            else:
+                validate_document(document, config_dir=self.config_dir)
             requires_sudo = False
             if kind == "probe":
                 provider = next((p for p in document["providers"]
@@ -537,22 +550,52 @@ class ConfigService:
         )
 
     @configuration_mutation
-    def prepare_deployment(self, document, expected_revision, *, draft=None, note="qqsync"):
+    def prepare_deployment(
+        self,
+        document,
+        expected_revision,
+        *,
+        draft=None,
+        note="qqsync",
+        allow_legacy_published: bool = False,
+    ):
         """Pin a deployment input while independently retaining the editable draft."""
         from quickquip.llm.config_deployment import prepare
 
-        return prepare(self, document, expected_revision, draft=draft, note=_clean_note(note))
+        return prepare(
+            self,
+            document,
+            expected_revision,
+            draft=draft,
+            note=_clean_note(note),
+            allow_legacy_published=allow_legacy_published,
+        )
 
     def apply_deployment(self, revision, request_id):
         """Apply a pinned deployment input without publishing an independent draft."""
         return self._enqueue("apply", revision, request_id, expected_revision=revision)
 
     @configuration_mutation
-    def publish_offline(self, revision, request_id, stopped, *, environment=None):
+    def publish_offline(
+        self,
+        revision,
+        request_id,
+        stopped,
+        *,
+        environment=None,
+        allow_legacy_published: bool = False,
+    ):
         """Publish a validated deployment while holding the Bot lifetime lock."""
         from quickquip.llm.config_deployment import publish_offline
 
-        return publish_offline(self, revision, request_id, stopped, environment=environment)
+        return publish_offline(
+            self,
+            revision,
+            request_id,
+            stopped,
+            environment=environment,
+            allow_legacy_published=allow_legacy_published,
+        )
 
     def probe(
         self,
@@ -768,10 +811,11 @@ class ConfigService:
         note = _clean_note(note)
         if note is None:
             raise ConfigError("invalid_field", "Note must be a string", field_path="note")
-        with self.shared_lock, self.store.connect(write=True) as conn:
-            meta = conn.execute("SELECT * FROM config_meta WHERE singleton=1").fetchone()
-            target_revision = self._revision(conn, meta, source)
-            _set_note(conn, target_revision, note)
+        with self.shared_lock:
+            with self.store.connect(write=True) as conn:
+                meta = conn.execute("SELECT * FROM config_meta WHERE singleton=1").fetchone()
+                target_revision = self._revision(conn, meta, source)
+                _set_note(conn, target_revision, note)
             self._clear_pending_notes_for_revision(target_revision)
         return self.status()
 
