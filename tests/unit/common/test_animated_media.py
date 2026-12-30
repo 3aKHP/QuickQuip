@@ -168,3 +168,29 @@ def test_animated_webp_detected_and_staticized_in_media_guard():
     assert dropped2 == []
     assert kept_first[0].media_type == "image/png"
     assert kept_first[0].data != raw
+
+
+def test_duplicate_animated_media_deduped_under_tightening_budget():
+    raw_gif = _make_multi_frame_gif(4, size=(96, 96), duration=120)
+    other_png_buf = BytesIO()
+    Image.new("RGB", (32, 32), (10, 120, 200)).save(other_png_buf, format="PNG")
+    other_png = other_png_buf.getvalue()
+
+    _transcode_cache.clear()
+    # 先测出单张拼图体积，设总预算仅能容纳 1 张拼图 + 1 张小 PNG（不足以容纳 2 张拼图）
+    single_kept, _ = guard_inline_media([("probe.gif", raw_gif, "image/gif")], 0)
+    assert single_kept[0].media_type == "image/jpeg"
+    collage_size = len(single_kept[0].data)
+    tight_budget = collage_size + len(other_png) + 128
+
+    kept, dropped = guard_inline_media(
+        [
+            ("first.gif", raw_gif, "image/gif"),
+            ("dup.gif", raw_gif, "image/gif"),
+            ("tail.png", other_png, "image/png"),
+        ],
+        tight_budget,
+        animated_collage_enabled=True,
+    )
+    assert [item.label for item in kept] == ["first.gif", "tail.png"]
+    assert dropped == ["dup.gif"]

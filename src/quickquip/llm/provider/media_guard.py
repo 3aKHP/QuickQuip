@@ -368,6 +368,7 @@ class InlineMediaBudget:
     total: int = field(default=0, init=False)
     exhausted: bool = field(default=False, init=False)
     _seen: set[str] = field(default_factory=set, init=False, repr=False)
+    _seen_raw: set[str] = field(default_factory=set, init=False, repr=False)
 
     def guard(
         self, candidates: list[tuple[str, bytes, str]]
@@ -378,6 +379,11 @@ class InlineMediaBudget:
             if self.exhausted:
                 dropped.extend(item[0] for item in candidates[index:])
                 break
+            raw_hash = hashlib.sha256(raw).hexdigest() if raw else ""
+            if raw_hash and raw_hash in self._seen_raw:
+                logger.info("media_guard: 去重内联媒体 %s（原始字节同内容已保留）", label)
+                dropped.append(label)
+                continue
             remaining = (
                 max(0, self.max_total_bytes - self.total)
                 if self.max_total_bytes > 0
@@ -429,6 +435,8 @@ class InlineMediaBudget:
                 dropped.append(label)
                 continue
             self._seen.add(content_hash)
+            if raw_hash:
+                self._seen_raw.add(raw_hash)
             self.total += len(data)
             kept.append(
                 GuardedMedia(
