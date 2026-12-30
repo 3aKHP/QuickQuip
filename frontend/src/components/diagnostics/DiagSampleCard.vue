@@ -105,7 +105,7 @@
             <UiTag size="sm" :variant="(call.state || 'unknown') === 'success' ? 'success' : 'danger'">
               {{ (call.state || 'unknown').toUpperCase() }}
             </UiTag>
-            <UiTag v-if="isTruncatedCall(call)" size="sm" variant="warn">已截断</UiTag>
+            <UiTag v-if="isTruncatedCall(call) && !hasCallBodies(call)" size="sm" variant="warn">已截断</UiTag>
             <span class="trace-meta">{{ call.method || '' }} {{ call.url || '' }}</span>
             <span v-if="!hasCallBodies(call) && (call.request_bytes != null || call.response_bytes != null)" class="trace-meta">
               req {{ call.request_bytes ?? 0 }} B / resp {{ call.response_bytes ?? 0 }} B
@@ -386,7 +386,7 @@ async function cancelSample() {
 onMounted(() => {
   unsubscribeSensitiveCache = onSensitiveCacheClear((reason) => {
     if (reason === 'sudo_required') {
-      // 清空旧明文但不推进 traceDetailsSeq，确保提权后的单次重放结果正常回填
+      // 清空旧明文但不推进 traceCacheEpoch / opDetailsLoadSeq，确保提权后的单次重放结果正常回填
       detailedTraceCalls.value = null
       persistedTraceDetails.value = {}
       return

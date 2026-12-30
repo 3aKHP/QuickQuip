@@ -1873,3 +1873,57 @@ def test_r5_s1_s2_docker_mcp_cwd_and_cleared_note_idempotent_retry(
     op_after_clear = svc.apply(rev2, "req-r5-s2-fail", note="pending-note")
     assert op_after_clear["id"] == op_fail["id"]
     assert svc.version(rev2)["note"] == ""
+
+    # Positive reconciliation without manual clear, plus sibling apply(note="") clearing old pending
+    svc.tasks.cancel(op_fail["id"])
+    draft3 = svc.read()
+    draft3["document"]["providers"][0]["models"].append({"model": "demo-chat-3"})
+    rev3 = svc.replace(draft3["document"], draft3["revision"])["revision"]
+
+    calls3 = {"w": 0}
+
+    @contextlib.contextmanager
+    def fail_second_write_rev3(*, write=False):
+        if write:
+            calls3["w"] += 1
+            if calls3["w"] == 2:
+                raise ConfigError("database_busy", "simulated busy")
+        with real_store_connect(write=write) as conn:
+            yield conn
+
+    monkeypatch.setattr(svc.store, "connect", fail_second_write_rev3)
+    op_fail3 = svc.apply(rev3, "req-r5-s2-reconcile", note="recovered-note")
+    assert op_fail3["status"] == "queued"
+    monkeypatch.setattr(svc.store, "connect", real_store_connect)
+    assert svc.version(rev3)["note"] == ""
+    # Retry without manual clear reconciles the pending note
+    op_reconciled = svc.apply(rev3, "req-r5-s2-reconcile", note="recovered-note")
+    assert op_reconciled["id"] == op_fail3["id"]
+    assert svc.version(rev3)["note"] == "recovered-note"
+
+    # Sibling apply(note="") on same revision clears pending entries from an earlier failed apply
+    svc.tasks.cancel(op_fail3["id"])
+    svc.set_note(rev3, "")
+    calls4 = {"w": 0}
+
+    @contextlib.contextmanager
+    def fail_second_write_sibling(*, write=False):
+        if write:
+            calls4["w"] += 1
+            if calls4["w"] == 2:
+                raise ConfigError("database_busy", "simulated busy")
+        with real_store_connect(write=write) as conn:
+            yield conn
+
+    monkeypatch.setattr(svc.store, "connect", fail_second_write_sibling)
+    op_sib1 = svc.apply(rev3, "req-r5-s2-sib1", note="old-note")
+    assert op_sib1["status"] == "queued"
+    monkeypatch.setattr(svc.store, "connect", real_store_connect)
+    assert svc.version(rev3)["note"] == ""
+    svc.tasks.cancel(op_sib1["id"])
+    op_sib2 = svc.apply(rev3, "req-r5-s2-sib2", note="")
+    assert op_sib2["status"] == "queued"
+    assert svc.version(rev3)["note"] == ""
+    op_sib1_retry = svc.apply(rev3, "req-r5-s2-sib1", note="old-note")
+    assert op_sib1_retry["id"] == op_sib1["id"]
+    assert svc.version(rev3)["note"] == ""

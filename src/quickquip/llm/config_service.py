@@ -330,11 +330,6 @@ class ConfigService:
         with _PENDING_NOTE_LOCK:
             return _PENDING_NOTE_RECONCILIATIONS.get(key)
 
-    def _pop_pending_note(self, request_id: str) -> None:
-        key = (self._pending_note_db_key(), request_id)
-        with _PENDING_NOTE_LOCK:
-            _PENDING_NOTE_RECONCILIATIONS.pop(key, None)
-
     def _clear_pending_notes_for_revision(self, revision: int) -> None:
         db_key = self._pending_note_db_key()
         with _PENDING_NOTE_LOCK:
@@ -412,7 +407,9 @@ class ConfigService:
                             note,
                             expected_note=pending[1],
                         ):
-                            self._pop_pending_note(request_id)
+                            self._clear_pending_notes_for_revision(
+                                existing["target_revision"]
+                            )
                 return self.tasks.get(existing["id"])
             target = self.read(source)
             revision, document = target["revision"], target["document"]
@@ -505,7 +502,7 @@ class ConfigService:
                 )
             if note is not None:
                 if self._try_set_note(revision, note):
-                    self._pop_pending_note(request_id)
+                    self._clear_pending_notes_for_revision(revision)
                 else:
                     self._record_pending_note(request_id, revision, baseline_note)
             return self.tasks.get(identifier)
