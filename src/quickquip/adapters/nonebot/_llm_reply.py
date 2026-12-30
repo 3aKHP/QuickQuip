@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import math
 import re
@@ -329,6 +330,90 @@ async def send_final_reply(
             )
         except SessionInvalidated:
             return None
+
+
+def build_sticker_message(
+    raw_bytes: bytes,
+    Message: type[OneBotMessage],
+    MessageSegment: type[OneBotMessageSegment],
+) -> OneBotMessage:
+    """构造独立表情气泡消息段（OneBot v11 sub_type=1 / subType=1 兼容双写）。"""
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    return Message(
+        [
+            MessageSegment(
+                "image",
+                {
+                    "file": f"base64://{b64}",
+                    "sub_type": 1,
+                    "subType": 1,
+                    "summary": "[动画表情]",
+                },
+            )
+        ]
+    )
+
+
+async def send_outbound_stickers(
+    svc,
+    result: dict[str, Any],
+    *,
+    scope_key: str,
+    send: Callable[[Any], Awaitable[Any]],
+    Message: type[OneBotMessage],
+    MessageSegment: type[OneBotMessageSegment],
+    reply_to_message_id: Any = None,
+    has_text_reply: bool = True,
+) -> list[str]:
+    """独立发送本轮预留的表情气泡，拿到可信 message_id 后执行第二阶段 Commit。"""
+    stickers = result.get("stickers") or []
+    if not stickers:
+        return []
+    fence = result.get("delivery_fence")
+    sticker_svc = getattr(svc, "sticker_service", None)
+
+    def check_current() -> None:
+        if fence is not None:
+            svc.assert_reply_current(fence)
+
+    sent_ids: list[str] = []
+    async with _scope_send_lock(scope_key):
+        for idx, outbound in enumerate(stickers):
+            raw_bytes = getattr(outbound, "raw_bytes", b"")
+            if not raw_bytes:
+                continue
+            await _wait_for_send(scope_key, reply_interval_ms(svc))
+            try:
+                check_current()
+                _LAST_SEND_AT[scope_key] = time.monotonic()
+                msg = build_sticker_message(raw_bytes, Message, MessageSegment)
+                quote_id = reply_to_message_id if (not has_text_reply and idx == 0) else None
+                resp = await send_with_reply_fallback(
+                    send,
+                    msg,
+                    reply_to_message_id=quote_id,
+                    Message=Message,
+                    MessageSegment=MessageSegment,
+                    check_current=check_current,
+                )
+            except SessionInvalidated:
+                return sent_ids
+            except Exception:
+                logger.warning(
+                    "stickers: 独立表情气泡发送失败 scope=%s label=%s",
+                    scope_key,
+                    getattr(outbound, "display_label", ""),
+                    exc_info=True,
+                )
+                continue
+            sent_msg_id = (
+                str(resp.get("message_id", "") or "").strip() if isinstance(resp, dict) else ""
+            )
+            if sent_msg_id:
+                sent_ids.append(sent_msg_id)
+                if sticker_svc is not None:
+                    sticker_svc.commit_outbound_delivery(outbound)
+    return sent_ids
 
 
 def reset_delivery_throttle() -> None:

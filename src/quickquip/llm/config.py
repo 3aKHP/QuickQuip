@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from quickquip.llm.epoch import EpochParams
+from quickquip.stickers.config import (
+    CAPTURE_SCOPES as CAPTURE_SCOPES,
+    StickersConfig as StickersConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +123,8 @@ class RuntimeConfig:
     reply_max_chunks_per_loop: int = 64
     # 出站「@名字」艾特的同目标冷却秒数：窗内重复艾特同一人降级为纯文本（0 关闭冷却）。
     mention_cooldown_seconds: float = 600.0
+    # 主对话 media_guard 动图（GIF/动态 WebP）是否启用 2×2/3×3 关键帧时序拼图。
+    animated_media_collage_enabled: bool = True
 
     client_cluster: str = ""
     claude_code_device_id: str = ""
@@ -450,6 +456,7 @@ class LLMConfig:
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     skills: SkillsConfig = field(default_factory=SkillsConfig)
     group_history: GroupHistoryConfig = field(default_factory=GroupHistoryConfig)
+    stickers: StickersConfig = field(default_factory=StickersConfig)
     mcp: MCPConfig = field(default_factory=MCPConfig)
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
     personas: dict[str, PersonaConfig] = field(default_factory=dict)

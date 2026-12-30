@@ -11,11 +11,16 @@ from quickquip.adapters.nonebot._llm_reply import (
     notify_llm_chat_rate_limited,
     record_final_receipt,
     send_final_reply,
+    send_outbound_stickers,
     reply_interval_ms,
 )
 from quickquip.llm.inputs import extract_private_llm_input
 from quickquip.llm.rendering import render_message_for_llm
-from quickquip.adapters.nonebot._forward import extract_forward_content, has_forward_payload
+from quickquip.adapters.nonebot._forward import (
+    extract_forward_content,
+    extract_forward_content_with_media,
+    has_forward_payload,
+)
 from quickquip.adapters.nonebot.voice import append_voice_transcripts, transcribe_message_records
 from quickquip.common.bot_action_trace import bot_action_trace
 from quickquip.chat.reply_probability import roll_reply
@@ -32,6 +37,9 @@ from quickquip.app.message_pipeline import is_self_message as _is_self_message
 logger = logging.getLogger(__name__)
 
 
+_DEFAULT_EXTRACT_FORWARD_CONTENT = extract_forward_content
+
+
 def _remember_recent_message(
     scope_key,
     user_id,
@@ -39,11 +47,14 @@ def _remember_recent_message(
     canonical_name: str,
     rendered_text: str,
     message_id: str = "",
+    image_urls: list[str] | None = None,
+    media_candidates: list | None = None,
     sender_role: str = "unknown",
 ) -> None:
     recent_messages.add_message(
-        scope_key, user_id, sender_name, canonical_name, rendered_text, message_id=message_id,
-        sender_role=sender_role
+        scope_key, user_id, sender_name, canonical_name, rendered_text,
+        message_id=message_id, image_urls=image_urls, media_candidates=media_candidates,
+        sender_role=sender_role,
     )
 
 
@@ -113,6 +124,8 @@ def register_private_message_matcher(on_message):
             return
         _remember_recent_message(
             scope_key, user_id, sender_name, canonical_name, rendered_text, message_id,
+            image_urls=rendered_message.image_urls,
+            media_candidates=[cand.to_dict() for cand in rendered_message.media_candidates],
             sender_role=message_actor_role(event).name,
         )
         # 私聊掷骰状态与限流桶按用户隔离，避免跨私聊用户串扰
@@ -146,16 +159,31 @@ def register_private_message_matcher(on_message):
             return
 
         if has_forward:
-            forward_text, forward_image_urls = await extract_forward_content(
-                bot=bot,
-                message=message,
-                bot_self_id=event.self_id,
-                bot_self_ids={event.self_id},
-                identity_index=svc.identities,
-                reply=reply,
-            )
+            if extract_forward_content is not _DEFAULT_EXTRACT_FORWARD_CONTENT:
+                forward_text, forward_image_urls = await extract_forward_content(
+                    bot=bot,
+                    message=message,
+                    bot_self_id=event.self_id,
+                    bot_self_ids={event.self_id},
+                    identity_index=svc.identities,
+                    reply=reply,
+                )
+                forward_media_candidates = []
+            else:
+                (
+                    forward_text,
+                    forward_image_urls,
+                    forward_media_candidates,
+                ) = await extract_forward_content_with_media(
+                    bot=bot,
+                    message=message,
+                    bot_self_id=event.self_id,
+                    bot_self_ids={event.self_id},
+                    identity_index=svc.identities,
+                    reply=reply,
+                )
         else:
-            forward_text, forward_image_urls = "", []
+            forward_text, forward_image_urls, forward_media_candidates = "", [], []
 
         if llm_input is None:
             llm_input = extract_private_llm_input(
@@ -167,6 +195,7 @@ def register_private_message_matcher(on_message):
                 reply=reply,
                 forward_text=forward_text,
                 forward_image_urls=forward_image_urls,
+                forward_media_candidates=forward_media_candidates,
                 voice_text=voice_text,
             )
             if llm_input is None:
@@ -174,6 +203,7 @@ def register_private_message_matcher(on_message):
         else:
             llm_input.forward_text = forward_text
             llm_input.forward_image_urls = list(forward_image_urls)
+            llm_input.forward_media_candidates = list(forward_media_candidates)
 
         from quickquip.llm.agent_records import TriggerKind
 
@@ -201,8 +231,23 @@ def register_private_message_matcher(on_message):
             voice_text=llm_input.voice_text,
             message_id=message_id or None,
             mentioned_qq_ids=list(llm_input.mentioned_qq_ids),
+            media_candidates=list(llm_input.media_candidates),
+            quoted_media_candidates=list(llm_input.quoted_media_candidates),
+            quoted_message_id=llm_input.quoted_message_id,
+            forward_media_candidates=list(llm_input.forward_media_candidates),
         )
         trigger_source = llm_input.trigger_source or "private_message"
+        sticker_preview = (
+            f"[发送表情：{result['stickers'][0].display_label}]"
+            if result.get("stickers")
+            else ""
+        )
+        has_text_reply = bool(
+            str(result.get("reply") or "").strip()
+            or (result.get("images") or [])
+            or delivery_sink.sent_texts
+            or result.get("delivered_text")
+        )
         with bot_action_trace(
             trigger_kind="explicit_llm",
             reason_code=f"llm_chat.{trigger_source}",
@@ -213,7 +258,8 @@ def register_private_message_matcher(on_message):
             incoming_message_id=message_id,
             incoming_preview=rendered_text,
             reply_preview=result["reply"]
-            or (delivery_sink.sent_texts[-1][:120] if delivery_sink.sent_texts else ""),
+            or (delivery_sink.sent_texts[-1][:120] if delivery_sink.sent_texts else "")
+            or sticker_preview,
             llm_used=bool(result.get("llm_used")),
             provider_id=str(result.get("provider_id", "")),
             model=str(result.get("model", "")),
@@ -227,6 +273,18 @@ def register_private_message_matcher(on_message):
                 )
                 sent_msg_id = str(resp.get("message_id", "")) if isinstance(resp, dict) else ""
                 record_final_receipt(svc, result, sent_msg_id)
+            if result.get("stickers"):
+                sticker_msg_ids = await send_outbound_stickers(
+                    svc,
+                    result,
+                    scope_key=f"private:{user_id}",
+                    send=matcher.send,
+                    Message=Message,
+                    MessageSegment=MessageSegment,
+                    has_text_reply=has_text_reply,
+                )
+                if not has_text_reply and sticker_msg_ids:
+                    record_final_receipt(svc, result, sticker_msg_ids[0])
         return
 
     return matcher

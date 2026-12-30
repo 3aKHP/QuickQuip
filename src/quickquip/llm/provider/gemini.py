@@ -152,10 +152,15 @@ class GeminiProviderClient(BaseProviderClient):
         return parts or [{"text": " "}]
 
     async def _serialize_messages(
-        self, messages: list[LLMConversationMessage]
+        self,
+        messages: list[LLMConversationMessage],
+        *,
+        animated_collage_enabled: bool = True,
     ) -> list[dict[str, Any]]:
         serialized: list[dict[str, Any]] = []
-        prepared_images = await self._prepare_request_images(messages)
+        prepared_images = await self._prepare_request_images(
+            messages, animated_collage_enabled=animated_collage_enabled
+        )
         pending_tool_results: list[tuple[LLMConversationMessage, list[LLMImageInput]]] = []
 
         async def _flush_tool_results() -> None:
@@ -255,15 +260,19 @@ class GeminiProviderClient(BaseProviderClient):
         self,
         image_inputs: list[LLMImageInput],
     ) -> list[dict[str, Any]]:
-        return [
-            {
-                "inline_data": {
-                    "mime_type": image.media_type,
-                    "data": image.data_base64,
+        parts: list[dict[str, Any]] = []
+        for image in image_inputs:
+            if image.source_url and image.source_url.startswith("sticker:"):
+                parts.append({"text": f"[工具图片：{image.source_url}]"})
+            parts.append(
+                {
+                    "inline_data": {
+                        "mime_type": image.media_type,
+                        "data": image.data_base64,
+                    }
                 }
-            }
-            for image in image_inputs
-        ]
+            )
+        return parts
 
     async def _build_request_parts(
         self, request: LLMRequest, *, stream: bool = False
@@ -289,7 +298,10 @@ class GeminiProviderClient(BaseProviderClient):
             url += "&alt=sse" if "?" in url else "?alt=sse"
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": request.system_prompt}]},
-            "contents": await self._serialize_messages(request.messages),
+            "contents": await self._serialize_messages(
+                request.messages,
+                animated_collage_enabled=request.animated_media_collage_enabled,
+            ),
             "generationConfig": {
                 "maxOutputTokens": request.max_output_tokens,
             },

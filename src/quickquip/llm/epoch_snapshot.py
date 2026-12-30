@@ -3,7 +3,7 @@
 Web Admin 经 action queue 请 bot 进程执行 ``epoch_snapshot``，本模块把
 EpochManager 进程内真值组装成可 JSON 化的 dict：锚点全量、每键窗口
 行数/token（与 usage 计量同口径）、生效 EpochParams（provider 覆盖合并
-后的值）、history_limit 覆盖态与最近一封信封的六段分解。
+后的值）、history_limit 覆盖态与最近一封信封的分段分解。
 
 单键/单 scope 的读取失败只降级该键字段，不让整个快照失败。
 """

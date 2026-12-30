@@ -8,16 +8,21 @@ import re
 import uuid
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import fields as dataclass_fields
 from functools import lru_cache
 from pathlib import Path
 
 from quickquip.configuration.database import DOMAIN_SCHEMA, SCHEMA_VERSION
+from quickquip.stickers.config import StickersConfig
 
 # Snapshot-owned settings that do not require a relational lookup/index column.
 # Keep the relational projection compatible with existing installations.
 DOCUMENT_ONLY_SETTINGS = {
     "runtime": frozenset({
-        "claude_code_device_id", "gemini_cli_install_id", "group_max_concurrency",
+        "claude_code_device_id",
+        "gemini_cli_install_id",
+        "group_max_concurrency",
+        "animated_media_collage_enabled",
     }),
     # 体量控线阈值无关系查询需求；文档式存储保持既有库 tools_settings
     # 列集不变（对照 parameters 的 DOCUMENT_ONLY_PARAMETERS 同款策略）。
@@ -33,6 +38,7 @@ DOCUMENT_ONLY_SETTINGS = {
         "investigation_max_calls",
         "investigation_tool_calls",
     }),
+    "stickers": frozenset(f.name for f in dataclass_fields(StickersConfig)),
     "capability_packs": frozenset({
         "enabled", "provider_id", "model", "timeout_seconds", "max_model_calls",
         "max_tool_calls", "max_input_tokens", "max_total_tokens", "max_concurrent_global",

@@ -143,6 +143,8 @@ class ToolResultPipeline:
             getattr(context, "group_id", "?")
         )
         self._remaining_image_budget = _request_image_budget(request)
+        # 内置 inspect_sticker 独立保底槽位：用户消息已满 5 图时仍允许视觉模型检视表情预览
+        self._sticker_inspect_reserve = 3
         self._sensitive = None
 
     def begin_round(self) -> None:
@@ -257,7 +259,13 @@ class ToolResultPipeline:
             )
 
         if result.images:
-            accepted_images = result.images[:self._remaining_image_budget]
+            if result.name == "inspect_sticker" and self._remaining_image_budget <= 0:
+                slot = min(len(result.images), self._sticker_inspect_reserve)
+                accepted_images = result.images[:slot]
+                self._sticker_inspect_reserve -= len(accepted_images)
+            else:
+                accepted_images = result.images[:self._remaining_image_budget]
+                self._remaining_image_budget -= len(accepted_images)
             omitted_images = len(result.images) - len(accepted_images)
             result = LLMToolResult(
                 call_id=result.call_id,
@@ -267,7 +275,6 @@ class ToolResultPipeline:
                 images=accepted_images,
                 is_error=result.is_error,
             )
-            self._remaining_image_budget -= len(accepted_images)
             if omitted_images:
                 if result.search_metadata:
                     result = replace(result, search_metadata={
@@ -276,7 +283,7 @@ class ToolResultPipeline:
                     })
                 result = _append_tool_notice(
                     result,
-                    f"MCP 工具省略了 {omitted_images} 个超出当前请求图片预算的图片项。",
+                    f"工具省略了 {omitted_images} 个超出当前请求图片预算的图片项。",
                 )
         return result
 

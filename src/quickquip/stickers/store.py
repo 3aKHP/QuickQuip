@@ -1530,6 +1530,10 @@ class StickerStore:
                     removed += 1
         return removed
 
+    def close(self) -> None:
+        """短连接模型无常驻连接；保留统一关闭钩子以适配应用生命周期。"""
+        return None
+
 
 __all__ = [
     "DEFAULT_BLOB_PIN_SECONDS",

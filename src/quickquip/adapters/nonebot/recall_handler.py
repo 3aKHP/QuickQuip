@@ -6,6 +6,7 @@ from quickquip.app.message_pipeline import (
     _ensure_llm_bindings,
     get_llm_service,
     record_group_recall,
+    sticker_curator,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,5 +48,6 @@ def register_recall_handlers(on_notice):
             )
 
         svc.delete_message_from_context(scope_key, message_id)
+        sticker_curator.notify_recall(scope_key, message_id)
 
     return recall_matcher

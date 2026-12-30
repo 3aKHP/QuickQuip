@@ -59,6 +59,7 @@ def reply_result(
     provider_id: str | None = None,
     model: str | None = None,
     images: list[str] | None = None,
+    stickers: list[Any] | None = None,
     scope_key: str | None = None,
     agent_turn_row_id: int | None = None,
     delivery_fence: ReplyFence | None = None,
@@ -78,6 +79,8 @@ def reply_result(
         result["model"] = model
     if images is not None:
         result["images"] = images
+    if stickers:
+        result["stickers"] = list(stickers)
     if scope_key is not None:
         result["scope_key"] = scope_key
     if agent_turn_row_id is not None:
@@ -309,6 +312,13 @@ class TurnRequestAssembler:
     compiled_persona: "PersonaV3Compiled | None" = None
     dialogue_examples: tuple[Any, ...] = ()
     passive_capability_forbidden: bool = False
+    sticker_candidates: tuple[Any, ...] = ()
+    stickers_dropped: bool = False
+    sticker_envelope_max_tokens: int = 360
+    media_sources_hint: str = ""
+    passive_sticker_collect_forbidden: bool = False
+    passive_sticker_send_forbidden: bool = False
+    animated_media_collage_enabled: bool = True
 
     def assemble(self) -> LLMRequest:
         """首轮和预算重建复用已消费的补丁，按最新历史重新去重。"""
@@ -376,6 +386,21 @@ class TurnRequestAssembler:
             envelope_kwargs["persona_lore"] = matched_lore
         if self.passive_capability_forbidden:
             envelope_kwargs["passive_capability_forbidden"] = True
+        if self.passive_sticker_collect_forbidden:
+            envelope_kwargs["passive_sticker_collect_forbidden"] = True
+        if self.passive_sticker_send_forbidden:
+            envelope_kwargs["passive_sticker_send_forbidden"] = True
+        if (self.sticker_candidates and not self.stickers_dropped) or self.media_sources_hint:
+            from quickquip.llm.sticker_tools import render_stickers_envelope_segment
+
+            stickers_block = render_stickers_envelope_segment(
+                () if self.stickers_dropped else self.sticker_candidates,
+                max_tokens=self.sticker_envelope_max_tokens,
+                sensitive=self.sensitive,
+                media_sources_hint=self.media_sources_hint,
+            )
+            if stickers_block:
+                envelope_kwargs["stickers_block"] = stickers_block
         memories_for_envelope = self.memories
         if self.sensitive.is_loaded and self.memories:
             memories_for_envelope = [
@@ -459,6 +484,7 @@ class TurnRequestAssembler:
             tool_choice="auto",
             builtin_search=self.surface_plan.builtin_search_active,
             reasoning_effort=self.settings.reasoning_effort or None,
+            animated_media_collage_enabled=self.animated_media_collage_enabled,
         )
 
 

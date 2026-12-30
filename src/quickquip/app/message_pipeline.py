@@ -82,11 +82,16 @@ from quickquip.common.paths import (
     QUOTES_DB_PATH,
     RULE_SWITCH_JSON_PATH,
     STATS_JSON_PATH,
+    STICKERS_DB_PATH,
+    STICKERS_DIR,
     WEEKLY_REPORT_GROUPS_PATH,
     MONTHLY_REPORT_GROUPS_PATH,
 )
 from quickquip.common.rate_limit import KeyedRateLimiter
 from quickquip.common.recent_message_buffer import RecentMessageBuffer
+from quickquip.stickers.curator import StickerCurator
+from quickquip.stickers.service import StickerService
+from quickquip.stickers.store import StickerStore
 from quickquip.tieba.service import TiebaService
 
 
@@ -156,6 +161,39 @@ offline_message_store = _LazyStoreProxy(
 group_quote_store = _LazyStoreProxy(
     lambda: GroupQuoteStore(QUOTES_PATH),
 )
+sticker_store = _LazyStoreProxy(
+    lambda: StickerStore(STICKERS_DB_PATH, STICKERS_DIR),
+)
+sticker_service = StickerService(sticker_store)
+
+
+class _AppStickerRecallChecker:
+    """群聊联合 LLMService 内存墓碑与 ChatArchive.is_recalled；私聊查内存墓碑。"""
+
+    def is_recalled(self, scope_key: str, message_id: str) -> bool:
+        if not scope_key or not message_id:
+            return False
+        try:
+            svc = get_llm_service()
+            if svc._is_message_recalled(scope_key, message_id):
+                return True
+        except Exception:
+            pass
+        if not scope_key.startswith("private:"):
+            try:
+                if chat_archive.is_recalled(scope_key, message_id):
+                    return True
+            except Exception:
+                pass
+        return False
+
+
+sticker_recall_checker = _AppStickerRecallChecker()
+sticker_curator = StickerCurator(
+    sticker_service,
+    get_config=lambda: get_llm_service().config.stickers,
+    recall_checker=sticker_recall_checker,
+)
 
 games_config = load_games_config(CONFIG_GAMES_TOML)
 
@@ -196,6 +234,16 @@ def _ensure_llm_bindings() -> None:
     svc.bind_recent_message_buffer(recent_messages)
     svc.bind_group_history(group_history_service)
     svc.bind_group_quote_store(group_quote_store)
+    from quickquip.llm.sticker_vlm import LLMStickerVlmJudge
+
+    sticker_curator.set_vlm_judge(LLMStickerVlmJudge(lambda: get_llm_service().config))
+    svc.bind_stickers(
+        sticker_service,
+        recall_checker=sticker_recall_checker,
+        collect_rate_limiter=lambda scope_key, uid: rate_limiter.check_and_allow(
+            "sticker_collect", uid, group_id=scope_key
+        ),
+    )
     _llm_bindings_done = True
 
 
@@ -245,6 +293,7 @@ async def close_persistent_stores(*, drain_timeout: float = 2.0) -> None:
     await drain_usage_tasks(timeout=drain_timeout)
     offline_message_store.close()
     group_quote_store.close()
+    sticker_store.close()
     usage_store.close()
 
 

@@ -7,15 +7,19 @@ from quickquip.llm.config import (
 )
 from quickquip.llm.history_tools import HISTORY_TOOLS
 from quickquip.llm.service_parts.constants import DEFAULT_ENABLED_TOOLS
+from quickquip.llm.sticker_tools import STICKER_TOOL_NAMES
 from quickquip.llm.mcp.types import MCPToolBinding
 from quickquip.llm.surface_plan import admit_surface_plan, measure_surface_candidates
 from quickquip.llm.tool_registry import ToolRegistry
 from quickquip.llm.tools import LLMToolSpec
 
-# #72 后默认面含群历史工具，但历史双开关未开时被 names
-# 过滤；「完整默认面」断言需以 history_enabled=True 调用，其余场景按
-# 关闭口径 = DEFAULT_ENABLED_TOOLS − HISTORY_TOOLS。
-DEFAULT_FACE_HISTORY_OFF = [n for n in DEFAULT_ENABLED_TOOLS if n not in HISTORY_TOOLS]
+# #72 群历史工具与表情包工具均登记进默认面，但默认双开关未开时被过滤；
+# 「完整默认面」断言需同时以 history_enabled=True, stickers_enabled=True 调用，
+# 其余场景按关闭口径 = DEFAULT_ENABLED_TOOLS − HISTORY_TOOLS − STICKER_TOOL_NAMES。
+_CONDITIONAL_DEFAULT_OFF = set(HISTORY_TOOLS) | set(STICKER_TOOL_NAMES)
+DEFAULT_FACE_HISTORY_OFF = [
+    n for n in DEFAULT_ENABLED_TOOLS if n not in _CONDITIONAL_DEFAULT_OFF
+]
 
 _BUILTIN_TOOLS = [*DEFAULT_ENABLED_TOOLS, "draw_svg", "get_group_stats", "get_rule_status"]
 
@@ -47,11 +51,19 @@ class _FakeHost:
             )
 
 
-    def names(self, chat_type="group", *, provider_id="", history_enabled=False):
+    def names(
+        self,
+        chat_type="group",
+        *,
+        provider_id="",
+        history_enabled=False,
+        stickers_enabled=False,
+    ):
         provider = self.config.providers.get(provider_id) or _openai_provider(False)
         plan = admit_surface_plan(measure_surface_candidates(
             self.config, self.tool_registry, provider, chat_type=chat_type,
-            history_enabled=history_enabled, mcp_bindings=self.bindings,
+            history_enabled=history_enabled, stickers_enabled=stickers_enabled,
+            mcp_bindings=self.bindings,
             declared_skill_names=("example",),
         ))
         return [spec.name for spec in plan.tool_specs]
@@ -64,14 +76,15 @@ def _tools(enabled: list[str], mode: str = "append") -> ToolsConfig:
 def test_empty_enabled_keeps_default_plus_mcp():
     host = _FakeHost(_tools([]), {"mcp_a", "mcp_b"})
     names = host.names()
-    # 历史双开关默认关：默认面按关闭口径裁剪
+    # 条件工具（群历史/表情包）默认关：默认面按关闭口径裁剪
     assert set(DEFAULT_FACE_HISTORY_OFF) <= set(names)
     assert {"mcp_a", "mcp_b"} <= set(names)
     # 双开后完整默认面可见
     assert set(DEFAULT_ENABLED_TOOLS) <= set(
-        host.names(history_enabled=True)
+        host.names(history_enabled=True, stickers_enabled=True)
     )
     assert not set(HISTORY_TOOLS) & set(names)
+    assert not set(STICKER_TOOL_NAMES) & set(names)
 
 
 def test_append_mode_unions_defaults_mcp_and_extras():

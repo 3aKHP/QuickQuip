@@ -234,6 +234,16 @@ class ToolMixin(McpLifecycleMixin):
         self.register_schedule_messages_tool()
         # query_group_quotes 独立成 QuoteToolMixin（同上）
         self.register_quote_tools()
+        # 4 个条件内置表情包工具（send/search/inspect/collect）
+        from quickquip.llm.sticker_tools import register_sticker_tools
+
+        register_sticker_tools(
+            self.tool_registry,
+            get_service=lambda: getattr(self, "sticker_service", None),
+            get_config=lambda: self.config.stickers,
+            get_recall_checker=lambda: getattr(self, "_sticker_recall_checker", None),
+            check_collect_rate_limit=self._check_sticker_collect_rate_limit,
+        )
 
     def _memory_tool_enabled(self, name, context) -> bool:
         if not self.config.runtime.tool_calling_enabled:
@@ -246,8 +256,16 @@ class ToolMixin(McpLifecycleMixin):
     def register_tool(self, spec: LLMToolSpec, handler) -> None:
         self.tool_registry.register(spec, handler)
 
-    def compile_surface_plan(self, provider, *, model="", chat_type="group",
-                             history_enabled=False, record=True):
+    def compile_surface_plan(
+        self,
+        provider,
+        *,
+        model="",
+        chat_type="group",
+        history_enabled=False,
+        stickers_enabled=False,
+        record=True,
+    ):
         from quickquip.llm.surface_plan import admit_surface_plan, measure_surface_candidates
 
         catalog_block, installed, blocked = self.prepare_surface_skills(
@@ -257,14 +275,53 @@ class ToolMixin(McpLifecycleMixin):
         plan = admit_surface_plan(measure_surface_candidates(
             self.config, self.tool_registry, provider, model=model, chat_type=chat_type,
             history_enabled=history_enabled,
+            stickers_enabled=stickers_enabled,
             mcp_bindings=manager.bindings if self.config.mcp.enabled else {},
             skills=self._skills_catalog_by_name, installed_skill_names=installed,
             blocked_skill_names=blocked, skills_catalog_block=catalog_block,
         ))
         if record:
-            self.record_mcp_surface(plan, chat_type=chat_type, history_enabled=history_enabled,
-                                    provider_id=provider.id, model=model)
+            self.record_mcp_surface(
+                plan,
+                chat_type=chat_type,
+                history_enabled=history_enabled,
+                stickers_enabled=stickers_enabled,
+                provider_id=provider.id,
+                model=model,
+            )
         return plan
+
+    def bind_stickers(
+        self,
+        sticker_service,
+        *,
+        recall_checker=None,
+        collect_rate_limiter=None,
+    ) -> None:
+        """注入表情包业务服务、撤回校验器与显式收藏限流器。"""
+        self.sticker_service = sticker_service
+        self._sticker_recall_checker = recall_checker
+        self._sticker_collect_rate_limiter = collect_rate_limiter
+
+    def _check_sticker_collect_rate_limit(
+        self, scope_key: str, user_id: str
+    ) -> tuple[bool, float]:
+        limiter = getattr(self, "_sticker_collect_rate_limiter", None)
+        if limiter is None:
+            return True, 0.0
+        decision = limiter(scope_key, user_id)
+        if isinstance(decision, tuple):
+            return bool(decision[0]), float(decision[1])
+        allowed = bool(getattr(decision, "allowed", decision))
+        retry_after = float(getattr(decision, "retry_after_seconds", 0.0))
+        return allowed, retry_after
+
+    def _effective_stickers_enabled(self, chat_id: int | str, chat_type: str) -> bool:
+        svc = getattr(self, "sticker_service", None)
+        if svc is None:
+            return False
+        scope_key = self.build_chat_scope_key(chat_id, chat_type)
+        return svc.resolve_scope_flags(scope_key, self.config.stickers).enabled
 
     def bind_group_stats_tracker(self, tracker: "GroupStatsTracker | None") -> None:
         self.stats_tracker = tracker

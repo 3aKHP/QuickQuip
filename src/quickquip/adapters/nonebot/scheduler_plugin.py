@@ -29,6 +29,7 @@ from quickquip.adapters.nonebot._llm_reply import (
     mention_cooldown_seconds,
     record_final_receipt,
     send_final_reply,
+    send_outbound_stickers,
     reply_interval_ms,
 )
 from quickquip.adapters.nonebot._safe_send import send_group_text
@@ -144,12 +145,17 @@ async def _fire_llm_task(bot, job: ScheduledMessage, group_id: str, job_id: str)
     )
     reply_text = str(result.get("reply") or "").strip()
     has_images = bool(result.get("images") or [])
-    if not reply_text and not has_images:
-        # 逐 Turn 模式：正文已由 sink 交付且无外发图，one-shot 至此完成。
+    has_stickers = bool(result.get("stickers") or [])
+    if not reply_text and not has_images and not has_stickers:
+        # 逐 Turn 模式：正文已由 sink 交付且无外发图/表情，one-shot 至此完成。
         return
-    message = build_llm_reply_message(
-        result, Message, MessageSegment, resolve_mention=mention_resolver
+    has_text_reply = bool(
+        reply_text or has_images or delivery_sink.sent_texts or result.get("delivered_text")
     )
+    sticker_preview = (
+        f"[发送表情：{result['stickers'][0].display_label}]" if has_stickers else ""
+    )
+
     async def send(outbound):
         return await bot.send_group_msg(group_id=int(group_id), message=outbound)
 
@@ -160,19 +166,37 @@ async def _fire_llm_task(bot, job: ScheduledMessage, group_id: str, job_id: str)
         rule_name=_LLM_RULE_NAME,
         chat_type="group",
         group_id=group_id,
-        reply_preview=reply_text[:100],
+        reply_preview=(reply_text or sticker_preview)[:100],
         source="scheduler.scheduled_message",
     ):
-        resp = await send_final_reply(
-            svc, result, scope_key=str(group_id), send=send, message=message,
-            Message=Message, MessageSegment=MessageSegment,
-        )
-    sent_msg_id = str(resp.get("message_id", "") or "").strip() if isinstance(resp, dict) else ""
-    if sent_msg_id and mention_resolver is not None:
-        commit_mentions(
-            str(group_id), message, cooldown_seconds=mention_cooldown_seconds(svc)
-        )
-    record_final_receipt(svc, result, sent_msg_id)
+        if reply_text or has_images:
+            message = build_llm_reply_message(
+                result, Message, MessageSegment, resolve_mention=mention_resolver
+            )
+            resp = await send_final_reply(
+                svc, result, scope_key=str(group_id), send=send, message=message,
+                Message=Message, MessageSegment=MessageSegment,
+            )
+            sent_msg_id = (
+                str(resp.get("message_id", "") or "").strip() if isinstance(resp, dict) else ""
+            )
+            if sent_msg_id and mention_resolver is not None:
+                commit_mentions(
+                    str(group_id), message, cooldown_seconds=mention_cooldown_seconds(svc)
+                )
+            record_final_receipt(svc, result, sent_msg_id)
+        if has_stickers:
+            sticker_msg_ids = await send_outbound_stickers(
+                svc,
+                result,
+                scope_key=str(group_id),
+                send=send,
+                Message=Message,
+                MessageSegment=MessageSegment,
+                has_text_reply=has_text_reply,
+            )
+            if not has_text_reply and sticker_msg_ids:
+                record_final_receipt(svc, result, sticker_msg_ids[0])
 
 
 async def _fire_text_task(bot, job: ScheduledMessage, group_id: str, job_id: str) -> None:

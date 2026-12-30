@@ -18,6 +18,7 @@ from quickquip.app.message_pipeline import (
     daily_briefing_enabled_groups,
     weekly_enabled_groups,
     monthly_enabled_groups,
+    sticker_curator,
     tieba_service,
 )
 from quickquip.adapters.nonebot.awakening_plugin import (
@@ -237,6 +238,7 @@ def register_lifecycle(driver) -> None:
             except Exception:
                 logger.exception("agent loop recovery failed")
         await tieba_service.startup()
+        await sticker_curator.startup()
         _init_mtimes()
 
     @driver.on_shutdown
@@ -255,6 +257,10 @@ def register_lifecycle(driver) -> None:
                 logger.warning("tieba_service.shutdown timed out during shutdown")
             except Exception:
                 logger.exception("tieba_service.shutdown failed")
+            try:
+                await sticker_curator.shutdown(timeout=3.0)
+            except Exception:
+                logger.exception("sticker_curator.shutdown failed")
             try:
                 await _shutdown_llm_service(svc, timeout=6.0)
             except asyncio.TimeoutError:

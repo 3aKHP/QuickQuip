@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from quickquip.llm.config import LLMConfig, ProviderConfig
 from quickquip.llm.history_tools import HISTORY_TOOLS
+from quickquip.llm.sticker_tools import STICKER_TOOL_NAMES
 from quickquip.llm.mcp.types import MCPToolBinding
 from quickquip.llm.search_policy import BUILTIN_SEARCH_MODES, SearchMode, resolve_search_mode
 from quickquip.llm.service_parts.constants import (
@@ -264,6 +265,7 @@ def measure_surface_candidates(
     model: str = "",
     chat_type: str = "group",
     history_enabled: bool = False,
+    stickers_enabled: bool = False,
     mcp_bindings: Mapping[str, MCPToolBinding] | None = None,
     skills: Mapping[str, LoadedSkill] | None = None,
     installed_skill_names: frozenset[str] = frozenset(),
@@ -323,6 +325,8 @@ def measure_surface_candidates(
         excluded.update(PRIVATE_UNAVAILABLE_TOOLS)
     if not history_enabled or chat_type == "private":
         excluded.update(HISTORY_TOOLS)
+    if not stickers_enabled:
+        excluded.update(STICKER_TOOL_NAMES)
     if mode != "local":
         excluded.add(SEARCH_TOOL_NAME)
     if mode != "responses_standalone":
@@ -615,6 +619,7 @@ def validate_surface_budget(
             provider,
             model=model,
             history_enabled=True,
+            stickers_enabled=True,
             mcp_bindings=bindings,
             skills=catalog,
             installed_skill_names=frozenset(catalog),

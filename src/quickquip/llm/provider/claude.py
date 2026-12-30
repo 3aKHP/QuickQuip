@@ -137,10 +137,15 @@ class ClaudeProviderClient(BaseProviderClient):
         return {"role": "user", "content": message.content}
 
     async def _serialize_messages(
-        self, messages: list[LLMConversationMessage]
+        self,
+        messages: list[LLMConversationMessage],
+        *,
+        animated_collage_enabled: bool = True,
     ) -> list[dict[str, Any]]:
         serialized: list[dict[str, Any]] = []
-        prepared_images = await self._prepare_request_images(messages)
+        prepared_images = await self._prepare_request_images(
+            messages, animated_collage_enabled=animated_collage_enabled
+        )
         pending_tool_results: list[tuple[LLMConversationMessage, list[LLMImageInput]]] = []
 
         async def _flush_tool_results() -> None:
@@ -260,7 +265,10 @@ class ClaudeProviderClient(BaseProviderClient):
         # Messages: match Claude Code — cache_control on the last content block
         # of the last message. Skips thinking/redacted_thinking blocks.
         # String content is promoted to [{type: "text", ...}] when caching is on.
-        messages = await self._serialize_messages(request.messages)
+        messages = await self._serialize_messages(
+            request.messages,
+            animated_collage_enabled=request.animated_media_collage_enabled,
+        )
         if use_cache and messages:
             last_msg = messages[-1]
             content = last_msg.get("content")

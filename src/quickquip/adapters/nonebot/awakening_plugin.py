@@ -18,6 +18,7 @@ from quickquip.adapters.nonebot._llm_reply import (
     mention_cooldown_seconds,
     record_final_receipt,
     send_final_reply,
+    send_outbound_stickers,
     reply_interval_ms,
 )
 
@@ -120,6 +121,17 @@ def register_boredom_scan_job(sched=None) -> int | None:
             ):
                 try:
                     delivered = bool(str(plan.reply_result.get("delivered_text") or "").strip())
+                    has_text_reply = bool(
+                        str(plan.reply_result.get("reply") or "").strip()
+                        or plan.reply_result.get("images")
+                        or str(plan.reply_result.get("delivered_text") or "").strip()
+                    )
+
+                    async def _send_boredom(message):
+                        return await bot.send_group_msg(
+                            group_id=int(plan.group_id), message=message,
+                        )
+
                     with bot_action_trace(**plan.trace_kwargs()):
                         if (str(plan.reply_result.get("reply") or "").strip()
                                 or plan.reply_result.get("images")):
@@ -130,14 +142,9 @@ def register_boredom_scan_job(sched=None) -> int | None:
                                 plan.reply_result, Message, MessageSegment,
                                 resolve_mention=mention_resolver,
                             )
-                            async def send(message):
-                                return await bot.send_group_msg(
-                                    group_id=int(plan.group_id), message=message,
-                                )
-
                             resp = await send_final_reply(
                                 svc, plan.reply_result, scope_key=str(plan.group_id),
-                                send=send, message=outbound,
+                                send=_send_boredom, message=outbound,
                                 Message=Message, MessageSegment=MessageSegment,
                             )
                             sent_msg_id = (
@@ -152,6 +159,23 @@ def register_boredom_scan_job(sched=None) -> int | None:
                                     cooldown_seconds=mention_cooldown_seconds(svc),
                                 )
                             record_final_receipt(svc, plan.reply_result, sent_msg_id)
+                        if plan.reply_result.get("stickers"):
+                            sticker_msg_ids = await send_outbound_stickers(
+                                svc,
+                                plan.reply_result,
+                                scope_key=str(plan.group_id),
+                                send=_send_boredom,
+                                Message=Message,
+                                MessageSegment=MessageSegment,
+                                has_text_reply=has_text_reply,
+                            )
+                            delivered = delivered or bool(sticker_msg_ids)
+                            if not has_text_reply and sticker_msg_ids:
+                                record_final_receipt(svc, plan.reply_result, sticker_msg_ids[0])
+                                get_state().bot_messages.add(
+                                    plan.group_id,
+                                    f"[发送表情：{plan.reply_result['stickers'][0].display_label}]",
+                                )
                     if delivered and not plan.reply_result.get("cancelled_reason"):
                         # 排队超耐心取消的轮零发送：确认冷却/统计会把
                         # 未发送写进已发送，违反 confirm 的传输成功前提。

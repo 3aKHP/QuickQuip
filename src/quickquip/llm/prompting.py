@@ -71,6 +71,10 @@ _BUILTIN_NON_EXTRA_TOOL_NAMES: frozenset[str] = frozenset({
     "read_group_history",
     "count_group_history",
     "investigate_group_history",
+    "send_sticker",
+    "search_stickers",
+    "inspect_sticker",
+    "collect_sticker",
     "get_llm_status",
     "get_group_stats",
     "get_rule_status",
@@ -656,6 +660,12 @@ _PASSIVE_CAPABILITY_FORBIDDEN_HINT = (
     "- 本轮限制：当前为被动触发轮次，不可调用 use_capability；"
     "请仅使用其余可用工具或直接简短回应。"
 )
+_PASSIVE_STICKER_COLLECT_FORBIDDEN_HINT = (
+    "- 本轮限制：当前为被动或定时触发轮次，不可调用 collect_sticker。"
+)
+_PASSIVE_STICKER_SEND_FORBIDDEN_HINT = (
+    "- 本轮限制：当前为被动或定时触发轮次，不可调用 send_sticker。"
+)
 
 
 def build_turn_envelope_segments(
@@ -669,12 +679,15 @@ def build_turn_envelope_segments(
     mention_profiles: list[dict[str, str]] | None = None,
     persona_lore: Sequence[object] | None = None,
     passive_capability_forbidden: bool = False,
+    passive_sticker_collect_forbidden: bool = False,
+    passive_sticker_send_forbidden: bool = False,
+    stickers_block: str = "",
 ) -> dict[str, str]:
     """当轮上下文信封的分解（键序即拼接序）。
 
     段键：time（头行+时间行，恒在）/ festival / participants / mentions /
-    memories / vocab / lore。空段整段省略。``build_turn_envelope`` 逐字节等于
-    ``"\\n".join(parts.values())``——两函数的行序改动必须同步。
+    memories / vocab / lore / stickers。空段整段省略。``build_turn_envelope``
+    逐字节等于 ``"\\n".join(parts.values())``——两函数的行序改动必须同步。
     """
     parts: dict[str, str] = {}
 
@@ -685,6 +698,10 @@ def build_turn_envelope_segments(
     )
     if passive_capability_forbidden:
         time_lines.append(_PASSIVE_CAPABILITY_FORBIDDEN_HINT)
+    if passive_sticker_collect_forbidden:
+        time_lines.append(_PASSIVE_STICKER_COLLECT_FORBIDDEN_HINT)
+    if passive_sticker_send_forbidden:
+        time_lines.append(_PASSIVE_STICKER_SEND_FORBIDDEN_HINT)
     parts["time"] = "\n".join(time_lines)
 
     festival_appendix = get_festival_persona_appendix(today=now.date())
@@ -748,6 +765,9 @@ def build_turn_envelope_segments(
         if len(lore_lines) > 1:
             parts["lore"] = "\n".join(lore_lines)
 
+    if stickers_block.strip():
+        parts["stickers"] = stickers_block.strip()
+
     return parts
 
 
@@ -762,6 +782,9 @@ def build_turn_envelope(
     mention_profiles: list[dict[str, str]] | None = None,
     persona_lore: Sequence[object] | None = None,
     passive_capability_forbidden: bool = False,
+    passive_sticker_collect_forbidden: bool = False,
+    passive_sticker_send_forbidden: bool = False,
+    stickers_block: str = "",
 ) -> str:
     """渲染当轮上下文信封，由 build_messages prepend 到最终 user 消息头部。
 
@@ -781,6 +804,9 @@ def build_turn_envelope(
         mention_profiles=mention_profiles,
         persona_lore=persona_lore,
         passive_capability_forbidden=passive_capability_forbidden,
+        passive_sticker_collect_forbidden=passive_sticker_collect_forbidden,
+        passive_sticker_send_forbidden=passive_sticker_send_forbidden,
+        stickers_block=stickers_block,
     )
     return "\n".join(parts.values())
 

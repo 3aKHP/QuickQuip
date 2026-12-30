@@ -107,6 +107,11 @@ class ToolExecutionContext:
     # 模型产出图片被超限 / 限流 / 数量上限丢弃的原因码记录，供回复收尾区分
     # 「模型未产出正文」与「图片全部被过滤」。
     generated_image_drops: list[str] = field(default_factory=list)
+    # 表情包（Stickers）当轮运行态：瞬态媒体引用映射、预留待发气泡与检视计数。
+    media_sources: dict[str, Any] = field(default_factory=dict)
+    outbound_stickers: list[Any] = field(default_factory=list)
+    sticker_inspects_used: int = 0
+    is_non_vision: bool = False
     trigger_kind: object | None = None
     parent_cancel_check: Callable[[], None] | None = None
     persona_id: str | None = None
