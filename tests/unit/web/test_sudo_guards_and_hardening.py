@@ -2000,6 +2000,40 @@ def test_release_cr_b1_and_s2_legacy_published_mcp_and_out_of_order_note_retries
     assert by_id["legacy-stdio"].cwd == "${MCP_WORK_DIR}"
     assert "demo" in compiled.providers
 
+    # Legacy MCP server popped for unconditional invalid env key (PYTHONPATH) referenced by
+    # an enabled + pinned capability pack must disable the referencing pack instead of crashing boot
+    popped_with_pack = copy.deepcopy(legacy_published)
+    popped_with_pack["settings"]["mcp"]["servers"].append(
+        {
+            "id": "legacy-bad-env",
+            "enabled": True,
+            "transport": "stdio",
+            "command": "python3",
+            "env": {"PYTHONPATH": "/opt/legacy"},
+        }
+    )
+    popped_with_pack["settings"]["capability_packs"] = {
+        "enabled": True,
+        "packs": [
+            {
+                "id": "legacy_pack",
+                "enabled": True,
+                "mcp_server_id": "legacy-bad-env",
+                "description": "Legacy pack",
+                "allowed_tools": ["read_item"],
+            }
+        ],
+    }
+    popped_with_pack["settings"]["tools"] = {"pinned_packs": ["legacy_pack"]}
+    compiled_pack = compile_published_document(
+        popped_with_pack, config_dir=tmp_path, revision=43
+    )
+    assert all(srv.id != "legacy-bad-env" for srv in compiled_pack.mcp.servers)
+    assert any(
+        p.id == "legacy_pack" and not p.enabled for p in compiled_pack.capability_packs.packs
+    )
+    assert compiled_pack.tools.pinned_packs == ["legacy_pack"]
+
     # S2: out-of-order pending failures, conflicting retry note, and omitted-note apply supersession
     cfg_dir = tmp_path / "rel-s2-cfg"
     data_dir = tmp_path / "rel-s2-data"

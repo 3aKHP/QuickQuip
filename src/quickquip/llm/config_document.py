@@ -1418,7 +1418,28 @@ def compile_published_document(
                         exc.field_path,
                         exc.message,
                     )
-                    servers.pop(idx)
+                    popped = servers.pop(idx)
+                    popped_id = popped.get("id") if isinstance(popped, dict) else None
+                    if isinstance(popped_id, str) and popped_id:
+                        cap_packs = (
+                            working_document.get("settings", {})
+                            .get("capability_packs", {})
+                            .get("packs")
+                        )
+                        if isinstance(cap_packs, list):
+                            for pack in cap_packs:
+                                if (
+                                    isinstance(pack, dict)
+                                    and pack.get("enabled", True)
+                                    and pack.get("mcp_server_id") == popped_id
+                                ):
+                                    logger.warning(
+                                        "已发布配置中的能力包 %s 依赖被降级跳过的 MCP 服务 %s，"
+                                        "已同步禁用该能力包",
+                                        pack.get("id") or "<unknown>",
+                                        popped_id,
+                                    )
+                                    pack["enabled"] = False
                     continue
             raise
     return compile_document(

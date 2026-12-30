@@ -510,8 +510,11 @@ def test_storage_check_parses_explicit_tz_offsets_and_container_tz(tmp_path):
     assert "recent readonly SQLite errors" in out_minus5
 
     # 4) Short/naive timestamp interpreted via QUICKQUIP_STORAGE_LOG_TZ on UTC host
+    # Name the rotated log file using the container timezone date (avoid Dec 31 UTC rollover).
+    log_file.unlink()
     recent_plus8 = (now_utc - timedelta(minutes=2)).astimezone(tz_plus8)
-    log_file.write_text(
+    tz_log_file = logs_dir / f"quickquip_{recent_plus8.strftime('%Y-%m-%d')}.log"
+    tz_log_file.write_text(
         f"{recent_plus8.strftime('%m-%d %H:%M:%S')} [WARNING] logging | "
         "attempt to write a readonly database\n",
         encoding="utf-8",
