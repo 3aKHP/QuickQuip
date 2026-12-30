@@ -67,5 +67,9 @@ class Layout:
         return self.application / "config"
 
     @property
+    def skills_dir(self):
+        return self.root / "skills"
+
+    @property
     def database(self):
         return self.root / "config/managed/config.db"

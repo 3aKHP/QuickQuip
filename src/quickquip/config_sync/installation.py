@@ -96,7 +96,10 @@ class Installation:
 
     def service(self):
         return ConfigService(
-            self.layout.database, config_dir=self.layout.config_dir, data_dir=self.root / "data"
+            self.layout.database,
+            config_dir=self.layout.config_dir,
+            data_dir=self.root / "data",
+            skills_root=self.layout.skills_dir,
         )
 
     @contextmanager

@@ -530,6 +530,7 @@ def validate_surface_budget(
     known_mcp_bindings: Mapping[str, MCPToolBinding] | None = None,
     skill_names: Sequence[str] | None = None,
     config_dir: Path | None = None,
+    skills_root: Path | None = None,
 ) -> None:
     from quickquip.llm.config_document import resolve_model_provider
     from quickquip.llm.config_errors import ConfigError
@@ -553,9 +554,14 @@ def validate_surface_budget(
     catalog = {}
     if config.skills.enabled:
         try:
+            effective_skills_root = (
+                Path(skills_root)
+                if skills_root is not None
+                else (config_dir.parent / "skills" if config_dir is not None else None)
+            )
             root = resolve_catalog_dir(
                 config.skills.catalog_dir,
-                skills_root=config_dir.parent / "skills" if config_dir is not None else None,
+                skills_root=effective_skills_root,
             )
         except ValueError as exc:
             raise ConfigError("invalid_field", str(exc), "settings.skills.catalog_dir") from None

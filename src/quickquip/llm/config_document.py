@@ -813,6 +813,7 @@ def validate_document(
     document: Any,
     *,
     config_dir: Path | None = None,
+    skills_root: Path | str | None = None,
     check_skills_filesystem: bool = True,
 ) -> dict:
     """Normalize a complete replacement; no secret expansion or silent clamping."""
@@ -1029,9 +1030,13 @@ def validate_document(
         elif name == "capability_packs":
             output["settings"][name] = asdict(parse_capability_packs(raw))
         else:
-            skills_root = (
-                (Path(config_dir).parent / "skills")
-                if name == "skills" and config_dir is not None
+            resolved_skills_root = (
+                (
+                    Path(skills_root)
+                    if skills_root is not None
+                    else (Path(config_dir).parent / "skills" if config_dir is not None else None)
+                )
+                if name == "skills"
                 else None
             )
             check_fields(
@@ -1039,7 +1044,7 @@ def validate_document(
                 cls,
                 "settings." + name,
                 exclude=("model_cascade",),
-                skills_root=skills_root,
+                skills_root=resolved_skills_root,
                 check_skills_filesystem=check_skills_filesystem,
             )
             output["settings"][name].update(raw)
@@ -1237,11 +1242,13 @@ def compile_document(
     config_dir: Path | str | None = None,
     revision=0,
     *,
+    skills_root: Path | str | None = None,
     check_skills_filesystem: bool = True,
 ) -> c.LLMConfig:
     doc = validate_document(
         document,
         config_dir=config_dir,
+        skills_root=skills_root,
         check_skills_filesystem=check_skills_filesystem,
     )
     directory = Path(config_dir) if config_dir is not None else CONFIG_DIR
@@ -1348,6 +1355,7 @@ def sanitize_legacy_published_document(
     document: dict,
     *,
     config_dir: Path | str | None = None,
+    skills_root: Path | str | None = None,
     check_skills_filesystem: bool = False,
 ) -> dict:
     """Validate an already-accepted/published snapshot, degrading legacy-incompatible entries.
@@ -1372,6 +1380,7 @@ def sanitize_legacy_published_document(
             return validate_document(
                 working_document,
                 config_dir=config_dir,
+                skills_root=skills_root,
                 check_skills_filesystem=check_skills_filesystem,
             )
         except ConfigError as exc:
@@ -1451,6 +1460,7 @@ def sanitize_legacy_published_document(
     return validate_document(
         working_document,
         config_dir=config_dir,
+        skills_root=skills_root,
         check_skills_filesystem=check_skills_filesystem,
     )
 

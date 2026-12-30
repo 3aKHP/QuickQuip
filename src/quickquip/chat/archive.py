@@ -47,6 +47,10 @@ def _utc_now_iso() -> str:
     return datetime.now(tz=timezone.utc).isoformat(timespec="seconds")
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"invalid JSON constant: {token}")
+
+
 def read_archive_status_file(
     status_path: str | Path = CHAT_ARCHIVE_STATUS_JSON_PATH,
 ) -> dict | None:
@@ -54,8 +58,15 @@ def read_archive_status_file(
     path = Path(status_path)
     try:
         raw = path.read_text(encoding="utf-8")
-        data = json.loads(raw)
-    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):
+        data = json.loads(raw, parse_constant=_reject_json_constant)
+    except (
+        FileNotFoundError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+        OSError,
+    ):
         return None
     if not isinstance(data, dict):
         return None

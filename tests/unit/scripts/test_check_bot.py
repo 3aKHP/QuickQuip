@@ -588,11 +588,34 @@ def test_storage_check_reports_unknown_on_malformed_archive_status_and_handles_p
         json.dumps(
             {"write_degraded": False, "updated_at": "2026-12-30T00:00:00Z", "pid": 0}
         ).encode(),
+        (
+            b'{"write_degraded": false, "updated_at": "2026-12-30T00:00:00Z", '
+            b'"dropped_since_unavailable": NaN}'
+        ),
+        (
+            '{"write_degraded": false, "updated_at": "2026-12-30T00:00:00Z", '
+            f'"write_failures": {"9" * 4600}}}'
+        ).encode(),
     ):
         status_file.write_bytes(bad_payload)
         out = _run_storage(remote)
         assert out.startswith("UNKNOWN:"), f"expected UNKNOWN for {bad_payload!r}, got {out!r}"
         assert "chat_archive_status.json malformed" in out
+
+    from quickquip.chat.archive import read_archive_status_file
+
+    status_file.write_bytes(
+        b'{"write_degraded": false, "updated_at": "2026-12-30T00:00:00Z", '
+        b'"dropped_since_unavailable": NaN}'
+    )
+    assert read_archive_status_file(status_file) is None
+    status_file.write_bytes(
+        (
+            '{"write_degraded": false, "updated_at": "2026-12-30T00:00:00Z", '
+            f'"write_failures": {"9" * 4600}}}'
+        ).encode()
+    )
+    assert read_archive_status_file(status_file) is None
 
     # Symlink status file -> DEGRADED
     status_file.unlink()
@@ -609,7 +632,8 @@ def test_storage_check_reports_unknown_on_malformed_archive_status_and_handles_p
     script_text = CHECK_BOT.read_text(encoding="utf-8")
     marker = (
         'python3 - "$REMOTE_DIR" "$app_uid" "$app_gid" '
-        '"$container_started_at" "$container_tz" <<\'PY\'\n'
+        '"$container_started_at" "$container_tz" <<\'PY\' || '
+        'echo "UNKNOWN: storage check failed"\n'
     )
     py_body = script_text.split(marker, 1)[1].split("\nPY\n", 1)[0]
 

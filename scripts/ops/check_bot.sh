@@ -128,7 +128,7 @@ if [ "$ACTION" = storage ]; then
     fi
     app_uid="${app_uid:-10001}"
     app_gid="${app_gid:-$app_uid}"
-    python3 - "$REMOTE_DIR" "$app_uid" "$app_gid" "$container_started_at" "$container_tz" <<'PY'
+    python3 - "$REMOTE_DIR" "$app_uid" "$app_gid" "$container_started_at" "$container_tz" <<'PY' || echo "UNKNOWN: storage check failed"
 from datetime import datetime, timezone
 import errno
 import json
@@ -434,9 +434,15 @@ else:
             elif not raw_bytes.strip():
                 incomplete_reasons.append("chat_archive_status.json malformed")
             else:
+                def _reject_json_constant(token: str) -> None:
+                    raise ValueError(f"invalid JSON constant: {token}")
+
                 try:
-                    archive_status = json.loads(raw_bytes.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                    archive_status = json.loads(
+                        raw_bytes.decode("utf-8"),
+                        parse_constant=_reject_json_constant,
+                    )
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
                     archive_status = None
                 if not isinstance(archive_status, dict):
                     incomplete_reasons.append("chat_archive_status.json malformed")

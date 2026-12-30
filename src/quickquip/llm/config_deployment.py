@@ -37,12 +37,13 @@ def _pin(connection, document, revision, now, note):
     )
 
 
-def _preserve_legacy_document(document, *, config_dir):
+def _preserve_legacy_document(document, *, config_dir, skills_root=None):
     """Validate strictly when possible; otherwise preserve legacy entries verbatim."""
     try:
         return validate_document(
             deepcopy(document),
             config_dir=config_dir,
+            skills_root=skills_root,
             check_skills_filesystem=True,
         )
     except ConfigError:
@@ -51,6 +52,7 @@ def _preserve_legacy_document(document, *, config_dir):
         sanitize_legacy_published_document(
             deepcopy(preserved),
             config_dir=config_dir,
+            skills_root=skills_root,
             check_skills_filesystem=True,
         )
         return preserved
@@ -68,19 +70,28 @@ def prepare(
     from quickquip.llm.client_fingerprints.catalog import _load_catalog
 
     _load_catalog.cache_clear()
+    skills_root = getattr(service, "skills_root", None)
     if allow_legacy_published:
-        document = _preserve_legacy_document(document, config_dir=service.config_dir)
+        document = _preserve_legacy_document(
+            document, config_dir=service.config_dir, skills_root=skills_root
+        )
         draft = (
             document
             if draft is None
-            else _preserve_legacy_document(draft, config_dir=service.config_dir)
+            else _preserve_legacy_document(
+                draft, config_dir=service.config_dir, skills_root=skills_root
+            )
         )
     else:
-        document = validate_document(deepcopy(document), config_dir=service.config_dir)
+        document = validate_document(
+            deepcopy(document), config_dir=service.config_dir, skills_root=skills_root
+        )
         draft = (
             document
             if draft is None
-            else validate_document(deepcopy(draft), config_dir=service.config_dir)
+            else validate_document(
+                deepcopy(draft), config_dir=service.config_dir, skills_root=skills_root
+            )
         )
     now = time.time()
     with service.shared_lock, service.store.connect(write=True) as connection:
@@ -154,31 +165,43 @@ def publish_offline(
         _load_catalog.cache_clear()
         target = service.read(revision)
         values = _environment(service) if environment is None else dict(environment)
+        skills_root = getattr(service, "skills_root", None)
         with expansion_environment(values):
             if allow_legacy_published:
                 stored_document = deepcopy(target["document"])
                 runtime_document = sanitize_legacy_published_document(
                     deepcopy(stored_document),
                     config_dir=service.config_dir,
+                    skills_root=skills_root,
                     check_skills_filesystem=True,
                 )
                 compiled = compile_document(
                     runtime_document,
                     revision=revision,
                     config_dir=service.config_dir,
+                    skills_root=skills_root,
                     check_skills_filesystem=False,
                 )
                 preflight_document = runtime_document
             else:
                 stored_document = validate_document(
-                    target["document"], config_dir=service.config_dir
+                    target["document"],
+                    config_dir=service.config_dir,
+                    skills_root=skills_root,
                 )
                 compiled = compile_document(
-                    stored_document, revision=revision, config_dir=service.config_dir
+                    stored_document,
+                    revision=revision,
+                    config_dir=service.config_dir,
+                    skills_root=skills_root,
                 )
                 preflight_document = stored_document
             validate_runtime_configuration(
-                compiled, preflight_document, environment=values, config_dir=service.config_dir,
+                compiled,
+                preflight_document,
+                environment=values,
+                config_dir=service.config_dir,
+                skills_root=skills_root,
             )
             service.validate_group_overrides(preflight_document)
         stopped.verify(root, "bot")

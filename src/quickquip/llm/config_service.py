@@ -114,7 +114,13 @@ def configuration_mutation(method):
 
 class ConfigService:
     def __init__(
-        self, path=DEFAULT_CONFIG_DB, *, config_dir=None, runtime_path=None, data_dir=None
+        self,
+        path=DEFAULT_CONFIG_DB,
+        *,
+        config_dir=None,
+        runtime_path=None,
+        data_dir=None,
+        skills_root=None,
     ):
         self.path = Path(path)
         self.config_dir = Path(config_dir) if config_dir else (
@@ -124,6 +130,15 @@ class ConfigService:
         self.data_dir = Path(data_dir) if data_dir is not None else (self.config_dir.parent / "data"
                          if config_dir is not None or self.path.parent.name == "managed"
                          else self.path.parent)
+        self.skills_root = (
+            Path(skills_root)
+            if skills_root is not None
+            else (
+                self.data_dir.parent / "skills"
+                if self.data_dir.name == "data"
+                else self.config_dir.parent / "skills"
+            )
+        )
         from quickquip.llm.config_execution_store import ConfigExecutionStore
         from quickquip.llm.scope_settings import ScopeSettingsRepository
         execution_path = runtime_path or (

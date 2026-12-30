@@ -2316,6 +2316,80 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
     assert inst.recovered(op_dangling, running=False)["phase"] == "recovered"
     assert svc.read("published")["document"] == dangling_only
     assert svc.read("draft")["document"] == dangling_only
+    with svc.store.connect() as conn:
+        projection_consistent(conn)
+
+    # 3d) Release layout (current -> releases/<id>, shared root/skills/dangling, NO release-local
+    #     skills dir) must resolve skills_root to root/skills so failed push AND failed pull
+    #     preserve omitted provider.max_concurrency verbatim and avoid subsequent merge conflicts.
+    from quickquip.configuration.merge import reconcile
+
+    rel_root = tmp_path / "release-layout-root"
+    rel_app = rel_root / "releases" / "20261230-010000"
+    (rel_app / "config" / "personas").mkdir(parents=True)
+    (rel_app / "config" / "personas" / "default.md").write_text("persona\n", encoding="utf-8")
+    (rel_app / "prod").mkdir(parents=True)
+    (rel_app / "prod" / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (rel_root / "current").symlink_to("releases/20261230-010000")
+    (rel_root / "config" / "managed").mkdir(parents=True)
+    (rel_root / "data").mkdir(parents=True)
+    (rel_root / "skills").mkdir(parents=True)
+    (rel_root / "skills" / "dangling").symlink_to(rel_root / "skills" / "missing-target")
+    assert not (rel_app / "skills").exists()
+
+    rel_inst = Installation(rel_root)
+    rel_svc = rel_inst.service()
+    rel_svc.initialize()
+    with rel_svc.store.connect(write=True) as conn:
+        conn.execute(
+            "UPDATE config_meta SET draft_revision=2, document=? WHERE singleton=1",
+            (raw_dangling,),
+        )
+        conn.execute("INSERT OR REPLACE INTO config_snapshots VALUES(2, ?, 1.0)", (raw_dangling,))
+        conn.execute("INSERT OR REPLACE INTO config_revisions VALUES(2, 1.0, 'rel-dangling')")
+        project_document(conn, dangling_only)
+    with rel_svc.execution.connect(write=True) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO execution_snapshots VALUES(2, ?, 1.0)",
+            (raw_dangling,),
+        )
+        conn.execute("UPDATE publication SET published_revision=2 WHERE singleton=1")
+
+    for publish_flag, op_id in ((True, "e" * 32), (False, "f" * 32)):
+        before_rel = capture.read(rel_inst.layout, "published" if publish_flag else "draft")
+        rel_svc.replace(clean_doc, rel_svc.read()["revision"])
+        rec_rel = {
+            "id": op_id,
+            "application": str(rel_inst.layout.application),
+            "phase": "writing",
+            "publish": publish_flag,
+            "draft": clean_doc,
+            "before": before_rel,
+            "target": {"files": {}},
+        }
+        rel_inst.save(rec_rel)
+        rel_inst._marker(rec_rel, allow_start=False)
+        assert (
+            rel_inst.restore(op_id, environment={"DEMO_API_KEY": "secret"})["phase"] == "restored"
+        )
+        assert rel_inst.recovered(op_id, running=False)["phase"] == "recovered"
+        pub_after = rel_svc.read("published")["document"]
+        draft_after = rel_svc.read("draft")["document"]
+        assert pub_after == dangling_only
+        assert draft_after == dangling_only
+        assert "max_concurrency" not in pub_after["providers"][0]
+        assert "max_concurrency" not in draft_after["providers"][0]
+        with rel_svc.store.connect() as conn:
+            projection_consistent(conn)
+        # Subsequent independent change setting max_concurrency=4 must merge without conflict
+        independent = copy.deepcopy(dangling_only)
+        independent["providers"][0]["max_concurrency"] = 4
+        conflicts: list = []
+        merged = reconcile(
+            before_rel["published"], independent, pub_after, path="document", conflicts=conflicts
+        )
+        assert conflicts == []
+        assert merged["providers"][0]["max_concurrency"] == 4
 
     # 4) S2: failed commit on set_note() and no-op replace() must NOT clear pending reconciliation
     s2_cfg = tmp_path / "s2-commit-cfg"

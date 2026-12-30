@@ -6,13 +6,24 @@ from quickquip.llm.config_errors import ConfigError
 
 
 def validate_runtime_configuration(
-    config, document, *, environment=None, known_mcp_bindings=None, config_dir=None,
+    config,
+    document,
+    *,
+    environment=None,
+    known_mcp_bindings=None,
+    config_dir=None,
+    skills_root=None,
 ):
     if config.load_error:
         raise ConfigError("configuration_failed", "Configuration could not be compiled")
     from quickquip.llm.surface_plan import validate_surface_budget
 
-    validate_surface_budget(config, known_mcp_bindings=known_mcp_bindings, config_dir=config_dir)
+    validate_surface_budget(
+        config,
+        known_mcp_bindings=known_mcp_bindings,
+        config_dir=config_dir,
+        skills_root=skills_root,
+    )
     required_providers = set()
     required_models = set()
 
