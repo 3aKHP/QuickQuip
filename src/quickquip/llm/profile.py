@@ -120,6 +120,7 @@ async def generate_profile(
     provider_id: str,
     model: str,
     profile_mode: ProfileModeConfig = DEFAULT_PROFILE_MODE,
+    member_profile_context: str = "",
 ) -> tuple[str, str]:
     set_usage_scope("profile")
     sections = [
@@ -140,6 +141,11 @@ async def generate_profile(
             "请围绕 TA 在群里的存在感、常见话题、说话习惯、和其他群友互动时的气质展开。",
             "如果材料不足，也要明确写出这种稀薄感本身，不要硬编经历。",
         ])
+    if member_profile_context and member_profile_context.strip():
+        sections.append(
+            "\n群内已知公开档案背景（仅作背景呼应，切勿写成简历或逐条罗列）：\n"
+            + member_profile_context.strip()
+        )
     if memories:
         sections.append(
             "\n与 TA 相关的群记忆（按正文明确主语判断归属）：\n"

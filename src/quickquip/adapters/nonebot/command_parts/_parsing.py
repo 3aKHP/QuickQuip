@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 import re
 import shlex
@@ -19,23 +19,45 @@ def _safe_shlex_split(text: str) -> list[str]:
 
 def _select_profile_samples(
     messages: list[dict],
-    target_user_id: str,
+    target_user_id: str | Collection[str],
     *,
     limit: int | None,
     max_chars: int | None,
 ) -> list[str]:
     from quickquip.chat.archive import format_archive_message_text
 
+    if isinstance(target_user_id, str):
+        target_ids = {target_user_id}
+    else:
+        target_ids = {str(uid) for uid in target_user_id if str(uid)}
+
     target_messages = [
         format_archive_message_text(m).strip()
         for m in messages
-        if m.get("user_id") == target_user_id and m.get("text", "").strip()
+        if str(m.get("user_id") or "") in target_ids and m.get("text", "").strip()
     ]
     if limit is not None:
         target_messages = target_messages[-limit:]
     if max_chars is None:
         return target_messages
     return [text[:max_chars] for text in target_messages]
+
+
+def _extract_profile_target_query(message_text: str) -> str:
+    """Strip command name, optional mode word (short|middle|long|full), and CQ tags."""
+    args = _strip_command_name(message_text.strip(), "profile").strip()
+    args = re.sub(r"\[CQ:[^\]]+\]", " ", args).strip()
+    if not args:
+        return ""
+    tokens = args.split()
+    kept: list[str] = []
+    mode_stripped = False
+    for tok in tokens:
+        if not mode_stripped and tok.lower() in PROFILE_MODES:
+            mode_stripped = True
+            continue
+        kept.append(tok)
+    return " ".join(kept).strip()
 
 
 def _parse_profile_mode(message_text: str) -> ProfileModeConfig:

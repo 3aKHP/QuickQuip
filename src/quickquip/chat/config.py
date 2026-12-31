@@ -278,6 +278,8 @@ _BUILTIN_RATE_LIMIT_RULES: dict[str, dict] = {
     "profile": {"global_limit": 4, "user_limit": 1, "window": 120},
     "find": {"global_limit": 12, "user_limit": 4, "window": 60},
     "sticker_collect": {"global_limit": 12, "user_limit": 4, "scope": "group", "window": 60},
+    "member_profile_write": {"global_limit": 8, "user_limit": 2, "scope": "group", "window": 60},
+    "member_self_edit": {"global_limit": 10, "user_limit": 2, "scope": "group", "window": 60},
 }
 
 RATE_LIMIT_RULES: dict[str, dict] = dict(_BUILTIN_RATE_LIMIT_RULES)

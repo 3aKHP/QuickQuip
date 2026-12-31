@@ -8,6 +8,7 @@ from time import time
 
 from quickquip.adapters.nonebot.command_parts._parsing import (
     _extract_at_target,
+    _extract_profile_target_query,
     _raw_message_text,
 )
 from quickquip.adapters.nonebot.command_parts.common import (
@@ -23,6 +24,7 @@ from quickquip.app.message_pipeline import (
     get_llm_service,
     get_sender_identity_sources,
     group_quote_store,
+    profile_service,
     rate_limiter,
     stats_tracker,
 )
@@ -38,9 +40,52 @@ from quickquip.app.identities import identities, IdentitySnapshot
 from quickquip.common.record_content import decode, legacy, render
 from quickquip.common.record_search import RecordQuery
 from quickquip.common.identity import IdentityIndex
+from quickquip.common.sensitive_filter import SCRUB_PLACEHOLDER, get_filter as get_sensitive_filter
+from quickquip.profiles.sanitize import neutralize_profile_text
 
 
 logger = logging.getLogger(__name__)
+
+
+def _build_public_member_profile_context(group_id, target_qq: str, svc) -> str:
+    """Build sanitized, scrubbed, active-only public profile context for /profile."""
+    if not svc.is_profiles_enabled(group_id, "group"):
+        return ""
+    try:
+        eff = profile_service.get_member_by_qq(
+            str(group_id),
+            str(target_qq),
+            include_hidden=False,
+            include_inactive_facts=False,
+        )
+    except Exception:
+        return ""
+    if eff is None or eff.status != "active":
+        return ""
+    sf = get_sensitive_filter()
+
+    def _clean(raw: str) -> str:
+        text = neutralize_profile_text(raw)
+        if text and sf.is_loaded:
+            text = sf.scrub(text, SCRUB_PLACEHOLDER)
+        return text
+
+    lines: list[str] = []
+    if eff.aliases:
+        clean_aliases = [a for a in (_clean(alias) for alias in eff.aliases[:6]) if a]
+        if clean_aliases:
+            lines.append(f"- 常用称呼/别名：{'、'.join(clean_aliases)}")
+    clean_bio = _clean(eff.bio)
+    if clean_bio:
+        lines.append(f"- 简介：{clean_bio}")
+    active_facts = [f for f in eff.facts if f.status == "active"]
+    if active_facts:
+        clean_facts = [
+            c for c in (_clean(f.content) for f in active_facts[:8]) if c
+        ]
+        if clean_facts:
+            lines.append("- 已知个人特征：" + "；".join(clean_facts))
+    return "\n".join(lines)
 
 
 def _snapshot_from_sources(sources) -> IdentitySnapshot:
@@ -100,19 +145,84 @@ def register_history_commands(on_command, Message, MessageSegment) -> None:
         if not svc.config.is_available:
             await profile_cmd.finish(MessageSegment.text("LLM 功能未启用，无法生成人物志"))
 
-        target_user_id = _extract_at_target(_raw_message_text(event), event.get_message())
-        if not target_user_id:
-            await profile_cmd.finish(
-                MessageSegment.text("用法：/profile [short|middle|long|full] @某人")
-            )
-
         group_id = event.group_id
+        snapshot = identities.snapshot(group_id)
+        at_qq = _extract_at_target(_raw_message_text(event), event.get_message())
+        target_user_id: str | None = at_qq
+        target_qqs: set[str] = set()
+        resolved_entry = None
+
+        if target_user_id:
+            snapshot_index = getattr(snapshot, "index", None)
+            resolved_entry = (
+                snapshot_index.by_qq.get(str(target_user_id))
+                if snapshot_index is not None
+                else None
+            )
+            target_qqs.add(str(target_user_id))
+        else:
+            query_text = _extract_profile_target_query(str(event.get_message()))
+            if not query_text:
+                await profile_cmd.finish(
+                    MessageSegment.text(
+                        "用法：/profile [short|middle|long|full] <@某人|名字|别名|QQ>"
+                    )
+                )
+            resolution = snapshot.resolve_query(query_text)
+            if resolution.is_ambiguous:
+                labels: list[str] = []
+                for entry in resolution.entries:
+                    if entry.qq_ids:
+                        labels.append(f"{entry.canonical_name}（QQ {'/'.join(entry.qq_ids)}）")
+                    else:
+                        labels.append(f"{entry.canonical_name}（未绑定 QQ）")
+                for qq in sorted(resolution.unregistered_qqs):
+                    labels.append(f"{snapshot.name(qq)}（QQ {qq}）")
+                await profile_cmd.finish(
+                    MessageSegment.text(
+                        f"成员「{query_text}」存在歧义：{'、'.join(labels)}。"
+                        "请改用 @某人 或 QQ 号。"
+                    )
+                )
+            if resolution.entity_count == 0:
+                await profile_cmd.finish(
+                    MessageSegment.text(f"未找到成员「{query_text}」")
+                )
+            if not resolution.qqs:
+                only_name = (
+                    resolution.entries[0].canonical_name if resolution.entries else query_text
+                )
+                await profile_cmd.finish(
+                    MessageSegment.text(
+                        f"成员「{only_name}」尚未绑定 QQ 号，暂无发言记录可生成人物志。"
+                    )
+                )
+            target_user_id = snapshot.primary_qq(set(resolution.qqs))
+            if not target_user_id:
+                await profile_cmd.finish(MessageSegment.text(f"未找到成员「{query_text}」"))
+            resolved_entry = (
+                resolution.entries[0]
+                if resolution.entries
+                else snapshot.index.by_qq.get(str(target_user_id))
+            )
+            target_qqs.update(str(q) for q in resolution.qqs)
+
+        if resolved_entry is not None:
+            snapshot_index = getattr(snapshot, "index", None)
+            for qq in resolved_entry.qq_ids:
+                if snapshot_index is None or snapshot_index.by_qq.get(qq) is resolved_entry:
+                    target_qqs.add(str(qq))
+        target_qqs.add(str(target_user_id))
+
         if not rate_limiter.allow("profile", event.user_id, group_id=group_id):
             await profile_cmd.finish(MessageSegment.text("人物志生成过于频繁，请稍后再试"))
         profile_mode = _parse_profile_mode(str(event.get_message()))
         group_stats = stats_tracker.get_stats(group_id)
-        target_name = identities.snapshot(group_id).name(target_user_id)
-        msg_count = group_stats.user_messages.get(str(target_user_id), 0)
+        target_name = snapshot.name(target_user_id)
+        msg_count = sum(group_stats.user_messages.get(str(qq), 0) for qq in target_qqs)
+        member_profile_context = _build_public_member_profile_context(
+            group_id, str(target_user_id), svc
+        )
 
         settings = svc.get_chat_settings(group_id, chat_type="group")
         provider_id = settings.provider_id or svc.config.runtime.default_provider or ""
@@ -175,7 +285,7 @@ def register_history_commands(on_command, Message, MessageSegment) -> None:
         ]
         samples = _select_profile_samples(
             all_msgs,
-            str(target_user_id),
+            target_qqs,
             limit=profile_mode.sample_limit,
             max_chars=profile_mode.sample_max_chars,
         )
@@ -192,6 +302,7 @@ def register_history_commands(on_command, Message, MessageSegment) -> None:
                 provider_id=provider.id,
                 model=effective_model,
                 profile_mode=profile_mode,
+                member_profile_context=member_profile_context,
             )
         except LLMProviderError as exc:
             await profile_cmd.finish(MessageSegment.text(f"人物志生成失败：{exc}"))
