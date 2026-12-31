@@ -1,11 +1,12 @@
 """Pure three-way reconciliation at document and file granularity."""
 
-from quickquip.config_sync.bundle import FORMAT, digest, validate_bundle
+from quickquip.config_sync.bundle import FORMAT, digest, strip_retired_assets, validate_bundle
 from quickquip.llm.config_errors import ConfigError
 
 
 def units(bundle):
-    return {"document": bundle["document"], **bundle["assets"]}
+    cleaned = strip_retired_assets(bundle)
+    return {"document": cleaned["document"], **cleaned["assets"]}
 
 
 def same(left, right):
@@ -47,6 +48,9 @@ def document_changes(before, after, path=""):
 def plan(base, local, remote, *, mode="auto", overwrite=False):
     if mode not in ("auto", "push", "pull") or (overwrite and mode == "auto"):
         raise ConfigError("invalid_field", "Overwrite requires an explicit push or pull direction")
+    base = strip_retired_assets(base)
+    local = strip_retired_assets(local)
+    remote = strip_retired_assets(remote)
     before, left, right = units(base), units(local), units(remote)
     merged, conflicts, changes = {}, [], []
     for key in sorted(before.keys() | left.keys() | right.keys()):

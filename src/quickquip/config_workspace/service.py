@@ -16,7 +16,6 @@ from quickquip.configuration.inventory import entry, safe_path
 from quickquip.config_workspace.layout import read_tree, workspace_files
 from quickquip.configuration.merge import same
 from quickquip.config_workspace.storage import FORMAT, Storage
-from quickquip.configuration.files import read_json
 from quickquip.llm.config_document import restore_runtime_defaults, upgrade_document
 
 
@@ -65,6 +64,9 @@ class Workspace:
         state = self.storage.state()
         if state["source"] != str(self.root):
             raise ConfigError("endpoint_changed", "Workspace belongs to a different project root")
+        for key in ("base", "packed"):
+            if key in state:
+                state[key] = content.strip_retired(state[key])
         return state
 
     def _pending(self):
@@ -139,7 +141,7 @@ class Workspace:
             deployment_runtime=mode.runtime,
         )
         if candidate.exists():
-            previous = read_json(candidate)
+            previous = transactions.read_candidate_manifest(candidate)
             staged = content.read(self.root / ".config-staging")
             result.update(
                 candidate_pending=not same(staged, source),
@@ -257,7 +259,7 @@ class Workspace:
                 else False
             )
             if destination == "candidate" and candidate.exists():
-                manifest = read_json(candidate / "candidate.json")
+                manifest = transactions.read_candidate_manifest(candidate / "candidate.json")
                 unchanged = (
                     manifest.get("source_root") == str(self.root)
                     and same(content.read(candidate), target)

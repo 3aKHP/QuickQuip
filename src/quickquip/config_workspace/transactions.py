@@ -7,7 +7,8 @@ from uuid import uuid4
 
 from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.images import DB_NAME, same_image
-from quickquip.configuration.inventory import body, entry
+from quickquip.configuration.inventory import body, entry, is_retired_identity_asset
+from quickquip.configuration import snapshot
 from quickquip.configuration.files import (
     install,
     install_database,
@@ -16,6 +17,22 @@ from quickquip.configuration.files import (
     write_json,
 )
 from quickquip.llm.config_durability import sync_directory
+
+
+def read_candidate_manifest(path):
+    """Read candidate.json while stripping retired llm_about/**/identities.yaml keys."""
+    manifest = read_json(path)
+    if not isinstance(manifest, dict):
+        return manifest
+    result = dict(manifest)
+    if "base" in result:
+        result["base"] = snapshot.strip_retired(result["base"])
+    for key in ("managed_files", "deleted_files"):
+        if isinstance(result.get(key), list):
+            result[key] = [
+                name for name in result[key] if not is_retired_identity_asset(name)
+            ]
+    return result
 
 
 def _committed(record, storage):
@@ -35,7 +52,11 @@ def recover_source(root, storage):
         current = sqlite_bytes(root / DB_NAME)
         if not any(same_image(current, body(record[name])) for name in ("db_before", "db_after")):
             raise ConfigError("configuration_conflict", "External database edit prevents recovery")
-        install(root, record["files_after"], record["files_before"])
+        install(
+            root,
+            snapshot.strip_retired_files(record["files_after"]),
+            snapshot.strip_retired_files(record["files_before"]),
+        )
         install_database(root / DB_NAME, body(record["db_before"]))
     storage.recover()
     marker.unlink()
@@ -43,6 +64,8 @@ def recover_source(root, storage):
 
 
 def commit_source(root, storage, before, target, prepared_db, work_before, work_after, state):
+    before = snapshot.strip_retired(before)
+    target = snapshot.strip_retired(target)
     state["receipt"] = uuid4().hex
     root = Path(root)
     marker = root / "data/qqconf/active.json"
@@ -98,6 +121,8 @@ def recover_candidate(root, storage):
 
 
 def commit_candidate(root, storage, before, target, prepared_db, work_before, work_after, state):
+    before = snapshot.strip_retired(before)
+    target = snapshot.strip_retired(target)
     state["receipt"] = uuid4().hex
     root = Path(root)
     candidate, building, previous = [
@@ -110,7 +135,9 @@ def commit_candidate(root, storage, before, target, prepared_db, work_before, wo
     ]
     if candidate.exists():
         manifest = candidate / "candidate.json"
-        if not manifest.is_file() or read_json(manifest).get("source_root") != str(root):
+        if not manifest.is_file() or read_candidate_manifest(manifest).get("source_root") != str(
+            root
+        ):
             raise ConfigError(
                 "candidate_conflict", "Existing candidate belongs to a different source"
             )

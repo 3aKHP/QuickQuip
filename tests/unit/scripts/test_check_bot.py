@@ -761,3 +761,59 @@ print(buf.getvalue().strip())
     out_st_sym = _run_storage(corrupt_remote)
     assert out_st_sym.startswith("DEGRADED:")
     assert "symlink storage dir data/stickers/originals" in out_st_sym
+
+    # v1.18 Member Profiles: absent member_profiles.db is OK; present DB is inspected for
+    # corrupt header, symlink, WAL parent-dir permissions, and sidecar issues.
+    (corrupt_data / "stickers" / "originals").unlink()
+    (corrupt_data / "stickers").rmdir()
+    assert _run_storage(corrupt_remote) == "OK"
+
+    (corrupt_data / "member_profiles.db").write_bytes(b"corrupt")
+    out_mp_bad = _run_storage(corrupt_remote)
+    assert out_mp_bad.startswith("UNKNOWN:")
+    assert "invalid SQLite header (data/member_profiles.db)" in out_mp_bad
+    (corrupt_data / "member_profiles.db").unlink()
+
+    (corrupt_data / "member_profiles.db").symlink_to(corrupt_data / "llm.db")
+    out_mp_sym = _run_storage(corrupt_remote)
+    assert out_mp_sym.startswith("DEGRADED:")
+    assert "symlink db data/member_profiles.db" in out_mp_sym
+    (corrupt_data / "member_profiles.db").unlink()
+
+    _create_sqlite_db(corrupt_data / "member_profiles.db", wal=True)
+    assert _run_storage(corrupt_remote) == "OK"
+
+    (corrupt_data / "member_profiles.db-wal").symlink_to(corrupt_data / "llm.db")
+    out_mp_wal_sym = _run_storage(corrupt_remote)
+    assert out_mp_wal_sym.startswith("DEGRADED:")
+    assert "symlink sidecar data/member_profiles.db-wal" in out_mp_wal_sym
+    (corrupt_data / "member_profiles.db-wal").unlink()
+
+    corrupt_data.chmod(0o775)
+    out_mp_wal_dir = _run_storage(corrupt_remote)
+    assert out_mp_wal_dir.startswith("DEGRADED:")
+    assert "WAL parent dir data allows group/other write" in out_mp_wal_dir
+    corrupt_data.chmod(0o755)
+
+    # Cross-UID sidecar detection on member_profiles.db-wal
+    (corrupt_data / "member_profiles.db-wal").write_bytes(b"wal-bytes")
+    (corrupt_data / "member_profiles.db-wal").chmod(0o666)
+    (corrupt_data / "member_profiles.db").chmod(0o666)
+    (corrupt_data / "llm.db").chmod(0o666)
+    corrupt_data.chmod(0o755)
+    proc_xuid = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import sys; sys.argv=['storage', {str(corrupt_remote)!r}, "
+            f"'{os.getuid() + 1}', '{os.getgid()}', '', '']; "
+            f"exec(compile({py_body!r}, 'check_bot_storage', 'exec'), {{}})",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc_xuid.returncode == 0, proc_xuid.stderr
+    out_xuid = proc_xuid.stdout.strip()
+    assert out_xuid.startswith("DEGRADED:")
+    assert "cross-UID sidecar data/member_profiles.db-wal" in out_xuid

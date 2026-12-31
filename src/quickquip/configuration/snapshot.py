@@ -15,8 +15,8 @@ from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.paths import StoragePaths
 from quickquip.configuration.validation import validate_asset_tree
 from quickquip.configuration.inventory import (
-    body, read_files, safe_path, in_scope, GROUP_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES,
-    SECRET_FILES,
+    body, read_files, safe_path, in_scope, is_retired_identity_asset, GROUP_FILES,
+    MAX_FILE_BYTES, MAX_TOTAL_BYTES, SECRET_FILES,
 )
 from quickquip.configuration import text
 from quickquip.configuration.images import read_only
@@ -27,6 +27,24 @@ from quickquip.llm.config_service import ConfigService
 from quickquip.llm.scope_types import GroupSettingsOverride
 from quickquip.llm.config import REASONING_EFFORT_CHOICES
 from quickquip.llm.config_store import projection_consistent
+
+
+def strip_retired_files(files):
+    """Strip retired llm_about/**/identities.yaml entries from a file map."""
+    if not isinstance(files, dict) or not any(is_retired_identity_asset(name) for name in files):
+        return files
+    return {name: item for name, item in files.items() if not is_retired_identity_asset(name)}
+
+
+def strip_retired(snapshot):
+    """Strip retired llm_about/**/identities.yaml entries from a persisted snapshot."""
+    if not isinstance(snapshot, dict):
+        return snapshot
+    files = snapshot.get("files")
+    cleaned = strip_retired_files(files)
+    if cleaned is files:
+        return snapshot
+    return {**snapshot, "files": cleaned}
 
 
 def read(root, *, files=None):
@@ -66,7 +84,7 @@ def read(root, *, files=None):
         restore_runtime_defaults(document)
     return {
         "document": document, "scopes": scopes, "text_modes": modes,
-        "files": read_files(root) if files is None else files,
+        "files": read_files(root) if files is None else strip_retired_files(files),
     }
 
 
@@ -75,6 +93,7 @@ def validate(snapshot):
         "document", "scopes", "text_modes", "files"
     } or any(not isinstance(snapshot[key], dict) for key in snapshot):
         raise ConfigError("invalid_configuration", "Expected a logical configuration snapshot")
+    snapshot = strip_retired(snapshot)
     total = 0
     for name, item in snapshot["files"].items():
         if not isinstance(name, str) or not in_scope(name):

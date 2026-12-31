@@ -10,7 +10,7 @@ import tomllib
 import yaml
 
 from quickquip.common.fs_durability import durable_write, sync_directory
-from quickquip.configuration.inventory import SECRET_FILES
+from quickquip.configuration.inventory import SECRET_FILES, is_retired_identity_asset
 from quickquip.llm.config_document import validate_document
 from quickquip.llm.config_errors import ConfigError
 from quickquip.llm.config_store import dumps
@@ -37,6 +37,21 @@ def digest(value) -> str:
     return hashlib.sha256(dumps(value).encode("utf-8")).hexdigest()
 
 
+def strip_retired_assets(bundle: dict | None) -> dict | None:
+    """Strip retired llm_about/**/identities.yaml entries from a persisted sync bundle."""
+    if not isinstance(bundle, dict):
+        return bundle
+    assets = bundle.get("assets")
+    if not isinstance(assets, dict) or not any(is_retired_identity_asset(name) for name in assets):
+        return bundle
+    return {
+        **bundle,
+        "assets": {
+            name: entry for name, entry in assets.items() if not is_retired_identity_asset(name)
+        },
+    }
+
+
 def in_scope(name: str) -> bool:
     path = PurePosixPath(name)
     if str(path) != name or path.is_absolute() or ".." in path.parts:
@@ -51,7 +66,7 @@ def in_scope(name: str) -> bool:
     return (
         len(path.parts) in (2, 3)
         and path.parts[0] == "llm_about"
-        and path.name in ("vocab.yaml", "identities.yaml")
+        and path.name == "vocab.yaml"
         and (len(path.parts) == 2 or path.parts[1].isdigit())
     )
 
@@ -142,6 +157,9 @@ def asset_bytes(entry: dict, *, name: str | None = None) -> bytes:
 
 def install_assets(root: Path, target: dict) -> None:
     """Replace managed files using new inodes, retaining unrelated release content."""
+    target = {
+        name: entry for name, entry in target.items() if not is_retired_identity_asset(name)
+    }
     current = read_assets(root)
     # Delete first: a case-only rename aliases the old path on Windows.
     for name in sorted(current.keys() - target.keys()):
@@ -164,6 +182,7 @@ def validate_bundle(bundle: dict, *, environment=False) -> dict:
         or not isinstance(bundle["assets"], dict)
     ):
         raise ConfigError("unsupported_format", "Unsupported configuration package format")
+    bundle = strip_retired_assets(bundle)
     if len(dumps(bundle["document"]).encode("utf-8")) > 1024 * 1024:
         raise ConfigError("body_too_large", "LLM configuration exceeds 1 MiB")
     total = 0
