@@ -105,6 +105,38 @@ def validate_runtime_configuration(
                 "Stickers VLM requires a vision model",
                 "settings.stickers.vlm_model",
             )
+    history = config.group_history
+    if history.investigation_provider_id:
+        provider_id = history.investigation_provider_id
+        provider = config.providers.get(provider_id)
+        selected = history.investigation_model or (provider.default_model if provider else "")
+        model(provider_id, selected, "settings.group_history")
+    elif history.enabled and history.investigation_model and default_id:
+        model(default_id, history.investigation_model, "settings.group_history")
+    capabilities = config.capability_packs
+    if capabilities.enabled:
+        if capabilities.provider_id:
+            provider_id = capabilities.provider_id
+            provider = config.providers.get(provider_id)
+            selected = capabilities.model or (provider.default_model if provider else "")
+            model(provider_id, selected, "settings.capability_packs")
+        elif capabilities.model and default_id:
+            model(default_id, capabilities.model, "settings.capability_packs")
+    subagents = config.subagents
+    if subagents.enabled:
+        if subagents.default_provider_id:
+            provider_id = subagents.default_provider_id
+            provider = config.providers.get(provider_id)
+            selected = subagents.default_model or (provider.default_model if provider else "")
+            model(provider_id, selected, "settings.subagents")
+        for role_id, role_cfg in sorted(subagents.roles.items()):
+            if not role_cfg.enabled:
+                continue
+            if role_cfg.provider_id:
+                provider_id = role_cfg.provider_id
+                provider = config.providers.get(provider_id)
+                selected = role_cfg.model or (provider.default_model if provider else "")
+                model(provider_id, selected, f"settings.subagents.roles.{role_id}")
     active_providers = [
         {
             **provider,
