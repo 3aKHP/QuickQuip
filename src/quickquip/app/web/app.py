@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import json
 
 from fastapi import FastAPI
@@ -351,14 +352,30 @@ def create_app() -> FastAPI:
     from quickquip.llm.client_fingerprints.catalog import get_catalog
 
     get_catalog()
-    # web 进程独立运行，不经过 bot 的 startup；显式加载一次贴吧帖子池快照
+    # web 进程独立运行，不经过 bot 的 startup；显式绑定只读身份观察后端并加载贴吧帖子池快照
+    from quickquip.app.identities import bind_profile_backends, close_identity_backends
     from quickquip.app.message_pipeline import tieba_service
 
+    bind_profile_backends()
     tieba_service.load()
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        bind_profile_backends()
+        try:
+            yield
+        finally:
+            close_identity_backends()
 
     # 管理 API 的 OpenAPI/文档端点不对网络暴露；llm-configuration 的公开机器契约
     # 由 scripts/ci/export_llm_configuration_openapi.py 在进程内导出维护。
-    app = FastAPI(title="QuickQuip Admin", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(
+        title="QuickQuip Admin",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=_lifespan,
+    )
 
     @app.exception_handler(auth.WebAdminAuthError)
     async def web_admin_auth_error_handler(request, error):

@@ -81,6 +81,22 @@ def safe_path(root, name):
     return target
 
 
+def is_retired_identity_asset(name):
+    """Match retired llm_about/**/identities.yaml paths formerly managed by qqconf/qqsync."""
+    if not isinstance(name, str) or "\\" in name:
+        return False
+    path = PurePosixPath(name)
+    return (
+        str(path) == name
+        and not path.is_absolute()
+        and ".." not in path.parts
+        and len(path.parts) in (2, 3)
+        and path.parts[0] == "llm_about"
+        and path.name == "identities.yaml"
+        and (len(path.parts) == 2 or path.parts[1].isdigit())
+    )
+
+
 def in_scope(name):
     path = PurePosixPath(name)
     if name in FIXED_FILES:
@@ -93,7 +109,7 @@ def in_scope(name):
     return (
         len(path.parts) in (2, 3)
         and path.parts[0] == "llm_about"
-        and path.name in ("vocab.yaml", "identities.yaml")
+        and path.name == "vocab.yaml"
         and (len(path.parts) == 2 or path.parts[1].isdigit())
     )
 

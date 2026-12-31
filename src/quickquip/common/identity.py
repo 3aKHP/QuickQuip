@@ -16,6 +16,8 @@ class IdentityEntry:
     qq_ids: list[str]
     aliases: list[str] = field(default_factory=list)
     note: str = ""
+    member_id: str = ""
+    account_kind: str = "person"
 
 
 @dataclass(slots=True)
@@ -105,11 +107,13 @@ def _finalize_entry(section: str, payload: dict[str, object]) -> IdentityEntry |
 
     aliases = _parse_list_value(payload.get("aliases"))
     note = _parse_scalar(_entry_text(payload.get("note"))).strip()
+    account_kind = "special_account" if section == "special_accounts" else "person"
     return IdentityEntry(
         canonical_name=canonical_name,
         qq_ids=qq_ids,
         aliases=aliases,
         note=note,
+        account_kind=account_kind,
     )
 
 
@@ -224,10 +228,15 @@ class IdentityIndex:
         entries = []
         for entry in self.entries:
             remaining = [q for q in entry.qq_ids if q not in overridden]
-            if remaining:
+            if remaining or not entry.qq_ids:
                 entries.append(
                     IdentityEntry(
-                        entry.canonical_name, remaining, list(entry.aliases), entry.note
+                        entry.canonical_name,
+                        remaining,
+                        list(entry.aliases),
+                        entry.note,
+                        member_id=entry.member_id,
+                        account_kind=entry.account_kind,
                     )
                 )
         result = IdentityIndex(entries=[*entries, *other.entries])
@@ -295,3 +304,34 @@ class IdentityIndex:
             for value in [entry.canonical_name, *entry.aliases, *entry.qq_ids]
             if value
         )][:limit]
+
+    def match_speakers(self, query: str, limit: int = 5) -> list[IdentityEntry]:
+        """按标准名、别名或 QQ 号匹配发言人：精确优先再正向包含，不扫 note/bio，不做反向包含。"""
+        normalized = query.strip().removeprefix("@")
+        if normalized.startswith("QQ") and normalized[2:].isascii() and normalized[2:].isdigit():
+            normalized = normalized[2:]
+        if not normalized or limit <= 0:
+            return []
+
+        direct = self.by_qq.get(normalized)
+        if direct is not None:
+            return [direct]
+
+        needle = normalized.casefold()
+        exact: list[IdentityEntry] = []
+        partial: list[IdentityEntry] = []
+        for entry in self.entries:
+            values = [
+                value.strip()
+                for value in (entry.canonical_name, *entry.aliases, *entry.qq_ids)
+                if value and value.strip()
+            ]
+            folded = [value.casefold() for value in values]
+            if needle in folded:
+                exact.append(entry)
+            elif any(needle in value for value in folded):
+                partial.append(entry)
+
+        if exact:
+            return exact[:limit]
+        return partial[:limit]

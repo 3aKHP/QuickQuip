@@ -3,7 +3,7 @@
 import time
 import uuid
 
-from quickquip.config_sync.bundle import digest
+from quickquip.config_sync.bundle import digest, strip_retired_assets
 from quickquip.config_sync.planning import plan
 from quickquip.llm.config_errors import ConfigError
 
@@ -21,23 +21,26 @@ class Synchronizer:
             raise ConfigError(
                 "endpoint_conflict", "Local and remote require distinct endpoint identities"
             )
-        base = self.local.state.baseline(remote_id) if remote_id else None
+        local_bundle = strip_retired_assets(local["bundle"])
+        remote_bundle = strip_retired_assets(remote["bundle"])
+        base = strip_retired_assets(self.local.state.baseline(remote_id) if remote_id else None)
+        remote_base = strip_retired_assets(remote.get("base"))
         if initial:
             if initial not in ("local", "remote"):
                 raise ConfigError("invalid_field", "Initial source must be local or remote")
             if base is not None:
                 raise ConfigError("operation_conflict", "Synchronization is already initialized")
             mode = "push" if initial == "local" else "pull"
-            base = remote["bundle"] if initial == "local" else local["bundle"]
-        elif base is None or remote.get("base") is None:
+            base = remote_bundle if initial == "local" else local_bundle
+        elif base is None or remote_base is None:
             raise ConfigError(
                 "baseline_required", "Initialize synchronization with --from local or remote"
             )
-        elif digest(base) != digest(remote["base"]):
+        elif digest(base) != digest(remote_base):
             raise ConfigError(
                 "baseline_conflict", "Endpoint baselines differ; resume the last operation"
             )
-        result = plan(base, local["bundle"], remote["bundle"], mode=mode, overwrite=overwrite)
+        result = plan(base, local_bundle, remote_bundle, mode=mode, overwrite=overwrite)
         result["remote_draft"] = remote["dirty_draft"]
         result["restart"] = any(c["remote"] and c["unit"] != "document" for c in result["changes"])
         if not result["conflicts"]:

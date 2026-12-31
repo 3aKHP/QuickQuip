@@ -589,6 +589,209 @@ align_mutable_release_ownership() {
         done
     fi
 }
+# Preserve legacy llm_about/**/identities.yaml as read-only migration seeds across upgrades.
+# Never overwrites files already in the candidate release and never mutates the previous release.
+preserve_legacy_identity_seeds() {
+    local source_dir="$1" destination_dir="$2" target_owner="${3:-}" code=0 program uid gid
+    uid="$(id -u)"; gid="$(id -g)"
+    if [ "${QUICKQUIP_DEPLOY_SKIP_CHOWN:-0}" != 1 ] && [[ "$target_owner" =~ ^([0-9]+):([0-9]+)$ ]]; then
+        uid="${BASH_REMATCH[1]}"
+        gid="${BASH_REMATCH[2]}"
+    fi
+    program="$(cat <<'PY'
+import errno
+import os
+from pathlib import Path
+import secrets
+import shutil
+import stat
+import sys
+
+source_root, dest_root, uid, gid = sys.argv[1:]
+uid, gid = int(uid), int(gid)
+src_path = Path(source_root)
+dst_path = Path(dest_root)
+
+if not os.path.lexists(src_path):
+    sys.exit(0)
+
+def open_dir_nofollow(path, *, dir_fd=None):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        return os.open(path, flags, dir_fd=dir_fd)
+    except PermissionError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"symlink or non-directory in llm_about path: {path}") from exc
+        raise
+
+def ensure_dir_path(path):
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"destination path is not a real directory: {path}")
+        return
+    ensure_dir_path(path.parent)
+    os.mkdir(path, 0o755)
+    os.chmod(path, 0o755)
+    if os.geteuid() == 0:
+        os.chown(path, uid, gid)
+
+def open_or_create_subdir(parent_fd, name):
+    try:
+        return open_dir_nofollow(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        os.mkdir(name, 0o755, dir_fd=parent_fd)
+        fd = open_dir_nofollow(name, dir_fd=parent_fd)
+        try:
+            os.fchmod(fd, 0o755)
+            if os.geteuid() == 0:
+                os.fchown(fd, uid, gid)
+            os.fsync(parent_fd)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+def open_regular_nofollow(name, *, dir_fd):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, None
+    except PermissionError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"symlink not permitted for identity seed: {name}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"identity seed is not a regular file: {name}")
+        return fd, st
+    except BaseException:
+        os.close(fd)
+        raise
+
+def copy_seed_noclobber(src_fd, src_st, dst_dir_fd):
+    try:
+        dst_st = os.stat("identities.yaml", dir_fd=dst_dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        dst_st = None
+    if dst_st is not None:
+        if stat.S_ISLNK(dst_st.st_mode):
+            raise ValueError("destination identities.yaml is a symlink")
+        if not stat.S_ISREG(dst_st.st_mode):
+            raise ValueError("destination identities.yaml is not a regular file")
+        return False
+    tmp_name = None
+    for _ in range(16):
+        candidate = f".identities-seed-{secrets.token_hex(8)}"
+        try:
+            out_fd = os.open(
+                candidate,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=dst_dir_fd,
+            )
+            tmp_name = candidate
+            break
+        except FileExistsError:
+            continue
+    if tmp_name is None:
+        raise OSError("failed to allocate temporary seed file")
+    try:
+        mode = (stat.S_IMODE(src_st.st_mode) & 0o664) | 0o600
+        with os.fdopen(out_fd, "wb") as output, os.fdopen(os.dup(src_fd), "rb") as source:
+            shutil.copyfileobj(source, output)
+            output.flush()
+            os.fchmod(output.fileno(), mode)
+            if os.geteuid() == 0:
+                os.fchown(output.fileno(), uid, gid)
+            os.fsync(output.fileno())
+        try:
+            os.link(tmp_name, "identities.yaml", src_dir_fd=dst_dir_fd, dst_dir_fd=dst_dir_fd)
+            copied = True
+        except FileExistsError:
+            copied = False
+        os.fsync(dst_dir_fd)
+        return copied
+    finally:
+        try:
+            os.unlink(tmp_name, dir_fd=dst_dir_fd)
+        except OSError:
+            pass
+
+try:
+    src_root_fd = open_dir_nofollow(src_path)
+    seeds = []
+    try:
+        fd, st = open_regular_nofollow("identities.yaml", dir_fd=src_root_fd)
+        if fd is not None:
+            seeds.append((None, fd, st))
+        for name in sorted(os.listdir(src_root_fd)):
+            if not name.isdigit():
+                continue
+            try:
+                entry_st = os.stat(name, dir_fd=src_root_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(entry_st.st_mode):
+                raise ValueError(f"group llm_about directory is a symlink: {name}")
+            if not stat.S_ISDIR(entry_st.st_mode):
+                continue
+            group_fd = open_dir_nofollow(name, dir_fd=src_root_fd)
+            try:
+                gfd, gst = open_regular_nofollow("identities.yaml", dir_fd=group_fd)
+                if gfd is not None:
+                    seeds.append((name, gfd, gst))
+            finally:
+                os.close(group_fd)
+    except BaseException:
+        for _, fd, _ in seeds:
+            os.close(fd)
+        raise
+    finally:
+        os.close(src_root_fd)
+
+    if not seeds:
+        sys.exit(0)
+
+    try:
+        ensure_dir_path(dst_path)
+        dst_root_fd = open_dir_nofollow(dst_path)
+        try:
+            for group_name, sfd, sst in seeds:
+                if group_name is None:
+                    copy_seed_noclobber(sfd, sst, dst_root_fd)
+                else:
+                    dst_group_fd = open_or_create_subdir(dst_root_fd, group_name)
+                    try:
+                        copy_seed_noclobber(sfd, sst, dst_group_fd)
+                    finally:
+                        os.close(dst_group_fd)
+        finally:
+            os.close(dst_root_fd)
+    finally:
+        for _, fd, _ in seeds:
+            os.close(fd)
+except PermissionError:
+    sys.exit(3)
+except (OSError, ValueError) as error:
+    print(f"legacy identity seed preservation failed ({error})", file=sys.stderr)
+    sys.exit(1)
+PY
+)"
+    "$Python" -c "$program" "$source_dir" "$destination_dir" "$uid" "$gid" || code=$?
+    if [ "$code" = 3 ]; then
+        step "legacy identity seed preservation requires noninteractive sudo"
+        sudo -n "$Python" -c "$program" "$source_dir" "$destination_dir" "$uid" "$gid" \
+            || fail "legacy identity seed preservation failed with sudo; activation stopped"
+    elif [ "$code" != 0 ]; then
+        fail "legacy identity seed preservation failed; activation stopped"
+    fi
+}
 # Candidate code owns initialization; existing DB is kept across releases.
 initialize_configuration() {
     local release="$1" source=""
@@ -744,9 +947,10 @@ PY
 }
 
 health() {
-    local release="$1" deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT:-150})) bad container service svcs=()
+    local release="$1" deadline bad container service svcs=()
     mapfile -t svcs < <(release_services "$release")
-    while [ "$SECONDS" -lt "$deadline" ]; do
+    deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT:-150}))
+    while :; do
         bad=0
         for service in "${svcs[@]}"; do
             container="$(compose "$release" ps -q "$service")" || return 1
@@ -789,12 +993,14 @@ else:
     req = urllib.request.Request(f"http://{host}:{port}/ops/", headers={"Host": probe_host})
     urllib.request.urlopen(req, timeout=5).close()' >/dev/null 2>&1; then
             if ! configuration_health "$release"; then
+                [ "$SECONDS" -lt "$deadline" ] || break
                 sleep 5
                 continue
             fi
             step "health PASS: $release"
             return 0
         fi
+        [ "$SECONDS" -lt "$deadline" ] || break
         sleep 5
     done
     step "health FAILED: $release"
@@ -1149,6 +1355,9 @@ elif [ -n "$Prev" ] && [ -f "$Release/src/quickquip/config_sync/rpc.py" ]; then
         copy_configuration_assets replace "$Root/releases/$Prev/docker/searxng/settings.yml" \
             "$Release/docker/searxng/settings.yml"
     fi
+fi
+if [ -n "$Prev" ]; then
+    preserve_legacy_identity_seeds "$Root/releases/$Prev/llm_about" "$Release/llm_about" "$TargetAppOwner"
 fi
 if [ "$MigrateStorage" = 1 ] || [ ! -f "$Release/src/quickquip/llm/config_cli.py" ]; then
     align_mutable_release_ownership "$Id" "$TargetAppOwner"

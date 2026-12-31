@@ -352,7 +352,7 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 - **镜像构建参数**：`prod.example/docker-compose.yml` 的 `build.args` 与 `.env` 解耦；需要切换镜像源时，在构建命令中显式传入 `--build-arg PIP_INDEX_URL=... --build-arg PIP_TRUSTED_HOST=... --build-arg PLAYWRIGHT_BASE_IMAGE=...`。应用镜像不包含 Docker CLI，外部 MCP 工具建议通过独立 SSE 或 Streamable HTTP sidecar 接入。
 - **配置文件挂载**：将 `../config` 只读挂载到 Bot 容器内的 `/app/config`（注：`config/managed/` 由 Bot 和 Web 共享可写）。
 - **Skill 目录挂载**：将部署根目录共享的 `skills/`（扁平安装时即项目根 `skills/`，与 `data/` 同级）挂载到容器内 `/app/skills`——其中 `quickquip` 容器为**只读**，`web-admin` 容器为**读写**（供 Web 后台 Skill 页在线管理）。
-- **群资料与词表挂载**：将 `../llm_about`（含全局与按群覆盖的 `vocab.yaml` / `identities.yaml`）挂载到 `/app/llm_about`。
+- **群资料与词表挂载**：将 `../llm_about`（含全局与按群覆盖的 `vocab.yaml`，以及供首启迁移与无库回退使用的 `identities.yaml`）挂载到 `/app/llm_about`；运行期成员身份与档案持久化在 `../data/member_profiles.db`。
 - **持久化数据挂载**：将 `../data` 挂载到 `/app/data`（存放统计数据、规则开关、运行期数据库等）。
 - **贴吧采集与基础镜像**：直接基于预装了浏览器与系统依赖的 Playwright Python 镜像运行贴吧采集，优先读取 `config/tieba.toml`（文件缺失时回退读取 `.env`），从 `/app/data/tieba/storage_state.json` 读取跨平台登录态，并将本地帖子池持久化在 `/app/data/tieba/pool.db`；构建时通过构建参数将 pip 源切到国内镜像以减少云端拉取超时，也可通过 `PLAYWRIGHT_BASE_IMAGE` 自定义适合当前网络环境的 Playwright 基础镜像。
 
@@ -393,7 +393,7 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 - 根目录 `.env`
 - `config/` 目录下的运行配置（如 `generation.toml`、`awakening.toml`、`tieba.toml`、`sensitive_words.toml`、`games.toml` 等）
 - `skills/` 目录：每次部署会将本地 `skills/` 中**新增**的 Skill **非破坏性合并**进服务器部署根目录的共享 `skills/` 中（即：服务器上已存在的同名文件不会被覆盖、本地删除不会传播到线上；已安装 Skill 的更新与删除请通过 Web Admin 管理页或在服务器上手动维护）
-- `llm_about/vocab.yaml`、`llm_about/identities.yaml` 以及群级目录 `llm_about/{群号}/vocab.yaml`、`llm_about/{群号}/identities.yaml`
+- `llm_about/vocab.yaml` 以及群级目录 `llm_about/{群号}/vocab.yaml`（`llm_about/**/identities.yaml` 已退出配置同步范围；跨版本升级发布时由部署脚本保留既有 `identities.yaml` 作为首启迁移与回退种子，运行期成员身份持久化在 `data/member_profiles.db`）
 - `data/tieba/storage_state.json`（如果本地存在该文件，部署脚本会将其单独上传到云端，供贴吧功能复用本地导出的登录态）
 
 ---
@@ -460,7 +460,7 @@ docker compose --env-file ../.env up -d
 
 ### 安全只读查询 SQLite 数据库
 
-运行期业务数据库大多采用 WAL 日志模式（包括 `data/chat_archive.db`、`data/daily_summaries.db`、`data/period_reports.db`、`data/llm.db`、`data/llm_trace.db`、`data/llm_usage.db`、`data/quotes.db`、`data/offline_messages.db`、`data/game_economy.db`、`data/niuniu.db`、`data/tieba/pool.db` 与 `config/managed/config.db` 等）。在宿主机直接以运维用户运行 `sqlite3` 读取容器属主的 WAL 库，可能在库旁残留跨 UID 的 `-wal` / `-shm` 文件，使容器后续写入报 `attempt to write a readonly database`。
+运行期业务数据库大多采用 WAL 日志模式（包括 `data/chat_archive.db`、`data/daily_summaries.db`、`data/period_reports.db`、`data/llm.db`、`data/llm_trace.db`、`data/llm_usage.db`、`data/quotes.db`、`data/offline_messages.db`、`data/member_profiles.db`、`data/game_economy.db`、`data/niuniu.db`、`data/tieba/pool.db` 与 `config/managed/config.db` 等）。在宿主机直接以运维用户运行 `sqlite3` 读取容器属主的 WAL 库，可能在库旁残留跨 UID 的 `-wal` / `-shm` 文件，使容器后续写入报 `attempt to write a readonly database`。
 
 按场景选择以下只读访问方式：
 
@@ -507,7 +507,7 @@ QuickQuip 直接通过模型 API 提供对话能力，并通过 MCP 协议接入
 1. **检查配置发布状态与心跳**：进入 Web Admin“LLM 配置”页，确认配置库 schema 受支持、修改后的**草稿已点击“应用到 Bot”**（注意：单纯重启容器不会应用未发布的草稿！），且顶部显示的 `published_revision`（已发布版本）与 Bot 的 `loaded_revision`（实际加载版本）一致、Bot 心跳处于新鲜状态。若应用任务卡住或报错，点开该任务查看具体报错阶段。
 2. **检查 `.env` 必填项**：确认 `.env` 中已正确填写当前渠道所需的 API Key 环境变量，以及已启用 MCP 服务所需的 API Key。
 3. **检查 SearXNG 连通性**：确认搜索服务正在运行，且从 `quickquip` 容器内部能够正常访问 `.env` 中配置的 `QUICKQUIP_SEARXNG_BASE_URL`。
-4. **检查群身份索引文件（`identities.yaml`）**：确认 `llm_about/identities.yaml`（或群级覆盖 `llm_about/{群号}/identities.yaml`）存在且 YAML 格式正确。你可以在 Bot 启动日志中搜索对应提示来确认加载状态：文件缺失会记录 `INFO`、文件存在但仍是空模板会记录 `WARNING`、正常加载会打印 `已加载 N 条身份`。
+4. **检查群身份数据源（`data/member_profiles.db` 与 `identities.yaml`）**：运行期身份快照优先读取 `data/member_profiles.db`；若尚未生成该数据库，Bot 启动时会自动对既有 `llm_about/identities.yaml`（及群级 `llm_about/{群号}/identities.yaml`）执行幂等首启迁移，并在无库时回退读取 YAML。可在 Bot 启动日志中检查迁移与加载状态。
 5. **查看容器报错日志**：运行 `docker compose --env-file ../.env logs -f quickquip`，检查是否有配置文件缺失或 API Key 缺失的明确报错。
 6. **重载独立资产与执行模型探活**：
    - 如果你修改的是本地人格（Persona）或词表文件，需在群内发送 `/llm reload`（或通过对应重载入口）使其生效。

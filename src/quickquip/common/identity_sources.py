@@ -8,15 +8,39 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
 from quickquip.common.identity import (
     IDENTITY_SECTIONS,
+    IdentityEntry,
     IdentityIndex,
     declared_entry_fields,
 )
 from quickquip.common.paths import LLM_IDENTITIES_YAML_PATH, STATS_JSON_PATH
 
 logger = logging.getLogger(__name__)
+
+
+class IdentityBackend(Protocol):
+    """只读身份存储后端契约（由组合根注入，避免 common/ 反向依赖 profiles/）。"""
+
+    def load_scope_index(self, scope: str) -> IdentityIndex | None: ...
+
+    def close(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityQueryResolution:
+    """按名字/别名/QQ 查人时的实体级消歧结果（统一计数 0-QQ 条目、有 QQ 条目与未建档名片）。"""
+
+    entries: tuple[IdentityEntry, ...] = ()
+    qqs: frozenset[str] = frozenset()
+    unregistered_qqs: frozenset[str] = frozenset()
+    entity_count: int = 0
+
+    @property
+    def is_ambiguous(self) -> bool:
+        return self.entity_count >= 2
 
 
 @dataclass
@@ -47,6 +71,84 @@ class IdentitySnapshot:
         return result
 
 
+    def primary_qq(self, candidates: set[str]) -> str | None:
+        """优先按命中 IdentityEntry.qq_ids[0] 取主号；未登记候选回退 sorted(candidates)[0]。"""
+        if not candidates:
+            return None
+        for entry in self.index.entries:
+            if any(
+                qq in candidates and self.index.by_qq.get(qq) is entry
+                for qq in entry.qq_ids
+            ):
+                for qq in entry.qq_ids:
+                    if self.index.by_qq.get(qq) is entry:
+                        return qq
+        return sorted(candidates)[0]
+
+    def resolve_query(self, query: str) -> IdentityQueryResolution:
+        """按独立实体计数解析查询：0-QQ 活跃条目、有 QQ 活跃条目与未建档名片各算独立实体。"""
+        normalized = query.strip().removeprefix("@")
+        if normalized.startswith("QQ") and normalized[2:].isascii() and normalized[2:].isdigit():
+            normalized = normalized[2:]
+        if not normalized:
+            return IdentityQueryResolution()
+
+        if normalized.isascii() and normalized.isdigit():
+            entry = self.index.by_qq.get(normalized)
+            if entry is not None:
+                return IdentityQueryResolution(
+                    entries=(entry,),
+                    qqs=frozenset({normalized}),
+                    unregistered_qqs=frozenset(),
+                    entity_count=1,
+                )
+            return IdentityQueryResolution(
+                entries=(),
+                qqs=frozenset({normalized}),
+                unregistered_qqs=frozenset({normalized}),
+                entity_count=1,
+            )
+
+        matched_entries: list[IdentityEntry] = []
+        seen_entry_ids: set[int] = set()
+        qqs: set[str] = set()
+        unregistered_qqs: set[str] = set()
+
+        for entry in self.index.entries:
+            if normalized in [entry.canonical_name, *entry.aliases, *entry.qq_ids]:
+                entry_id = id(entry)
+                if entry_id not in seen_entry_ids:
+                    seen_entry_ids.add(entry_id)
+                    matched_entries.append(entry)
+                for qq in entry.qq_ids:
+                    if self.index.by_qq.get(qq) is entry:
+                        qqs.add(qq)
+
+        for qq, card_name in self.names.items():
+            if card_name != normalized:
+                continue
+            qqs.add(qq)
+            entry = self.index.by_qq.get(qq)
+            if entry is not None:
+                entry_id = id(entry)
+                if entry_id not in seen_entry_ids:
+                    seen_entry_ids.add(entry_id)
+                    matched_entries.append(entry)
+            else:
+                unregistered_qqs.add(qq)
+
+        entity_count = len(seen_entry_ids) + len(unregistered_qqs)
+        return IdentityQueryResolution(
+            entries=tuple(matched_entries),
+            qqs=frozenset(qqs),
+            unregistered_qqs=frozenset(unregistered_qqs),
+            entity_count=entity_count,
+        )
+
+    def ambiguous_query(self, query: str) -> bool:
+        """统一判断查询是否命中 2 个及以上独立实体（含 0-QQ 成员）。"""
+        return self.resolve_query(query).is_ambiguous
+
     def ambiguous(self, candidates: set[str]) -> bool:
         """Distinct entries are distinct people; one entry may own multiple QQs."""
         people = set()
@@ -56,7 +158,10 @@ class IdentitySnapshot:
         return len(people) > 1
 
     def mentionable_names(self) -> set[str]:
-        """出站「@名字」解析的候选名集合：标准身份、别名与观察名片。"""
+        """出站「@名字」解析的候选名集合：标准身份、别名与观察名片。
+
+        必须保留 0-QQ 活跃条目，配合出站最长匹配防止排除长名后滑落误艾特更短名字。
+        """
         names: set[str] = set()
         for entry in self.index.entries:
             names.add(entry.canonical_name)
@@ -71,8 +176,22 @@ class IdentityRepository:
         self._files = OrderedDict()
         self._merged = OrderedDict()
         self._base_override: IdentityIndex | None = None
+        self._backend: IdentityBackend | None = None
         self._lock = threading.RLock()
         self.names_provider = None
+
+    def bind_backend(self, backend: IdentityBackend | None) -> None:
+        """绑定只读身份存储后端（如 ProfileSnapshotBackend）；传 None 解绑回落 YAML。"""
+        with self._lock:
+            self._backend = backend
+            self._merged.clear()
+
+    def close(self) -> None:
+        """关闭已绑定的只读观察后端连接。"""
+        with self._lock:
+            backend = self._backend
+        if backend is not None:
+            backend.close()
 
     def set_base_index(self, index: IdentityIndex):
         """Compatibility replacement, owned by the repository until explicit reload."""
@@ -108,25 +227,33 @@ class IdentityRepository:
     def snapshot(self, scope) -> IdentitySnapshot:
         scope = str(scope)
         with self._lock:
-            index = (
-                self._base_override
-                if self._base_override is not None
-                else self._read(self.path, _load_index, IdentityIndex())
-            )
-            if scope.isascii() and scope.isdigit():
-                group = self._read(
-                    self.path.parent / scope / "identities.yaml",
-                    _load_index,
-                    IdentityIndex(),
+            index: IdentityIndex | None = None
+            if self._base_override is None and self._backend is not None:
+                try:
+                    index = self._backend.load_scope_index(scope)
+                except Exception:
+                    logger.exception("身份存储后端加载失败，回退至 YAML：%s", scope)
+                    index = None
+            if index is None:
+                index = (
+                    self._base_override
+                    if self._base_override is not None
+                    else self._read(self.path, _load_index, IdentityIndex())
                 )
-                cached = self._merged.get(scope)
-                if cached is None or cached[0] is not index or cached[1] is not group:
-                    cached = (index, group, index.merge(group))
-                    self._merged[scope] = cached
-                self._merged.move_to_end(scope)
-                if len(self._merged) > 512:
-                    self._merged.popitem(last=False)
-                index = cached[2]
+                if scope.isascii() and scope.isdigit():
+                    group = self._read(
+                        self.path.parent / scope / "identities.yaml",
+                        _load_index,
+                        IdentityIndex(),
+                    )
+                    cached = self._merged.get(scope)
+                    if cached is None or cached[0] is not index or cached[1] is not group:
+                        cached = (index, group, index.merge(group))
+                        self._merged[scope] = cached
+                    self._merged.move_to_end(scope)
+                    if len(self._merged) > 512:
+                        self._merged.popitem(last=False)
+                    index = cached[2]
             stats = self._read(self.stats_path, _load_stats, {})
             names = dict(stats.get(scope, {}).get("user_names", {}))
             if self.names_provider and not scope.startswith("private:"):

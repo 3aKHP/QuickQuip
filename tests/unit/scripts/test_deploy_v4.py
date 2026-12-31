@@ -1596,3 +1596,140 @@ elif args[0] == "inspect":
     assert f"chown -R 10001:10001 {real_release}/llm_about" in sudo_calls
 
 
+def test_deploy_preserves_legacy_identity_seeds_without_clobber_or_mutating_prev(deployment):
+    root, inbox, _ = deployment
+    prev_llm = root / "releases" / OLD / "llm_about"
+    (prev_llm / "123456").mkdir(parents=True)
+    (prev_llm / "999999").mkdir(parents=True)
+    (prev_llm / "_example").mkdir(parents=True)
+    global_seed = prev_llm / "identities.yaml"
+    group_existing = prev_llm / "123456/identities.yaml"
+    group_missing = prev_llm / "999999/identities.yaml"
+    example_seed = prev_llm / "_example/identities.yaml"
+    global_seed.write_text("people:\n  - name: GlobalUser\n", encoding="utf-8")
+    group_existing.write_text("people:\n  - name: OldGroupUser\n", encoding="utf-8")
+    group_missing.write_text("people:\n  - name: PreservedGroupUser\n", encoding="utf-8")
+    example_seed.write_text("people:\n  - name: ExampleShouldNotCopy\n", encoding="utf-8")
+
+    # Candidate release already ships a newer 123456/identities.yaml; preserve must not clobber it.
+    candidate_existing = inbox / "tree/llm_about/123456/identities.yaml"
+    candidate_existing.parent.mkdir(parents=True)
+    candidate_existing.write_text("people:\n  - name: CandidateWins\n", encoding="utf-8")
+
+    result = run_deploy(deployment, CONFIG_SYNC="off")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    new_llm = root / "releases" / NEW / "llm_about"
+    assert (new_llm / "identities.yaml").read_text(encoding="utf-8") == global_seed.read_text(
+        encoding="utf-8"
+    )
+    assert (new_llm / "999999/identities.yaml").read_text(
+        encoding="utf-8"
+    ) == group_missing.read_text(encoding="utf-8")
+    assert (new_llm / "123456/identities.yaml").read_text(
+        encoding="utf-8"
+    ) == "people:\n  - name: CandidateWins\n"
+    assert not (new_llm / "_example/identities.yaml").exists()
+
+    # Fresh inodes (not cross-release hardlinks) and previous release untouched.
+    assert (new_llm / "identities.yaml").stat().st_ino != global_seed.stat().st_ino
+    assert (new_llm / "999999/identities.yaml").stat().st_ino != group_missing.stat().st_ino
+    assert global_seed.read_text(encoding="utf-8") == "people:\n  - name: GlobalUser\n"
+    assert group_existing.read_text(encoding="utf-8") == "people:\n  - name: OldGroupUser\n"
+    assert group_missing.read_text(encoding="utf-8") == "people:\n  - name: PreservedGroupUser\n"
+
+
+def test_deploy_preserves_legacy_identity_seeds_under_sync_push_and_nonroot_owner(deployment):
+    root, inbox, env = deployment
+    prev_llm = root / "releases" / OLD / "llm_about"
+    (prev_llm / "424242").mkdir(parents=True)
+    (prev_llm / "identities.yaml").write_text("people:\n  - name: SyncGlobal\n", encoding="utf-8")
+    (prev_llm / "424242/identities.yaml").write_text(
+        "people:\n  - name: SyncGroup\n", encoding="utf-8"
+    )
+
+    bin_dir = Path(env["PATH"].split(os.pathsep)[0])
+    _write_fake_sudo(bin_dir, available=True)
+    docker = bin_dir / "docker"
+    docker.write_text(
+        f"#!{sys.executable}\n"
+        + """
+import json, os, pathlib, sys
+args = sys.argv[1:]
+root = pathlib.Path(os.environ["TEST_ROOT"])
+with (root / "calls").open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+if args[0] == "compose":
+    release = pathlib.Path(args[args.index("-f") + 1]).parents[1].name
+    if "config" in args:
+        if "--images" in args:
+            print("quickquip-app:" + release)
+        elif "--format" in args:
+            print(json.dumps({"services": {
+                "quickquip": {"image": "quickquip-app:" + release, "user": "10001:10001"},
+                "web-admin": {"image": "quickquip-app:" + release, "user": "10001:10001"},
+            }}))
+    elif "ps" in args:
+        print("test-container")
+    elif "logs" in args:
+        print("Bot 123456 connected")
+elif args[0] == "inspect":
+    print("1970-01-01T00:00:01Z" if "{{.State.StartedAt}}" in args else "true")
+"""
+    )
+    docker.chmod(0o700)
+
+    result = run_deploy(
+        deployment,
+        CONFIG_SYNC="push",
+        SYNC_OPERATION="a" * 32,
+        CONFIG_SYNC_PROTOCOL="2",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    new_llm = root / "releases" / NEW / "llm_about"
+    assert (new_llm / "identities.yaml").read_text(encoding="utf-8") == (
+        "people:\n  - name: SyncGlobal\n"
+    )
+    assert (new_llm / "424242/identities.yaml").read_text(encoding="utf-8") == (
+        "people:\n  - name: SyncGroup\n"
+    )
+    sudo_calls = (root / "sudo-calls").read_text().splitlines()
+    real_release = os.path.realpath(root / "releases" / NEW)
+    assert f"chown -R 10001:10001 {real_release}/llm_about" in sudo_calls
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["root_symlink", "global_file_symlink", "group_dir_symlink", "group_file_symlink"],
+)
+def test_deploy_rejects_symlinked_legacy_identity_seeds(deployment, tmp_path, case):
+    root, _, _ = deployment
+    outside_secret = tmp_path / "outside-secret.yaml"
+    outside_secret.write_text("secret: leaked\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    (outside_dir / "identities.yaml").write_text("secret: leaked-dir\n", encoding="utf-8")
+
+    prev_llm = root / "releases" / OLD / "llm_about"
+    if case == "root_symlink":
+        prev_llm.symlink_to(outside_dir, target_is_directory=True)
+    elif case == "global_file_symlink":
+        prev_llm.mkdir(parents=True)
+        (prev_llm / "identities.yaml").symlink_to(outside_secret)
+    elif case == "group_dir_symlink":
+        prev_llm.mkdir(parents=True)
+        (prev_llm / "123456").symlink_to(outside_dir, target_is_directory=True)
+    else:
+        (prev_llm / "123456").mkdir(parents=True)
+        (prev_llm / "123456/identities.yaml").symlink_to(outside_secret)
+
+    result = run_deploy(deployment, CONFIG_SYNC="off")
+    assert result.returncode != 0
+    assert "legacy identity seed preservation failed" in (result.stdout + result.stderr)
+    new_llm = root / "releases" / NEW / "llm_about"
+    assert not (new_llm / "identities.yaml").exists()
+    assert not (new_llm / "123456/identities.yaml").exists()
+
+
+

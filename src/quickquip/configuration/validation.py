@@ -56,7 +56,6 @@ def validate_asset_tree(root: Path):
     from quickquip.common.admins import AdminRegistry
     from quickquip.common.sensitive_filter import SensitiveFilter
     from quickquip.llm.vocab import VocabIndex
-    from quickquip.llm.identity import IdentityIndex
     from quickquip.chat.config import validate_chat_rules_toml
     from quickquip.tieba.config import load_tieba_config_from_toml
 
@@ -90,23 +89,24 @@ def validate_asset_tree(root: Path):
                 "invalid_asset", "Invalid domain configuration", f"config/{filename}"
             ) from exc
     for path in (root / "llm_about").rglob("*.yaml"):
+        if path.name != "vocab.yaml":
+            continue
         try:
             raw = yaml.safe_load(path.read_text(encoding="utf-8"))
             if raw is None:
                 continue
-            if path.name == "vocab.yaml":
-                if not set(raw).intersection(
-                    {"核心成员", "次核心成员", "次核心成员追加", "部分黑话解析"}
-                ):
-                    raise ValueError("Unknown vocabulary sections")
-                VocabIndex.from_file(path)
-            else:
-                if not set(raw).intersection({"people", "special_accounts"}):
-                    raise ValueError("Unknown identity sections")
-                IdentityIndex.from_file(path)
-        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            if not isinstance(raw, dict):
+                raise ValueError("Vocabulary root must be a mapping")
+            if not raw:
+                continue
+            if not set(raw).intersection(
+                {"核心成员", "次核心成员", "次核心成员追加", "部分黑话解析"}
+            ):
+                raise ValueError("Unknown vocabulary sections")
+            VocabIndex.from_file(path)
+        except (ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as exc:
             raise ConfigError(
                 "invalid_asset",
-                "Invalid identity or vocabulary configuration",
+                "Invalid vocabulary configuration",
                 path.relative_to(root).as_posix(),
             ) from exc

@@ -2,12 +2,15 @@
 
 from copy import deepcopy
 
-from quickquip.configuration import comparison, text
+from quickquip.configuration import comparison, snapshot, text
 from quickquip.configuration.inventory import body, entry
 from quickquip.configuration.merge import MISSING, collection_key, keyed, same
 
 
 def plan(base, source, target, *, prefer=None, overwrite=False, show_secrets=False):
+    base = snapshot.strip_retired(base)
+    source = snapshot.strip_retired(source)
+    target = snapshot.strip_retired(target)
     # An initial direction declares the source authoritative, including removals.
     baseline = target if base is None else base
     if overwrite or base is None:
@@ -62,7 +65,14 @@ def _ack(base, source, target, path):
 
 def acknowledge(base, source, target):
     """Keep receiver-only edits pending for a later operation in the other direction."""
-    base = base or {"document": {}, "scopes": {}, "text_modes": {}, "files": {}}
+    base = snapshot.strip_retired(base) or {
+        "document": {},
+        "scopes": {},
+        "text_modes": {},
+        "files": {},
+    }
+    source = snapshot.strip_retired(source)
+    target = snapshot.strip_retired(target)
     result = {
         key: _ack(base[key], source[key], target[key], key)
         for key in ("document", "scopes", "text_modes")

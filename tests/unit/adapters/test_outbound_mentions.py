@@ -294,3 +294,19 @@ def test_build_llm_reply_message_passes_resolver_through():
         resolve_mention=resolver,
     )
     assert list(message) == [("text", "提醒 "), ("at", 10002), ("text", " 看一下")]
+
+
+def test_name_channel_uses_primary_qq_and_preserves_zero_qq_for_longest_match():
+    """多 QQ 取主号 qq_ids[0]（非字典序最小）；0-QQ 长名占位防止滑落误艾特短名。"""
+    snap = _snapshot([
+        IdentityEntry(canonical_name="张三", qq_ids=["90009", "10001"], aliases=[], note=""),
+        IdentityEntry(canonical_name="王大哥", qq_ids=[], aliases=[], note=""),
+        IdentityEntry(canonical_name="王大", qq_ids=["20002"], aliases=[], note=""),
+    ])
+    resolver = _resolver(snap, cooldown_seconds=0.0)
+    assert split_outbound_mentions(
+        "@张三 来看", _FakeMessage, _FakeSegment, resolve_mention=resolver
+    ) == [("at", 90009), ("text", " 来看")]
+    assert split_outbound_mentions(
+        "@王大哥 来看", _FakeMessage, _FakeSegment, resolve_mention=resolver
+    ) == [("text", "@王大哥 来看")]

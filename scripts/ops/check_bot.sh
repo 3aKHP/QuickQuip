@@ -169,6 +169,7 @@ KNOWN_BUSINESS_DBS = frozenset(
         "data/llm.db",
         "data/llm_trace.db",
         "data/llm_usage.db",
+        "data/member_profiles.db",
         "data/niuniu.db",
         "data/offline_messages.db",
         "data/period_reports.db",

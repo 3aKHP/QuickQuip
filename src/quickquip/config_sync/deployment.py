@@ -12,6 +12,7 @@ import uuid
 from quickquip.common.env import PROJECT_ROOT
 from quickquip.config_sync.bundle import digest as bundle_digest
 from quickquip.config_sync.session import INDETERMINATE_ERRORS, Session, public_preview
+from quickquip.configuration import snapshot
 from quickquip.configuration.deployment import Deployment
 from quickquip.configuration.errors import ConfigError
 
@@ -35,7 +36,11 @@ def prepare(session, direction):
             )
         local, remote = session._peers(mode)
         before = plan["_inputs"]["remote_before"]
-        target = plan["target"] if direction == "push" else before["snapshot"]
+        target = (
+            plan["target"]
+            if direction == "push"
+            else snapshot.strip_retired(before["snapshot"])
+        )
         record = {
             **plan["_inputs"],
             "id": uuid.uuid4().hex,

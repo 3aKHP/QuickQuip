@@ -69,7 +69,7 @@ LLM 相关核心模块与职责如下：
 | `src/quickquip/llm/store.py` | `data/llm.db` 持久化门面，组合 `store_parts/` 下的会话、长期记忆、私聊存档、Agent 执行记录（schema 版本 7）、统一发布顺序（`publication.py`）与群历史开关实现 |
 | `src/quickquip/llm/quick_judge.py`、`single_shot.py` | 唤醒轻量判定管线与 `/defectify`、`/turmfluch` 等单轮命令共享生成骨架 |
 | `src/quickquip/llm/summarize.py`、`briefing.py` | 每日总结、周报、月报与每日播报的模型级联生成编排 |
-| `src/quickquip/llm/vocab.py`、`identity.py` | `llm_about/vocab.yaml` 词表按需匹配，以及基于共享身份模型的参与者归并与被艾特成员档案采集 |
+| `src/quickquip/llm/vocab.py`、`identity.py` | `llm_about/vocab.yaml` 运行期仅按需匹配群黑话段（`部分黑话解析`），以及基于共享身份模型的参与者归并与被艾特成员档案采集 |
 | `src/quickquip/llm/inputs.py`、`rendering.py`、`message_segments.py` | OneBot 消息段触发提取、纯文本标准化渲染、艾特解析与保存侧来源尾块拼装 |
 | `src/quickquip/llm/reply_presentation.py`、`citation_display.py` | 构建独立的聊天交付显示投影，隐藏已确认引用 URL 与自动来源尾块并保留原文坐标映射 |
 | `src/quickquip/llm/image_preprocessor.py` | 非视觉主模型的前置图像转述抽象接口与多模态实现 |
@@ -118,7 +118,7 @@ Responses 流式解码与折叠校验按以下层次逐级把关：
 - **NoneBot 插件薄层**：`src/plugins/` 仅通过 re-export 向 `bot.py` 的 `nonebot.load_plugins(*plugins.__path__)` 暴露插件入口，新增业务逻辑一律放入 `src/quickquip/`。
 - **运行数据库（`data/llm.db`）**：保存私聊会话开关、群历史查询覆盖开关、短期会话消息、Agent Loop 记录与长期记忆。
 - **受管配置（`config/managed/config.db`）**：保存真实 LLM 配置草稿、修订与历史；`config/llm.json.example` 为可导入的配置交换示例。
-- **群资料目录（`llm_about/`）**：`identities.yaml` 定义 QQ 号到标准身份的映射，`vocab.yaml` 定义群友别名与黑话词表，`群聊简介和概况.md` 供维护者编写人格时参考（不整份注入模型）。容器部署通过卷挂载将宿主机 `llm_about/` 映射到容器内 `/app/llm_about/`，详见[部署指南](../admin/deployment.md)。
+- **成员档案库与群资料目录（`data/member_profiles.db`、`llm_about/`）**：`data/member_profiles.db` 为运行期成员身份与档案唯一真源（由只读观察后端 `ProfileSnapshotBackend` 供给身份快照）；`llm_about/vocab.yaml` 在运行期提供群黑话词表，`llm_about/identities.yaml` 作为首启幂等迁移输入及数据库缺失时的兼容回退种子，`群聊简介和概况.md` 供维护者编写人格时参考（不整份注入模型）。容器部署通过卷挂载将宿主机 `llm_about/` 映射到容器内 `/app/llm_about/`，详见[部署指南](../admin/deployment.md)。
 
 ---
 
@@ -272,7 +272,7 @@ LLM 对话默认仅在三类显式入口触发：
 
 为保持 `system_prompt` 跨轮静态稳定，话题相关的背景知识统一按需注入当轮 `user` 消息头部的 `【轮次上下文】` 信封：
 
-- **群词表消歧（`vocab`）**：当输入文本命中 `llm_about/vocab.yaml` 中的成员别名或群内黑话时，向信封追加对应的词条释义。
+- **群黑话词表（`vocab`）**：当输入文本命中 `llm_about/vocab.yaml` 中的 `部分黑话解析` 词条时，向信封追加对应释义；运行期不再由 `vocab.yaml` 匹配成员别名（成员身份与别名由 `data/member_profiles.db` 统一提供）。
 - **角色百科（Persona v3 `lore`）**：使用 v3 人格时，系统扫描当前消息、被引用消息正文及最近 2 条现场消息；命中 `[[lore]]` 条目的 `triggers` 关键词后，按优先级与命中频次选取最多 3 条、总长不超过 800 字符的设定注入信封 `lore` 段（紧随 `vocab` 之后），并通过 `envelope_cache.SEGMENT_KEYS` 同步呈现在 Web Admin 纪元监控看板中。
 
 ### 5.4 Provider 风格覆盖
@@ -281,11 +281,11 @@ LLM 对话默认仅在三类显式入口触发：
 
 ### 5.5 身份映射注入
 
-`llm_about/identities.yaml` 定义 QQ 号到群成员标准身份的权威映射，与提供称呼提示的 `vocab.yaml` 分工明确（两处出现的同一成员标准名应保持一致）：模型阅读的文本层以**标准身份名称**为主锚、QQ 号作括号后缀（用于区分同名未登记成员），而程序内部（艾特段解析、索引关联、数据库外键与冷却记账）一律以 **QQ 号**为唯一主键。群级身份文件合并仅对纯数字群号生效；私聊等非数字作用域直接读取全局身份索引。
+群成员身份快照在运行期优先通过只读观察后端读取 `data/member_profiles.db`（数据库尚未建立时自动兼容回退至 `llm_about/identities.yaml` 及纯数字群子目录覆盖文件），与运行期仅提供黑话释义的 `vocab.yaml` 分工明确：模型阅读的文本层以**标准身份名称**为主锚、QQ 号作括号后缀（用于区分同名未登记成员），而程序内部（艾特段解析、索引关联、数据库外键与冷却记账）一律以 **QQ 号**为唯一主键。群级覆盖仅对纯数字群号生效；私聊等非数字作用域直接读取全局身份索引。
 
 身份解析、信封注入与出站还原遵循以下规则：
 
-- **统一发言者标签**：历史、现场和当前提问统一渲染为 `身份（QQ 号）：内容`；未在 `identities.yaml` 登记的发言者渲染为“当前显示名 + QQ 号 + 未登记”，认人提示引导模型优先称呼名字、仅在重名消歧时参考 QQ 号。
+- **统一发言者标签**：历史、现场和当前提问统一渲染为 `身份（QQ 号）：内容`；未建档的发言者渲染为“当前显示名 + QQ 号 + 未登记”，认人提示引导模型优先称呼名字、仅在重名消歧时参考 QQ 号。
 - **入站艾特解析**：消息进入管线时，顶层、引用及合并转发内的艾特段按群合并身份索引渲染为 `@标准身份`。遇到未登记 QQ 时，消息顶层艾特通过带 TTL 的 `get_group_member_info` 群名片缓存降级为 `@当前群名片`（查询失败再回退为 `@QQ号`）；引用与转发子消息内的未登记艾特不额外发起远程名片预取，仅在消息段自带昵称或命中顶层已缓存名片时使用名字，否则直接保留 `@QQ号`。
 - **被艾特成员档案注入**：当本轮输入或窗口文本（含结构化艾特段与历史文本中的 `@QQ号`）提及了某位已登记群成员，且该成员尚未在当前可见窗口内发言时，系统将其“标准身份 + 别名 + 档案备注”注入当轮信封的艾特档案段（最多 5 条），避免模型对被提及但未出场的老群友一无所知。
 - **出站艾特还原与冷却护栏**：回复发送前（`_llm_reply.py`），文本中的 `@QQ号`（带右边界校验防止误切长数字）会还原为真实 OneBot `at` 段；开启群级开关 `llm_at_mention`（默认开启）时，同时启用“@名字”还原通道——按群身份快照中的标准身份、别名和已观察群名片做最长匹配，存在重名歧义、指向机器人自身或未登记的名字一律保留为纯文本（且结构上禁止生成 `@全体成员`）。两条通道合计每条回复最多发出 **3 个**真实艾特，超出部分保留为纯文本；“@名字”通道额外对同一“群 × 目标 QQ”施加 `mention_cooldown_seconds` 冷却（默认 600 秒，`0` 关闭），仅在拿到可信发送回执 `message_id` 后记账，发送失败不扣减名额。
@@ -440,7 +440,7 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 
 - 共享持久化目录 `config/managed/` 与 `data/` 须正确挂载并具备读写权限；Bot 启动时从运行库指针加载已发布配置快照。
 - 根目录 `.env` 提供所有渠道 API Key 与 OneBot 连接参数（可选启用 `env-agent` 守护服务支持后台只写维护）。
-- 宿主机 `llm_about/` 挂载至容器 `/app/llm_about/`，提供全局 `identities.yaml`、`vocab.yaml` 及可选按群子目录。
+- 宿主机 `llm_about/` 挂载至容器 `/app/llm_about/`，提供运行期群黑话词表 `vocab.yaml` 以及首启迁移／回退种子 `identities.yaml`（及可选按群子目录）；运行期成员身份存储在 `data/member_profiles.db`。
 - 启用语音转写时须在 `config/generation.toml` 配置可用 `[asr]` 渠道；使用 `/search` 命令或默认 `search_web` 工具时须提供可达的 SearXNG 实例（已开启原生搜索或独立搜索的渠道在模型对话中不依赖 SearXNG）。
 - 根目录 `.dockerignore` 已排除本地 `.env`、`config/*.toml`、`data/` 及开发临时产物，防止私有配置打入镜像层。
 

@@ -146,3 +146,26 @@ def test_identity_snapshot_name_uses_fallback_keyword():
     assert snap.name("23456", fallback="兜底名") == "名片名"
     assert snap.name("34567", fallback="兜底名") == "兜底名"
     assert snap.name("34567", fallback="未知") == "QQ34567"
+
+
+def test_identity_snapshot_primary_qq_and_zero_qq_ambiguity():
+    e_multi = IdentityEntry("多号侠", ["90009", "10001"], ["大号"])
+    e_zero = IdentityEntry("重名", [], [])
+    index = IdentityIndex(entries=[e_multi, e_zero])
+    index._build_indexes()
+    snap = IdentitySnapshot(index=index, names={"55555": "重名", "66666": "路人"})
+
+    assert snap.primary_qq({"90009", "10001"}) == "90009"
+    assert snap.primary_qq({"10001"}) == "90009"
+    assert snap.primary_qq({"66666", "55555"}) == "55555"
+    assert snap.primary_qq(set()) is None
+
+    # 0-QQ registered entry + unregistered card name -> 2 distinct entities -> ambiguous!
+    res = snap.resolve_query("重名")
+    assert res.entity_count == 2
+    assert res.is_ambiguous is True
+    assert snap.ambiguous_query("重名") is True
+    # Single multi-QQ entry -> 1 entity -> NOT ambiguous!
+    assert snap.ambiguous_query("多号侠") is False
+    # 0-QQ active entry remains in mentionable_names()
+    assert "重名" in snap.mentionable_names()

@@ -233,6 +233,11 @@ def reset() -> None:
         _registry_instance = None
 
 
+def get_global_admin_qqs() -> frozenset[str]:
+    """公开只读快照：返回当前全局管理员 QQ 号集合。"""
+    return _registry().snapshot()
+
+
 def actor_role(event) -> ActorRole:
     """解析事件发起者的角色；先查全局注册表（双身份归 GLOBAL_ADMIN）。
 

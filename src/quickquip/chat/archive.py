@@ -423,6 +423,39 @@ class ChatArchive:
             )
             return False
 
+    def has_observed_user(self, group_id: int | str, user_id: int | str) -> bool:
+        """只读点查某群归档中是否出现过指定用户的发言记录（复用 idx_archive_group_user_ts）。"""
+        try:
+            gid = _safe_group_id(group_id)
+        except ValueError:
+            return False
+        uid = str(user_id).strip()
+        if not uid:
+            return False
+        if self._unavailable:
+            self._maybe_retry_init()
+            if self._unavailable:
+                return False
+        try:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT 1 FROM archive_messages
+                    WHERE group_id = ? AND user_id = ?
+                    LIMIT 1
+                    """,
+                    (gid, uid),
+                ).fetchone()
+                return row is not None
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            logger.warning(
+                "chat_archive: failed to query observed user for group %s: %s", gid, exc
+            )
+            return False
+
     def query_connection(self) -> sqlite3.Connection | None:
         """供查询模块（history_query）复用的连接：与写入同一套 PRAGMA，
         WAL 下读写并发安全。归档不可用时返回 None，由调用方决定降级语义。

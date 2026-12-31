@@ -247,14 +247,30 @@ class MemoryStoreMixin:
         return ranked[:limit]
 
     def memories_about_member(self, group_id, member_id, *, limit):
-        """人物志材料：从共享记忆中选择旧主体关联或明确成员引用。"""
+        """人物志材料：经身份快照展开目标成员本群全部活跃 QQ，聚合主副号记忆。"""
         if limit <= 0:
             return []
-        member = str(member_id)
+        member = str(member_id or "").strip()
+        if not member:
+            return []
+        snapshot = self.identity_repository.snapshot(group_id)
+        target_qqs: set[str] = {member}
+        entry = snapshot.index.by_qq.get(member)
+        if entry is None:
+            entry = next(
+                (item for item in snapshot.index.entries if item.member_id == member),
+                None,
+            )
+        if entry is not None:
+            for qq in entry.qq_ids:
+                if snapshot.index.by_qq.get(qq) is entry:
+                    target_qqs.add(qq)
         selected = []
         for item in self.list_memories(group_id, limit=None):
-            if (str(item.get('user_id') or '') == member
-                    or member in references(item['content_parts'])):
+            if (
+                str(item.get("user_id") or "") in target_qqs
+                or bool(target_qqs & references(item["content_parts"]))
+            ):
                 selected.append(item)
                 if len(selected) >= limit:
                     break
@@ -277,9 +293,17 @@ class MemoryStoreMixin:
         snapshot = self.identity_repository.snapshot(group_id)
         if not keyword.strip():
             raise ValueError("删除关键词不能为空；清空请使用 /forget_all")
-        candidates = [] if literal else snapshot.candidates(keyword)
-        if snapshot.ambiguous(candidates):
-            choices = "、".join(f"{snapshot.name(qq)}（{qq}）" for qq in sorted(candidates))
+        if not literal and snapshot.ambiguous_query(keyword):
+            resolution = snapshot.resolve_query(keyword)
+            labels: list[str] = []
+            for entry in resolution.entries:
+                if entry.qq_ids:
+                    labels.append(f"{entry.canonical_name}（{'/'.join(entry.qq_ids)}）")
+                else:
+                    labels.append(f"{entry.canonical_name}（未绑定 QQ）")
+            for qq in sorted(resolution.unregistered_qqs):
+                labels.append(f"{snapshot.name(qq)}（{qq}）")
+            choices = "、".join(labels)
             raise ValueError(f"成员存在歧义：{choices}。请使用 QQ 或 #编号")
 
         def _can_delete(row) -> bool:

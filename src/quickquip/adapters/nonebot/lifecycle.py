@@ -9,6 +9,7 @@ from pathlib import Path
 from quickquip.app.message_pipeline import (
     STATS_PATH,
     close_persistent_stores,
+    ensure_profiles_initialized,
     get_llm_service,
     save_all,
     stats_tracker,
@@ -213,6 +214,7 @@ async def _shutdown_llm_service(svc, *, timeout: float = 6.0) -> None:
 def register_lifecycle(driver) -> None:
     @driver.on_startup
     async def _startup_llm_runtime():
+        ensure_profiles_initialized()
         svc = get_llm_service()
         await svc.startup(background=True)
         from quickquip.adapters.nonebot.config_control import start_configuration_control
