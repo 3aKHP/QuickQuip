@@ -226,6 +226,7 @@ def parse_responses_body(
     provider_id: str,
     fallback_model: str,
     profile: ResponsesProfile | None = None,
+    allow_empty_text: bool = False,
 ) -> LLMResponse:
     """终态 response body → ``LLMResponse``。
 
@@ -280,7 +281,7 @@ def parse_responses_body(
             else "incomplete"
         )
         finish_reason = "length" if reason == "max_output_tokens" else reason
-    elif not text and not tool_calls and not generated_images:
+    elif not text and not tool_calls and not generated_images and not allow_empty_text:
         raise _malformed(
             "Provider 响应不包含正文或 function calls。", provider_id
         )

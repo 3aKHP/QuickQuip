@@ -51,6 +51,13 @@ def format_stickers_status(svc, chat_id: int | str, *, chat_type: str) -> str:
             sticker_service.store.list_scope_stickers(PUBLIC_SCOPE_KEY, status="active")
         )
         lines.append(f"- 全局公共池可用：{pub_active} 张")
+    if chat_type == "group":
+        lines.append(
+            "切换命令：/llm stickers on|off|reset · "
+            "auto on|off|reset（旁路自动采集）· public on|off|reset"
+        )
+    else:
+        lines.append("切换命令：/llm stickers on|off|reset · public on|off|reset")
     return "\n".join(lines)
 
 
@@ -140,7 +147,7 @@ def register_stickers_commands(on_command, Message, MessageSegment) -> None:
             if record.emotion:
                 lines.append(f"- 情绪：{record.emotion}")
             if record.tags:
-                lines.append(f"- 标签：{'、'.join(record.tags)}")
+                lines.append(f"- 关键词：{'、'.join(record.tags)}")
             if record.use_when:
                 lines.append(f"- 适用：{record.use_when}")
             if record.avoid:

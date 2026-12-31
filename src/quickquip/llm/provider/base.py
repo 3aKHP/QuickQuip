@@ -331,6 +331,8 @@ class LLMRequest:
     allow_hosted_tools: bool = True
     pack_cache_scope: str | None = field(default=None, repr=False)
     animated_media_collage_enabled: bool = True
+    # 本轮已有待出站表情包或图片时置 True，允许模型在最终轮返回纯空文本（如仅发一张表情气泡）。
+    allow_empty_text: bool = False
 
 
 @dataclass(slots=True)

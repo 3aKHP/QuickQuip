@@ -540,9 +540,14 @@ async def run_tool_call_loop(
             for item in tool_results
         ]
 
+        has_queued_outbound = bool(
+            getattr(context, "outbound_stickers", None)
+            or getattr(context, "outbound_images", None)
+        )
         current_request = replace(
             current_request,
             messages=[*current_request.messages, assistant_message, *tool_messages],
+            allow_empty_text=current_request.allow_empty_text or has_queued_outbound,
         )
 
     raise RuntimeError("工具调用循环未按预期结束")

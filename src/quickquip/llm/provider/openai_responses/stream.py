@@ -179,6 +179,7 @@ def fold_stream_events(
     provider_id: str,
     fallback_model: str,
     profile: ResponsesProfile,
+    allow_empty_text: bool = False,
 ) -> LLMResponse:
     """把一次 SSE 流的事件列表折叠为终态 ``LLMResponse``（含交叉验证）。"""
     if isinstance(events, DecodedResponsesStream):
@@ -206,6 +207,7 @@ def fold_stream_events(
             diagnostics,
             frame_issues=frame_issues,
             total_frames=total_frames,
+            allow_empty_text=allow_empty_text,
         )
         diagnostics.reason = _StreamReason.VERIFIED
         return response
@@ -527,6 +529,7 @@ def _fold_events(
     *,
     frame_issues: tuple[SSEFrameIssue, ...] = (),
     total_frames: int = 0,
+    allow_empty_text: bool = False,
 ) -> LLMResponse:
     evidence = _collect_evidence(events, provider_id, profile, diagnostics)
     _malformed = partial(diagnostics.malformed, provider_id)
@@ -638,6 +641,7 @@ def _fold_events(
             provider_id=provider_id,
             fallback_model=fallback_model,
             profile=profile,
+            allow_empty_text=allow_empty_text,
         )
     except LLMProviderError:
         diagnostics.reason = _StreamReason.INVALID_TERMINAL

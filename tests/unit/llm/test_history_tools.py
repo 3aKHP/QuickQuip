@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import json
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import time
 from unittest.mock import Mock
@@ -881,9 +881,10 @@ async def test_count_clamps_long_range_and_reports_it(tmp_path: Path):
     deps = _count_deps(tmp_path)
     _seed_count_archive(deps, count=1)
     state = HistoryToolState()
+    end_date = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%d")
     result = await run_group_history_count(
         deps,
-        {"terms": ["词"], "start": "2020-01-01", "end": "2026-12-31"},
+        {"terms": ["词"], "start": "2020-01-01", "end": end_date},
         _context(history=state),
     )
     assert "最大跨度收敛为最近 180 天" in result

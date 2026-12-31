@@ -573,6 +573,31 @@ class StickerService:
         )
 
     @staticmethod
+    def can_update_in_chat(
+        record: StickerRecord,
+        *,
+        actor_user_id: int | str,
+        actor_role: ActorRole | str,
+    ) -> bool:
+        """群/私聊对话内更新表情包名称与描述的权限校验。
+
+        - 公共池（public）与非 active 条目（含 disabled 停用墓碑）一律禁止对话内修改；
+        - Web Admin 上传（admin_upload）与提升（promoted）条目仅全局管理员可改；
+        - 本会话启用中的 tool / auto 条目允许成员协作纠错更名与完善描述。
+        """
+        del actor_user_id
+        parsed_actor = (
+            actor_role
+            if isinstance(actor_role, ActorRole)
+            else parse_actor_role(actor_role)
+        )
+        if record.scope_key == PUBLIC_SCOPE_KEY or record.status != "active":
+            return False
+        if record.source_kind in ("admin_upload", "promoted"):
+            return parsed_actor >= ActorRole.GLOBAL_ADMIN
+        return True
+
+    @staticmethod
     def can_delete_in_chat(
         record: StickerRecord,
         *,

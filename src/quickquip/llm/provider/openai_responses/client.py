@@ -189,25 +189,37 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
             raise LLMProviderError("请求覆盖参数与 namespace 工具许可不一致。")
         return url, headers, payload
 
-    def _parse_response(self, data: dict[str, Any], fallback_model: str) -> LLMResponse:
+    def _parse_response(
+        self,
+        data: dict[str, Any],
+        fallback_model: str,
+        *,
+        allow_empty_text: bool = False,
+    ) -> LLMResponse:
         return parse_responses_body(
             data,
             provider_id=self.config.id,
             fallback_model=fallback_model,
             profile=self._profile(),
+            allow_empty_text=allow_empty_text,
         )
 
     def _decode_sse_text(self, raw: str) -> DecodedResponsesStream:
         return decode_responses_sse(raw)
 
     def _assemble_stream_response(
-        self, chunks: list[dict[str, Any]] | DecodedResponsesStream, fallback_model: str
+        self,
+        chunks: list[dict[str, Any]] | DecodedResponsesStream,
+        fallback_model: str,
+        *,
+        allow_empty_text: bool = False,
     ) -> LLMResponse:
         return fold_stream_events(
             chunks,
             provider_id=self.config.id,
             fallback_model=fallback_model,
             profile=self._profile(),
+            allow_empty_text=allow_empty_text,
         )
 
     @staticmethod
@@ -265,7 +277,9 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
     async def _complete_non_stream(self, request: LLMRequest) -> LLMResponse:
         url, headers, payload = await self._build_request_parts(request)
         data, final_url = await self._post_json_candidate(url, headers, payload)
-        response = self._parse_response(data, request.model)
+        response = self._parse_response(
+            data, request.model, allow_empty_text=request.allow_empty_text
+        )
         self._validate_search_response(response, request)
         response.owner = build_response_owner(
             self.config, final_url, request.model, effort=_payload_wire_effort(payload)
@@ -276,7 +290,9 @@ class OpenAIResponsesProviderClient(BaseProviderClient):
         url, headers, payload = await self._build_request_parts(request)
         payload["stream"] = True
         chunks, final_url = await self._post_stream_sse_candidate(url, headers, payload)
-        response = self._assemble_stream_response(chunks, request.model)
+        response = self._assemble_stream_response(
+            chunks, request.model, allow_empty_text=request.allow_empty_text
+        )
         self._validate_search_response(response, request)
         response.owner = build_response_owner(
             self.config, final_url, request.model, effort=_payload_wire_effort(payload)

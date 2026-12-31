@@ -622,7 +622,9 @@ class GeminiProviderClient(BaseProviderClient):
         stream: bool,
     ) -> LLMResponse:
         # Probes and diagnostics that request one dispatch must stay single-call.
-        if self.single_dispatch:
+        if self.single_dispatch or (
+            request.allow_empty_text and initial.finish_reason != "MAX_TOKENS"
+        ):
             return initial
         recovery_payload = empty_response_recovery_payload(self.config, payload, data, initial)
         if recovery_payload is None:
