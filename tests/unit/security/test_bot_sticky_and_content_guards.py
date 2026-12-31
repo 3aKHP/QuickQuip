@@ -835,7 +835,8 @@ def test_b6_s8_turn_envelope_and_reply_chain_scrub_and_sanitize(tmp_path):
             }
         ],
     )
-    assert "【" not in segs["participants"] and "\n" not in segs["participants"]
+    assert "【" not in segs["participants"]
+    assert len(segs["participants"].splitlines()) == 2  # header + 1 sanitized single-line card
     assert "【" not in segs["mentions"] and "〔" not in segs["mentions"]
 
 

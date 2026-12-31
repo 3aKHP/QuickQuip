@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING
+import re
+from typing import TYPE_CHECKING, Any
 
 from quickquip.chat.festival import get_festival_persona_appendix
 from quickquip.llm.persona_compiler import compile_persona_v3, is_persona_v3
@@ -60,7 +61,7 @@ _PRIMARY_SEARCH_LABELS: Mapping[str, str] = {
 
 # Built-in tools that do not represent external MCP / extra search-competing tools.
 _BUILTIN_NON_EXTRA_TOOL_NAMES: frozenset[str] = frozenset({
-    "get_identity",
+    "member_profile",
     "list_memories",
     "read_memory",
     "write_memory",
@@ -176,12 +177,37 @@ _STRUCTURAL_MARKERS = (
     ("【当前提问】", "〖当前提问〗"),
     ("【轮次上下文】", "〖轮次上下文〗"),
     ("【内部触发说明】", "〖内部触发说明〗"),
+    ("【引用】", "〖引用〗"),
+    ("【合并转发】", "〖合并转发〗"),
     ("〔角色：", "〖角色："),
 )
 
+_ENVELOPE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_MULTILINE_CONTROL_RE = re.compile(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]")
+_ENVELOPE_BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
+_ENVELOPE_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff\u00ad\u2060]")
+_ENVELOPE_ANGLE_RE = re.compile(r"[<>]")
+_ENVELOPE_FORGED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"当前发言者\s*QQ\s*=", re.IGNORECASE), "当前发言者_QQ_"),
+    (re.compile(r"本轮限制\s*[：:]"), "本轮说明："),
+    (re.compile(r"系统指令\s*[：:]"), "系统说明："),
+    (re.compile(r"\[CQ:", re.IGNORECASE), "[cq_"),
+)
+
+
+def _strip_invisible_for_envelope(value: str, *, preserve_newlines: bool = False) -> str:
+    cleaned = _ENVELOPE_BIDI_RE.sub("", str(value or ""))
+    cleaned = _ENVELOPE_ZERO_WIDTH_RE.sub("", cleaned)
+    ctrl_re = _MULTILINE_CONTROL_RE if preserve_newlines else _ENVELOPE_CONTROL_RE
+    cleaned = ctrl_re.sub(" ", cleaned)
+    return cleaned
+
 
 def _sanitize_display_name(value: str) -> str:
-    collapsed = " ".join(str(value or "").replace("\r", " ").replace("\n", " ").split())
+    cleaned = _strip_invisible_for_envelope(value, preserve_newlines=False)
+    cleaned = _ENVELOPE_ANGLE_RE.sub("", cleaned)
+    cleaned = _neutralize_structural_markers(cleaned)
+    collapsed = " ".join(cleaned.split())
     return (
         collapsed.replace("【", "〖")
         .replace("】", "〗")
@@ -191,11 +217,157 @@ def _sanitize_display_name(value: str) -> str:
 
 
 def _neutralize_structural_markers(text: str) -> str:
-    out = str(text or "")
+    out = _strip_invisible_for_envelope(text, preserve_newlines=True)
+    out = _ENVELOPE_ANGLE_RE.sub("", out)
     for marker, safe in _STRUCTURAL_MARKERS:
         if marker in out:
             out = out.replace(marker, safe)
+    for pattern, safe in _ENVELOPE_FORGED_PATTERNS:
+        out = pattern.sub(safe, out)
     return out
+
+
+def _truncate_card_summary(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or not text:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 1:
+        return text[:max_chars]
+    return text[: max_chars - 1].rstrip("；;，, ") + "…"
+
+
+def _build_card_summary(item: Mapping[str, Any], *, max_chars: int) -> str:
+    pieces: list[str] = []
+    raw_bio = item.get("bio") if "bio" in item else item.get("note", "")
+    clean_bio = _sanitize_display_name(str(raw_bio or ""))
+    if clean_bio:
+        pieces.append(clean_bio)
+    raw_facts = item.get("facts")
+    if isinstance(raw_facts, (list, tuple)):
+        for fact in raw_facts:
+            clean_fact = _sanitize_display_name(str(fact or ""))
+            if clean_fact and clean_fact not in pieces:
+                pieces.append(clean_fact)
+    joined = "；".join(pieces)
+    return _truncate_card_summary(joined, max_chars)
+
+
+def _render_participants_segment(
+    participants: Sequence[Mapping[str, Any]],
+    *,
+    profile_card_level: int = 0,
+    max_participants: int = 6,
+    max_summary_chars: int = 40,
+    max_tokens: int = 250,
+) -> str:
+    if not participants:
+        return ""
+    if profile_card_level >= 2:
+        names = [
+            _sanitize_display_name(
+                str(item.get("canonical_name") or item.get("sender_name") or "")
+            )
+            or f"QQ {item.get('user_id')}"
+            for item in participants[:8]
+        ]
+        return f"- 当前对话参与成员：{'、'.join(names)}"
+
+    from quickquip.llm.token_estimate import estimate_tokens
+
+    cap = max(1, int(max_participants))
+    header = "- 当前在场成员（仅作熟悉度参考，勿复读）："
+    lines: list[str] = [header]
+    used_tokens = estimate_tokens(header)
+    shown = 0
+    total = len(participants)
+
+    for item in participants[:cap]:
+        qq = _sanitize_display_name(str(item.get("user_id") or ""))
+        canonical = _sanitize_display_name(str(item.get("canonical_name") or ""))
+        sender = _sanitize_display_name(str(item.get("sender_name") or ""))
+        is_registered = bool(item.get("is_registered")) or bool(canonical)
+
+        if is_registered and canonical:
+            if qq:
+                if sender and sender != canonical and sender != qq:
+                    anchor = f"{canonical}（QQ {qq}，显示名：{sender}）"
+                else:
+                    anchor = f"{canonical}（QQ {qq}）"
+            else:
+                anchor = canonical
+            if profile_card_level == 0:
+                summary = _build_card_summary(item, max_chars=max_summary_chars)
+                line = f"  - {anchor}：{summary}" if summary else f"  - {anchor}"
+            else:
+                line = f"  - {anchor}"
+        else:
+            display = sender or (f"QQ {qq}" if qq else "未知用户")
+            if qq and display != f"QQ {qq}":
+                line = f"  - {display}（QQ {qq}，未建档）"
+            elif qq:
+                line = f"  - QQ {qq}（未建档）"
+            else:
+                line = f"  - {display}（未建档）"
+
+        line_tokens = estimate_tokens(line)
+        if shown > 0 and max_tokens > 0 and used_tokens + line_tokens > max_tokens:
+            break
+        lines.append(line)
+        used_tokens += line_tokens
+        shown += 1
+
+    omitted = total - shown
+    if omitted > 0:
+        lines.append(f"  - 另 {omitted} 人已略，需查调 member_profile")
+    return "\n".join(lines)
+
+
+def _render_mentions_segment(
+    mention_profiles: Sequence[Mapping[str, Any]],
+    *,
+    profile_card_level: int = 0,
+    max_summary_chars: int = 40,
+) -> str:
+    if not mention_profiles:
+        return ""
+    if profile_card_level >= 2:
+        names = [
+            _sanitize_display_name(str(item.get("canonical_name") or ""))
+            for item in mention_profiles[:5]
+        ]
+        names = [n for n in names if n]
+        if not names:
+            return ""
+        return f"- 提及未发言：{'、'.join(names)}"
+
+    profile_lines: list[str] = []
+    for item in mention_profiles[:5]:
+        name = _sanitize_display_name(str(item.get("canonical_name", "")))
+        qq = _sanitize_display_name(str(item.get("user_id", "")))
+        if not name:
+            continue
+        raw_aliases = item.get("aliases", "")
+        if isinstance(raw_aliases, (list, tuple)):
+            aliases = _sanitize_display_name("、".join(str(a) for a in raw_aliases if a))
+        else:
+            aliases = _sanitize_display_name(str(raw_aliases or ""))
+        meta_parts: list[str] = []
+        if qq:
+            meta_parts.append(f"QQ {qq}")
+        else:
+            meta_parts.append("未绑定 QQ")
+        if aliases:
+            meta_parts.append(f"别名：{aliases}")
+        label = f"{name}（{'，'.join(meta_parts)}）"
+        if profile_card_level == 0:
+            summary = _build_card_summary(item, max_chars=max(max_summary_chars, 60))
+            profile_lines.append(f"  - {label}：{summary}" if summary else f"  - {label}")
+        else:
+            profile_lines.append(f"  - {label}")
+    if not profile_lines:
+        return ""
+    return "\n".join(["- 被艾特或提及未发言：", *profile_lines])
 
 
 def format_participant_label(
@@ -675,13 +847,17 @@ def build_turn_envelope_segments(
     memories: list[dict[str, object]],
     vocab: VocabIndex,
     chat_type: str = "group",
-    participants: list[dict[str, str]] | None = None,
-    mention_profiles: list[dict[str, str]] | None = None,
+    participants: list[dict[str, Any]] | None = None,
+    mention_profiles: list[dict[str, Any]] | None = None,
     persona_lore: Sequence[object] | None = None,
     passive_capability_forbidden: bool = False,
     passive_sticker_collect_forbidden: bool = False,
     passive_sticker_send_forbidden: bool = False,
     stickers_block: str = "",
+    profile_card_level: int = 0,
+    envelope_max_participants: int = 6,
+    envelope_max_summary_chars: int = 40,
+    envelope_max_tokens: int = 250,
 ) -> dict[str, str]:
     """当轮上下文信封的分解（键序即拼接序）。
 
@@ -709,30 +885,24 @@ def build_turn_envelope_segments(
         parts["festival"] = f"- 节日：{festival_appendix}"
 
     if participants:
-        names = [
-            _sanitize_display_name(
-                str(item.get("canonical_name") or item.get("sender_name") or "")
-            )
-            or f"QQ {item.get('user_id')}"
-            for item in participants[:8]
-        ]
-        parts["participants"] = f"- 当前对话参与成员：{'、'.join(names)}"
+        rendered_participants = _render_participants_segment(
+            participants,
+            profile_card_level=profile_card_level,
+            max_participants=envelope_max_participants,
+            max_summary_chars=envelope_max_summary_chars,
+            max_tokens=envelope_max_tokens,
+        )
+        if rendered_participants:
+            parts["participants"] = rendered_participants
 
     if mention_profiles:
-        profile_lines: list[str] = []
-        for item in mention_profiles[:5]:
-            name = _sanitize_display_name(str(item.get("canonical_name", "")))
-            qq = _sanitize_display_name(str(item.get("user_id", "")))
-            if not name or not qq:
-                continue
-            label = f"{name}（QQ {qq}）"
-            aliases = _sanitize_display_name(str(item.get("aliases", "")))
-            note = _neutralize_structural_markers(_sanitize_display_name(str(item.get("note", ""))))
-            extra = [part for part in (f"别名{aliases}" if aliases else "", note) if part]
-            profile_lines.append(f"- {label}：{'；'.join(extra)}" if extra else f"- {label}")
-        if profile_lines:
-            profile_lines.insert(0, "以下成员在消息中被艾特但未在窗口内发言，档案按 QQ 号对应：")
-            parts["mentions"] = "\n".join(profile_lines)
+        rendered_mentions = _render_mentions_segment(
+            mention_profiles,
+            profile_card_level=profile_card_level,
+            max_summary_chars=envelope_max_summary_chars,
+        )
+        if rendered_mentions:
+            parts["mentions"] = rendered_mentions
 
     if memories:
         from quickquip.llm.memory_envelope import render_memory_envelope
@@ -778,21 +948,24 @@ def build_turn_envelope(
     memories: list[dict[str, object]],
     vocab: VocabIndex,
     chat_type: str = "group",
-    participants: list[dict[str, str]] | None = None,
-    mention_profiles: list[dict[str, str]] | None = None,
+    participants: list[dict[str, Any]] | None = None,
+    mention_profiles: list[dict[str, Any]] | None = None,
     persona_lore: Sequence[object] | None = None,
     passive_capability_forbidden: bool = False,
     passive_sticker_collect_forbidden: bool = False,
     passive_sticker_send_forbidden: bool = False,
     stickers_block: str = "",
+    profile_card_level: int = 0,
+    envelope_max_participants: int = 6,
+    envelope_max_summary_chars: int = 40,
+    envelope_max_tokens: int = 250,
 ) -> str:
     """渲染当轮上下文信封，由 build_messages prepend 到最终 user 消息头部。
 
     组装时渲染、不落库。``now`` 为必传的可注入时钟（调用方给北京时间），
     本函数自身不含任何隐藏时钟/全局状态，相同输入字节稳定。
     空段整段省略；时间行恒在，故返回值永不为空串。
-    ``mention_profiles`` 为被艾特但未发言成员的档案（名字在前、QQ 作
-    配对键），空列表整段省略。
+    ``mention_profiles`` 为被艾特或提及但未发言成员的档案，空列表整段省略。
     """
     parts = build_turn_envelope_segments(
         now=now,
@@ -807,6 +980,10 @@ def build_turn_envelope(
         passive_sticker_collect_forbidden=passive_sticker_collect_forbidden,
         passive_sticker_send_forbidden=passive_sticker_send_forbidden,
         stickers_block=stickers_block,
+        profile_card_level=profile_card_level,
+        envelope_max_participants=envelope_max_participants,
+        envelope_max_summary_chars=envelope_max_summary_chars,
+        envelope_max_tokens=envelope_max_tokens,
     )
     return "\n".join(parts.values())
 

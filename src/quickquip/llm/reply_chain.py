@@ -319,6 +319,7 @@ class TurnRequestAssembler:
     passive_sticker_collect_forbidden: bool = False
     passive_sticker_send_forbidden: bool = False
     animated_media_collage_enabled: bool = True
+    profile_card_level: int = 0
 
     def assemble(self) -> LLMRequest:
         """首轮和预算重建复用已消费的补丁，按最新历史重新去重。"""
@@ -366,22 +367,42 @@ class TurnRequestAssembler:
             if self.persona is not None
             else []
         )
-        if self.sensitive.is_loaded and mention_profiles:
-            mention_profiles = [
-                {
-                    k: (
-                        self.sensitive.scrub(str(v))
-                        if isinstance(v, str) and k not in ("user_id", "qq")
-                        else v
+        def _scrub_profile_record(record: dict[str, Any]) -> dict[str, Any]:
+            if not self.sensitive.is_loaded:
+                return record
+            scrubbed: dict[str, Any] = {}
+            for k, v in record.items():
+                if k in ("user_id", "qq", "is_registered"):
+                    scrubbed[k] = v
+                elif isinstance(v, str):
+                    scrubbed[k] = self.sensitive.scrub(v)
+                elif isinstance(v, list):
+                    scrubbed[k] = [
+                        self.sensitive.scrub(str(item)) if isinstance(item, str) else item
+                        for item in v
+                    ]
+                elif isinstance(v, tuple):
+                    scrubbed[k] = tuple(
+                        self.sensitive.scrub(str(item)) if isinstance(item, str) else item
+                        for item in v
                     )
-                    for k, v in profile.items()
-                }
-                for profile in mention_profiles
-            ]
+                else:
+                    scrubbed[k] = v
+            return scrubbed
+
+        participants_for_envelope = (
+            [_scrub_profile_record(p) for p in self.participants]
+            if self.participants
+            else self.participants
+        )
+        if self.sensitive.is_loaded and mention_profiles:
+            mention_profiles = [_scrub_profile_record(p) for p in mention_profiles]
         envelope_kwargs: dict[str, Any] = {
-            "participants": self.participants,
+            "participants": participants_for_envelope,
             "mention_profiles": mention_profiles,
         }
+        if self.profile_card_level > 0:
+            envelope_kwargs["profile_card_level"] = self.profile_card_level
         if matched_lore:
             envelope_kwargs["persona_lore"] = matched_lore
         if self.passive_capability_forbidden:

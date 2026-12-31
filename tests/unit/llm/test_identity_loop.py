@@ -148,7 +148,7 @@ def test_envelope_renders_mention_profiles_name_first():
             }
         ]
     )
-    assert "- 4s（QQ 40004）：别名哈基四、四*；大部分以四字开头的称呼通常指 4s" in envelope
+    assert "- 4s（QQ 40004，别名：哈基四、四*）：大部分以四字开头的称呼通常指 4s" in envelope
 
 
 def test_envelope_profile_without_aliases_or_note_bare_label():

@@ -833,7 +833,7 @@ def _prompt_with_tools() -> list:
 
     return [
         LLMToolSpec(
-            name="get_identity",
+            name="member_profile",
             description="身份查询",
             input_schema={"type": "object", "properties": {}},
         )
@@ -1079,9 +1079,11 @@ def test_turn_envelope_participants_and_memories(frozen_now):
         vocab=_vocab_stub(),
         participants=participants,
     )
-    line = [ln for ln in envelope.splitlines() if ln.startswith("- 当前对话参与成员")][0]
-    # 名字解析优先级 canonical > sender > QQ 号；上限 8 人
-    assert "镜子" in line and "QQ 12345" in line and "昵称7" not in line
+    # L0 成员卡默认上限 6 人（超出以「另 N 人已略」收敛），名字优先 canonical > sender > QQ
+    assert "镜子（QQ 2002，显示名：镜）" in envelope
+    assert "QQ 12345（未建档）" in envelope
+    assert "昵称7" not in envelope
+    assert "另 4 人已略，需查调 member_profile" in envelope
     assert "记忆甲" in envelope and "记忆乙" in envelope
 
 
