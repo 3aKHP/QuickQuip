@@ -175,12 +175,14 @@ def make_mention_resolver(
                 continue
             try:
                 qqs = snapshot.candidates(candidate)
-                if not qqs or snapshot.ambiguous(qqs):
+                if not qqs or snapshot.ambiguous_query(candidate):
+                    return None
+                qq = snapshot.primary_qq(qqs)
+                if not qq:
                     return None
             except Exception:
                 logger.warning("出站提及解析失败：%r", candidate, exc_info=True)
                 return None
-            qq = sorted(qqs)[0]
             if bot_key and qq == bot_key:
                 return None
             try:

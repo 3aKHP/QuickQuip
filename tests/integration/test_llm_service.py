@@ -86,9 +86,10 @@ async def test_generate_reply_populates_system_prompt_and_tools(
     req = stub.last_request
     assert req is not None
     sys_prompt = req.system_prompt
-    # system prompt 静态化（前缀缓存字节稳定契约）：词表命中、时间等
+    # system prompt 静态化（前缀缓存字节稳定契约）：黑话命中、时间等
     # 动态段不得残留在 system 中
     assert "通常指" not in sys_prompt
+    assert "以下黑话解释" not in sys_prompt
     assert "当前北京时间" not in sys_prompt
 
     # Tools registered
@@ -117,10 +118,12 @@ async def test_generate_reply_populates_system_prompt_and_tools(
     assert "哈基镜是区吗？" in last_content
     assert "2002" in last_content
     assert "镜子" in last_content
-    # 词表命中/时间等动态内容改由当轮 user 消息头部的【轮次上下文】信封
-    # 携带；用户原文本身含「哈基镜」，必须断言信封专属构造而非裸词表名
+    # 黑话命中/时间等动态内容改由当轮 user 消息头部的【轮次上下文】信封
+    # 携带；VocabIndex 运行期仅生效「部分黑话解析」，不再由词表输出成员「通常指」
     assert "【轮次上下文】" in last_content
-    assert "通常指" in last_content
+    assert "通常指" not in last_content
+    assert "以下黑话解释" in last_content
+    assert "群里常见的内部称谓" in last_content
     assert re.search(r"当前时间：\d{4}-\d{2}-\d{2} 星期. \d{2}:\d{2}（北京时间）", last_content)
 
 

@@ -5,7 +5,11 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from quickquip.llm.identity import IdentityIndex
-from quickquip.app.identities import identities as _record_identities
+from quickquip.app.identities import (
+    bind_profile_backends as _bind_profile_backends,
+    close_identity_backends as _close_identity_backends,
+    identities as _record_identities,
+)
 from quickquip.llm.service import get_llm_service
 from quickquip.llm.usage import drain_usage_tasks
 from quickquip.llm.usage_store import usage_store
@@ -77,6 +81,8 @@ from quickquip.common.message_deduper import RecentMessageDeduper
 from quickquip.common.paths import (
     CONFIG_GAMES_TOML,
     DATA_DIR,
+    LLM_ABOUT_DIR,
+    MEMBER_PROFILES_DB_PATH,
     OFFLINE_MESSAGES_DB_PATH,
     PERIOD_REPORTS_DB_PATH,
     QUOTES_DB_PATH,
@@ -89,6 +95,9 @@ from quickquip.common.paths import (
 )
 from quickquip.common.rate_limit import KeyedRateLimiter
 from quickquip.common.recent_message_buffer import RecentMessageBuffer
+from quickquip.profiles.migration import has_legacy_files, migrate_legacy_llm_about
+from quickquip.profiles.service import ProfileService
+from quickquip.profiles.store import ProfileStore
 from quickquip.stickers.curator import StickerCurator
 from quickquip.stickers.service import StickerService
 from quickquip.stickers.store import StickerStore
@@ -165,6 +174,9 @@ sticker_store = _LazyStoreProxy(
     lambda: StickerStore(STICKERS_DB_PATH, STICKERS_DIR),
 )
 sticker_service = StickerService(sticker_store)
+profile_store = _LazyStoreProxy(
+    lambda: ProfileStore(MEMBER_PROFILES_DB_PATH),
+)
 
 
 class _AppStickerRecallChecker:
@@ -188,7 +200,47 @@ class _AppStickerRecallChecker:
         return False
 
 
+class _AppObservedQQChecker:
+    """Ring-2 本群实证 QQ 核验器：联合 stats_tracker 与 chat_archive。"""
+
+    def is_qq_observed_in_group(self, group_id: str, qq_id: str) -> bool:
+        gid = str(group_id or "").strip()
+        qq = str(qq_id or "").strip()
+        if not gid or not qq or gid.startswith("private:"):
+            return False
+        try:
+            group_stats = stats_tracker.get_stats(gid)
+            if group_stats is not None:
+                if qq in getattr(group_stats, "user_messages", {}):
+                    return True
+                if qq in getattr(group_stats, "user_names", {}):
+                    return True
+        except Exception:
+            pass
+        try:
+            conn = chat_archive.query_connection()
+            if conn is not None:
+                try:
+                    row = conn.execute(
+                        "SELECT 1 FROM archive_messages WHERE group_id = ? AND user_id = ? LIMIT 1",
+                        (gid, qq),
+                    ).fetchone()
+                    if row is not None:
+                        return True
+                finally:
+                    conn.close()
+        except Exception:
+            pass
+        return False
+
+
 sticker_recall_checker = _AppStickerRecallChecker()
+profile_observed_qq_checker = _AppObservedQQChecker()
+profile_service = ProfileService(
+    profile_store,
+    recall_checker=sticker_recall_checker,
+    observed_qq_checker=profile_observed_qq_checker,
+)
 sticker_curator = StickerCurator(
     sticker_service,
     get_config=lambda: get_llm_service().config.stickers,
@@ -216,6 +268,37 @@ _record_identities.names_provider = lambda gid: getattr(
 )
 rule_switch.load(RULE_SWITCH_PATH)
 _llm_bindings_done = False
+_profiles_initialized = False
+
+
+def ensure_profiles_initialized(
+    *,
+    db_path=None,
+    llm_about_dir=None,
+) -> None:
+    """Lazily bind profile backends and run idempotent first-boot migration when legacy files exist.
+
+    Never called at import time and never creates ``member_profiles.db`` when neither the DB
+    nor legacy ``llm_about/`` files exist (preventing test-path pollution).
+    """
+    global _profiles_initialized
+    if _profiles_initialized and db_path is None and llm_about_dir is None:
+        return
+    target_db = MEMBER_PROFILES_DB_PATH if db_path is None else db_path
+    target_about = LLM_ABOUT_DIR if llm_about_dir is None else llm_about_dir
+    _bind_profile_backends(target_db)
+    if has_legacy_files(target_about):
+        try:
+            target_store = (
+                profile_store._get_store()
+                if db_path is None
+                else ProfileStore(target_db)
+            )
+            migrate_legacy_llm_about(target_store, target_about, dry_run=False)
+        except Exception:
+            logger.exception("profiles: 首启幂等迁移失败，已降级保留既有身份加载")
+    if db_path is None and llm_about_dir is None:
+        _profiles_initialized = True
 
 
 def _ensure_llm_bindings() -> None:
@@ -228,6 +311,7 @@ def _ensure_llm_bindings() -> None:
     global _llm_bindings_done
     if _llm_bindings_done:
         return
+    ensure_profiles_initialized()
     svc = get_llm_service()
     svc.bind_group_stats_tracker(stats_tracker)
     svc.bind_rule_switch(rule_switch)
@@ -294,6 +378,8 @@ async def close_persistent_stores(*, drain_timeout: float = 2.0) -> None:
     offline_message_store.close()
     group_quote_store.close()
     sticker_store.close()
+    profile_store.close()
+    _close_identity_backends()
     usage_store.close()
 
 

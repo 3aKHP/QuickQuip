@@ -355,7 +355,7 @@ class ToolMixin(McpLifecycleMixin):
             return self._effective_history_enabled(group_id, chat_type="group")
 
         def _resolve_speaker(group_id, query: str) -> list[str]:
-            entries = self._resolve_identities(str(group_id)).search(query, limit=5)
+            entries = self._resolve_identities(str(group_id)).match_speakers(query, limit=5)
             qq_ids: list[str] = []
             for entry in entries:
                 for qq in entry.qq_ids:
