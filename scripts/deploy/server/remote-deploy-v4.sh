@@ -947,9 +947,10 @@ PY
 }
 
 health() {
-    local release="$1" deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT:-150})) bad container service svcs=()
+    local release="$1" deadline bad container service svcs=()
     mapfile -t svcs < <(release_services "$release")
-    while [ "$SECONDS" -lt "$deadline" ]; do
+    deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT:-150}))
+    while :; do
         bad=0
         for service in "${svcs[@]}"; do
             container="$(compose "$release" ps -q "$service")" || return 1
@@ -992,12 +993,14 @@ else:
     req = urllib.request.Request(f"http://{host}:{port}/ops/", headers={"Host": probe_host})
     urllib.request.urlopen(req, timeout=5).close()' >/dev/null 2>&1; then
             if ! configuration_health "$release"; then
+                [ "$SECONDS" -lt "$deadline" ] || break
                 sleep 5
                 continue
             fi
             step "health PASS: $release"
             return 0
         fi
+        [ "$SECONDS" -lt "$deadline" ] || break
         sleep 5
     done
     step "health FAILED: $release"
