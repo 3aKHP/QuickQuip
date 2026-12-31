@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from quickquip.llm.epoch import EpochParams
+from quickquip.profiles.config import MemberProfilesConfig as MemberProfilesConfig
 from quickquip.stickers.config import (
     CAPTURE_SCOPES as CAPTURE_SCOPES,
     StickersConfig as StickersConfig,
@@ -204,6 +205,35 @@ class CapabilityPacksConfig:
     report_max_tokens: int = 2_000
     allow_passive: bool = False
     packs: list[CapabilityPackConfig] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class SubAgentRoleConfig:
+    enabled: bool = True
+    provider_id: str = ""
+    model: str = ""
+    reasoning_effort: str = ""
+    timeout_seconds: int | None = None
+    max_model_calls: int | None = None
+    max_tool_calls: int | None = None
+    max_input_tokens: int | None = None
+    max_total_tokens: int | None = None
+
+
+@dataclass(slots=True)
+class SubAgentsConfig:
+    enabled: bool = True
+    default_provider_id: str = ""
+    default_model: str = ""
+    default_reasoning_effort: str = ""
+    timeout_seconds: int = 30
+    max_model_calls: int = 5
+    max_tool_calls: int = 10
+    max_input_tokens: int = 24_000
+    max_total_tokens: int = 64_000
+    max_concurrent_global: int = 4
+    max_concurrent_per_scope: int = 1
+    roles: dict[str, SubAgentRoleConfig] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -457,6 +487,8 @@ class LLMConfig:
     skills: SkillsConfig = field(default_factory=SkillsConfig)
     group_history: GroupHistoryConfig = field(default_factory=GroupHistoryConfig)
     stickers: StickersConfig = field(default_factory=StickersConfig)
+    subagents: SubAgentsConfig = field(default_factory=SubAgentsConfig)
+    member_profiles: MemberProfilesConfig = field(default_factory=MemberProfilesConfig)
     mcp: MCPConfig = field(default_factory=MCPConfig)
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
     personas: dict[str, PersonaConfig] = field(default_factory=dict)

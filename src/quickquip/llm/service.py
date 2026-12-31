@@ -37,6 +37,7 @@ from quickquip.llm.capability_pack import (
     USE_CAPABILITY_TOOL_NAME,
     CapabilityPackConcurrencyPool,
 )
+from quickquip.llm.subagents import SubAgentRunner
 
 from quickquip.llm.config import (
     DISABLED_PROVIDER_REPLY,
@@ -133,7 +134,12 @@ from quickquip.llm.reply_chain import (
     resolve_empty_reply_placeholder,
 )
 from quickquip.llm.reply_types import ChatTurnRequest, ReplyFence, ReplyResult
-from quickquip.llm.session import SessionIdentity, SessionInvalidated, SessionStoreError
+from quickquip.llm.session import (
+    ParentCancelled,
+    SessionIdentity,
+    SessionInvalidated,
+    SessionStoreError,
+)
 from quickquip.llm.service_parts.constants import (
     MAX_MEMORY_RETRIEVAL_ITEMS as MAX_MEMORY_RETRIEVAL_ITEMS,
     DEFAULT_ENABLED_TOOLS as DEFAULT_ENABLED_TOOLS,  # noqa: F401 — re-exported via plugins/llm_runtime
@@ -259,6 +265,8 @@ class LLMService(
         self.sticker_service = None
         self._sticker_recall_checker = None
         self._sticker_collect_rate_limiter = None
+        # v1.18 薄型 SubAgent 运行器
+        self.subagent_runner = SubAgentRunner()
         self._init_mcp_lifecycle()
         self._session_presets: dict[str, str] = {}
         # 会话纪元锚点表（进程内）：进程重启 = 冷一次缓存，首请求按 CTX 跨度懒初始化
@@ -336,6 +344,22 @@ class LLMService(
                 self._init_error = f"词表加载失败：{exc}"
 
         self._group_vocabs: OrderedDict[str, VocabIndex] = OrderedDict()
+
+    async def shutdown(self, *, timeout: float | None = None) -> None:
+        started = monotonic()
+        runner = getattr(self, "subagent_runner", None)
+        if runner is not None:
+            subagent_timeout = None if timeout is None else min(timeout, 3.0)
+            try:
+                await runner.shutdown(timeout=subagent_timeout)
+            except Exception:
+                logger.exception("subagent_runner.shutdown failed")
+        remaining = (
+            None
+            if timeout is None
+            else max(min(timeout, 0.5), timeout - (monotonic() - started))
+        )
+        await super().shutdown(timeout=remaining)
 
     def _resolve_vocab(self, group_id: str) -> VocabIndex:
         if not group_id:
@@ -1195,7 +1219,7 @@ class LLMService(
             return reply_result(
                 "", llm_used=budget.model_calls > 0, cancelled_reason=_PASSIVE_BUDGET_REASON,
             )
-        except SessionInvalidated:
+        except (SessionInvalidated, ParentCancelled):
             return reply_result("", llm_used=False, cancelled_reason="session_invalidated")
         except SessionStoreError:
             logger.exception("chat session storage failed scope=%s", scope_key)
@@ -1689,7 +1713,7 @@ class LLMService(
         def check_error_session() -> None:
             try:
                 check_session()
-            except (SessionInvalidated, SessionStoreError):
+            except (SessionInvalidated, ParentCancelled, SessionStoreError):
                 if recorder is not None:
                     recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
                 raise
@@ -1862,7 +1886,7 @@ class LLMService(
                 self.recent_message_buffer.note_moderation_cutoff(
                     scope_key, provider.id, stripped_cutoff_ts,
                 )
-        except (SessionInvalidated, SessionStoreError):
+        except (SessionInvalidated, ParentCancelled, SessionStoreError):
             if recorder is not None:
                 recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
             raise
@@ -1993,7 +2017,7 @@ class LLMService(
                 recorder_rows_written=recorder is not None,
                 presentation=prepared_reply.presentation,
             )
-        except (SessionInvalidated, SessionStoreError):
+        except (SessionInvalidated, ParentCancelled, SessionStoreError):
             if recorder is not None:
                 recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
             raise
@@ -2175,6 +2199,7 @@ def _degraded_llm_service(error: Exception) -> LLMService:
     service.sticker_service = None
     service._sticker_recall_checker = None
     service._sticker_collect_rate_limiter = None
+    service.subagent_runner = SubAgentRunner()
     service._init_mcp_lifecycle()
     service._configuration_gate = asyncio.Lock()
     service._session_presets = {}

@@ -49,7 +49,7 @@ from quickquip.llm.provider.trace import (
     current_agent_loop_id,
 )
 from quickquip.llm.epoch import create_epoch_id
-from quickquip.llm.session import create_session_identity
+from quickquip.llm.session import ParentCancelled, create_session_identity
 from quickquip.llm.tools import ToolExecutionContext
 from quickquip.llm.tool_registry import ToolRegistry
 from quickquip.llm.tool_loop import run_tool_call_loop
@@ -78,10 +78,6 @@ WATCHDOG_INTERVAL_S = 2.0
 
 class InvestigationDeadline(RuntimeError):
     """调查时限或预算触顶（可降级，不算失败）。"""
-
-
-class ParentCancelled(RuntimeError):
-    """父任务失效/取消：直接传播，不转成成功报告。"""
 
 
 @dataclass(slots=True)

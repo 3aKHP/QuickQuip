@@ -21,6 +21,8 @@ SETTINGS = {
     "skills": c.SkillsConfig,
     "group_history": c.GroupHistoryConfig,
     "stickers": c.StickersConfig,
+    "subagents": c.SubAgentsConfig,
+    "member_profiles": c.MemberProfilesConfig,
     "capability_packs": c.CapabilityPacksConfig,
     "mcp": c.MCPConfig,
     "daily_summary": c.DailySummaryConfig,
@@ -138,6 +140,23 @@ RANGES = {
     "capability_packs.max_concurrent_global": (1, 32),
     "capability_packs.max_concurrent_per_scope": (1, 16),
     "capability_packs.report_max_tokens": (128, 8192),
+    "subagents.timeout_seconds": (1, 600),
+    "subagents.max_model_calls": (1, 32),
+    "subagents.max_tool_calls": (1, 128),
+    "subagents.max_input_tokens": (1024, 262_144),
+    "subagents.max_total_tokens": (2048, 2_000_000),
+    "subagents.max_concurrent_global": (1, 32),
+    "subagents.max_concurrent_per_scope": (1, 16),
+    "subagents.role.timeout_seconds": (1, 600),
+    "subagents.role.max_model_calls": (1, 32),
+    "subagents.role.max_tool_calls": (1, 128),
+    "subagents.role.max_input_tokens": (1024, 262_144),
+    "subagents.role.max_total_tokens": (2048, 2_000_000),
+    "member_profiles.envelope_max_participants": (0, 32),
+    "member_profiles.envelope_max_summary_chars": (0, 120),
+    "member_profiles.envelope_max_tokens": (0, 2000),
+    "member_profiles.max_facts_per_member": (1, 100),
+    "member_profiles.max_self_facts_per_member": (0, 50),
     "tools.max_main_tools": (8, 128),
     "tools.max_main_schema_tokens": (1000, 64000),
     "capability_packs.pack.max_tools": (1, 64),
@@ -166,6 +185,8 @@ ENUMS = {
     "mcp.negotiation": ("legacy", "auto", "modern"),
     "mcp.pull_policy": ("always", "missing", "never"),
     "stickers.capture_scope": c.CAPTURE_SCOPES,
+    "subagents.default_reasoning_effort": ("", *c.REASONING_EFFORT_CHOICES),
+    "subagents.role.reasoning_effort": ("", *c.REASONING_EFFORT_CHOICES),
 }
 
 
@@ -310,7 +331,7 @@ def field_registry() -> dict:
         settings[name] = {
             k: field_metadata(t, f"{name}.{k}", default=defaults[k])
             for k, t in get_type_hints(cls).items()
-            if k not in ("model_cascade", "servers")
+            if k not in ("model_cascade", "servers", "roles")
         }
     parameter_defaults = {}
     for f in fields(c.ProviderConfig):

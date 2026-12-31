@@ -5,8 +5,12 @@ from dataclasses import dataclass
 import re
 from pathlib import Path
 from dataclasses import asdict
-from quickquip.llm.config import GroupHistoryConfig, RuntimeConfig
-from quickquip.llm.config import PricingRates
+from quickquip.llm.config import (
+    GroupHistoryConfig,
+    PricingRates,
+    RuntimeConfig,
+    SubAgentRoleConfig,
+)
 
 from quickquip.configuration.errors import ConfigError
 from quickquip.config_workspace.codec import decode, encode, parse, render_table
@@ -146,6 +150,13 @@ def read_tree(directory, *, baseline_format_version=None):
             raise ConfigError("invalid_workspace", "Unknown settings section", name)
         document["settings"][path.stem].update(_read(safe_path(directory, name)))
         paths[name] = path.read_bytes()
+    subagents = document["settings"].get("subagents")
+    if isinstance(subagents, dict) and isinstance(subagents.get("roles"), dict):
+        role_defaults = asdict(SubAgentRoleConfig())
+        subagents["roles"] = {
+            role_id: ({**role_defaults, **role} if isinstance(role, dict) else role)
+            for role_id, role in subagents["roles"].items()
+        }
     for section in ("routes", "pricing"):
         name = f"db/llm/{section}.toml"
         path = safe_path(directory, name)

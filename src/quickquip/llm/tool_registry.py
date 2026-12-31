@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from quickquip.llm.loop_budget import LoopBudgetExceeded
+from quickquip.llm.session import ParentCancelled, SessionInvalidated
 from quickquip.llm.tools import (
     LLMToolCall,
     LLMToolOutput,
@@ -173,6 +174,9 @@ class ToolRegistry:
     def has_tool(self, name: str) -> bool:
         return name in self._tools
 
+    def iter_registered(self) -> tuple[RegisteredTool, ...]:
+        return tuple(self._tools.values())
+
     def list_specs(self, enabled_names: list[str] | None = None) -> list[LLMToolSpec]:
         if enabled_names is None:
             return [item.spec for item in self._tools.values()]
@@ -227,7 +231,7 @@ class ToolRegistry:
             result = registered.handler(arguments, context)
             if asyncio.iscoroutine(result):
                 result = await result
-        except LoopBudgetExceeded:
+        except (LoopBudgetExceeded, SessionInvalidated, ParentCancelled):
             raise
         except Exception as exc:
             return LLMToolResult(

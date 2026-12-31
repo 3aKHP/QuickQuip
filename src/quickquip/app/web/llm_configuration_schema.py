@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict
+from typing import get_type_hints
 
 from fastapi import FastAPI
 
-from quickquip.llm.config import PricingRates
-from quickquip.llm.config_fields import field_registry
+from quickquip.llm.config import PricingRates, SubAgentRoleConfig
+from quickquip.llm.config_fields import field_metadata, field_registry
 from quickquip.llm.config_document import FORMAT_VERSION
 from quickquip.llm.skills.parser import MAX_NAME_LENGTH, SKILL_NAME_PATTERN
 
@@ -126,6 +127,19 @@ def document_schema():
                               "pattern": SKILL_NAME_PATTERN.pattern},
                 },
             },
+        },
+    }
+    role_properties = {
+        key: _field(field_metadata(annotation, f"subagents.role.{key}"))
+        for key, annotation in get_type_hints(SubAgentRoleConfig).items()
+    }
+    settings["subagents"]["properties"]["roles"] = {
+        "type": "object",
+        "propertyNames": {"pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "additionalProperties": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": role_properties,
         },
     }
     rates = {

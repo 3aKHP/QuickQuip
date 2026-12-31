@@ -157,6 +157,22 @@ def test_public_openapi_matches_runtime_registry():
             "type": ["array", "null"],
             "items": {},
         }
+    doc_settings = generated["components"]["schemas"]["ConfigDocument"]["properties"]["settings"][
+        "properties"
+    ]
+    roles_schema = doc_settings["subagents"]["properties"]["roles"]
+    assert roles_schema["type"] == "object"
+    assert roles_schema["propertyNames"]["pattern"] == "^[a-z0-9][a-z0-9_-]{0,31}$"
+    role_props = roles_schema["additionalProperties"]["properties"]
+    for nullable_int_field in (
+        "timeout_seconds",
+        "max_model_calls",
+        "max_tool_calls",
+        "max_input_tokens",
+        "max_total_tokens",
+    ):
+        assert role_props[nullable_int_field]["type"] == ["integer", "null"]
+        assert role_props[nullable_int_field]["minimum"] >= 1
     for path, verbs in generated["paths"].items():
         for method, operation in verbs.items():
             if method in ("get", "post", "put", "patch", "delete"):

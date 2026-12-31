@@ -8,7 +8,7 @@ import json
 import logging
 from pathlib import Path
 import re
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict, get_type_hints
 from urllib.parse import urlsplit, parse_qsl
 
 from quickquip.common.config_utils import expand_env_value
@@ -77,6 +77,7 @@ FORMAT_VERSION = 3
 ROUTES = ("daily_summary", "daily_briefing", "weekly_report", "monthly_report")
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _CAPABILITY_PACK_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+_SUBAGENT_ROLE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _OCCURRENCE_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _SECRET_KEY = re.compile(
@@ -124,6 +125,8 @@ def restore_runtime_defaults(document: dict) -> None:
     if isinstance(group_history, dict) and group_history.get("recalled_visible_to_llm") is True:
         group_history.pop("recalled_visible_to_llm", None)
     settings.setdefault("stickers", asdict(c.StickersConfig()))
+    settings.setdefault("subagents", asdict(c.SubAgentsConfig()))
+    settings.setdefault("member_profiles", asdict(c.MemberProfilesConfig()))
     settings.setdefault("capability_packs", asdict(c.CapabilityPacksConfig()))
 
 
@@ -793,6 +796,33 @@ def parse_capability_packs(raw: Any) -> c.CapabilityPacksConfig:
     return c.CapabilityPacksConfig(**options, packs=packs)
 
 
+def parse_subagents(raw: Any) -> c.SubAgentsConfig:
+    path = "settings.subagents"
+    _object(raw, path)
+    options = {key: value for key, value in raw.items() if key != "roles"}
+    check_fields(options, c.SubAgentsConfig, path, exclude=("roles",))
+    roles_raw = _object(raw.get("roles", {}), f"{path}.roles")
+    role_annotations = get_type_hints(c.SubAgentRoleConfig)
+    roles: dict[str, c.SubAgentRoleConfig] = {}
+    for role_id, role_entry in roles_raw.items():
+        if not isinstance(role_id, str) or not _SUBAGENT_ROLE_ID.fullmatch(role_id):
+            reject(
+                f"{path}.roles.{role_id}",
+                "SubAgent 角色 ID 须符合 ^[a-z0-9][a-z0-9_-]{0,31}$",
+            )
+        location = f"{path}.roles.{role_id}"
+        _object(role_entry, location, set(role_annotations))
+        for key, value in role_entry.items():
+            check_value(
+                value,
+                role_annotations[key],
+                f"{location}.{key}",
+                f"subagents.role.{key}",
+            )
+        roles[role_id] = c.SubAgentRoleConfig(**role_entry)
+    return c.SubAgentsConfig(**options, roles=roles)
+
+
 def _validate_prompt_placement(provider: dict, path: str) -> None:
     if provider["protocol"] != "openai_responses":
         return
@@ -1034,6 +1064,8 @@ def validate_document(
             output["settings"][name] = _validate_mcp(raw)
         elif name == "capability_packs":
             output["settings"][name] = asdict(parse_capability_packs(raw))
+        elif name == "subagents":
+            output["settings"][name] = asdict(parse_subagents(raw))
         else:
             resolved_skills_root = (
                 (
@@ -1138,6 +1170,33 @@ def validate_document(
                 )
     elif stickers_cfg["vlm_model"]:
         reject("settings.stickers.vlm_provider_id", "指定模型需要渠道")
+    subagents_cfg = output["settings"]["subagents"]
+    if subagents_cfg["default_provider_id"]:
+        _reference(
+            {
+                "provider_id": subagents_cfg["default_provider_id"],
+                "model": subagents_cfg["default_model"],
+            },
+            models,
+            "settings.subagents",
+            allow_default=True,
+        )
+    elif subagents_cfg["default_model"]:
+        reject("settings.subagents.default_provider_id", "指定模型需要渠道")
+    for role_id, role_cfg in subagents_cfg["roles"].items():
+        role_path = f"settings.subagents.roles.{role_id}"
+        if role_cfg["provider_id"]:
+            _reference(
+                {
+                    "provider_id": role_cfg["provider_id"],
+                    "model": role_cfg["model"],
+                },
+                models,
+                role_path,
+                allow_default=True,
+            )
+        elif role_cfg["model"]:
+            reject(f"{role_path}.provider_id", "指定模型需要渠道")
     capabilities = output["settings"]["capability_packs"]
     pinned = output["settings"]["tools"]["pinned_packs"]
     if len(set(pinned)) != len(pinned) or set(pinned) - {p["id"] for p in capabilities["packs"]}:
@@ -1252,6 +1311,20 @@ def dependencies(document: dict) -> list[dict]:
             stickers_cfg["vlm_provider_id"],
             stickers_cfg.get("vlm_model") or None,
         )
+    subagents_cfg = document["settings"].get("subagents", {})
+    if subagents_cfg.get("default_provider_id"):
+        edge(
+            "settings.subagents",
+            subagents_cfg["default_provider_id"],
+            subagents_cfg.get("default_model") or None,
+        )
+    for role_id, role_cfg in sorted((subagents_cfg.get("roles") or {}).items()):
+        if isinstance(role_cfg, dict) and role_cfg.get("provider_id"):
+            edge(
+                f"settings.subagents.roles.{role_id}",
+                role_cfg["provider_id"],
+                role_cfg.get("model") or None,
+            )
     capabilities = document["settings"].get("capability_packs", {})
     if capabilities.get("provider_id"):
         edge("settings.capability_packs", capabilities["provider_id"], capabilities.get("model"))
@@ -1317,6 +1390,13 @@ def compile_document(
             raw = doc["settings"][name].copy()
             packs = [c.CapabilityPackConfig(**pack) for pack in raw.pop("packs")]
             config.capability_packs = c.CapabilityPacksConfig(**raw, packs=packs)
+        elif name == "subagents":
+            raw = deepcopy(doc["settings"][name])
+            roles = {
+                role_id: c.SubAgentRoleConfig(**role_data)
+                for role_id, role_data in raw.pop("roles", {}).items()
+            }
+            config.subagents = c.SubAgentsConfig(**raw, roles=roles)
         else:
             setattr(config, name, cls(**deepcopy(doc["settings"][name])))
     config.personas = load_personas(directory / "personas")
