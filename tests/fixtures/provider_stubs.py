@@ -42,7 +42,7 @@ class StubBehaviorProviderClient:
 
 
 class StubToolCallingProviderClient:
-    """Round 1 → tool call get_identity; round 2 → final text."""
+    """Round 1 → tool call member_profile(lookup); round 2 → final text."""
 
     def __init__(self) -> None:
         self.requests: list[LLMRequest] = []
@@ -56,8 +56,8 @@ class StubToolCallingProviderClient:
                 tool_calls=[
                     LLMToolCall(
                         id="call_identity_1",
-                        name="get_identity",
-                        arguments_json='{"query":"哈基镜"}',
+                        name="member_profile",
+                        arguments_json='{"action":"lookup","query":"哈基镜"}',
                     )
                 ],
                 finish_reason="tool_calls",

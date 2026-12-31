@@ -2411,7 +2411,7 @@ def test_release_cr_r2_qqsync_recovery_backup_provider_ops_and_commit_guard(
     budget_doc["settings"]["tools"]["enabled_mode"] = "replace"
     budget_doc["settings"]["tools"]["max_main_tools"] = 8
     budget_doc["settings"]["tools"]["enabled"] = [
-        "get_identity",
+        "member_profile",
         "list_memories",
         "read_memory",
         "write_memory",

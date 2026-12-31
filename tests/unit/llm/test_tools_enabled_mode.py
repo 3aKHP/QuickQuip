@@ -211,7 +211,7 @@ def test_builtin_search_provider_session_removes_search_web():
     names = host.names(provider_id="gemini-main")
 
     assert "search_web" not in names
-    assert "get_identity" in names  # 其余工具不受影响
+    assert "member_profile" in names  # 其余工具不受影响
 
 
 def test_builtin_search_mutual_exclusion_is_provider_scoped():
@@ -237,7 +237,7 @@ def test_builtin_search_on_non_gemini_protocol_is_inert():
 
 def test_builtin_search_removes_search_web_in_replace_mode():
     host = _FakeHost(
-        _tools(["search_web", "get_identity"], mode="replace"),
+        _tools(["search_web", "member_profile"], mode="replace"),
         set(),
         providers={"gemini-main": _gemini_provider()},
     )
@@ -245,7 +245,7 @@ def test_builtin_search_removes_search_web_in_replace_mode():
     names = host.names(provider_id="gemini-main")
 
     assert "search_web" not in names
-    assert names == ["get_identity"]
+    assert names == ["member_profile"]
 
 
 def test_auto_search_disabled_removes_search_web():

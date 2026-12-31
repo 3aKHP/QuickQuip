@@ -17,6 +17,7 @@ MAX_STORED_MEMORY_ITEMS = 1000
 # ≈1.3k 行，2048 留约 1.5× 余量。
 
 # Builtin tool names and default main surface.
+MEMBER_PROFILE_TOOL_NAME = "member_profile"
 SEARCH_TOOL_NAME = "search_web"
 SEARCH_TOOL_FAILSAFE_MAX_ROUNDS = 64
 SEARCH_TOOL_FAILSAFE_MAX_CALLS_PER_ROUND = 64
@@ -32,7 +33,7 @@ PRIVATE_UNAVAILABLE_TOOLS = {
 # 群历史双工具（#72）登记进默认主面，但只在「全局配置 + 群开关」
 # 双开的会话主面开放。
 DEFAULT_ENABLED_TOOLS = [
-    "get_identity",
+    MEMBER_PROFILE_TOOL_NAME,
     "list_memories",
     "read_memory",
     "write_memory",

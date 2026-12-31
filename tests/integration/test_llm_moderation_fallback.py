@@ -28,7 +28,8 @@ def tool_response():
     return LLMResponse(
         text="", model=MODEL, finish_reason="tool_calls",
         tool_calls=[LLMToolCall(
-            id="test-call", name="get_identity", arguments_json='{"query":"Test"}',
+            id="test-call", name="member_profile",
+            arguments_json='{"action":"lookup","query":"Test"}',
         )],
     )
 
@@ -53,7 +54,7 @@ async def reply(service, **kwargs):
 
 def mock_identity_tool(service):
     execute = AsyncMock(return_value="Test identity")
-    spec = service.tool_registry.get_specs(["get_identity"])[0]
+    spec = service.tool_registry.get_specs(["member_profile"])[0]
     service.tool_registry.register(spec, execute)
     return execute
 

@@ -203,7 +203,9 @@ async def test_failed_continuation_only_returns_images_for_current_session(
                     generated_images=[
                         LLMGeneratedImage(data=b"synthetic-image", media_type="image/png"),
                     ],
-                    tool_calls=[LLMToolCall("lookup", "get_identity", '{"query":"user"}')],
+                    tool_calls=[LLMToolCall(
+                        "lookup", "member_profile", '{"action":"lookup","query":"user"}'
+                    )],
                 )
             started.set()
             await release.wait()
@@ -259,7 +261,7 @@ async def test_archive_during_tool_processing_drops_late_results(
                 ImageDescription(image.source_label, "late description", True) for image in images
             ]
 
-    spec = llm_service.tool_registry.get_specs(["get_identity"])[0]
+    spec = llm_service.tool_registry.get_specs(["member_profile"])[0]
     llm_service.tool_registry.register(spec, handler)
     llm_service.config.providers["openai-main"].non_vision_models.append("gpt-test")
     llm_service.image_preprocessor = Preprocessor()

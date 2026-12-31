@@ -71,7 +71,7 @@ def binding(server, name, *, generation=1, description="read"):
 
 def test_replace_exactly_and_append_can_opt_in():
     config = settings(tools=ToolsConfig(enabled=["draw_svg", "get_health_status"]))
-    assert {"draw_svg", "get_health_status", "get_identity"} <= compile_plan(config).tool_names
+    assert {"draw_svg", "get_health_status", "member_profile"} <= compile_plan(config).tool_names
     config.tools = ToolsConfig(enabled_mode="replace")
     plan = compile_plan(config, [binding("a", "read")])
     assert not plan.tool_specs and not plan.allow_tool_calls
@@ -93,7 +93,7 @@ def test_format_two_empty_replace_preserves_previous_exposure(before, mode):
 def test_skipped_pin_never_spills_into_its_servers_unpacked_slice():
     config = settings(
         tools=ToolsConfig(
-            enabled=["get_identity", "use_capability", "mcp_a_one", "mcp_a_two", "mcp_a_three"],
+            enabled=["member_profile", "use_capability", "mcp_a_one", "mcp_a_two", "mcp_a_three"],
             enabled_mode="replace",
             max_main_tools=4,
             pinned_packs=["readers"],
@@ -103,13 +103,13 @@ def test_skipped_pin_never_spills_into_its_servers_unpacked_slice():
     bindings = [binding("a", name) for name in ("one", "two", "three")]
     plan = compile_plan(config, bindings)
     assert plan.skipped_groups == ("pinned_pack:readers",)
-    assert plan.tool_names == {"get_identity", "use_capability"}
+    assert plan.tool_names == {"member_profile", "use_capability"}
     assert len(plan.pack_snapshots["readers"].binding_fingerprints) == 3
     assert not plan.pack_snapshots["readers"].pinned_to_main
 
     config.capability_packs.packs[0].enabled = False
     plan = compile_plan(config, bindings)
-    assert plan.tool_names == {"get_identity", *(b.alias for b in bindings)}
+    assert plan.tool_names == {"member_profile", *(b.alias for b in bindings)}
     assert not plan.skipped_groups and not plan.pack_snapshots
 
 
@@ -280,7 +280,7 @@ def test_render_capability_catalog_is_pure_and_tracks_fingerprint():
     ext = binding("a", "lookup", description="查询")
     config = settings(
         tools=ToolsConfig(
-            enabled=["get_identity", "use_capability", ext.alias],
+            enabled=["member_profile", "use_capability", ext.alias],
             enabled_mode="replace",
         ),
         packs=[CapabilityPackConfig("domain_ref", "查询专属百科条目。", "a", ["lookup"])],
@@ -289,7 +289,7 @@ def test_render_capability_catalog_is_pure_and_tracks_fingerprint():
     assert "domain_ref" in plan_none.pack_snapshots
     config_updated = settings(
         tools=ToolsConfig(
-            enabled=["get_identity", "use_capability", ext.alias],
+            enabled=["member_profile", "use_capability", ext.alias],
             enabled_mode="replace",
         ),
         packs=[CapabilityPackConfig("domain_ref", "联网搜索请优先调用本包。", "a", ["lookup"])],
@@ -325,7 +325,7 @@ def test_replace_mode_without_search_web_downgrades_local_search_mode():
     ext = binding("a", "lookup", description="查询")
     config = settings(
         tools=ToolsConfig(
-            enabled=["get_identity", "use_capability", ext.alias],
+            enabled=["member_profile", "use_capability", ext.alias],
             enabled_mode="replace",
         ),
         packs=[CapabilityPackConfig("domain_ref", "查询专属百科条目。", "a", ["lookup"])],
@@ -353,7 +353,7 @@ def test_replace_mode_without_search_web_downgrades_local_search_mode():
     # Listing search_web explicitly in replace mode keeps local search active.
     config_with_search = settings(
         tools=ToolsConfig(
-            enabled=["get_identity", "use_capability", "search_web", ext.alias],
+            enabled=["member_profile", "use_capability", "search_web", ext.alias],
             enabled_mode="replace",
         ),
         packs=[CapabilityPackConfig("domain_ref", "查询专属百科条目。", "a", ["lookup"])],
