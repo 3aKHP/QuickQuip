@@ -174,7 +174,7 @@ async def test_send_search_inspect_tools_and_non_vision_short_circuit(tmp_path: 
         ),
         ctx,
     )
-    assert "标签：pub:问号猫" in res_inspect_vis.content
+    assert "名称：pub:问号猫" in res_inspect_vis.content
     assert "满脸问号的猫猫" in res_inspect_vis.content
     assert len(res_inspect_vis.images) == 1
     assert res_inspect_vis.images[0].source_label == "sticker:pub:问号猫"
@@ -584,3 +584,329 @@ def test_close_loop_atomically_backfills_sticker_compat_text_and_invariants(tmp_
     assert turn_loaded.text == "[发送表情：绷不住]"
     assert turn_loaded.output_status == TurnOutputStatus.VISIBLE
     assert any(p.get("type") == "text_ref" for p in turn_loaded.parts)
+
+
+async def test_collect_sticker_update_mode_option_a_and_guards(tmp_path: Path):
+    store = StickerStore(tmp_path / "s.db", tmp_path / "s")
+    svc = StickerService(store, is_sensitive_blocked=lambda text, scope: "违禁词" in text)
+    cfg = StickersConfig(enabled=True)
+
+    def _distinct_png(seed: int) -> bytes:
+        img = Image.new("RGB", (64, 64), (20, 20, 20))
+        for y in range(64):
+            for x in range(64):
+                v = ((x * (seed + 3) + y * (seed * 7 + 5)) ^ (seed * 31)) % 256
+                img.putpixel((x, y), (v, (v * 3 + seed * 17) % 256, (255 - v) if seed % 2 else v))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    # Seed: tool sticker, auto sticker, admin_upload sticker, disabled sticker, public sticker
+    svc.collect_from_bytes(
+        scope_key="10001",
+        raw_bytes=_distinct_png(1),
+        label="粉毛头顶大蓝鱼",
+        desc="旧描述",
+        tags=["旧标签"],
+        emotion="呆滞",
+        use_when="旧场景",
+        source_kind="tool",
+        owner_user_id="20001",
+        owner_role="member",
+    )
+    svc.collect_from_bytes(
+        scope_key="10001",
+        raw_bytes=_distinct_png(2),
+        label="自动图",
+        desc="自动描述",
+        tags=["自动"],
+        emotion="搞笑",
+        use_when="吐槽",
+        source_kind="auto",
+    )
+    svc.collect_from_bytes(
+        scope_key="10001",
+        raw_bytes=_distinct_png(3),
+        label="后台图",
+        desc="管理员上传",
+        tags=["官方"],
+        emotion="严肃",
+        use_when="公告",
+        source_kind="admin_upload",
+    )
+    dis = svc.collect_from_bytes(
+        scope_key="10001",
+        raw_bytes=_distinct_png(4),
+        label="已停用图",
+        desc="停用",
+        tags=[],
+        emotion="",
+        use_when="",
+        source_kind="tool",
+        owner_user_id="20001",
+        owner_role="member",
+    ).sticker
+    assert dis is not None and dis.label == "已停用图"
+    store.update_sticker(dis.id, expected_version=1, status="disabled")
+    svc.collect_from_bytes(
+        scope_key="public",
+        raw_bytes=_distinct_png(5),
+        label="公共猫",
+        desc="公共",
+        tags=[],
+        emotion="",
+        use_when="",
+        source_kind="admin_upload",
+    )
+
+    registry = ToolRegistry()
+    register_sticker_tools(
+        registry,
+        get_service=lambda: svc,
+        get_config=lambda: cfg,
+    )
+
+    def _ctx(user_id: str = "20002", sender_role: str = "member"):
+        return ToolExecutionContext(
+            group_id="10001",
+            user_id=user_id,
+            sender_name="MemberB",
+            provider_id="p1",
+            model="m1",
+            chat_scope="10001",
+            sender_role=sender_role,
+            trigger_kind=TriggerKind.GROUP_DIRECT,
+        )
+
+    async def _exec(args: dict, ctx=None):
+        res = await registry.execute(
+            LLMToolCall(
+                id="c1",
+                name="collect_sticker",
+                arguments_json=json.dumps(args, ensure_ascii=False),
+            ),
+            ctx or _ctx(),
+        )
+        return json.loads(res.content)
+
+    # 1. Option A: another ordinary member can rename & update active tool sticker
+    out = await _exec(
+        {
+            "target_label": "粉毛头顶大蓝鱼",
+            "label": "诺谛卡洞二",
+            "desc": "重返未来1999诺谛卡洞悉二造型，头戴蓝黑头纱",
+            "tags": ["诺谛卡", "1999", "头纱"],
+        }
+    )
+    assert out["ok"] is True
+    assert out["status"] == "updated"
+    assert out["previous_label"] == "粉毛头顶大蓝鱼"
+    assert out["label"] == "诺谛卡洞二"
+    assert out["emotion"] == "呆滞"  # omitted fields preserved
+    assert out["use_when"] == "旧场景"
+    assert store.get_by_label("10001", "粉毛头顶大蓝鱼") is None
+    updated_rec = store.get_by_label("10001", "诺谛卡洞二")
+    assert updated_rec is not None and updated_rec.version == 2
+
+    # 2. Option A: ordinary member can also refine active auto sticker
+    out_auto = await _exec({"target_label": "自动图", "label": "奶龙打拳"})
+    assert out_auto["ok"] is True
+    assert out_auto["label"] == "奶龙打拳"
+
+    # 3. Conflicts / validation errors
+    r_conflict = await _exec({"media_ref": "m1", "target_label": "奶龙打拳"})
+    assert r_conflict["error"] == "conflicting_mode"
+    assert (await _exec({}))["error"] == "missing_target"
+    assert (await _exec({"target_label": "奶龙打拳"}))["error"] == "no_fields_to_update"
+    r_pub = await _exec({"target_label": "pub:公共猫", "desc": "改公共"})
+    assert r_pub["error"] == "public_readonly"
+    r_dis = await _exec({"target_label": "已停用图", "desc": "复活"})
+    assert r_dis["error"] == "permission_denied"
+    r_adm = await _exec({"target_label": "后台图", "desc": "篡改"})
+    assert r_adm["error"] == "permission_denied"
+    r_gadm = await _exec(
+        {"target_label": "后台图", "desc": "全局管理修订"},
+        _ctx("99999", "global_admin"),
+    )
+    assert r_gadm["ok"] is True
+    r_dup = await _exec({"target_label": "奶龙打拳", "label": "诺谛卡洞二"})
+    assert r_dup["error"] == "duplicate_label"
+    r_sens = await _exec({"target_label": "奶龙打拳", "desc": "含违禁词"})
+    assert r_sens["error"] == "invalid_metadata"
+    r_pub_lbl = await _exec({"target_label": "奶龙打拳", "label": "pub:偷渡"})
+    assert r_pub_lbl["error"] == "invalid_metadata"
+
+
+async def test_allow_empty_text_for_pure_sticker_reply_in_responses_and_tool_loop():
+    import pytest
+
+    from quickquip.llm.config import RuntimeConfig
+    from quickquip.llm.provider.base import LLMProviderError, LLMResponse
+    from quickquip.llm.provider.openai_responses.profiles import resolve_profile
+    from quickquip.llm.provider.openai_responses.response import parse_responses_body
+    from quickquip.llm.provider.openai_responses.stream import fold_stream_events
+    from quickquip.llm.tool_loop import run_tool_call_loop
+    from quickquip.llm.tools import LLMToolOutput, LLMToolSpec
+    from quickquip.stickers.models import OutboundSticker
+
+    empty_terminal = {
+        "id": "resp_empty",
+        "object": "response",
+        "status": "completed",
+        "model": "gpt-test",
+        "output": [],
+    }
+    # Normal turn (allow_empty_text=False) still fails as malformed
+    with pytest.raises(LLMProviderError, match="不包含正文或 function calls"):
+        parse_responses_body(empty_terminal, provider_id="ag-gpt", fallback_model="gpt-test")
+
+    # Pure-sticker / image-only turn (allow_empty_text=True) succeeds in both non-stream and stream
+    parsed = parse_responses_body(
+        empty_terminal,
+        provider_id="ag-gpt",
+        fallback_model="gpt-test",
+        allow_empty_text=True,
+    )
+    assert parsed.text == ""
+    assert parsed.tool_calls == []
+    assert parsed.finish_reason == "completed"
+
+    stream_events = [
+        {"type": "response.created", "sequence_number": 0, "response": {"id": "resp_empty"}},
+        {"type": "response.completed", "sequence_number": 1, "response": empty_terminal},
+    ]
+    folded = fold_stream_events(
+        stream_events,
+        provider_id="ag-gpt",
+        fallback_model="gpt-test",
+        profile=resolve_profile("codex-relay-hosted-tools-with-webrun"),
+        allow_empty_text=True,
+    )
+    assert folded.text == ""
+    assert folded.finish_reason == "completed"
+
+    # End-to-end tool loop: round 0 calls send_sticker -> round 1 sees allow_empty_text=True
+    seen_allow_empty: list[bool] = []
+
+    class _FakeClient:
+        async def complete(self, req: LLMRequest) -> LLMResponse:
+            seen_allow_empty.append(req.allow_empty_text)
+            if len(seen_allow_empty) == 1:
+                return LLMResponse(
+                    text="",
+                    model="gpt-test",
+                    tool_calls=[
+                        LLMToolCall(
+                            id="call_1",
+                            name="send_sticker",
+                            arguments_json='{"label":"很舒服很舒服"}',
+                        )
+                    ],
+                    finish_reason="completed",
+                )
+            assert req.allow_empty_text is True
+            return parse_responses_body(
+                empty_terminal,
+                provider_id="ag-gpt",
+                fallback_model="gpt-test",
+                allow_empty_text=req.allow_empty_text,
+            )
+
+    registry = ToolRegistry()
+
+    async def _fake_send(args, ctx):
+        ctx.outbound_stickers.append(
+            OutboundSticker(
+                sticker_id=1,
+                scope_key="10001",
+                label="很舒服很舒服",
+                display_label="很舒服很舒服",
+                sha256="a" * 64,
+                raw_bytes=b"png",
+            )
+        )
+        return LLMToolOutput(content='{"ok": true}')
+
+    registry.register(
+        LLMToolSpec(name="send_sticker", description="send", input_schema={"type": "object"}),
+        _fake_send,
+    )
+    ctx = ToolExecutionContext(
+        group_id="10001",
+        user_id="20001",
+        sender_name="User",
+        provider_id="ag-gpt",
+        model="gpt-test",
+    )
+    provider = _make_provider("openai_responses")
+    req = LLMRequest(
+        model="gpt-test",
+        system_prompt="sys",
+        messages=[LLMConversationMessage(role="user", content="发个表情")],
+        temperature=0.2,
+        max_output_tokens=256,
+        tools=[registry.list_specs()[0]],
+        allow_tool_calls=True,
+    )
+    final_resp = await run_tool_call_loop(
+        provider=provider,
+        request=req,
+        context=ctx,
+        build_provider_client=lambda p: _FakeClient(),
+        tool_registry=registry,
+        runtime_config=RuntimeConfig(),
+        logger=__import__("logging").getLogger("test"),
+        search_tool_name="search_web",
+        search_failsafe_max_rounds=4,
+        search_failsafe_max_calls_per_round=4,
+    )
+    assert seen_allow_empty == [False, True]
+    assert final_resp.text == ""
+    assert len(ctx.outbound_stickers) == 1
+
+    # Gemini empty-response recovery skips extra retry when allow_empty_text=True and not MAX_TOKENS
+    gem_client = GeminiProviderClient(_make_provider("gemini"))
+    empty_stop = LLMResponse(text="", model="m1", finish_reason="STOP")
+    req_allow = LLMRequest(
+        model="m1",
+        system_prompt="sys",
+        messages=[LLMConversationMessage(role="user", content="hi")],
+        temperature=0.2,
+        max_output_tokens=256,
+        allow_empty_text=True,
+    )
+    recovered = await gem_client._recover_empty_response(
+        request=req_allow,
+        payload={"contents": []},
+        headers={},
+        final_url="https://example.com",
+        started=0.0,
+        data={"candidates": [{"finishReason": "STOP"}]},
+        initial=empty_stop,
+        stream=False,
+    )
+    assert recovered is empty_stop
+
+
+def test_format_stickers_status_includes_auto_toggle_hint(monkeypatch, tmp_path: Path):
+    from quickquip.adapters.nonebot.command_parts import stickers as cmd_mod
+
+    store = StickerStore(tmp_path / "s.db", tmp_path / "s")
+    svc_obj = StickerService(store)
+    monkeypatch.setattr(cmd_mod, "sticker_service", svc_obj)
+    fake_llm = type(
+        "FakeLLM",
+        (),
+        {
+            "config": type("Cfg", (), {"stickers": StickersConfig()})(),
+            "build_chat_scope_key": staticmethod(
+                lambda cid, chat_type: f"private:{cid}" if chat_type == "private" else str(cid)
+            ),
+        },
+    )()
+    group_txt = cmd_mod.format_stickers_status(fake_llm, "10001", chat_type="group")
+    assert "/llm stickers" in group_txt
+    assert "auto on|off|reset" in group_txt
+    priv_txt = cmd_mod.format_stickers_status(fake_llm, "20001", chat_type="private")
+    assert "auto on|off|reset" not in priv_txt
+    assert "public on|off|reset" in priv_txt

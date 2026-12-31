@@ -289,7 +289,7 @@
 
           <form class="detail-form" @submit.prevent="saveDetail">
             <label class="form-field">
-              <span>唯一标签（不含 pub: 前缀）</span>
+              <span>表情名称（唯一键，不含 pub: 前缀）</span>
               <input v-model="editForm.label" maxlength="32" required />
             </label>
 
@@ -404,7 +404,7 @@
           <div v-if="!uploadAutoTag && uploadQueue.length <= 1" class="manual-meta">
             <div class="form-row-2">
               <label class="form-field">
-                <span>标签（留空自动生成）</span>
+                <span>表情名称（留空自动生成）</span>
                 <input v-model="uploadManual.label" maxlength="32" placeholder="如：吃瓜看戏" :disabled="uploading" />
               </label>
               <label class="form-field">
