@@ -711,7 +711,8 @@ def register_sticker_tools(
                         "error": "permission_denied",
                         "detail": (
                             "仅可修改本会话启用中的群友/自动采集表情；"
-                            "公共池、已停用或后台上传条目需管理员操作"
+                            "公共池与非启用条目请至 Web Admin 修改，"
+                            "后台上传或提升条目仅全局管理员可在对话内修改"
                         ),
                     },
                     is_error=False,
