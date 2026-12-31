@@ -8,14 +8,19 @@ import json
 import pytest
 
 from quickquip.config_sync import bundle as sync_bundle
+from quickquip.config_sync import compatibility, reconciliation
 from quickquip.config_sync.client import Synchronizer
 from quickquip.config_sync.endpoint import Endpoint
+from quickquip.config_sync.installation import Installation
+from quickquip.config_sync.layout import Layout
 from quickquip.config_sync.planning import plan
 from quickquip.config_sync.rpc import execute
+from quickquip.config_sync.session import Session
+from quickquip.config_sync.state import State
 from quickquip.config_workspace import transactions
 from quickquip.config_workspace.service import Workspace
 from quickquip.configuration import inventory, snapshot
-from quickquip.configuration.activity import service_guard
+from quickquip.configuration.activity import service_guard, stopped_service
 from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.files import write_json
 from quickquip.configuration.validation import validate_asset_tree
@@ -374,3 +379,235 @@ def test_recover_source_ignores_retired_identities_in_legacy_receipt(tmp_path):
     assert not (root / "data/qqconf/active.json").exists()
     # Must NOT overwrite or delete the live identities.yaml even though receipt had OldReceipt.
     assert id_file.read_text(encoding="utf-8") == "people:\n  - name: KeepMe\n"
+
+
+def _init_v2_project(root, *, location="cloud", runtime="source"):
+    service = _init_project(root)
+    (root / ".env").write_text(
+        'SYNTHETIC_API_KEY="secret"\n'
+        f"QUICKQUIP_DEPLOY_LOCATION={location}\n"
+        f"QUICKQUIP_DEPLOY_RUNTIME={runtime}\n"
+        + (
+            "QUICKQUIP_SYNC_HOST=example-host\nQUICKQUIP_SYNC_ROOT=/srv/quickquip\n"
+            if location == "cloud"
+            else ""
+        ),
+        encoding="utf-8",
+    )
+    (root / ".env").chmod(0o600)
+    (root / "config/personas").mkdir(parents=True, exist_ok=True)
+    default_persona = service.read()["document"]["settings"]["runtime"]["default_persona"]
+    if default_persona:
+        (root / f"config/personas/{default_persona}.toml").write_text(
+            f'id = "{default_persona}"\nname = "{default_persona}"\nsystem_prompt = "ok"\n',
+            encoding="utf-8",
+        )
+    # Publish current document offline so data/config_runtime.db has a published snapshot.
+    current = service.read()
+    prepared = service.prepare_deployment(current["document"], current["revision"])
+    with stopped_service(root, "bot") as lease:
+        service.publish_offline(prepared["revision"], "init-publish", lease)
+    return service
+
+
+def test_v2_reconciliation_and_compatibility_baseline_strip_retired_identities(tmp_path):
+    root = tmp_path / "proj"
+    _init_v2_project(root)
+    clean_snap = snapshot.read(root)
+    legacy_global = inventory.entry(b"people:\n  - name: LegacyGlobal\n", 0o600)
+    legacy_group = inventory.entry(b"people:\n  - name: LegacyGroup\n", 0o600)
+
+    legacy_base = deepcopy(clean_snap)
+    legacy_base["files"]["llm_about/identities.yaml"] = legacy_global
+    legacy_base["files"]["llm_about/123456/identities.yaml"] = legacy_group
+    legacy_remote = deepcopy(legacy_base)
+
+    # 1. reconciliation.plan must strip base/origin/receiving without conflicts or remote deletes.
+    planned = reconciliation.plan(legacy_base, clean_snap, legacy_remote)
+    assert planned["conflicts"] == []
+    assert planned["write_changes"] == []
+    assert "llm_about/identities.yaml" not in planned["target"]["files"]
+    assert "llm_about/123456/identities.yaml" not in planned["target"]["files"]
+
+    acked = reconciliation.acknowledge(legacy_base, clean_snap, legacy_remote)
+    assert "llm_about/identities.yaml" not in acked["files"]
+    assert "llm_about/123456/identities.yaml" not in acked["files"]
+
+    # 2. compatibility.baseline must strip retired keys from both v1 legacy assets and receiving.
+    state = State(root / "data", private=root / ".config-sync")
+    ep = _init_sync_endpoint(tmp_path / "ep")
+    legacy_bundle = ep.capture()["bundle"]
+    legacy_bundle["assets"]["llm_about/identities.yaml"] = legacy_global
+    legacy_bundle["assets"]["llm_about/123456/identities.yaml"] = legacy_group
+    state.acknowledge("c" * 32, legacy_bundle, "a" * 32)
+
+    converted = compatibility.baseline(state, {"id": "c" * 32}, legacy_remote)
+    assert converted is not None
+    assert "llm_about/identities.yaml" not in converted["files"]
+    assert "llm_about/123456/identities.yaml" not in converted["files"]
+
+
+def test_v2_session_preview_strips_retired_identities_in_local_and_cloud_modes(tmp_path):
+    legacy_global = inventory.entry(b"people:\n  - name: SeedGlobal\n", 0o600)
+    legacy_group = inventory.entry(b"people:\n  - name: SeedGroup\n", 0o600)
+
+    # Local mode: candidate.json base carries retired identities.yaml.
+    local_root = tmp_path / "local"
+    _init_v2_project(local_root, location="local", runtime="source")
+    (local_root / "llm_about/123456").mkdir(parents=True)
+    (local_root / "llm_about/identities.yaml").write_text(
+        "people:\n  - name: SeedGlobal\n", encoding="utf-8"
+    )
+    (local_root / "llm_about/123456/identities.yaml").write_text(
+        "people:\n  - name: SeedGroup\n", encoding="utf-8"
+    )
+    (local_root / "llm_about/vocab.yaml").write_text("{}\n", encoding="utf-8")
+
+    ws = Workspace(root=local_root)
+    ws.unpack()
+    (ws.storage.directory / "llm_about/vocab.yaml").write_text(
+        "部分黑话解析:\n  梗: 解释\n", encoding="utf-8"
+    )
+    with service_guard(local_root, "web"):
+        packed = ws.pack()
+    assert packed["destination"] == "candidate"
+
+    cand_manifest = local_root / ".config-staging/candidate.json"
+    manifest = json.loads(cand_manifest.read_text(encoding="utf-8"))
+    manifest["base"]["files"]["llm_about/identities.yaml"] = legacy_global
+    manifest["base"]["files"]["llm_about/123456/identities.yaml"] = legacy_group
+    write_json(cand_manifest, manifest)
+
+    session_local = Session(local_root)
+    preview_local = session_local.preview("push")
+    assert preview_local["phase"] == "preview"
+    assert preview_local["conflicts"] == []
+    assert "llm_about/identities.yaml" not in preview_local["target"]["files"]
+    assert "llm_about/123456/identities.yaml" not in preview_local["target"]["files"]
+    assert "llm_about/identities.yaml" not in preview_local["_inputs"]["base"]["files"]
+
+    # Cloud mode: peers.json base AND simulated v1.17 remote capture both carry retired identities.
+    cloud_root = tmp_path / "cloud"
+    _init_v2_project(cloud_root, location="cloud", runtime="source")
+    clean_local = snapshot.read(cloud_root)
+    legacy_snap = deepcopy(clean_local)
+    legacy_snap["files"]["llm_about/identities.yaml"] = legacy_global
+    legacy_snap["files"]["llm_about/123456/identities.yaml"] = legacy_group
+
+    route = {"host": "example-host", "root": "/srv/quickquip", "runtime": "source"}
+    cloud_state = State(cloud_root / "data", private=cloud_root / ".config-sync")
+    cloud_state.write("qqsync/peers.json", [{"route": route, "base": legacy_snap}])
+
+    class _LegacyRemotePeer:
+        def __init__(self, host, remote_dir, runtime):
+            self.host = host
+            self.remote_dir = remote_dir
+            self.runtime = runtime
+
+        def call(self, action, body=None):
+            assert action == "capture"
+            return {
+                "snapshot": deepcopy(legacy_snap),
+                "draft": deepcopy(legacy_snap["document"]),
+                "published": deepcopy(legacy_snap["document"]),
+                "draft_revision": 2,
+                "published_revision": 2,
+                "pending": 0,
+                "deployment": {"location": "cloud", "runtime": "source"},
+                "identity": {"id": "d" * 32},
+            }
+
+    session_cloud = Session(
+        cloud_root,
+        remote_factory=_LegacyRemotePeer,
+        host="example-host",
+        remote_dir="/srv/quickquip",
+    )
+    preview_cloud = session_cloud.preview("push")
+    assert preview_cloud["phase"] == "preview"
+    assert preview_cloud["conflicts"] == []
+    assert preview_cloud["write_changes"] == []
+    assert "llm_about/identities.yaml" not in preview_cloud["target"]["files"]
+    assert "llm_about/123456/identities.yaml" not in preview_cloud["target"]["files"]
+    assert "llm_about/identities.yaml" not in preview_cloud["_inputs"]["base"]["files"]
+
+    # Session.run must treat retired-only delta as unchanged (no false restart or remote write).
+    assert session_cloud.run("push") == {"phase": "unchanged", "direction": "push"}
+
+
+def test_v2_layout_and_installation_preserve_identities_on_install_and_restore(tmp_path):
+    root = tmp_path / "srv"
+    _init_v2_project(root, location="cloud", runtime="source")
+    (root / "llm_about/123456").mkdir(parents=True)
+    global_id = root / "llm_about/identities.yaml"
+    group_id = root / "llm_about/123456/identities.yaml"
+    global_id.write_text("people:\n  - name: PreservedGlobal\n", encoding="utf-8")
+    group_id.write_text("people:\n  - name: PreservedGroup\n", encoding="utf-8")
+    (root / "llm_about/vocab.yaml").write_text("部分黑话解析:\n  旧梗: 旧解释\n", encoding="utf-8")
+
+    layout = Layout(root)
+    clean_files = layout.read_files()
+    legacy_global = inventory.entry(b"people:\n  - name: PreservedGlobal\n", 0o600)
+    legacy_group = inventory.entry(b"people:\n  - name: PreservedGroup\n", 0o600)
+
+    # 1. Layout.install directly called with legacy identities.yaml in before and absent in after.
+    before_with_retired = {
+        **clean_files,
+        "llm_about/identities.yaml": legacy_global,
+        "llm_about/123456/identities.yaml": legacy_group,
+    }
+    updated_files = {
+        **clean_files,
+        "llm_about/vocab.yaml": inventory.entry(
+            "部分黑话解析:\n  新梗: 新解释\n".encode("utf-8"), 0o600
+        ),
+    }
+    layout.install(before_with_retired, updated_files)
+    assert global_id.read_text(encoding="utf-8") == "people:\n  - name: PreservedGlobal\n"
+    assert group_id.read_text(encoding="utf-8") == "people:\n  - name: PreservedGroup\n"
+    assert "新梗" in (root / "llm_about/vocab.yaml").read_text(encoding="utf-8")
+
+    # 2. Installation.install (simulating deploy-v4 candidate-commit from a v1.17-prepared op).
+    installation = Installation(root)
+    from quickquip.config_sync import capture
+
+    current = capture.read(layout, "published")
+    v117_before = deepcopy(current)
+    v117_before["snapshot"]["files"]["llm_about/identities.yaml"] = legacy_global
+    v117_before["snapshot"]["files"]["llm_about/123456/identities.yaml"] = legacy_group
+
+    target = deepcopy(current["snapshot"])
+    target["files"]["llm_about/vocab.yaml"] = inventory.entry(
+        "部分黑话解析:\n  二期梗: 二期解释\n".encode("utf-8"), 0o600
+    )
+
+    op_id = "b" * 32
+    record = {
+        "id": op_id,
+        "phase": "prepared",
+        "before": v117_before,
+        "target": target,
+        "target_digest": sync_bundle.digest(target),
+        "draft": deepcopy(target["document"]),
+        "publish": True,
+        "retain_draft": False,
+        "application": str(layout.application),
+        "deployment": "20261231-120000-abcdef123456",
+    }
+    installation.save(record)
+    installation._marker(record, allow_start=True)
+
+    summary = installation.install(op_id, target_digest=record["target_digest"])
+    assert summary["phase"] == "installed"
+    assert global_id.read_text(encoding="utf-8") == "people:\n  - name: PreservedGlobal\n"
+    assert group_id.read_text(encoding="utf-8") == "people:\n  - name: PreservedGroup\n"
+    assert "二期梗" in (root / "llm_about/vocab.yaml").read_text(encoding="utf-8")
+
+    # 3. Installation.restore + recovered must keep seeds and avoid revision_conflict.
+    restored = installation.restore(op_id)
+    assert restored["phase"] == "restored"
+    recovered = installation.recovered(op_id, running=False)
+    assert recovered["phase"] == "recovered"
+    assert global_id.read_text(encoding="utf-8") == "people:\n  - name: PreservedGlobal\n"
+    assert group_id.read_text(encoding="utf-8") == "people:\n  - name: PreservedGroup\n"
+    assert "新梗" in (root / "llm_about/vocab.yaml").read_text(encoding="utf-8")

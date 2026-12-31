@@ -110,7 +110,7 @@ qqconf pack
 | 根目录 `.env` | 应用环境变量（保存时保留原始 `${变量}` 引用格式） |
 | `config/` | `generation.toml`、`chat_rules.toml`、`games.toml`、`awakening.toml`、`tieba.toml`、`sensitive_words.toml`、`admins.toml`、`niuniu_text.toml`、`niuniu_text_safe.toml` |
 | `config/personas/`、`config/client_profiles/` | 目录下的所有 TOML 文件（支持在工作区直接新建或删除文件） |
-| `llm_about/` 及其数字群子目录 | `vocab.yaml`、`identities.yaml` |
+| `llm_about/` 及其数字群子目录 | `vocab.yaml` |
 | `data/` | `rule_switch.json`、`daily_summary_groups.json`、`daily_briefing_groups.json`、`weekly_report_groups.json`、`monthly_report_groups.json`、`awakening_boredom_groups.json` |
 | `config/managed/scheduled_messages.json` | 循环定时消息定义 |
 | 根目录与 `prod/` | `compose`、`compose.override`、`docker-compose`、`docker-compose.override` 的 `.yml` / `.yaml` 文件 |
@@ -119,7 +119,7 @@ qqconf pack
 ### 3. 不在 `qqconf` 管理范围内的内容
 
 以下内容由各自专用工具维护，**不在**工作副本中展开：
-- Skills 本体文件、OneBot 协议端的登录态和独立配置、私有部署钩子、Trace 当前开关、一次性定时任务、业务数据库及示例模板。
+- Skills 本体文件、OneBot 协议端的登录态和独立配置、私有部署钩子、Trace 当前开关、一次性定时任务、成员身份种子文件 `llm_about/**/identities.yaml`（运行期真源为 `data/member_profiles.db`）、业务数据库及示例模板。
 - **关于外部路径引用**：LLM 设置中的 Skill 选项以及 `.env` 中的文件路径值会照常作为文本保存，但 `qqconf` 不会顺着这些路径去读取外部文件。
 
 ---

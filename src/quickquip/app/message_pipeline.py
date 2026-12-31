@@ -77,6 +77,7 @@ from quickquip.chat.awakening import (
 from quickquip.chat.offline_messages import OfflineMessageStore
 from quickquip.chat.group_quotes import GroupQuoteStore
 from quickquip.common import sensitive_filter as _sensitive_filter
+from quickquip.common.admins import get_global_admin_qqs
 from quickquip.common.message_deduper import RecentMessageDeduper
 from quickquip.common.paths import (
     CONFIG_GAMES_TOML,
@@ -218,17 +219,8 @@ class _AppObservedQQChecker:
         except Exception:
             pass
         try:
-            conn = chat_archive.query_connection()
-            if conn is not None:
-                try:
-                    row = conn.execute(
-                        "SELECT 1 FROM archive_messages WHERE group_id = ? AND user_id = ? LIMIT 1",
-                        (gid, qq),
-                    ).fetchone()
-                    if row is not None:
-                        return True
-                finally:
-                    conn.close()
+            if chat_archive.has_observed_user(gid, qq):
+                return True
         except Exception:
             pass
         return False
@@ -240,6 +232,7 @@ profile_service = ProfileService(
     profile_store,
     recall_checker=sticker_recall_checker,
     observed_qq_checker=profile_observed_qq_checker,
+    global_admins_provider=get_global_admin_qqs,
 )
 sticker_curator = StickerCurator(
     sticker_service,
@@ -266,6 +259,7 @@ stats_tracker.load(STATS_PATH)
 _record_identities.names_provider = lambda gid: getattr(
     stats_tracker.get_stats(gid), "user_names", {}
 )
+_bind_profile_backends()
 rule_switch.load(RULE_SWITCH_PATH)
 _llm_bindings_done = False
 _profiles_initialized = False
@@ -283,11 +277,13 @@ def ensure_profiles_initialized(
     """
     global _profiles_initialized
     if _profiles_initialized and db_path is None and llm_about_dir is None:
+        _bind_profile_backends()
         return
     target_db = MEMBER_PROFILES_DB_PATH if db_path is None else db_path
     target_about = LLM_ABOUT_DIR if llm_about_dir is None else llm_about_dir
-    _bind_profile_backends(target_db)
+    _bind_profile_backends(db_path)
     if has_legacy_files(target_about):
+        target_store = None
         try:
             target_store = (
                 profile_store._get_store()
@@ -297,6 +293,9 @@ def ensure_profiles_initialized(
             migrate_legacy_llm_about(target_store, target_about, dry_run=False)
         except Exception:
             logger.exception("profiles: 首启幂等迁移失败，已降级保留既有身份加载")
+        finally:
+            if db_path is not None and target_store is not None:
+                target_store.close()
     if db_path is None and llm_about_dir is None:
         _profiles_initialized = True
 
@@ -338,7 +337,9 @@ def get_sender_identity_sources(
     group_id: int | str,
 ) -> tuple[dict[str, str] | None, IdentityIndex | None]:
     """Return shared group identity sources without starting the LLM runtime."""
-    from quickquip.app.identities import identities
+    from quickquip.app.identities import bind_profile_backends, identities
+
+    bind_profile_backends()
     identities.names_provider = lambda gid: getattr(stats_tracker.get_stats(gid), "user_names", {})
     snapshot = identities.snapshot(group_id)
     return snapshot.names, snapshot.index

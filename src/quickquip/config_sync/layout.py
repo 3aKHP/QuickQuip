@@ -4,7 +4,7 @@ from pathlib import Path
 
 from quickquip.config_sync.discovery import describe
 from quickquip.config_sync.host_files import return_ownership
-from quickquip.configuration import inventory
+from quickquip.configuration import inventory, snapshot
 from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.files import install
 
@@ -34,6 +34,8 @@ class Layout:
         return result
 
     def install(self, before, after):
+        before = snapshot.strip_retired_files(before)
+        after = snapshot.strip_retired_files(after)
         missing_parents = []
         seen_parents = set()
         for name in after:

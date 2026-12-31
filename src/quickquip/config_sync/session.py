@@ -51,7 +51,7 @@ class Session:
         route = {"host": mode.host, "root": mode.remote_dir, "runtime": mode.runtime}
         for peer in self.state.read("qqsync/peers.json", []):
             if peer["route"] == route:
-                return peer["base"]
+                return snapshot.strip_retired(peer["base"])
         return None
 
     def _acknowledge(self, record):
@@ -120,9 +120,12 @@ class Session:
                 raise ConfigError(
                     "candidate_conflict", "Staged configuration belongs to another root"
                 )
-            origin, base = snapshot.read(candidate), manifest["base"]
+            origin = snapshot.strip_retired(snapshot.read(candidate))
+            base = snapshot.strip_retired(manifest["base"])
             before = local.call("capture", {"source": "published"})
-            receiving = {**before["snapshot"], "document": before["draft"]}
+            receiving = snapshot.strip_retired(
+                {**before["snapshot"], "document": before["draft"]}
+            )
         else:
             local_before = local.call("capture", {"source": "draft"})
             remote_before = remote.call(
@@ -140,10 +143,12 @@ class Session:
                 if direction == "push"
                 else (remote_before, local_before)
             )
-            origin, receiving = source_state["snapshot"], before["snapshot"]
+            origin = snapshot.strip_retired(source_state["snapshot"])
+            receiving = snapshot.strip_retired(before["snapshot"])
             base = self._base(mode)
             if base is None:
                 base = compatibility.baseline(self.state, remote_before.get("identity"), receiving)
+            base = snapshot.strip_retired(base)
         result = reconciliation.plan(
             base, origin, receiving, prefer=prefer, overwrite=overwrite, show_secrets=show_secrets
         )
@@ -192,7 +197,8 @@ class Session:
                 "direction": direction,
                 "prefer": prefer,
             }
-            if same(record["target"], record["before"]["snapshot"]) and (
+            before_snapshot = snapshot.strip_retired(record["before"]["snapshot"])
+            if same(record["target"], before_snapshot) and (
                 record["route"]["location"] != "local"
                 or same(record["target"]["document"], record["before"]["draft"])
             ):
@@ -209,7 +215,7 @@ class Session:
                 record["publish"]
                 and record["original"]["bot"]["running"]
                 and all(
-                    same(record["before"]["snapshot"][key], record["target"][key])
+                    same(before_snapshot[key], record["target"][key])
                     for key in ("files", "scopes", "text_modes")
                 )
             )
@@ -330,7 +336,10 @@ class Session:
         if record["route"]["location"] != "local":
             return
         candidate = self.root / ".config-staging"
-        if candidate.exists() and same(snapshot.read(candidate), record["source"]):
+        if candidate.exists() and same(
+            snapshot.strip_retired(snapshot.read(candidate)),
+            snapshot.strip_retired(record["source"]),
+        ):
             shutil.rmtree(candidate)
 
 

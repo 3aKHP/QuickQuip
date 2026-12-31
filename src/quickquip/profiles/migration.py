@@ -13,7 +13,6 @@ Invariants:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
@@ -58,17 +57,6 @@ _MIGRATION_SOURCE = "migration"
 # Migration records carry sticky_level=0 so admins and self-edits are never locked out
 # of migrated fields (blank bio especially starts at 0 per design-spec §3.1).
 _MIGRATION_STICKY = int(ProfileStickyLevel.AUTO_DREAM)
-
-
-@dataclass(slots=True)
-class _DryRunMember:
-    member_id: str
-    owner_scope: str
-    canonical_name: str
-    bio: str
-    qq_ids: list[str] = field(default_factory=list)
-    aliases: list[str] = field(default_factory=list)
-    facts: dict[str, str] = field(default_factory=dict)
 
 
 def _sha256_bytes(raw: bytes) -> str:

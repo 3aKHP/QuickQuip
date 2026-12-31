@@ -14,12 +14,21 @@ from quickquip.configuration.activity import stopped_service
 from quickquip.configuration.errors import ConfigError
 from quickquip.configuration.images import write_settings
 from quickquip.configuration.merge import reconcile, same
-from quickquip.configuration.snapshot import validate
+from quickquip.configuration.snapshot import strip_retired, strip_retired_files, validate
 from quickquip.llm.config_document import (
     restore_runtime_defaults,
     validate_document,
 )
 from quickquip.llm.config_service import ConfigService
+
+
+def _strip_capture(captured):
+    if not isinstance(captured, dict) or not isinstance(captured.get("snapshot"), dict):
+        return captured
+    cleaned = strip_retired(captured["snapshot"])
+    if cleaned is captured["snapshot"]:
+        return captured
+    return {**captured, "snapshot": cleaned}
 
 
 def _same_document(left, right, *, config_dir=None) -> bool:
@@ -119,11 +128,15 @@ class Installation:
 
     def prepare(self, operation, expected, target, *, publish, prefer=None, retain_draft=True):
         identifier(operation)
+        expected = _strip_capture(expected)
         try:
             with maintenance_owner(operation), configuration_write(self.root / "data"):
                 existing = self.state.read(self._name(operation))
                 if existing is not None:
-                    if existing["target"] != target or existing["before"] != expected:
+                    if (
+                        existing["target"] != target
+                        or _strip_capture(existing["before"]) != expected
+                    ):
                         raise ConfigError(
                             "operation_conflict", "Prepared operation has different input"
                         )
@@ -131,7 +144,9 @@ class Installation:
                         marker = self.state.read("maintenance.json")
                         if (
                             marker is None
-                            and capture.read(self.layout, "published" if publish else "draft")
+                            and _strip_capture(
+                                capture.read(self.layout, "published" if publish else "draft")
+                            )
                             != expected
                         ):
                             raise ConfigError(
@@ -140,7 +155,9 @@ class Installation:
                             )
                         self._marker(existing, allow_start=True)
                     return self.summary(existing)
-                current = capture.read(self.layout, "published" if publish else "draft")
+                current = _strip_capture(
+                    capture.read(self.layout, "published" if publish else "draft")
+                )
                 if current != expected:
                     raise ConfigError(
                         "revision_conflict", "Configuration changed after preview; retry"
@@ -199,8 +216,10 @@ class Installation:
                 raise ConfigError("operation_conflict", "Operation is being recovered")
             target = self._verify_target(record, expected_digest=target_digest)
             before = record["before"]
+            before_snapshot = strip_retired(before["snapshot"])
+            target_files = strip_retired_files(target["files"])
             if hot and any(
-                not same(before["snapshot"][key], target[key])
+                not same(before_snapshot[key], target[key])
                 for key in ("files", "scopes", "text_modes")
             ):
                 raise ConfigError("operation_conflict", "This configuration requires a restart")
@@ -212,7 +231,7 @@ class Installation:
                 record["phase"] = "writing"
                 self.save(record)
                 self._marker(record, allow_start=hot)
-                self.layout.install(before["snapshot"]["files"], target["files"])
+                self.layout.install(before_snapshot["files"], target_files)
                 service = self.service()
                 current = service.read()
                 if not any(
@@ -251,8 +270,8 @@ class Installation:
 
     def _assert_verified(self, record):
         actual = capture.read(self.layout, "published" if record["publish"] else "draft")
-        actual_snap = actual["snapshot"]
-        target_snap = record["target"]
+        actual_snap = strip_retired(actual["snapshot"])
+        target_snap = strip_retired(record["target"])
         document_matches = _same_document(
             actual_snap["document"],
             target_snap["document"],
@@ -354,7 +373,10 @@ class Installation:
                 self.save(record)
                 self._marker(record, allow_start=False)
                 before = record["before"]
-                self.layout.install(record["target"]["files"], before["snapshot"]["files"])
+                self.layout.install(
+                    strip_retired_files(record["target"]["files"]),
+                    strip_retired_files(before["snapshot"]["files"]),
+                )
                 service = self.service()
                 current = service.read()
                 if not any(
@@ -400,9 +422,9 @@ class Installation:
 
     def _finalize_recovered(self, operation, record):
         actual = capture.read(self.layout, "published" if record["publish"] else "draft")
-        actual_snap = actual["snapshot"]
+        actual_snap = strip_retired(actual["snapshot"])
         before = record["before"]
-        before_snap = before["snapshot"]
+        before_snap = strip_retired(before["snapshot"])
         if (
             not _same_document(
                 actual["published"],

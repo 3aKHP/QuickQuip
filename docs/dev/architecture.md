@@ -32,7 +32,7 @@
 
 QuickQuip 代码组织为三层结构：
 
-1. **业务逻辑层** — `src/quickquip/` 下的 `chat`、`common`、`configuration`、`config_sync`、`config_workspace`、`environment`、`llm`、`stickers`、`games`、`sts`、`tieba`、`search` 和 `generation`，独立于聊天框架运行
+1. **业务逻辑层** — `src/quickquip/` 下的 `chat`、`common`、`configuration`、`config_sync`、`config_workspace`、`environment`、`llm`、`profiles`、`stickers`、`games`、`sts`、`tieba`、`search` 和 `generation`，独立于聊天框架运行
 2. **框架适配层** — `src/quickquip/adapters/nonebot/`（所有 NoneBot2 matcher、command、生命周期钩子与出站守卫注册在此）
 3. **插件发现薄层** — `src/plugins/`（仅通过 re-export 暴露插件对象，供 NoneBot2 加载）
 
@@ -101,7 +101,7 @@ QuickQuip/
 │   └── searxng/
 │       └── settings.yml    # SearXNG 配置
 ├── config/                 # 配置文件目录（见下文专节）
-├── llm_about/              # vocab / identities 唯一生产部署路径（见下文专节）
+├── llm_about/              # vocab.yaml 生产部署路径及 identities.yaml 首启迁移／回退种子目录（见下文专节）
 ├── docs/                   # 公开文档（按 user / admin / dev 读者角色组织）
 ├── skills.example/         # 预置官方 Skill 模板（复制到 skills/ 启用）
 ├── prod.example/           # 生产运维目录模板（追踪）
@@ -133,6 +133,7 @@ src/quickquip/
 ├── environment/             # env-agent 只写根环境变量存储、静态消费目录投影与私有套接字通信
 ├── games/                   # 游戏模块（registry、scores、economy、config、identity 显示名解析与各游戏实现）
 ├── llm/                     # LLM 运行时（四协议 provider、渠道并发调度与审核拦截分类、客户端指纹与能力包缓存亲和、会话与纪元窗口、Persona v3 编译、主面冻结与只读能力包委派、群历史/语录/记忆工具、Skill、MCP 客户端、健康检查、用量计费、quick_judge、single_shot；服务门面拆至 service_parts/）
+├── profiles/                # 成员档案子系统（data/member_profiles.db SQLite WAL 仓储、只读观察后端 ProfileSnapshotBackend、权限与文本净化、YAML 编解码及 llm_about/ 首启幂等迁移）
 ├── generation/              # 多模态输入/产出（图片/TTS/音乐渠道调用、ASR 语音转写、受限子进程 SILK/AMR 原始语音转码、本地 resvg 子进程沙箱 SVG 渲染）
 ├── tieba/                   # 贴吧配置加载（config/tieba.toml 与环境变量回退）、Playwright 爬虫与 SQLite 帖子池
 ├── stickers/                # 表情包子系统（SQLite WAL 仓储与三步租约物理存储、动图预览、检索、旁路采集、发送限流与门面服务）
@@ -244,6 +245,7 @@ data/
 ├── niuniu.db                       # 牛牛大作战状态与操作流水（SQLite）
 ├── offline_messages.db             # 离线留言（SQLite）
 ├── quotes.db                       # 群语录（SQLite）
+├── member_profiles.db              # 成员档案与群内身份运行期唯一真源（SQLite WAL）
 ├── chat_archive.db                 # 统一聊天记录归档（SQLite，日报/词云/播报/周月报/群历史查询共用，永不自动删除）
 ├── daily_msgs/                     # 旧每日消息 JSONL（已退役，仅回灌脚本读取后可清理）
 ├── wordcloud_msgs/                 # 旧词云消息 JSONL（已退役，仅回灌脚本读取后可清理）
@@ -315,7 +317,7 @@ docs/
 
 ### `llm_about` 部署路径
 
-`llm_about/` 是 `vocab.yaml` 和 `identities.yaml` 的唯一生产部署路径。Docker 部署时应把仓库根目录的 `llm_about/` 挂载进容器：
+`llm_about/` 存放运行期群黑话词表 `vocab.yaml`（运行期仅消费 `部分黑话解析` 段）以及历史身份文件 `identities.yaml`。成员档案与群内身份的运行期唯一真源为 `data/member_profiles.db`；`llm_about/**/identities.yaml` 仅作首启幂等迁移输入及数据库尚未建立时的兼容回退种子。Docker 部署时将仓库根目录的 `llm_about/` 挂载进容器：
 
 - 宿主机 `llm_about/` → 容器内 `/app/llm_about/`
 

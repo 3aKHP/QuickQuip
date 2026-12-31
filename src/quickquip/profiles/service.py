@@ -8,7 +8,7 @@ import sqlite3
 import time
 from typing import Any, Literal, Protocol
 
-from quickquip.common.admins import _registry as _default_admin_registry
+from quickquip.common.admins import get_global_admin_qqs
 from quickquip.common.sensitive_filter import SensitiveFilter
 from quickquip.profiles.config import (
     GLOBAL_SCOPE_KEY,
@@ -113,7 +113,7 @@ class ProfileService:
         if self._global_admins_provider is not None:
             return self._global_admins_provider()
         try:
-            return _default_admin_registry().snapshot()
+            return get_global_admin_qqs()
         except Exception:
             return ()
 

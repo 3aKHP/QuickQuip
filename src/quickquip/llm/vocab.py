@@ -28,18 +28,12 @@ class VocabIndex:
     glossary: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def from_file(
-        cls,
-        path: str | Path,
-        *,
-        include_members: bool = False,
-    ) -> "VocabIndex":
+    def from_file(cls, path: str | Path) -> "VocabIndex":
         vocab_path = Path(path)
         if not vocab_path.exists():
             return cls()
 
         section = ""
-        entries: list[VocabEntry] = []
         glossary: dict[str, str] = {}
 
         try:
@@ -57,29 +51,13 @@ class VocabIndex:
                     section = raw_line.split(":", 1)[0].strip()
                 continue
 
-            if include_members and section in {"核心成员", "次核心成员", "次核心成员追加"}:
-                match = re.match(r"^\s{2,}([^:]+):\s*\[(.*?)\]\s*(?:#\s*(.*))?$", raw_line)
-                if not match:
-                    continue
-                name = match.group(1).strip()
-                aliases_raw = match.group(2).strip()
-                note = (match.group(3) or "").strip()
-                aliases = [alias.strip() for alias in aliases_raw.split(",") if alias.strip()]
-                entries.append(VocabEntry(name=name, aliases=aliases, note=note))
-                continue
-
             if section == "部分黑话解析":
                 match = re.match(r"^\s{2,}([^：:]+)[：:]\s*(.+)$", raw_line)
                 if not match:
                     continue
                 glossary[match.group(1).strip()] = match.group(2).strip()
 
-        return cls(entries=entries, glossary=glossary)
-
-    @classmethod
-    def from_file_with_members(cls, path: str | Path) -> "VocabIndex":
-        """静态解析旧版 vocab.yaml 的成员三段与黑话段，供迁移与离线检查复用。"""
-        return cls.from_file(path, include_members=True)
+        return cls(entries=[], glossary=glossary)
 
     def find_matches(self, text: str, limit: int = 4) -> list[VocabMatch]:
         """运行期不再由词表匹配成员（成员身份与别名已统一收口至 member_profiles.db）。"""

@@ -7,6 +7,7 @@ from pathlib import Path
 from quickquip.config_sync.bundle import in_scope as legacy_scope
 from quickquip.config_sync.native import Native
 from quickquip.config_sync.state import State
+from quickquip.configuration import snapshot
 from quickquip.configuration.activity import stopped_service
 from quickquip.configuration.errors import ConfigError
 
@@ -17,13 +18,13 @@ def baseline(state, identity, receiving):
     legacy = state.baseline(identity["id"])
     if legacy is None:
         return None
-    result = deepcopy(receiving)
+    result = snapshot.strip_retired(deepcopy(receiving))
     result["document"] = legacy["document"]
     result["files"] = {
         name: value for name, value in result["files"].items() if not legacy_scope(name)
     }
-    result["files"].update(legacy["assets"])
-    return result
+    result["files"].update(snapshot.strip_retired_files(legacy["assets"]))
+    return snapshot.strip_retired(result)
 
 
 def pending(state):

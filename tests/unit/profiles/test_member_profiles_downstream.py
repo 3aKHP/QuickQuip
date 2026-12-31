@@ -34,31 +34,32 @@ class _Msg(list):
     pass
 
 
-def test_vocab_runtime_disables_member_matching_but_preserves_glossary_and_static_parser(
+def test_vocab_runtime_disables_member_matching_and_removes_duplicate_member_parser(
     tmp_path: Path,
 ):
+    from quickquip.profiles.yaml_codec import parse_legacy_vocab_text
+
     path = tmp_path / "vocab.yaml"
-    path.write_text(
+    raw = (
         "核心成员:\n"
         "  张三: [三哥, 哈基三]  # 测试备注\n"
         "部分黑话解析: |\n"
-        "  区：群内常用戏称\n",
-        encoding="utf-8",
+        "  区：群内常用戏称\n"
     )
+    path.write_text(raw, encoding="utf-8")
 
     runtime_vocab = VocabIndex.from_file(path)
     assert runtime_vocab.entries == []
     assert runtime_vocab.find_matches("三哥是个区") == []
     assert runtime_vocab.find_glossary("三哥是个区") == [("区", "群内常用戏称")]
+    assert not hasattr(VocabIndex, "from_file_with_members")
 
-    # Static parser still extracts member sections cleanly for migration/offline use.
-    full_vocab = VocabIndex.from_file_with_members(path)
-    assert len(full_vocab.entries) == 1
-    assert full_vocab.entries[0].name == "张三"
-    assert full_vocab.entries[0].aliases == ["三哥", "哈基三"]
-    assert full_vocab.entries[0].note == "测试备注"
-    # Even when entries are present, runtime find_matches remains disabled.
-    assert full_vocab.find_matches("三哥") == []
+    # Legacy member parsing lives solely in profiles.yaml_codec.parse_legacy_vocab_text.
+    parsed_members = parse_legacy_vocab_text(raw)
+    assert len(parsed_members) == 1
+    assert parsed_members[0].name == "张三"
+    assert parsed_members[0].aliases == ("三哥", "哈基三")
+    assert parsed_members[0].note == "测试备注"
 
 
 def test_outbound_mention_prefers_primary_qq_and_blocks_zero_qq_slide_down():
@@ -218,3 +219,95 @@ async def test_app_composition_root_binds_and_closes_profile_backends(tmp_path: 
     finally:
         app_identities.identities.bind_backend(prev_bot_backend)
         app_identities.web_identities.bind_backend(prev_web_backend)
+
+
+def test_web_create_app_and_non_llm_bot_read_member_profiles_db_without_llm_bindings(
+    tmp_path: Path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from quickquip.app import identities as app_identities
+    from quickquip.app import message_pipeline
+    from quickquip.app.web.app import create_app
+    from quickquip.profiles.migration import migrate_legacy_llm_about
+    from quickquip.profiles.store import ProfileStore
+
+    about = tmp_path / "llm_about"
+    about.mkdir()
+    (about / "identities.yaml").write_text(
+        'people:\n  - canonical_name: 独立进程成员\n    qq_ids:\n      - "88888"\n',
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "member_profiles.db"
+    store = ProfileStore(db_path)
+    try:
+        migrate_legacy_llm_about(store, about, dry_run=False)
+    finally:
+        store.close()
+
+    prev_bot_backend = app_identities.identities._backend
+    prev_web_backend = app_identities.web_identities._backend
+    prev_default_bot = app_identities._default_bot_backend
+    prev_default_web = app_identities._default_web_backend
+    prev_llm_done = message_pipeline._llm_bindings_done
+    try:
+        # Simulate fresh standalone process state (no _ensure_llm_bindings called yet).
+        monkeypatch.setattr(app_identities, "MEMBER_PROFILES_DB_PATH", db_path)
+        monkeypatch.setattr(message_pipeline, "_llm_bindings_done", False)
+        app_identities.identities.bind_backend(None)
+        app_identities.web_identities.bind_backend(None)
+        app_identities._default_bot_backend = None
+        app_identities._default_web_backend = None
+
+        # 1. Standalone Web Admin process: create_app() binds web_identities without LLM bindings.
+        app = create_app()
+        assert message_pipeline._llm_bindings_done is False
+        assert app_identities.web_identities.snapshot("100").name("88888") == "独立进程成员"
+        with TestClient(app):
+            assert app_identities.web_identities.snapshot("100").name("88888") == "独立进程成员"
+        # Lifespan shutdown closes observer connections cleanly.
+        assert app_identities.web_identities._backend._conn is None
+
+        # 2. Non-LLM Bot path: get_sender_identity_sources() reads member_profiles.db directly.
+        app_identities.identities.bind_backend(None)
+        app_identities._default_bot_backend = None
+        _, idx = message_pipeline.get_sender_identity_sources("100")
+        assert message_pipeline._llm_bindings_done is False
+        assert idx is not None
+        assert idx.resolve_user("88888").canonical_name == "独立进程成员"
+    finally:
+        app_identities.close_identity_backends()
+        app_identities._default_bot_backend = prev_default_bot
+        app_identities._default_web_backend = prev_default_web
+        app_identities.identities.bind_backend(prev_bot_backend)
+        app_identities.web_identities.bind_backend(prev_web_backend)
+        message_pipeline._llm_bindings_done = prev_llm_done
+
+
+def test_chat_archive_has_observed_user_and_public_global_admin_qqs(tmp_path: Path):
+    from quickquip.chat.archive import ChatArchive
+    from quickquip.common import admins
+    from quickquip.profiles.service import ProfileService
+    from quickquip.profiles.store import ProfileStore
+
+    archive = ChatArchive(tmp_path / "chat_archive.db")
+    assert archive.has_observed_user("100", "12345") is False
+    assert archive.has_observed_user("private:12345", "12345") is False
+    archive.record("100", "Alice", "hello", user_id="12345", message_id="m1")
+    assert archive.has_observed_user("100", "12345") is True
+    assert archive.has_observed_user("100", "99999") is False
+    assert archive.has_observed_user("200", "12345") is False
+
+    admins_toml = tmp_path / "admins.toml"
+    admins_toml.write_text('global_admins = ["55555"]\n', encoding="utf-8")
+    try:
+        admins.configure(admins_toml)
+        assert admins.get_global_admin_qqs() == frozenset({"55555"})
+        store = ProfileStore(tmp_path / "profiles.db")
+        try:
+            svc = ProfileService(store)
+            assert "55555" in svc._global_admin_qqs()
+        finally:
+            store.close()
+    finally:
+        admins.reset()
