@@ -18,7 +18,7 @@
 | 连接地址、API Key、后台口令 | [.env 环境变量](#env-环境变量) |
 | 模型、请求参数和思考档位 | [渠道与模型](#providers--模型渠道与请求参数定义支持多个) |
 | 上下文长度、消息分段和记忆 | [全局运行参数](#settingsruntime--全局运行与上下文纪元参数) |
-| 工具、能力包、Skill 与 MCP | [工具名单](#settingstools--工具调用)、[能力包](#settingscapability_packs--只读能力包委派)、[Skill](#settingsskills--skill-系统)、[MCP](#settingsmcp-与-settingsmcpservers--外部-mcp-工具服务) |
+| 工具、能力包、SubAgent、成员档案、Skill 与 MCP | [工具名单](#settingstools--工具调用)、[能力包](#settingscapability_packs--只读能力包委派)、[SubAgent](#settingssubagents--subagent-运行时与角色覆盖)、[成员档案](#settingsmember_profiles--成员档案子系统)、[Skill](#settingsskills--skill-系统)、[MCP](#settingsmcp-与-settingsmcpservers--外部-mcp-工具服务) |
 | 定时播报与总结 | [报告设置](#定时群聊报告每日播报--每日总结--群周报--群月报) |
 | 图片、语音、音乐与 ASR | [多模态配置](#configgenerationtoml--多模态生成asr-与-svg-画图) |
 | 主动搭话、文本回复和游戏 | [唤醒](#configawakeningtoml--群聊低频主动唤醒)、[回复规则](#configchat_rulestoml--作息检测正则规则语境规则与接龙)、[游戏配置](game-config.md) |
@@ -322,6 +322,39 @@
 | `send_group_cooldown_seconds` / `send_same_sticker_cooldown_seconds` | 同群发送冷却与同图同群不重复冷却秒数 | `30` / `1800` |
 | `send_group_hourly_limit` / `send_group_daily_limit` | 单群每小时 / 每日表情发送上限 | `20` / `100` |
 | `allow_in_passive` | 是否允许被动唤醒与无聊唤醒轮次发送表情包 | `true` |
+
+---
+
+### `settings.subagents` — SubAgent 运行时与角色覆盖
+
+控制同步与后台薄型 SubAgent（如成员档案整理员 `archivist`）的全局默认路由、预算与并发上限；可在 `roles.<role_id>` 下按角色覆盖开关、模型路由、思考档位与预算字段（`null` 表示继承角色默认值或全局默认值）。
+
+| 键名 | 说明 | 默认值 |
+|----|------|--------|
+| `enabled` | SubAgent 运行时全局总开关 | `true` |
+| `default_provider_id` / `default_model` | SubAgent 默认渠道与模型；留空时同步角色沿用父对话路由，后台静默角色回退全局默认渠道 | `""` / `""` |
+| `default_reasoning_effort` | SubAgent 默认思考档位（留空继承角色或渠道默认值） | `""` |
+| `timeout_seconds` | 单次运行超时秒数上限 | `30` |
+| `max_model_calls` / `max_tool_calls` | 单次运行模型调用次数与工具调用次数上限 | `5` / `10` |
+| `max_input_tokens` / `max_total_tokens` | 单次模型请求输入预算与累计总 Token 预算上限 | `24000` / `64000` |
+| `max_concurrent_global` / `max_concurrent_per_scope` | 全局与单会话同时在途 SubAgent 数量上限 | `4` / `1` |
+| `roles.<id>` | 角色级覆写对象，支持 `enabled`、`provider_id`、`model`、`reasoning_effort` 与上述 5 项预算整数覆写 | `{}` |
+
+---
+
+### `settings.member_profiles` — 成员档案子系统
+
+控制成员档案总开关、Archivist 自动写入、普通成员自助简介、当轮信封成员卡预算与单人事实容量上限；群级可通过 `/llm profiles` 单独覆盖 `enabled` 与 `archivist_write_enabled`（私聊只读全局身份，恒不写入）。
+
+| 键名 | 说明 | 默认值 |
+|----|------|--------|
+| `enabled` | 成员档案全局默认总开关 | `true` |
+| `archivist_write_enabled` | 成员档案自动写入（`member_profile(action="update")` → Archivist）全局默认开关 | `true` |
+| `self_bio_enabled` | 是否允许已建档普通成员通过 `/member bio` 或对话自助更新本人简介 | `true` |
+| `envelope_max_participants` | 当轮信封在场成员卡最多展示人数 | `6` |
+| `envelope_max_summary_chars` | 单人 L0 成员卡简介与事实摘要最大字符数 | `40` |
+| `envelope_max_tokens` | 当轮信封成员卡段总 Token 软上限 | `250` |
+| `max_facts_per_member` / `max_self_facts_per_member` | 单成员总活跃事实条数上限与普通成员自助写入事实条数上限 | `20` / `10` |
 
 <a id="settingstools--工具调用"></a>
 
@@ -921,6 +954,8 @@ my_global_rule = { global_limit = 3, user_limit = 1, scope = "global" }
 - `scheduled_llm`：`global_limit = 6`、`user_limit = 6`、`window = 60`（按群分桶，约束定时 LLM 任务触发频率）。
 - `profile`：`global_limit = 4`、`user_limit = 1`、`window = 120`（按群分桶，约束 `/profile` 人物志生成）。
 - `find`：`global_limit = 12`、`user_limit = 4`、`window = 60`（按群分桶，约束 `/find` 归档检索）。
+- `member_profile_write`：`global_limit = 8`、`user_limit = 2`、`window = 60`（按群分桶，约束 `member_profile(action="update")` 自动档案写入）。
+- `member_self_edit`：`global_limit = 10`、`user_limit = 2`、`window = 60`（按群分桶，约束 `/member bio` 普通成员自助简介修改）。
 
 ---
 

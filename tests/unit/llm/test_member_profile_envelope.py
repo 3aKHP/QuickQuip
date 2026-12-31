@@ -19,11 +19,7 @@ from quickquip.llm.config import (
 )
 from quickquip.llm.envelope_cache import SEGMENT_KEYS
 from quickquip.llm.identity import collect_known_participants, collect_mention_profiles
-from quickquip.llm.prompting import (
-    build_system_prompt,
-    build_turn_envelope,
-    build_turn_envelope_segments,
-)
+from quickquip.llm.prompting import build_turn_envelope_segments
 from quickquip.llm.provider.base import LLMResponse
 from quickquip.llm.reply_chain import TurnRequestAssembler
 from quickquip.llm.request_budget import RequestBudgetExceeded
@@ -473,53 +469,132 @@ def test_budget_degradation_order_stickers_l0_l1_memories_examples_l1_l2(tmp_pat
     assert observed_states[3] == (False, False, False, True)
 
 
-def test_adr0012_system_prompt_prefix_unchanged_by_member_profile_cards():
+def test_adr0012_system_prompt_prefix_unchanged_by_member_profile_cards(tmp_path: Path):
+    provider = ProviderConfig(
+        id="p1",
+        protocol="openai",
+        base_url="https://api.example.com/v1",
+        api_key_env="TEST_KEY",
+        default_model="gpt-test",
+        models=["gpt-test"],
+    )
     persona = PersonaConfig(
-        id="p", display_name="P", system_prompt="static system", style_prompt=""
+        id="default",
+        display_name="默认",
+        system_prompt="static system",
+        style_prompt="",
     )
-    sys_1 = build_system_prompt(
-        persona=persona,
-        group_id="1001",
-        tool_specs=[],
-        search_tool_name="search_web",
+    cfg = LLMConfig(
+        providers={"p1": provider},
+        personas={"default": persona},
+        member_profiles=MemberProfilesConfig(enabled=True),
     )
-    env_1 = build_turn_envelope(
-        now=FROZEN_NOW,
-        prompt="hello",
-        memories=[],
-        vocab=VocabIndex(),
-        participants=[
-            {
-                "user_id": "10001",
-                "canonical_name": "张三",
-                "sender_name": "张三",
-                "is_registered": True,
-                "bio": "简介A",
-            }
-        ],
-        profile_card_level=0,
+    cfg.runtime.enabled = True
+    cfg.runtime.default_provider = "p1"
+    cfg.runtime.default_persona = "default"
+
+    profile_svc = _make_profile_service(tmp_path)
+    admin = ProfileActor(user_id="90001", tier=ProfileStickyLevel.GLOBAL_ADMIN)
+    member = profile_svc.create_member(
+        "1001",
+        actor=admin,
+        canonical_name="张三",
+        bio="简介A",
+        qq_ids=["10001"],
     )
-    sys_2 = build_system_prompt(
-        persona=persona,
-        group_id="1001",
-        tool_specs=[],
-        search_tool_name="search_web",
+
+    svc = LLMService(
+        config_path=tmp_path / "config.db",
+        db_path=tmp_path / "llm.db",
+        vocab_path=tmp_path / "vocab.yaml",
+        identity_path=tmp_path / "identities.yaml",
+        config=cfg,
     )
-    env_2 = build_turn_envelope(
-        now=FROZEN_NOW,
-        prompt="hello",
-        memories=[],
-        vocab=VocabIndex(),
-        participants=[
-            {
-                "user_id": "10001",
-                "canonical_name": "张三",
-                "sender_name": "张三",
-                "is_registered": True,
-                "bio": "简介B",
-            }
-        ],
-        profile_card_level=1,
-    )
-    assert sys_1 == sys_2
-    assert env_1 != env_2
+    svc.bind_profiles(profile_svc)
+
+    captured_requests = []
+
+    class _CaptureClient:
+        async def complete(self, req):
+            captured_requests.append(req)
+            return LLMResponse(text="ok", model="gpt-test")
+
+    with patch("quickquip.llm.service.build_provider_client", return_value=_CaptureClient()):
+        # Turn 1: Profile bio="简介A" at L0
+        res1 = asyncio.run(
+            svc.generate_reply(
+                group_id="1001",
+                user_id="10001",
+                sender_name="张三",
+                prompt="hello",
+                message_id="m_adr_1",
+            )
+        )
+        assert res1["reply"] == "ok"
+
+        # Update member profile in ProfileService to bio="简介B" + active fact
+        profile_svc.update_member_scalars(
+            "1001",
+            member.member_id,
+            actor=admin,
+            bio="简介B",
+        )
+        profile_svc.upsert_fact(
+            "1001",
+            member.member_id,
+            actor=admin,
+            content="爱喝手冲咖啡",
+            source_message_id="m_fact_1",
+        )
+
+        # Turn 2: Updated profile content at L0
+        res2 = asyncio.run(
+            svc.generate_reply(
+                group_id="1001",
+                user_id="10001",
+                sender_name="张三",
+                prompt="hello",
+                message_id="m_adr_2",
+            )
+        )
+        assert res2["reply"] == "ok"
+
+        # Turn 3: Force L0 -> L1 card degradation via synthetic budget check once
+        budget_attempts = 0
+
+        def _force_l1_once(_cfg, _prov, _req):
+            nonlocal budget_attempts
+            budget_attempts += 1
+            if budget_attempts == 1:
+                raise RequestBudgetExceeded("force_l1")
+
+        with patch("quickquip.llm.service.enforce_request_budget", side_effect=_force_l1_once):
+            res3 = asyncio.run(
+                svc.generate_reply(
+                    group_id="1001",
+                    user_id="10001",
+                    sender_name="张三",
+                    prompt="hello",
+                    message_id="m_adr_3",
+                )
+            )
+        assert res3["reply"] == "ok"
+
+    assert len(captured_requests) == 3
+    req_1, req_2, req_l1 = captured_requests
+
+    # ADR-0012 invariant: system_prompt stays byte-identical across profile edits and L0/L1 levels
+    assert req_1.system_prompt == req_2.system_prompt
+    assert req_1.system_prompt == req_l1.system_prompt
+    for dynamic_token in ("简介A", "简介B", "爱喝手冲咖啡"):
+        assert dynamic_token not in req_1.system_prompt
+
+    # Meanwhile the user message turn envelope actually reflects the profile changes and card level
+    user_1 = req_1.messages[-1].content
+    user_2 = req_2.messages[-1].content
+    user_l1 = req_l1.messages[-1].content
+    assert "简介A" in user_1 and "简介B" not in user_1
+    assert "简介B" in user_2 and "爱喝手冲咖啡" in user_2 and "简介A" not in user_2
+    assert "张三（QQ 10001）" in user_l1
+    assert "简介B" not in user_l1 and "爱喝手冲咖啡" not in user_l1
+    assert user_1 != user_2 and user_2 != user_l1

@@ -240,15 +240,26 @@ def format_member_profile_lookup_identities(
 def summarize_archivist_receipt(
     text: str,
     *,
+    status: str = "completed",
+    error_code: str = "",
     sensitive_filter: SensitiveFilter | None = None,
 ) -> str:
-    """Bound Archivist receipt to 1–3 concise sanitized lines."""
+    """Bound Archivist receipt to 1–3 concise sanitized lines with explicit partial status."""
     raw_lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     cleaned_lines: list[str] = []
     for line in raw_lines[:3]:
         cleaned = _scrub_text(line, sensitive_filter)
         if cleaned:
             cleaned_lines.append(cleaned[:160])
+    if status == "partial":
+        reason = _scrub_text(error_code or "budget_exceeded", sensitive_filter) or "budget_exceeded"
+        header = (
+            f"[部分完成 | {reason}] 档案员在达到输出或工具预算上限前未完全收尾，"
+            "可能存在未落盘的改动，请勿向用户确认已全部保存。"
+        )
+        if cleaned_lines:
+            return "\n".join([header, *cleaned_lines])
+        return header
     if not cleaned_lines:
         return "档案员已完成处理。"
     return "\n".join(cleaned_lines)

@@ -19,13 +19,16 @@ from quickquip.app.message_pipeline import (
 )
 from quickquip.common.admins import ActorRole, actor_role
 from quickquip.common.event_utils import strip_command_name
-from quickquip.common.sensitive_filter import SCRUB_PLACEHOLDER, get_filter as get_sensitive_filter
-from quickquip.profiles.config import GLOBAL_SCOPE_KEY
+from quickquip.profiles.config import BIO_MAX_LENGTH, GLOBAL_SCOPE_KEY
 from quickquip.profiles.models import EffectiveMember, ProfileError
 from quickquip.profiles.permissions import (
     ProfileActor,
     ProfileStickyLevel,
     actor_role_to_sticky_level,
+)
+from quickquip.profiles.presentation import (
+    resolve_target_member as _resolve_profile_target,
+    scrub_profile_text as _scrub,
 )
 from quickquip.profiles.sanitize import QQ_PATTERN, neutralize_profile_text
 
@@ -63,16 +66,6 @@ def format_profiles_status(svc, chat_id, *, chat_type: str = "group") -> str:
         f"- 自动写入（Archivist）：{write_label}\n"
         f"- 本人自助简介（/member bio）：{'开' if effective.self_bio_enabled else '关'}"
     )
-
-
-def _scrub(text: str) -> str:
-    cleaned = neutralize_profile_text(text)
-    if not cleaned:
-        return ""
-    sf = get_sensitive_filter()
-    if sf.is_loaded:
-        cleaned = sf.scrub(cleaned, SCRUB_PLACEHOLDER)
-    return cleaned
 
 
 def _scope_badge(member: EffectiveMember, group_id: str) -> str:
@@ -140,20 +133,6 @@ def _format_member_list(members: list[EffectiveMember], group_id: str, page: int
     return "\n".join(lines)
 
 
-def _format_ambiguous_candidates(group_id: str, query: str) -> str:
-    snapshot = identities.snapshot(group_id)
-    res = snapshot.resolve_query(query)
-    labels: list[str] = []
-    for entry in res.entries:
-        if entry.qq_ids:
-            labels.append(f"{_scrub(entry.canonical_name)}（QQ {'/'.join(entry.qq_ids)}）")
-        else:
-            labels.append(f"{_scrub(entry.canonical_name)}（未绑定 QQ）")
-    for qq in sorted(res.unregistered_qqs):
-        labels.append(f"{_scrub(snapshot.name(qq))}（QQ {qq}，未建档）")
-    return f"成员「{_scrub(query)}」存在歧义：{'、'.join(labels)}。请改用 @某人 或具体 QQ 号。"
-
-
 def _resolve_target_member(
     group_id: str,
     *,
@@ -161,68 +140,17 @@ def _resolve_target_member(
     query: str = "",
     target_scope: str | None = None,
 ) -> tuple[EffectiveMember | None, str | None]:
-    """Resolve a target member. Returns ``(member, error_message)``."""
+    """Resolve a target member via the shared ``profiles.presentation`` domain helper."""
     lookup_scope = target_scope or group_id
-    if at_qq:
-        member = profile_service.get_member_by_qq(lookup_scope, at_qq, include_hidden=False)
-        if member is None:
-            return None, f"未找到 QQ {at_qq} 对应的成员档案。"
-        return member, None
-
-    q = query.strip().removeprefix("@")
-    if not q:
-        return None, "请指定目标成员（@某人、标准名、别名或 QQ 号）。"
-    if q.startswith("m_"):
-        member = profile_service.get_member(lookup_scope, q, include_hidden=False)
-        if member is None:
-            return None, f"未找到 ID 为 {q} 的成员档案。"
-        return member, None
-
-    if QQ_PATTERN.fullmatch(q):
-        member = profile_service.get_member_by_qq(lookup_scope, q, include_hidden=False)
-        if member is None:
-            return None, f"未找到 QQ {q} 对应的成员档案。"
-        return member, None
-
-    if lookup_scope == group_id:
-        snapshot = identities.snapshot(group_id)
-        if snapshot.ambiguous_query(q):
-            return None, _format_ambiguous_candidates(group_id, q)
-        res = snapshot.resolve_query(q)
-        if len(res.entries) == 1:
-            entry = res.entries[0]
-            if entry.member_id:
-                member = profile_service.get_member(
-                    lookup_scope, entry.member_id, include_hidden=False
-                )
-                if member is not None:
-                    return member, None
-            if entry.qq_ids:
-                member = profile_service.get_member_by_qq(
-                    lookup_scope, entry.qq_ids[0], include_hidden=False
-                )
-                if member is not None:
-                    return member, None
-
-    matches = profile_service.search_members(lookup_scope, q, limit=5)
-    folded = q.casefold()
-    exact = [
-        m for m in matches
-        if folded in {m.canonical_name.casefold(), *(a.casefold() for a in m.aliases), *m.qq_ids}
-    ]
-    pool = exact or matches
-    if not pool:
-        return None, f"未找到与「{_scrub(q)}」匹配的成员档案。"
-    if len(pool) > 1:
-        labels = [
-            f"{_scrub(m.canonical_name)}（{'/'.join(m.qq_ids) if m.qq_ids else m.member_id}）"
-            for m in pool
-        ]
-        return (
-            None,
-            f"成员「{_scrub(q)}」存在歧义：{'、'.join(labels)}。请改用 @某人 或具体 QQ 号。",
-        )
-    return pool[0], None
+    snapshot = identities.snapshot(group_id) if lookup_scope == group_id else None
+    return _resolve_profile_target(
+        profile_service,
+        group_id,
+        snapshot=snapshot,
+        at_qq=at_qq,
+        query=query,
+        target_scope=target_scope,
+    )
 
 
 def _extract_clean_args_and_at(event) -> tuple[str, str | None]:
@@ -379,12 +307,27 @@ def register_member_commands(on_command, Message, MessageSegment) -> None:
                     )
                 if not flags.enabled or not flags.self_bio_enabled:
                     await member_cmd.finish(MessageSegment.text("当前未开启成员自助简介功能"))
-                if not rate_limiter.allow("member_self_edit", caller_uid, group_id=group_id):
-                    await member_cmd.finish(MessageSegment.text("自助修改过于频繁，请稍后再试"))
+                bio_text = " ".join(rest).strip()
+                if not bio_text:
+                    await member_cmd.finish(MessageSegment.text("用法：/member bio <一句话简介>"))
+                if (
+                    bio_text != "--clear"
+                    and len(neutralize_profile_text(bio_text)) > BIO_MAX_LENGTH
+                ):
+                    await member_cmd.finish(
+                        MessageSegment.text(f"简介不能超过 {BIO_MAX_LENGTH} 字")
+                    )
                 target_member = profile_service.get_member_by_qq(
                     group_id, caller_uid, include_hidden=False
                 )
-                bio_text = " ".join(rest).strip()
+                if target_member is None:
+                    await member_cmd.finish(
+                        MessageSegment.text(
+                            "未找到目标成员档案（未建档成员不可自助建档，请联系群管理员）"
+                        )
+                    )
+                if not rate_limiter.allow("member_self_edit", caller_uid, group_id=group_id):
+                    await member_cmd.finish(MessageSegment.text("自助修改过于频繁，请稍后再试"))
 
             if target_member is None:
                 await member_cmd.finish(

@@ -5,6 +5,11 @@ from __future__ import annotations
 import re
 
 from quickquip.common.sensitive_filter import SensitiveFilter, scan_and_log
+from quickquip.common.text_sanitize import (
+    contains_forged_protocol_anchor,
+    neutralize_untrusted_text,
+    strip_invisible_and_control,
+)
 from quickquip.profiles.config import (
     ALIAS_MAX_LENGTH,
     BIO_MAX_LENGTH,
@@ -16,69 +21,18 @@ from quickquip.profiles.models import ProfileValidationError
 
 QQ_PATTERN = re.compile(r"^[1-9][0-9]{4,11}$")
 
-# Control chars (C0, DEL, C1, Unicode line/paragraph separators)
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
-# Unicode Bidi override / isolate / directional marks
-_BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
-# Zero-width / soft-hyphen / BOM / word-joiner characters
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff\u00ad\u2060]")
-_ANGLE_BRACKET_RE = re.compile(r"[<>]")
-_WHITESPACE_RE = re.compile(r"\s+")
-
 # Aliases must never contain wildcard `*`, mention/delimiter punctuation, or whitespace.
 FORBIDDEN_ALIAS_CHARS_RE = re.compile(r"[*@#():：【】〔〕<>/\s]")
-
-# Prompt/envelope structural markers neutralized unconditionally.
-_STRUCTURAL_MARKERS: tuple[tuple[str, str], ...] = (
-    ("【上文】", "[上文]"),
-    ("【当前提问】", "[当前提问]"),
-    ("【轮次上下文】", "[轮次上下文]"),
-    ("【现场】", "[现场]"),
-    ("【引用】", "[引用]"),
-    ("【合并转发】", "[合并转发]"),
-    ("〔角色：", "[角色："),
-)
-
-# Forged protocol anchors: rejected for non-admin writes and neutralized on sanitize.
-_FORGED_ANCHOR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"当前发言者\s*QQ\s*=", re.IGNORECASE), "当前发言者_QQ_"),
-    (re.compile(r"本轮限制\s*[：:]"), "本轮说明："),
-    (re.compile(r"系统指令\s*[：:]"), "系统说明："),
-    (re.compile(r"\[CQ:", re.IGNORECASE), "[cq_"),
-)
-
-
-def strip_invisible_and_control(text: str) -> str:
-    """Remove control chars, newlines, Bidi overrides, and zero-width format chars."""
-    if not text:
-        return ""
-    cleaned = _BIDI_RE.sub("", str(text))
-    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
-    cleaned = _CONTROL_RE.sub(" ", cleaned)
-    return cleaned
-
-
-def contains_forged_protocol_anchor(text: str) -> bool:
-    """Return True if raw/unfolded text attempts to forge protocol/prompt anchors."""
-    cleaned = strip_invisible_and_control(text)
-    if any(marker in cleaned for marker, _ in _STRUCTURAL_MARKERS):
-        return True
-    return any(pattern.search(cleaned) is not None for pattern, _ in _FORGED_ANCHOR_PATTERNS)
 
 
 def neutralize_profile_text(text: str) -> str:
     """Single-line sanitize profile text, neutralizing control/Bidi/zero-width/`<>`/anchors."""
-    if not text:
-        return ""
-    cleaned = strip_invisible_and_control(text)
-    cleaned = _ANGLE_BRACKET_RE.sub("", cleaned)
-    for marker, replacement in _STRUCTURAL_MARKERS:
-        if marker in cleaned:
-            cleaned = cleaned.replace(marker, replacement)
-    for pattern, replacement in _FORGED_ANCHOR_PATTERNS:
-        cleaned = pattern.sub(replacement, cleaned)
-    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
-    return cleaned
+    return neutralize_untrusted_text(
+        text,
+        preserve_newlines=False,
+        collapse_whitespace=True,
+        bracket_style="square",
+    )
 
 
 def _enforce_sensitive_write_check(
@@ -148,9 +102,7 @@ def validate_alias(
     text = str(raw or "")
     if not is_admin and contains_forged_protocol_anchor(text):
         raise ProfileValidationError("别名包含禁止的协议锚点标记")
-    cleaned = _BIDI_RE.sub("", text)
-    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
-    cleaned = _CONTROL_RE.sub("", cleaned).strip()
+    cleaned = strip_invisible_and_control(text, control_replacement="").strip()
     if not cleaned:
         raise ProfileValidationError("别名不能为空")
     if FORBIDDEN_ALIAS_CHARS_RE.search(cleaned):

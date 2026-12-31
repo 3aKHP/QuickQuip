@@ -25,6 +25,7 @@ from quickquip.llm.archivist_tools import (
     build_archivist_user_prompt,
     is_pure_lookup_instruction,
     redact_member_profile_arguments,
+    summarize_archivist_receipt,
 )
 from quickquip.llm.config import (
     LLMConfig,
@@ -462,6 +463,71 @@ def test_member_profile_update_fast_path_gates(tmp_path: Path):
         )
         assert isinstance(r2, LLMToolOutput) and r2.is_error and "最多执行 1 次" in r2.content
         mock_run.assert_awaited_once()
+
+
+def test_member_profile_update_partial_status_explicit_and_never_completed_fallback(
+    tmp_path: Path,
+):
+    # Direct receipt formatter verification
+    empty_partial = summarize_archivist_receipt("", status="partial", error_code="budget_exceeded")
+    assert "[部分完成 | budget_exceeded]" in empty_partial
+    assert "未落盘" in empty_partial
+    assert "请勿向用户确认已全部保存" in empty_partial
+    assert "档案员已完成处理" not in empty_partial
+
+    nonempty_partial = summarize_archivist_receipt(
+        "已更新简介\n第二条事实未及写入",
+        status="partial",
+        error_code="budget_exceeded",
+    )
+    assert nonempty_partial.startswith("[部分完成 | budget_exceeded]")
+    assert "请勿向用户确认已全部保存" in nonempty_partial
+    assert "已更新简介" in nonempty_partial
+
+    assert summarize_archivist_receipt("", status="completed") == "档案员已完成处理。"
+
+    # End-to-end via _tool_member_profile when SubAgentRunner returns status="partial"
+    profile_svc = _make_profile_service(tmp_path)
+    llm_svc = _make_bare_llm_service(tmp_path, profile_svc)
+
+    def _ctx() -> ToolExecutionContext:
+        return ToolExecutionContext(
+            group_id="1001",
+            user_id="10001",
+            sender_name="管理员",
+            sender_role="GROUP_ADMIN",
+            provider_id="p1",
+            model="gpt-test",
+            chat_type="group",
+            trigger_kind=TriggerKind.GROUP_DIRECT,
+            trusted_qqs=frozenset({"10001"}),
+            message_id="m_partial",
+        )
+
+    for partial_text in ("", "已更新张三简介为后端，但其余事实未完成。"):
+        with patch.object(
+            llm_svc.subagent_runner,
+            "run",
+            new_callable=AsyncMock,
+            return_value=SubAgentResult(
+                "archivist",
+                "partial",
+                error_code="budget_exceeded",
+                text=partial_text,
+            ),
+        ):
+            out = asyncio.run(
+                llm_svc._tool_member_profile(
+                    {"action": "update", "instruction": "把张三的简介更新为后端并补充爱好"},
+                    _ctx(),
+                )
+            )
+        assert isinstance(out, str)
+        assert "[部分完成 | budget_exceeded]" in out
+        assert "请勿向用户确认已全部保存" in out
+        assert "档案员已完成处理" not in out
+        if partial_text:
+            assert "已更新张三简介为后端" in out
 
 
 # ── 4. ArchivistToolset 5 tools, role pruning, trusted_qqs, conflicts, recall ─

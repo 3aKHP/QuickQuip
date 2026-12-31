@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-import re
 from typing import TYPE_CHECKING, Any
 
 from quickquip.chat.festival import get_festival_persona_appendix
+from quickquip.common.text_sanitize import neutralize_untrusted_text
 from quickquip.llm.persona_compiler import compile_persona_v3, is_persona_v3
 from quickquip.llm.tools import (
     LLMConversationMessage,
@@ -171,43 +171,13 @@ def collect_recent_image_urls(
     return list(reversed(collected[-max_recent_images:]))
 
 
-_STRUCTURAL_MARKERS = (
-    ("【上文】", "〖上文〗"),
-    ("【现场】", "〖现场〗"),
-    ("【当前提问】", "〖当前提问〗"),
-    ("【轮次上下文】", "〖轮次上下文〗"),
-    ("【内部触发说明】", "〖内部触发说明〗"),
-    ("【引用】", "〖引用〗"),
-    ("【合并转发】", "〖合并转发〗"),
-    ("〔角色：", "〖角色："),
-)
-
-_ENVELOPE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
-_MULTILINE_CONTROL_RE = re.compile(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]")
-_ENVELOPE_BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
-_ENVELOPE_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff\u00ad\u2060]")
-_ENVELOPE_ANGLE_RE = re.compile(r"[<>]")
-_ENVELOPE_FORGED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"当前发言者\s*QQ\s*=", re.IGNORECASE), "当前发言者_QQ_"),
-    (re.compile(r"本轮限制\s*[：:]"), "本轮说明："),
-    (re.compile(r"系统指令\s*[：:]"), "系统说明："),
-    (re.compile(r"\[CQ:", re.IGNORECASE), "[cq_"),
-)
-
-
-def _strip_invisible_for_envelope(value: str, *, preserve_newlines: bool = False) -> str:
-    cleaned = _ENVELOPE_BIDI_RE.sub("", str(value or ""))
-    cleaned = _ENVELOPE_ZERO_WIDTH_RE.sub("", cleaned)
-    ctrl_re = _MULTILINE_CONTROL_RE if preserve_newlines else _ENVELOPE_CONTROL_RE
-    cleaned = ctrl_re.sub(" ", cleaned)
-    return cleaned
-
-
 def _sanitize_display_name(value: str) -> str:
-    cleaned = _strip_invisible_for_envelope(value, preserve_newlines=False)
-    cleaned = _ENVELOPE_ANGLE_RE.sub("", cleaned)
-    cleaned = _neutralize_structural_markers(cleaned)
-    collapsed = " ".join(cleaned.split())
+    collapsed = neutralize_untrusted_text(
+        value,
+        preserve_newlines=False,
+        collapse_whitespace=True,
+        bracket_style="lenticular",
+    )
     return (
         collapsed.replace("【", "〖")
         .replace("】", "〗")
@@ -217,14 +187,12 @@ def _sanitize_display_name(value: str) -> str:
 
 
 def _neutralize_structural_markers(text: str) -> str:
-    out = _strip_invisible_for_envelope(text, preserve_newlines=True)
-    out = _ENVELOPE_ANGLE_RE.sub("", out)
-    for marker, safe in _STRUCTURAL_MARKERS:
-        if marker in out:
-            out = out.replace(marker, safe)
-    for pattern, safe in _ENVELOPE_FORGED_PATTERNS:
-        out = pattern.sub(safe, out)
-    return out
+    return neutralize_untrusted_text(
+        text,
+        preserve_newlines=True,
+        collapse_whitespace=False,
+        bracket_style="lenticular",
+    )
 
 
 def _truncate_card_summary(text: str, max_chars: int) -> str:
