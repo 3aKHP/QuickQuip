@@ -66,18 +66,6 @@ _TOOL_CAP_NOTICE = "工具调用额度已用尽，请基于已取得的资料直
 _OUTPUT_LIMIT_REASONS = frozenset({"length", "max_tokens", "MAX_TOKENS"})
 
 
-def _shared_forbidden_tools() -> frozenset[str]:
-    from quickquip.llm.capability_pack import SUBAGENT_FORBIDDEN_TOOLS
-
-    return BASE_SUBAGENT_FORBIDDEN_TOOLS | SUBAGENT_FORBIDDEN_TOOLS
-
-
-def _private_request_fields() -> frozenset[str]:
-    from quickquip.llm.capability_pack import _PRIVATE_REQUEST_FIELDS
-
-    return PRIVATE_REQUEST_FIELDS | _PRIVATE_REQUEST_FIELDS
-
-
 @dataclass(frozen=True, slots=True)
 class ResolvedSubAgentRoute:
     """Validated provider, model, retry policy and reasoning effort for a SubAgent run."""
@@ -270,11 +258,10 @@ def resolve_subagent_route(
         base_delay=effective_base_delay,
         jitter=resolved.retry_jitter,
     )
-    private_fields = _private_request_fields()
     clean_extra_body = {
         key: value
         for key, value in resolved.extra_body.items()
-        if key not in private_fields
+        if key not in PRIVATE_REQUEST_FIELDS
     }
     clean_provider = replace(
         resolved,
@@ -421,7 +408,7 @@ def _build_private_registry(
     budget: SubAgentBudget,
     state: _RunState,
 ) -> ToolRegistry:
-    forbidden = spec.effective_forbidden_tools(_shared_forbidden_tools())
+    forbidden = spec.effective_forbidden_tools(BASE_SUBAGENT_FORBIDDEN_TOOLS)
     private_registry = ToolRegistry()
     if source_registry is None:
         return private_registry

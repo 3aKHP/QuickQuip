@@ -400,3 +400,87 @@ def test_pack_cache_roundtrip_and_removal(workspace, project):
     edit(path, lambda p: p.pop("responses_capability_pack_cache"))
     workspace.pack()
     assert "responses_capability_pack_cache" not in service.read()["document"]["providers"][0]
+
+
+def test_subagents_role_nullable_overrides_roundtrip_and_three_way_merge(workspace, project):
+    root, service = project
+    draft = service.read()
+    draft["document"]["settings"]["subagents"]["roles"] = {
+        "archivist": {
+            "enabled": True,
+            "provider_id": "alpha",
+            "model": "first",
+            "reasoning_effort": "",
+            "timeout_seconds": 15,
+            "max_model_calls": None,
+            "max_tool_calls": 5,
+            "max_input_tokens": None,
+            "max_total_tokens": None,
+        },
+    }
+    service.replace(draft["document"], draft["revision"])
+
+    # render_tree -> read_tree & qqconf unpack -> refresh must produce zero phantom diff
+    workspace.unpack()
+    subagents_toml = workspace.storage.directory / "db/llm/settings/subagents.toml"
+    parsed_role = decode(parse(subagents_toml.read_bytes(), subagents_toml.name))["roles"][
+        "archivist"
+    ]
+    assert "max_model_calls" not in parsed_role
+    assert "max_input_tokens" not in parsed_role
+    assert "max_total_tokens" not in parsed_role
+
+    reloaded_role = read_tree(workspace.storage.directory).snapshot["document"]["settings"][
+        "subagents"
+    ]["roles"]["archivist"]
+    assert reloaded_role == content.read(root)["document"]["settings"]["subagents"]["roles"][
+        "archivist"
+    ]
+    assert reloaded_role["max_model_calls"] is None
+    assert reloaded_role["max_input_tokens"] is None
+    assert reloaded_role["max_total_tokens"] is None
+
+    preview = workspace.refresh()
+    assert preview["conflicts"] == []
+    assert preview["workspace_changes"] == []
+    assert preview["source_changes"] == []
+    assert workspace.pack()["phase"] == "unchanged"
+
+    # Web Admin updates a previously-None field: pack and unpack must not see false conflicts
+    current = service.read()
+    current["document"]["settings"]["subagents"]["roles"]["archivist"]["max_model_calls"] = 6
+    service.replace(current["document"], current["revision"])
+
+    after_source_edit = workspace.refresh()
+    assert after_source_edit["conflicts"] == []
+    assert after_source_edit["workspace_changes"] == []
+    assert any(
+        "subagents.roles.archivist.max_model_calls" in row.get("field", "")
+        for row in after_source_edit["source_changes"]
+    )
+    workspace.unpack()
+    assert (
+        read_tree(workspace.storage.directory).snapshot["document"]["settings"]["subagents"][
+            "roles"
+        ]["archivist"]["max_model_calls"]
+        == 6
+    )
+
+    # Independent concurrent edits (Web Admin sets max_input_tokens; workspace sets max_tool_calls)
+    edit(subagents_toml, lambda s: s["roles"]["archivist"].update(max_tool_calls=8))
+    current = service.read()
+    current["document"]["settings"]["subagents"]["roles"]["archivist"]["max_input_tokens"] = 16000
+    service.replace(current["document"], current["revision"])
+
+    merge_preview = workspace.refresh()
+    assert merge_preview["conflicts"] == []
+    workspace.pack()
+
+    merged_role = service.read()["document"]["settings"]["subagents"]["roles"]["archivist"]
+    assert merged_role["max_model_calls"] == 6
+    assert merged_role["max_tool_calls"] == 8
+    assert merged_role["max_input_tokens"] == 16000
+    assert merged_role["max_total_tokens"] is None
+    assert workspace.refresh()["conflicts"] == []
+    assert workspace.refresh()["workspace_changes"] == []
+    assert workspace.refresh()["source_changes"] == []

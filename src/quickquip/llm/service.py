@@ -134,7 +134,12 @@ from quickquip.llm.reply_chain import (
     resolve_empty_reply_placeholder,
 )
 from quickquip.llm.reply_types import ChatTurnRequest, ReplyFence, ReplyResult
-from quickquip.llm.session import SessionIdentity, SessionInvalidated, SessionStoreError
+from quickquip.llm.session import (
+    ParentCancelled,
+    SessionIdentity,
+    SessionInvalidated,
+    SessionStoreError,
+)
 from quickquip.llm.service_parts.constants import (
     MAX_MEMORY_RETRIEVAL_ITEMS as MAX_MEMORY_RETRIEVAL_ITEMS,
     DEFAULT_ENABLED_TOOLS as DEFAULT_ENABLED_TOOLS,  # noqa: F401 — re-exported via plugins/llm_runtime
@@ -260,8 +265,7 @@ class LLMService(
         self.sticker_service = None
         self._sticker_recall_checker = None
         self._sticker_collect_rate_limiter = None
-        # v1.18 成员档案服务占位（待 PR 3 绑定）与薄型 SubAgent 运行器
-        self._profile_service = None
+        # v1.18 薄型 SubAgent 运行器
         self.subagent_runner = SubAgentRunner()
         self._init_mcp_lifecycle()
         self._session_presets: dict[str, str] = {}
@@ -1215,7 +1219,7 @@ class LLMService(
             return reply_result(
                 "", llm_used=budget.model_calls > 0, cancelled_reason=_PASSIVE_BUDGET_REASON,
             )
-        except SessionInvalidated:
+        except (SessionInvalidated, ParentCancelled):
             return reply_result("", llm_used=False, cancelled_reason="session_invalidated")
         except SessionStoreError:
             logger.exception("chat session storage failed scope=%s", scope_key)
@@ -1709,7 +1713,7 @@ class LLMService(
         def check_error_session() -> None:
             try:
                 check_session()
-            except (SessionInvalidated, SessionStoreError):
+            except (SessionInvalidated, ParentCancelled, SessionStoreError):
                 if recorder is not None:
                     recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
                 raise
@@ -1882,7 +1886,7 @@ class LLMService(
                 self.recent_message_buffer.note_moderation_cutoff(
                     scope_key, provider.id, stripped_cutoff_ts,
                 )
-        except (SessionInvalidated, SessionStoreError):
+        except (SessionInvalidated, ParentCancelled, SessionStoreError):
             if recorder is not None:
                 recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
             raise
@@ -2013,7 +2017,7 @@ class LLMService(
                 recorder_rows_written=recorder is not None,
                 presentation=prepared_reply.presentation,
             )
-        except (SessionInvalidated, SessionStoreError):
+        except (SessionInvalidated, ParentCancelled, SessionStoreError):
             if recorder is not None:
                 recorder.close(LoopStatus.INTERRUPTED, "session_invalidated")
             raise
@@ -2195,7 +2199,6 @@ def _degraded_llm_service(error: Exception) -> LLMService:
     service.sticker_service = None
     service._sticker_recall_checker = None
     service._sticker_collect_rate_limiter = None
-    service._profile_service = None
     service.subagent_runner = SubAgentRunner()
     service._init_mcp_lifecycle()
     service._configuration_gate = asyncio.Lock()

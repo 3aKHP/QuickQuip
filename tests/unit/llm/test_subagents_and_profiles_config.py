@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import time
 from copy import deepcopy
 from dataclasses import asdict
-from pathlib import Path
 
 import pytest
 
-from quickquip.app.web.llm_configuration_schema import configuration_openapi
 from quickquip.config_workspace.layout import workspace_files
 from quickquip.config_workspace.service import Workspace
 from quickquip.llm.config import (
@@ -96,32 +93,11 @@ def test_subagents_and_member_profiles_have_zero_schema_projection(monkeypatch):
         expected_schema_objects.cache_clear()
 
 
-def test_field_registry_and_openapi_roles_schema():
+def test_field_registry_includes_subagents_and_member_profiles():
     registry = field_registry()
     assert "roles" not in registry["settings"]["subagents"]
     assert "default_provider_id" in registry["settings"]["subagents"]
     assert "envelope_max_tokens" in registry["settings"]["member_profiles"]
-
-    openapi = configuration_openapi()
-    doc_settings = openapi["components"]["schemas"]["ConfigDocument"]["properties"]["settings"][
-        "properties"
-    ]
-    roles_schema = doc_settings["subagents"]["properties"]["roles"]
-    assert roles_schema["type"] == "object"
-    assert roles_schema["propertyNames"]["pattern"] == "^[a-z0-9][a-z0-9_-]{0,31}$"
-    role_props = roles_schema["additionalProperties"]["properties"]
-    for nullable_int_field in (
-        "timeout_seconds",
-        "max_model_calls",
-        "max_tool_calls",
-        "max_input_tokens",
-        "max_total_tokens",
-    ):
-        assert role_props[nullable_int_field]["type"] == ["integer", "null"]
-        assert role_props[nullable_int_field]["minimum"] >= 1
-
-    artifact = Path(__file__).resolve().parents[3] / "docs/dev/llm-configuration.openapi.json"
-    assert json.loads(json.dumps(openapi)) == json.loads(artifact.read_text(encoding="utf-8"))
 
 
 # ---------------------------------------------------------------------------

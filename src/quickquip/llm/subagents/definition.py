@@ -1,8 +1,10 @@
 """Core type definitions and built-in specifications for standardized SubAgents.
 
-This module intentionally depends only on the Python standard library so that
-lower-level modules (such as ``tool_registry`` and ``history_investigation``)
-can share cancellation exceptions and specification types without import cycles.
+This module intentionally depends only on the Python standard library and the
+equally lightweight ``quickquip.llm.session`` module (to reuse and re-export
+``ParentCancelled``). Lower-level modules such as ``tool_registry`` and
+``history_investigation`` import ``ParentCancelled`` directly from
+``quickquip.llm.session`` without introducing import cycles.
 """
 
 from __future__ import annotations

@@ -169,6 +169,67 @@ async def test_tool_registry_execute_still_wraps_ordinary_errors():
     assert "bad input" in result.content
 
 
+@pytest.mark.asyncio
+async def test_parent_cancelled_from_tool_cancels_generate_reply_silently(
+    llm_service, patch_provider_builder,
+):
+    from quickquip.llm.agent_records import LoopStatus
+
+    class Client:
+        async def complete(self, request):
+            return LLMResponse(
+                text="",
+                model=request.model,
+                tool_calls=[
+                    LLMToolCall(
+                        id="call-parent-cancel",
+                        name="cancel_parent_tool",
+                        arguments_json="{}",
+                    ),
+                ],
+            )
+
+    executed = False
+
+    async def cancel_tool(arguments, context):
+        nonlocal executed
+        executed = True
+        raise ParentCancelled("parent session cancelled during tool")
+
+    llm_service.tool_registry.register(_dummy_spec("cancel_parent_tool"), cancel_tool)
+    llm_service.config = replace(
+        llm_service.config,
+        runtime=replace(llm_service.config.runtime, tool_calling_enabled=True),
+        tools=replace(
+            llm_service.config.tools,
+            enabled=["cancel_parent_tool"],
+            enabled_mode="replace",
+        ),
+    )
+    patch_provider_builder(lambda _provider: Client())
+
+    result = await llm_service.generate_reply(
+        group_id=1001,
+        user_id="2002",
+        sender_name="tester",
+        prompt="run cancel probe",
+        message_id="msg-parent-cancel-1",
+        recent_messages=[],
+    )
+
+    assert executed is True
+    assert result["reply"] == ""
+    assert "LLM 调用异常" not in result["reply"]
+    assert result["llm_used"] is False
+    assert result["cancelled_reason"] == "session_invalidated"
+
+    with llm_service.store._connect() as conn:
+        loop_row = conn.execute("SELECT status, terminal_reason FROM agent_loops").fetchone()
+    assert loop_row is not None
+    assert loop_row["status"] == LoopStatus.INTERRUPTED.value
+    assert loop_row["terminal_reason"] == "session_invalidated"
+
+
 # ---------------------------------------------------------------------------
 # Route & budget resolution
 # ---------------------------------------------------------------------------
@@ -698,7 +759,6 @@ async def test_parent_watchdog_cancels_in_flight_subagent():
 async def test_runner_shutdown_drains_tasks_and_degraded_service_safe():
     degraded = _degraded_llm_service(RuntimeError("boot failed"))
     assert hasattr(degraded, "subagent_runner")
-    assert degraded._profile_service is None
 
     config = _make_config()
     entered = asyncio.Event()
@@ -877,24 +937,44 @@ def test_subagents_package_dependency_boundaries():
     from pathlib import Path
 
     pkg_dir = Path(__file__).resolve().parents[3] / "src/quickquip/llm/subagents"
-    py_files = sorted(p.name for p in pkg_dir.glob("*.py"))
-    assert py_files == ["__init__.py", "definition.py", "runner.py"]
+    py_files = sorted(pkg_dir.rglob("*.py"))
+    assert py_files, "expected Python modules in quickquip.llm.subagents"
 
     forbidden_prefixes = (
+        "nonebot",
+        "fastapi",
+        "quickquip.app",
+        "quickquip.adapters",
+        "quickquip.llm.capability_pack",
         "quickquip.llm.service",
         "quickquip.llm.service_parts",
         "quickquip.llm.archivist_tools",
         "quickquip.profiles",
     )
-    for filename in py_files:
-        tree = ast.parse((pkg_dir / filename).read_text(encoding="utf-8"))
+    for path in py_files:
+        rel_name = path.relative_to(pkg_dir).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     assert not alias.name.startswith(forbidden_prefixes), (
-                        f"{filename} imports forbidden module {alias.name}"
+                        f"{rel_name} imports forbidden module {alias.name}"
                     )
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert not node.module.startswith(forbidden_prefixes), (
-                    f"{filename} imports from forbidden module {node.module}"
+                    f"{rel_name} imports from forbidden module {node.module}"
                 )
+
+    # Guard that definition.py remains a superset of capability_pack's guard sets
+    # without introducing a runtime import from quickquip.llm.subagents.
+    from quickquip.llm.capability_pack import (
+        SUBAGENT_FORBIDDEN_TOOLS,
+        _PRIVATE_REQUEST_FIELDS,
+    )
+    from quickquip.llm.subagents.definition import (
+        BASE_SUBAGENT_FORBIDDEN_TOOLS,
+        PRIVATE_REQUEST_FIELDS,
+    )
+
+    assert BASE_SUBAGENT_FORBIDDEN_TOOLS >= SUBAGENT_FORBIDDEN_TOOLS
+    assert PRIVATE_REQUEST_FIELDS >= _PRIVATE_REQUEST_FIELDS
