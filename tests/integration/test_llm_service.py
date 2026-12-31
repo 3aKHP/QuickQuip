@@ -95,7 +95,7 @@ async def test_generate_reply_populates_system_prompt_and_tools(
     # Tools registered
     tool_names = {t.name for t in req.tools}
     expected = {
-        "get_identity",
+        "member_profile",
         "list_memories",
         "search_web",
         "search_recent_messages",
@@ -293,9 +293,9 @@ async def test_tool_call_loop_runs_identity_tool(wired_service, patch_provider_b
     assert len(stub.requests) == 2
     round2 = stub.requests[-1]
     assert round2.messages[-2].role == "assistant"
-    assert round2.messages[-2].tool_calls[0].name == "get_identity"
+    assert round2.messages[-2].tool_calls[0].name == "member_profile"
     assert round2.messages[-1].role == "tool"
-    assert round2.messages[-1].tool_name == "get_identity"
+    assert round2.messages[-1].tool_name == "member_profile"
     assert "镜子" in round2.messages[-1].content
 
 
@@ -312,16 +312,16 @@ async def test_gemini_tool_loop_carries_signed_replay_parts(wired_service, patch
                     model=request.model,
                     tool_calls=[LLMToolCall(
                         id="call_identity_1",
-                        name="get_identity",
-                        arguments_json='{"query":"哈基镜"}',
+                        name="member_profile",
+                        arguments_json='{"action":"lookup","query":"哈基镜"}',
                     )],
                     thinking_blocks=[{
                         "type": "gemini_part",
                         "part": {
                             "functionCall": {
                                 "id": "call_identity_1",
-                                "name": "get_identity",
-                                "args": {"query": "哈基镜"},
+                                "name": "member_profile",
+                                "args": {"action": "lookup", "query": "哈基镜"},
                             },
                             "thoughtSignature": "opaque-signature",
                         },
@@ -363,8 +363,8 @@ async def test_gemini_tool_loop_rejects_truncated_function_call_batch(
                 tool_calls=[
                     LLMToolCall(
                         id=f"call_{index}",
-                        name="get_identity",
-                        arguments_json='{"query":"哈基镜"}',
+                        name="member_profile",
+                        arguments_json='{"action":"lookup","query":"哈基镜"}',
                     )
                     for index in range(4)
                 ],
@@ -406,8 +406,8 @@ async def test_gemini_tool_loop_reject_notice_appended_to_existing_text(
                 tool_calls=[
                     LLMToolCall(
                         id=f"call_{index}",
-                        name="get_identity",
-                        arguments_json='{"query":"哈基镜"}',
+                        name="member_profile",
+                        arguments_json='{"action":"lookup","query":"哈基镜"}',
                     )
                     for index in range(4)
                 ],
@@ -451,8 +451,8 @@ _RESPONSES_TOOL_ROUND_BODY = {
             "type": "function_call",
             "id": "fc_1",
             "call_id": "call_identity_1",
-            "name": "get_identity",
-            "arguments": '{"query":"哈基镜"}',
+            "name": "member_profile",
+            "arguments": '{"action":"lookup","query":"哈基镜"}',
         },
     ],
     "usage": {"input_tokens": 120, "output_tokens": 66},
@@ -546,8 +546,8 @@ async def test_responses_tool_loop_two_tool_rounds_accumulate_native_items(
                 "type": "function_call",
                 "id": "fc_2",
                 "call_id": "call_identity_2",
-                "name": "get_identity",
-                "arguments": '{"query":"4s"}',
+                "name": "member_profile",
+                "arguments": '{"action":"lookup","query":"4s"}',
             },
         ],
         "usage": {"input_tokens": 220, "output_tokens": 60},
@@ -604,8 +604,8 @@ async def test_responses_tool_loop_rejects_truncated_batch(
                 tool_calls=[
                     LLMToolCall(
                         id=f"call_{index}",
-                        name="get_identity",
-                        arguments_json='{"query":"哈基镜"}',
+                        name="member_profile",
+                        arguments_json='{"action":"lookup","query":"哈基镜"}',
                     )
                     for index in range(4)
                 ],
@@ -2062,7 +2062,7 @@ async def test_responses_cross_turn_owner_switch_degrades_history(
     calls = [item for item in third if item.get("type") == "function_call"]
     outputs = [item for item in third if item.get("type") == "function_call_output"]
     assert len(calls) == 1 and len(outputs) == 1
-    assert calls[0]["name"] == "get_identity"
+    assert calls[0]["name"] == "member_profile"
     assert calls[0]["call_id"] == outputs[0]["call_id"]
     assert "镜子" in outputs[0]["output"]
 

@@ -54,7 +54,11 @@ async def test_cancellation_closes_loop_preserves_facts_and_allows_next_request(
         return LLMResponse(
             text=text, model=request.model, finish_reason="tool_calls",
             tool_calls=[
-                LLMToolCall(id=f"call-{i}", name="get_identity", arguments_json='{"query":"2002"}')
+                LLMToolCall(
+                    id=f"call-{i}",
+                    name="member_profile",
+                    arguments_json='{"action":"lookup","query":"2002"}',
+                )
                 for i in range(2)
             ],
         )
@@ -65,10 +69,10 @@ async def test_cancellation_closes_loop_preserves_facts_and_allows_next_request(
     async def execute(arguments, context):
         if stage == "tool" and execute_mock.await_count == 2:
             await wait_for_cancellation()
-        return await llm_service._tool_get_identity(arguments, context)
+        return await llm_service._tool_member_profile(arguments, context)
 
     execute_mock = AsyncMock(side_effect=execute)
-    spec = llm_service.tool_registry.get_specs(["get_identity"])[0]
+    spec = llm_service.tool_registry.get_specs(["member_profile"])[0]
     llm_service.tool_registry.register(spec, execute_mock)
     sink = CollectingSink()
 
@@ -212,15 +216,15 @@ async def test_tool_round_cap_and_intermediate_delivery(
         return LLMResponse(
             text="我再看一下。", model=request.model, finish_reason="tool_calls",
             tool_calls=[LLMToolCall(
-                id=f"call-{client.complete.await_count}", name="get_identity",
-                arguments_json='{"query":"2002"}',
+                id=f"call-{client.complete.await_count}", name="member_profile",
+                arguments_json='{"action":"lookup","query":"2002"}',
             )],
         )
 
     client.complete.side_effect = complete
     patch_provider_builder(lambda provider: client)
     execute = AsyncMock(return_value="已查询")
-    spec = llm_service.tool_registry.get_specs(["get_identity"])[0]
+    spec = llm_service.tool_registry.get_specs(["member_profile"])[0]
     llm_service.tool_registry.register(spec, execute)
     sink = CollectingSink()
 
@@ -267,8 +271,17 @@ async def test_passive_deadline_converges_inflight_audit(
     async def complete(request):
         return LLMResponse(
             text=text, model=request.model,
-            tool_calls=[LLMToolCall(id="running-tool", name="get_identity",
-                                    arguments_json='{"query":"2002"}')] if stage == "tool" else [],
+            tool_calls=(
+                [
+                    LLMToolCall(
+                        id="running-tool",
+                        name="member_profile",
+                        arguments_json='{"action":"lookup","query":"2002"}',
+                    )
+                ]
+                if stage == "tool"
+                else []
+            ),
         )
 
     async def execute(arguments, context):
@@ -281,7 +294,7 @@ async def test_passive_deadline_converges_inflight_audit(
 
     client.complete.side_effect = complete
     patch_provider_builder(lambda provider: client)
-    spec = llm_service.tool_registry.get_specs(["get_identity"])[0]
+    spec = llm_service.tool_registry.get_specs(["member_profile"])[0]
     llm_service.tool_registry.register(spec, execute)
     result = await asyncio.wait_for(
         _reply(llm_service, trigger_kind=TriggerKind.GROUP_PASSIVE, delivery_sink=deliver),

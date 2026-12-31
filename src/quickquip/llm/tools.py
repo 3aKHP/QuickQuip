@@ -111,6 +111,9 @@ class ToolExecutionContext:
     media_sources: dict[str, Any] = field(default_factory=dict)
     outbound_stickers: list[Any] = field(default_factory=list)
     sticker_inspects_used: int = 0
+    # 成员档案（Member Profiles）当轮运行态：单轮最多触发 1 次 Archivist 写入 + Ring-1 可信 QQ。
+    archivist_update_used: bool = False
+    trusted_qqs: frozenset[str] = field(default_factory=frozenset)
     is_non_vision: bool = False
     trigger_kind: object | None = None
     parent_cancel_check: Callable[[], None] | None = None

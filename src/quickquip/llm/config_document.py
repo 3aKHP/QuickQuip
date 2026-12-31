@@ -135,25 +135,49 @@ RETIRED_TOOL_FIELDS = (
     "discovery_search_limit", "discovery_max_loaded_tools", "always_loaded",
 )
 RETIRED_TOOL_NAMES = ("tool_search", "tool_list")
+RENAMED_TOOL_NAMES: dict[str, str] = {"get_identity": "member_profile"}
 
 
 class DocumentUpgradeChange(TypedDict):
     kind: Literal[
         "converted", "unknown_provider_dropped", "ambiguous_dropped", "superseded_dropped",
         "unmatched_dropped", "duplicate_dropped", "retired_field_dropped", "retired_tool_dropped",
-        "empty_replace_lifted_to_append",
+        "tool_renamed", "empty_replace_lifted_to_append",
     ]
     field_path: str
     model: NotRequired[str]
     provider_id: NotRequired[str]
     target_model: NotRequired[str]
     tool: NotRequired[str]
+    target_tool: NotRequired[str]
     candidates: NotRequired[list[str]]
 
 
 TOOL_UPGRADE_KINDS = frozenset({
-    "retired_field_dropped", "retired_tool_dropped", "empty_replace_lifted_to_append",
+    "retired_field_dropped", "retired_tool_dropped", "tool_renamed",
+    "empty_replace_lifted_to_append",
 })
+
+
+def _remap_renamed_tools(enabled: list[Any]) -> tuple[list[Any], list[tuple[str, str]]]:
+    remapped: list[Any] = []
+    seen: set[str] = set()
+    renames: list[tuple[str, str]] = []
+    for item in enabled:
+        if isinstance(item, str) and item in RENAMED_TOOL_NAMES:
+            target = RENAMED_TOOL_NAMES[item]
+            renames.append((item, target))
+            if target not in seen:
+                seen.add(target)
+                remapped.append(target)
+            continue
+        if isinstance(item, str):
+            if item not in seen:
+                seen.add(item)
+                remapped.append(item)
+        else:
+            remapped.append(item)
+    return remapped, renames
 
 
 def upgrade_document(document: Any) -> tuple[Any, list[DocumentUpgradeChange]]:
@@ -182,11 +206,18 @@ def upgrade_document(document: Any) -> tuple[Any, list[DocumentUpgradeChange]]:
                     "field_path": "settings.tools.enabled_mode",
                 })
             if isinstance(enabled, list):
-                tools["enabled"] = [name for name in enabled if name not in RETIRED_TOOL_NAMES]
+                filtered = [name for name in enabled if name not in RETIRED_TOOL_NAMES]
                 changes.extend(
                     {"kind": "retired_tool_dropped", "field_path": "settings.tools.enabled",
                      "tool": name}
                     for name in enabled if name in RETIRED_TOOL_NAMES
+                )
+                remapped, renames = _remap_renamed_tools(filtered)
+                tools["enabled"] = remapped
+                changes.extend(
+                    {"kind": "tool_renamed", "field_path": "settings.tools.enabled",
+                     "tool": old_name, "target_tool": new_name}
+                    for old_name, new_name in renames
                 )
             for key, value in asdict(c.ToolsConfig()).items():
                 tools.setdefault(key, value)
@@ -1203,6 +1234,12 @@ def validate_document(
         reject("settings.tools.pinned_packs", "固定到主面的能力包须存在且不能重复")
     if set(output["settings"]["tools"]["enabled"]) & set(RETIRED_TOOL_NAMES):
         reject("settings.tools.enabled", "工具列表包含已退役的工具")
+    for old_name, new_name in RENAMED_TOOL_NAMES.items():
+        if old_name in output["settings"]["tools"]["enabled"]:
+            reject(
+                "settings.tools.enabled",
+                f"工具 {old_name} 已更名为 {new_name}，请改用 {new_name}",
+            )
     if capabilities["provider_id"]:
         _reference(
             {key: capabilities[key] for key in ("provider_id", "model")},
@@ -1492,6 +1529,19 @@ def sanitize_legacy_published_document(
     the operator updates and republishes the configuration.
     """
     working_document = deepcopy(document)
+    if isinstance(working_document, dict):
+        tools_section = (working_document.get("settings") or {}).get("tools")
+        if isinstance(tools_section, dict) and isinstance(tools_section.get("enabled"), list):
+            remapped, renames = _remap_renamed_tools(tools_section["enabled"])
+            if renames:
+                tools_section["enabled"] = remapped
+                for old_name, new_name in renames:
+                    logger.warning(
+                        "已发布配置中的工具 %s 已更名为 %s，已自动重映射去重启动；"
+                        "请更新配置并重新发布",
+                        old_name,
+                        new_name,
+                    )
     mcp_servers = (
         working_document.get("settings", {}).get("mcp", {}).get("servers")
         if isinstance(working_document, dict)

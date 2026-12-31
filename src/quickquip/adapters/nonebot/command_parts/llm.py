@@ -264,6 +264,36 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
                 "auto on|off|reset|public on|off|reset]"
             )
 
+        if tokens[:1] == ["profiles"]:
+            from quickquip.adapters.nonebot.command_parts.member import format_profiles_status
+            from quickquip.app.message_pipeline import profile_service
+
+            sub_tokens = [tok.lower() for tok in tokens[1:]]
+            if not sub_tokens or sub_tokens == ["status"]:
+                await llm_cmd.finish(format_profiles_status(svc, chat_id, chat_type=chat_type))
+
+            if chat_type != "group":
+                await llm_cmd.finish("私聊仅支持只读全局成员身份，群成员档案开关仅在群聊可用。")
+            if not _allow_scope_management(event):
+                await llm_cmd.finish("仅管理员可执行此操作")
+
+            scope_key = svc.build_chat_scope_key(chat_id, chat_type)
+            if sub_tokens[0] in {"on", "off", "reset"} and len(sub_tokens) == 1:
+                val = None if sub_tokens[0] == "reset" else (sub_tokens[0] == "on")
+                profile_service.set_group_flags(scope_key, enabled=val)
+                await llm_cmd.finish(format_profiles_status(svc, chat_id, chat_type=chat_type))
+
+            if sub_tokens[0] == "write":
+                if len(sub_tokens) != 2 or sub_tokens[1] not in {"on", "off", "reset"}:
+                    await llm_cmd.finish("用法：/llm profiles write on|off|reset")
+                val = None if sub_tokens[1] == "reset" else (sub_tokens[1] == "on")
+                profile_service.set_group_flags(scope_key, archivist_write_enabled=val)
+                await llm_cmd.finish(format_profiles_status(svc, chat_id, chat_type=chat_type))
+
+            await llm_cmd.finish(
+                "用法：/llm profiles [status|on|off|reset|write on|off|reset]"
+            )
+
         if tokens[:1] == ["effort"]:
             # 查询无门槛；变更走内联管理门（probe 先例），早于下方的总闸门。
             action = tokens[1].lower() if len(tokens) >= 2 else "status"
@@ -494,6 +524,7 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
             "memory status|memory on|memory off|"
             "history status|history on|off|reset|"
             "stickers [status|on|off|reset|auto on|off|reset|public on|off|reset]|"
+            "profiles [status|on|off|reset|write on|off|reset]|"
             "auto_memory on|off|reset|status|"
             "effort <档>|effort default|effort clear|effort status|"
             "delivery intermediate|final|all <on|off|reset>|delivery status|"

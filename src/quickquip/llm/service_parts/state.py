@@ -585,6 +585,9 @@ class StateMixin:
         deleted = self.store.clear_chat_session(scope_key)
         self._clear_session_caches(scope_key, evictions)
         self._clear_recall_tombstones_for_scope(scope_key)
+        runner = getattr(self, "subagent_runner", None)
+        if runner is not None:
+            runner.cancel_for_scope(scope_key)
         return deleted
 
     def _bump_scope_generation(self, scope_key: str, mutation: str) -> None:

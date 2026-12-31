@@ -287,7 +287,7 @@ LLM 对话默认仅在三类显式入口触发：
 
 - **统一发言者标签**：历史、现场和当前提问统一渲染为 `身份（QQ 号）：内容`；未建档的发言者渲染为“当前显示名 + QQ 号 + 未登记”，认人提示引导模型优先称呼名字、仅在重名消歧时参考 QQ 号。
 - **入站艾特解析**：消息进入管线时，顶层、引用及合并转发内的艾特段按群合并身份索引渲染为 `@标准身份`。遇到未登记 QQ 时，消息顶层艾特通过带 TTL 的 `get_group_member_info` 群名片缓存降级为 `@当前群名片`（查询失败再回退为 `@QQ号`）；引用与转发子消息内的未登记艾特不额外发起远程名片预取，仅在消息段自带昵称或命中顶层已缓存名片时使用名字，否则直接保留 `@QQ号`。
-- **被艾特成员档案注入**：当本轮输入或窗口文本（含结构化艾特段与历史文本中的 `@QQ号`）提及了某位已登记群成员，且该成员尚未在当前可见窗口内发言时，系统将其“标准身份 + 别名 + 档案备注”注入当轮信封的艾特档案段（最多 5 条），避免模型对被提及但未出场的老群友一无所知。
+- **在场与提及成员档案卡（L0／L1／L2）**：当轮信封 `participants` 段展示当前在场成员单行卡（附防复读提示，仅在群名片与标准名不同时补充显示名，未建档成员标注“未建档”，超出 `envelope_max_participants` 上限时提示按需调用 `member_profile` 查询）；`mentions` 段覆盖结构化 `@QQ` 提及以及当前提问、引用、合并转发与近期窗口正文中的标准名／别名最长字面匹配（含未绑定 QQ 的 0-QQ 成员，忽略单字、纯数字与含通配符的别名，已出场成员不重复列出，最多 5 条）。所有档案展示字段仅取 `active` 状态（排除撤回标记的 `stale` 事实），经共享净化与敏感词脱敏后渲染；成员卡支持 `L0`（完整简介＋活跃事实摘要）→ `L1`（精简身份卡，省略简介与事实）→ `L2`（纯名单，群级关闭成员档案时默认落至 `L2`）三级预算降级。
 - **出站艾特还原与冷却护栏**：回复发送前（`_llm_reply.py`），文本中的 `@QQ号`（带右边界校验防止误切长数字）会还原为真实 OneBot `at` 段；开启群级开关 `llm_at_mention`（默认开启）时，同时启用“@名字”还原通道——按群身份快照中的标准身份、别名和已观察群名片做最长匹配，存在重名歧义、指向机器人自身或未登记的名字一律保留为纯文本（且结构上禁止生成 `@全体成员`）。两条通道合计每条回复最多发出 **3 个**真实艾特，超出部分保留为纯文本；“@名字”通道额外对同一“群 × 目标 QQ”施加 `mention_cooldown_seconds` 冷却（默认 600 秒，`0` 关闭），仅在拿到可信发送回执 `message_id` 后记账，发送失败不扣减名额。
 - **群聊并发与交付**：每群默认允许 3 轮并发（可通过 `settings.runtime.group_max_concurrency` 调整），私聊保持单轮串行。同一群成员的主动请求先进入成员队列，排至队首后再竞争群并发名额；主动请求优先于定时任务和被动唤醒。被动唤醒每群最多同时运行 1 轮，排队时受耐心上限（60 秒）与 75 秒总时限约束；同成员的新主动请求会取消其在途被动轮，当群并发上限为 1 时任意成员的主动请求均可取消在途被动轮。
 - **发送边界与回执**：同一会话串行交付每个 Turn 的分段消息与最终单条回复，发送回执按该 Turn 写入的助手行 ID 回填。切换模型、人格或清空会话后，尚在排队的请求按新设置重新装配，已失效的旧轮次立即停止派发剩余正文。
@@ -309,7 +309,7 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 - `style_profiles` 与 `pricing`：共享风格字典，以及按 `(provider_id, model)` 精确匹配的模型单价表。
 - `routes`：`daily_summary`、`daily_briefing`、`weekly_report`、`monthly_report` 四类周期任务的有序模型级联列表（支持 `{provider_id, model}` 与 `"@default"`）。
 - `settings.runtime` / `triggers` / `auto_search` / `quick_judge` / `image_preprocessing`：全局聊天开关、上下文纪元与预算默认值、群并发上限、触发前缀、自动搜索引导、轻量判定模型与前置识图模型。
-- `settings.tools` / `capability_packs` / `group_history` / `skills` / `mcp`：工具白名单和主面预算、只读能力包委派配置、群聊历史查询默认开关与历史调查执行器参数、Skill 资源限额以及外部 MCP 服务定义。
+- `settings.tools` / `capability_packs` / `group_history` / `stickers` / `subagents` / `member_profiles` / `skills` / `mcp`：工具白名单和主面预算、只读能力包委派配置、群聊历史查询默认开关与历史调查执行器参数、表情包子系统参数、SubAgent 运行时与角色覆盖预算、成员档案全局与信封参数、Skill 资源限额以及外部 MCP 服务定义。
 - `settings.daily_summary` / `daily_briefing` / `weekly_report` / `monthly_report`：四类报告的定时 Cron、最少消息门槛与篇幅提示。
 
 完整字段定义与默认值见[管理员配置参考](../admin/configuration.md)，管理端 HTTP 契约见 [LLM 配置后端接口](llm-configuration-api.md)。人格 TOML（`config/personas/`）与多模态生成配置（`config/generation.toml`）独立于 `config.db` 按各自文件生命周期管理。
@@ -318,7 +318,8 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 
 开启全局工具总开关 `settings.runtime.tool_calling_enabled`（默认关闭）后，运行时按作用域与功能门控组装当前会话的已启用工具集合：
 
-- **默认启用与显式 opt-in 内置工具**：默认主面集合包含身份查询 `get_identity`、长期记忆四工具（`list_memories`／`read_memory`／`write_memory`／`delete_memory`）、近期缓冲检索 `search_recent_messages`、运行时状态查询 `get_llm_status`、Skill 四工具，以及按路由条件开放的 `search_web`；群统计 `get_group_stats`、规则开关查询 `get_rule_status`、运行时健康自检 `get_health_status`、`draw_svg` 与定时消息管理 `manage_scheduled_messages` 均为显式 opt-in 工具，需在 `settings.tools.enabled` 白名单中显式列入后才开放（其中 `get_group_stats`、`get_rule_status`、`query_group_quotes` 与 `manage_scheduled_messages` 在私聊不可用）。
+- **默认启用与显式 opt-in 内置工具**：默认主面集合包含成员档案双轨工具 `member_profile`、长期记忆四工具（`list_memories`／`read_memory`／`write_memory`／`delete_memory`）、近期缓冲检索 `search_recent_messages`、运行时状态查询 `get_llm_status`、Skill 四工具，以及按路由条件开放的 `search_web`；群统计 `get_group_stats`、规则开关查询 `get_rule_status`、运行时健康自检 `get_health_status`、`draw_svg` 与定时消息管理 `manage_scheduled_messages` 均为显式 opt-in 工具，需在 `settings.tools.enabled` 白名单中显式列入后才开放（其中 `get_group_stats`、`get_rule_status`、`query_group_quotes` 与 `manage_scheduled_messages` 在私聊不可用）。配置交换文档（Format 3）在升级历史版本或清洗既有已发布快照时，自动将旧名 `get_identity` 重映射并去重为 `member_profile`，新写入包含 `get_identity` 时直接拒绝。
+- **成员档案双轨工具（`member_profile`）与 Archivist SubAgent**：由 `service_parts/profile_tools.py` 与 `archivist_tools.py` 实现，注册为 `bounded` 保留策略并对落库参数执行敏感词脱敏与长度截断。`action="lookup"` 走零模型调用的本地直读通道（群聊查询群融合视图，私聊只读全局视图，过滤 `stale` 条目）；`action="update"` 仅限群聊主动触发，依次经过群聊校验、禁止被动／定时触发、成员档案与自动写入双开关、SubAgent／`archivist` 角色开关、单轮 1 次写入上限、说明长度与防误查校验、`target_qq` 双环可信白名单核验及 `member_profile_write` 限流桶后，同步委派 `SubAgentRunner` 运行隔离的 `Archivist` SubAgent（私有工具集按发言者角色动态裁剪，写锁内复核消息撤回并在触及输出或工具预算上限时显式返回 `[部分完成 | budget_exceeded]` 提示）。
 - **同群只读语录工具（`query_group_quotes`）**：群聊默认启用并进入主面候选，私聊自动屏蔽。支持按本群语录编号 `seq` 精确读取，或按正文／提及关键词 `keyword` 与发言人 `speaker`（支持 QQ 号、群名片、标准身份与别名，重名歧义时返回候选提示）分页检索，不传筛选条件时按最新收藏倒序浏览。工具受单次返回 `1200` 估算 token、单次工具循环累计 `3600` 估算 token 双重上限约束；注册为 `ephemeral` 临时结果保留策略，且通过 `redact_quote_arguments` 脱敏落库参数（仅记录查询模式与分页整数，不把搜索词或成员名写入执行记录表）。
 - **群聊历史查询三工具**：当群聊有效开启历史查询（群级 `/llm history on|off|reset` 三态设置优先覆盖全局 `settings.group_history.enabled`，私聊恒关闭）时，额外开放 `search_group_history`、`read_group_history` 与专用子代理工具 `investigate_group_history`，三者同样采用 `ephemeral` 结果保留与参数脱敏策略。搜索续页沿用初次搜索的覆盖统计和快照，按时间与归档行 ID 定位下一页；配置项见[群聊历史查询配置](../admin/configuration.md#settingsgroup_history--群聊历史查询)。
 
@@ -482,7 +483,7 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 
 ### 预算参数与历史收缩
 
-单次请求的输入总预算按“渠道／模型显式覆盖 → 已知模型上下文窗口减去输出预留推导 → 全局运行默认值”三级回退确定。首轮组装超限时，依次卸除表情包候选段（`stickers`）、卸除自动召回记忆、卸除 Persona v3 少样本对话示例、将纪元窗口强制推进至热水位 `L_hot`；若锚点已无法继续前移，则收紧历史工具回放预算或缩短普通历史后重装一次，仍超限则拒绝发起请求并提示用户清空上下文。工具循环中途续轮超限时直接终止当轮循环。
+单次请求的输入总预算按“渠道／模型显式覆盖 → 已知模型上下文窗口减去输出预留推导 → 全局运行默认值”三级回退确定。首轮组装超限时，依次卸除表情包候选段（`stickers`）、将信封成员卡由 `L0` 降级为 `L1`、卸除自动召回记忆（`memories`）、卸除 Persona v3 少样本对话示例（`dialogue_examples`）、将成员卡由 `L1` 降级为 `L2`、再将纪元窗口强制推进至热水位 `L_hot`；若锚点已无法继续前移，则收紧历史工具回放预算或缩短普通历史后重装一次，仍超限则拒绝发起请求并提示用户清空上下文。工具循环中途续轮超限时直接终止当轮循环。
 
 历史工具回放预算从总输入预算中扣除纪元可见文本窗口、`system_prompt` 与工具 Schema 预留以及当前活跃 Loop 预留后得出（受 `agent_replay_loop_tokens` 推导下限保护，也可由渠道／模型参数显式指定）。当窗口内历史工具投影超出该预算时，系统按 `epoch_hot_target_tokens / epoch_cap_tokens` 比例截取最新完整 Loop 后缀；若最新单个 Loop 自身即超出上限，则按确定性精简阶梯逐级剥离大载荷并冻结结果。
 
@@ -502,7 +503,7 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 | 调整目标 | 维护位置 |
 |---|---|
 | 角色设定、三段式声腔与角色百科 | `config/personas/*.toml`、`persona_compiler.py` 及渠道／模型风格参数 |
-| 群成员认人与出站艾特还原 | `llm_about/identities.yaml`、`llm/identity.py` 与 `_llm_reply.py` |
+| 群成员档案、认人与出站艾特还原 | `profiles/`、`service_parts/profile_tools.py`、`llm/identity.py` 与 `_llm_reply.py` |
 | 昵称别名与群内黑话释义 | `llm_about/vocab.yaml` 与 `llm/vocab.py` |
 | 主面工具可见范围和代际 | `settings.tools`、`service_parts/tools.py`、`surface_plan.py` 与 `epoch.py` |
 | 长期记忆、群历史与群语录检索 | `service_parts/memory_tools.py`、`history_tools.py`、`quote_tools.py` 及对应存储层 |

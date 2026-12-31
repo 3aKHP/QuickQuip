@@ -12,6 +12,7 @@ from quickquip.adapters.nonebot.command_parts.games import register_games_comman
 from quickquip.adapters.nonebot.command_parts.history import register_history_commands
 from quickquip.adapters.nonebot.command_parts.llm import register_llm_commands
 from quickquip.adapters.nonebot.command_parts.media import register_media_commands
+from quickquip.adapters.nonebot.command_parts.member import register_member_commands
 from quickquip.adapters.nonebot.command_parts.memory import register_memory_commands
 from quickquip.adapters.nonebot.command_parts.niuniu import register_niuniu_commands
 from quickquip.adapters.nonebot.command_parts.pin import register_pin_commands
@@ -30,6 +31,7 @@ def register_commands(on_command, Message, MessageSegment) -> None:
     register_sts_commands(on_command, Message, MessageSegment)
     register_skills_commands(on_command, Message, MessageSegment)
     register_llm_commands(on_command, Message, MessageSegment)
+    register_member_commands(on_command, Message, MessageSegment)
     register_stickers_commands(on_command, Message, MessageSegment)
     register_media_commands(on_command, Message, MessageSegment)
     register_tieba_commands(on_command, Message, MessageSegment)

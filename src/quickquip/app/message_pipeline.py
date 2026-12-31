@@ -180,7 +180,7 @@ profile_store = _LazyStoreProxy(
 )
 
 
-class _AppStickerRecallChecker:
+class _AppRecallChecker:
     """群聊联合 LLMService 内存墓碑与 ChatArchive.is_recalled；私聊查内存墓碑。"""
 
     def is_recalled(self, scope_key: str, message_id: str) -> bool:
@@ -199,6 +199,9 @@ class _AppStickerRecallChecker:
             except Exception:
                 pass
         return False
+
+
+_AppStickerRecallChecker = _AppRecallChecker
 
 
 class _AppObservedQQChecker:
@@ -226,11 +229,12 @@ class _AppObservedQQChecker:
         return False
 
 
-sticker_recall_checker = _AppStickerRecallChecker()
+sticker_recall_checker = _AppRecallChecker()
+profile_recall_checker = sticker_recall_checker
 profile_observed_qq_checker = _AppObservedQQChecker()
 profile_service = ProfileService(
     profile_store,
-    recall_checker=sticker_recall_checker,
+    recall_checker=profile_recall_checker,
     observed_qq_checker=profile_observed_qq_checker,
     global_admins_provider=get_global_admin_qqs,
 )
@@ -325,6 +329,13 @@ def _ensure_llm_bindings() -> None:
         recall_checker=sticker_recall_checker,
         collect_rate_limiter=lambda scope_key, uid: rate_limiter.check_and_allow(
             "sticker_collect", uid, group_id=scope_key
+        ),
+    )
+    svc.bind_profiles(
+        profile_service,
+        recall_checker=profile_recall_checker,
+        write_rate_limiter=lambda scope_key, uid: rate_limiter.check_and_allow(
+            "member_profile_write", uid, group_id=scope_key
         ),
     )
     _llm_bindings_done = True

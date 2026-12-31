@@ -68,6 +68,11 @@ AI 在对话中检索资料作答时，会自动隐藏冗长的参考来源长�
 | `/llm providers`、`/llm models [provider]` | 列出模型来源与模型（provider 即 AI 服务来源，如 Gemini、OpenAI） |
 | `/llm personas` | 列出可用人格 |
 | `/llm memory status` | 记忆注入与长期记忆概况 |
+| `/llm profiles [status]` | 查看本群成员档案总开关、自动写入（Archivist）与本人自助简介开关状态 |
+| `/member`、`/member me` | 查看自己在本群的成员档案（标准名、QQ 绑定、别名、简介与活跃个人事实） |
+| `/member info <@某人\|名字\|别名\|QQ>` | 查看指定群友的成员档案；存在重名或歧义时列出候选供改用 `@某人` 或 QQ 号 |
+| `/member list [页码]` | 分页浏览本群已登记成员档案列表 |
+| `/member bio <一句话简介>` | 已建档普通成员自助更新自己的简介（最多 80 字，受 `member_self_edit` 频率限制；未建档成员不可自助建档） |
 | `/llm history status` | 查看本群群聊历史查询是否开启（详细玩法见[会话工具与群聊历史](llm-tool-discovery.md#5-群聊历史查询)） |
 | `/llm stickers [status]` | 查看本群表情包总开关、旁路自动采集、公共池继承与库内统计 |
 | `/stickers [list [页码]]` | 分页浏览本群已启用表情包列表 |
@@ -146,7 +151,7 @@ AI 在对话中检索资料作答时，会自动隐藏冗长的参考来源长�
 
 ### 人物志
 
-`/profile [short|middle|long|full] @某人` 用 AI 给群友写人物志，模式词放在命令任意位置均可（如 `/profile @某人 long`）。`short` 生成简短锐评，`middle` 是默认篇幅，`long` 使用更多发言样本，`full` 尽量读取该群已记录的全部发言。长文优先以合并转发形式发送，合并转发不可用时自动转为单张长图发送。需要本群 AI 可用，仅限群聊。
+`/profile [short|middle|long|full] <@某人|名字|别名|QQ>` 用 AI 给群友写人物志，模式词放在命令任意位置均可（如 `/profile @某人 long`、`/profile short 周总`）。支持直接 `@某人`、输入标准名、别名或 QQ 号：若命中多号成员，会自动汇总其全部已绑定 QQ 的发言统计、聊天样本与长期记忆，并在本群开启成员档案时将活跃公开档案作为背景参考；若名字存在歧义会列出候选，未绑定 QQ 的成员会提示暂无发言记录。`short` 生成简短锐评，`middle` 是默认篇幅，`long` 使用更多发言样本，`full` 尽量读取该群已记录的全部发言。长文优先以合并转发形式发送，合并转发不可用时自动转为单张长图发送。需要本群 AI 可用，仅限群聊。
 
 ---
 
@@ -165,6 +170,8 @@ AI 在对话中检索资料作答时，会自动隐藏冗长的参考来源长�
 | `/llm trigger prefix_mode on / off` | 开关前缀触发 |
 | `/llm trigger at on / off` | 开关艾特触发（仅群聊有此命令） |
 | `/llm memory on / off` | 开关记忆注入 |
+| `/llm profiles on / off / reset` | 开启、关闭本群成员档案，或恢复跟随全局默认 |
+| `/llm profiles write on / off / reset` | 开启、关闭本群成员档案自动写入（Archivist），或恢复跟随全局默认 |
 | `/llm history on / off / reset` | 开启、关闭本群历史消息查询，或恢复跟随全局默认（开启后 AI 可按需只读搜索本群过往聊天记录） |
 | `/llm stickers on / off / reset` | 开启、关闭本群表情包能力，或恢复跟随全局默认 |
 | `/llm stickers auto on / off / reset` | 开启、关闭本群旁路自动采集表情包，或恢复跟随全局默认（仅群聊可用） |
@@ -180,6 +187,20 @@ AI 在对话中检索资料作答时，会自动隐藏冗长的参考来源长�
 | `/llm mcp reload` | 拉取 MCP 镜像并重连，完成后返回连接状态 |
 
 私聊中除群聊专属命令外，会话级改动类子命令任何人可用；全局管理类命令（`/llm reload`、`/llm probe`、`/llm mcp reload`、`/llm health verbose`、`/reload_rules`、`/reload_personas`）在私聊中须具备 `config/admins.toml` 登记的[全局管理员](../admin/global-admins.md)身份，详见[私聊指令速查](private-commands.md)。
+
+### 成员档案管理
+
+群管理员与群主可维护本群成员档案覆盖；全局管理员在命令末尾追加 `--global` 可直接修改全局基础档案。锁定等级与目标权限下界会阻止低权限角色改写高权限锁定字段或高权限目标（如群主与特殊账号）。
+
+| 命令 | 说明 |
+|------|------|
+| `/member name <@\|目标> <标准名> [--global]` | 修改成员标准名；目标为尚未建档的 `@QQ` 或 QQ 号时直接新建档案 |
+| `/member alias add \| del <@\|目标> <别名> [--global]` | 为成员新增或移除别名（别名禁止含 `*`、空白及分隔符） |
+| `/member bio <@\|目标> <简介\|--clear> [--global]` | 修改或清空指定成员的简介 |
+| `/member fact add <@\|目标> <内容> [--global]` | 为成员新增一条稳定个人事实 |
+| `/member fact del <@\|目标> <事实ID> [--global]` | 删除指定编号的个人事实 |
+| `/member lock <@\|目标> [3\|4\|5] [--global]` / `/member unlock <@\|目标> [--global]` | 锁定或解锁成员档案（3=群管、4=群主、5=全局管理员；省略等级默认按当前操作者级别锁定） |
+| `/member reset <@\|目标>` | 重置成员在本群的全部覆写，恢复继承全局档案（仅群级可用） |
 
 ### 记忆管理
 

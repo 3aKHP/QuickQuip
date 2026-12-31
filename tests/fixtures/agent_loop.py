@@ -56,8 +56,8 @@ def five_turn_tool_calls() -> list[list[LLMToolCall]]:
         batch = [
             LLMToolCall(
                 id=f"call_{turn_index}_{offset}",
-                name="get_identity",
-                arguments_json=f'{{"query":"{query}"}}',
+                name="member_profile",
+                arguments_json=f'{{"action":"lookup","query":"{query}"}}',
             )
             for offset, query in enumerate(queries)
         ]

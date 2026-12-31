@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from quickquip.app.message_pipeline import (
     _ensure_llm_bindings,
     get_llm_service,
+    profile_service,
     record_group_recall,
     sticker_curator,
 )
@@ -28,7 +30,8 @@ def register_recall_handlers(on_notice):
         if not message_id:
             return
 
-        if notice_type == "group_recall":
+        is_group = notice_type == "group_recall"
+        if is_group:
             group_id = event.group_id
             scope_key = str(group_id)
             record_group_recall(group_id, message_id)
@@ -47,7 +50,37 @@ def register_recall_handlers(on_notice):
                 message_id,
             )
 
+        # Phase 1: synchronously record recall tombstone and cancel in-flight SubAgents (Archivist).
         svc.delete_message_from_context(scope_key, message_id)
-        sticker_curator.notify_recall(scope_key, message_id)
+        try:
+            runner = getattr(svc, "subagent_runner", None)
+            if runner is not None:
+                runner.cancel_for_message(scope_key, message_id)
+        except Exception:
+            logger.exception(
+                "subagent_runner.cancel_for_message failed scope=%s message_id=%s",
+                scope_key,
+                message_id,
+            )
+
+        # Phase 2: notify downstream curators/stores with strict exception isolation.
+        try:
+            sticker_curator.notify_recall(scope_key, message_id)
+        except Exception:
+            logger.exception(
+                "sticker_curator.notify_recall failed scope=%s message_id=%s",
+                scope_key,
+                message_id,
+            )
+
+        if is_group:
+            try:
+                await asyncio.to_thread(profile_service.notify_recall, scope_key, message_id)
+            except Exception:
+                logger.exception(
+                    "profile_service.notify_recall failed scope=%s message_id=%s",
+                    scope_key,
+                    message_id,
+                )
 
     return recall_matcher

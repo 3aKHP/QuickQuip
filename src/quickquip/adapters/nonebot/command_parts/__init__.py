@@ -2,6 +2,7 @@ from .games import register_games_commands
 from .history import register_history_commands
 from .llm import register_llm_commands
 from .media import register_media_commands
+from .member import register_member_commands
 from .memory import register_memory_commands
 from .niuniu import register_niuniu_commands
 from .rules import register_rules_commands
@@ -16,6 +17,7 @@ __all__ = [
     "register_history_commands",
     "register_llm_commands",
     "register_media_commands",
+    "register_member_commands",
     "register_memory_commands",
     "register_niuniu_commands",
     "register_rules_commands",

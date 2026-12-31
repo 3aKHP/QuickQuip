@@ -48,7 +48,8 @@ enabled = false
 #   pity_step          - （可选）保底步进：p_eff = probability × (1 + 连哑数 × pity_step)，默认 0
 #
 # 系统内置桶（timezone_wake、timezone_sleep、sts_card_le、repeat_follow_read、
-# repeat_trim_last、llm_chat、sticker_collect 等）已有默认配额；覆写时须将 global_limit 和 user_limit 写全。
+# repeat_trim_last、llm_chat、sticker_collect、member_profile_write、member_self_edit 等）
+# 已有默认配额；覆写时须将 global_limit 和 user_limit 写全。
 
 [rate_limit_rules]
 # group_meme = {global_limit = 6, user_limit = 3, probability = 0.8}

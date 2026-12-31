@@ -20,7 +20,7 @@ QuickQuip 内置的 MCP 客户端负责发现外部 MCP 服务暴露的工具，
 
 项目按能力边界选择工具接入方式：
 
-1. 访问机器人本地存储与状态的能力（如 `get_identity`、长期记忆、群历史查询、`query_group_quotes` 等）采用内置本地工具实现。
+1. 访问机器人本地存储与状态的能力（如 `member_profile`、长期记忆、群历史查询、`query_group_quotes` 等）采用内置本地工具实现。
 2. 默认网页检索工具 `search_web` 对接项目内 SearXNG（或按渠道配置切换为模型原生搜索）。
 3. Tavily 检索能力通过 MCP 侧接入（`tavily_search` / `tavily_crawl` / `tavily_research`）。
 4. GitHub、arXiv、PRTS Wiki 等外部知识与平台接口按需作为 MCP 服务接入。

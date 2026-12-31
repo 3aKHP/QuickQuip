@@ -442,7 +442,7 @@ async def test_apply_replace_revokes_direct_mcp_while_parent_waits(archive_servi
         await asyncio.wait_for(paused.wait(), 5)
         draft = config_service.read()
         draft["document"]["settings"]["tools"].update(
-            enabled_mode="replace", enabled=["get_identity"],
+            enabled_mode="replace", enabled=["member_profile"],
         )
         saved = config_service.replace(draft["document"], draft["revision"])
         task = config_service.apply(saved["revision"], "revoke-direct")

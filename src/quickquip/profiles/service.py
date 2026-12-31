@@ -1237,10 +1237,13 @@ class ProfileService:
         *,
         actor: ProfileActor,
         expected_version: int | None = None,
+        guarded_message_ids: Iterable[str] = (),
+        before_commit_check: Callable[[], None] | None = None,
     ) -> MemberFactRecord:
         norm_scope = normalize_scope_key(scope_key)
+        guard = self._build_recall_guard(norm_scope, guarded_message_ids, before_commit_check)
         now = time.time()
-        with self.store.write_tx() as conn:
+        with self.store.write_tx(before_commit_check=guard) as conn:
             eff_list = query_effective_members(
                 conn, norm_scope, member_id=member_id, include_hidden=True
             )
@@ -1275,6 +1278,14 @@ class ProfileService:
                 fact_owner_user_id=existing.owner_user_id,
             )
             if norm_scope != GLOBAL_SCOPE_KEY and existing.scope_key == GLOBAL_SCOPE_KEY:
+                if expected_version is not None and existing.version != expected_version:
+                    raise ProfileConflictError(
+                        f"事实条目版本冲突（期望 v{expected_version}，"
+                        f"实际 v{existing.version}）",
+                        code="version_conflict",
+                        expected_version=expected_version,
+                        actual_version=existing.version,
+                    )
                 # Group tombstone for a global fact
                 rec = ProfileStore.upsert_fact_tx(
                     conn,
@@ -1390,13 +1401,16 @@ class ProfileService:
         member_id: str,
         *,
         actor: ProfileActor,
+        guarded_message_ids: Iterable[str] = (),
+        before_commit_check: Callable[[], None] | None = None,
     ) -> EffectiveMember:
         """Remove all group-scoped overrides/tombstones/bindings for a global member in a group."""
         norm_scope = normalize_scope_key(scope_key)
         if norm_scope == GLOBAL_SCOPE_KEY:
             raise ProfileValidationError("仅群级作用域支持重置覆写")
+        guard = self._build_recall_guard(norm_scope, guarded_message_ids, before_commit_check)
         now = time.time()
-        with self.store.write_tx() as conn:
+        with self.store.write_tx(before_commit_check=guard) as conn:
             eff_list = query_effective_members(
                 conn, norm_scope, member_id=member_id, include_hidden=True
             )

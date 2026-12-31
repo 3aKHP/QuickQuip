@@ -68,25 +68,11 @@ class ToolMixin(McpLifecycleMixin):
     # MCP tool names are read via the public ``mcp_tool_names`` accessor —
     # ToolMixin inherits McpLifecycleMixin (which owns the ``_mcp_*`` state)
     # so that narrow interface is available on any host, minimal fakes included.
-    # ScopeMixin, DrawSvgToolMixin and ScheduleMessagesToolMixin must precede
-    # ToolMixin in the LLMService base list.
+    # ScopeMixin, ProfileToolMixin, DrawSvgToolMixin and ScheduleMessagesToolMixin
+    # must precede ToolMixin (or sit alongside it) in the LLMService base list.
     def _register_builtin_tools(self) -> None:
-        self.tool_registry.register(
-            LLMToolSpec(
-                name="get_identity",
-                description="按标准名、别名或 QQ 号查询当前群资料库中的人物身份信息。",
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string"},
-                    },
-                    "required": ["query"],
-                },
-            ),
-            self._tool_get_identity,
-            category="identity",
-            keywords=["身份", "人物", "群友", "别名", "qq"],
-        )
+        # member_profile 独立成 ProfileToolMixin（tools.py 已超长度预警线）
+        self.register_profile_tools()
         from quickquip.llm.service_parts.memory_tools import register_memory_tools
         register_memory_tools(self.tool_registry, lambda: self.store,
                               lambda chat_id, chat_type: self.get_chat_settings(chat_id, chat_type),
@@ -648,24 +634,6 @@ class ToolMixin(McpLifecycleMixin):
         await self.reload_mcp(background=background)
         return self.config
 
-    async def _tool_get_identity(
-        self, arguments: dict[str, object], context: ToolExecutionContext
-    ) -> str:
-        query = str(arguments.get("query", "")).strip()
-        matches = self._resolve_identities(str(context.group_id)).search(query, limit=5)
-        if not matches:
-            return f"未找到与“{query}”匹配的身份信息。"
-
-        lines = [f"身份查询：{query}"]
-        for entry in matches:
-            lines.append(f"- 标准身份：{entry.canonical_name}")
-            lines.append(f"  QQ：{'、'.join(entry.qq_ids)}")
-            if entry.aliases:
-                lines.append(f"  别名：{'、'.join(entry.aliases)}")
-            if entry.note:
-                lines.append(f"  备注：{entry.note}")
-        return "\n".join(lines)
-
     async def _tool_search_web(
         self, arguments: dict[str, object], context: ToolExecutionContext
     ) -> str | LLMToolOutput:
@@ -829,11 +797,18 @@ class ToolMixin(McpLifecycleMixin):
 def builtin_surface_registry(config: LLMConfig):
     """Use the runtime declarations for local configuration preflight."""
     from quickquip.llm.service_parts.draw_svg import DrawSvgToolMixin
+    from quickquip.llm.service_parts.profile_tools import ProfileToolMixin
     from quickquip.llm.service_parts.quote_tools import QuoteToolMixin
     from quickquip.llm.service_parts.schedule_messages_tool import ScheduleMessagesToolMixin
     from quickquip.llm.tool_registry import ToolRegistry
 
-    class BuiltinTools(DrawSvgToolMixin, QuoteToolMixin, ScheduleMessagesToolMixin, ToolMixin):
+    class BuiltinTools(
+        DrawSvgToolMixin,
+        ProfileToolMixin,
+        QuoteToolMixin,
+        ScheduleMessagesToolMixin,
+        ToolMixin,
+    ):
         pass
 
     tools = BuiltinTools()

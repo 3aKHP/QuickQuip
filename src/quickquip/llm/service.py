@@ -160,6 +160,7 @@ from quickquip.llm.service_parts import (
     HealthMixin,
     ImagesMixin,
     McpLifecycleMixin,
+    ProfileToolMixin,
     QuoteToolMixin,
     ScheduleMessagesToolMixin,
     SingleShotEntriesMixin,
@@ -224,6 +225,7 @@ class LLMService(
     ToolMixin,
     McpLifecycleMixin,
     DrawSvgToolMixin,
+    ProfileToolMixin,
     QuoteToolMixin,
     ScheduleMessagesToolMixin,
     SkillsToolMixin,
@@ -265,6 +267,10 @@ class LLMService(
         self.sticker_service = None
         self._sticker_recall_checker = None
         self._sticker_collect_rate_limiter = None
+        # v1.18 成员档案业务服务、撤回校验器与写入限流器（app 层注入）
+        self.profile_service = None
+        self._profile_recall_checker = None
+        self._profile_write_rate_limiter = None
         # v1.18 薄型 SubAgent 运行器
         self.subagent_runner = SubAgentRunner()
         self._init_mcp_lifecycle()
@@ -511,16 +517,23 @@ class LLMService(
         chat_type: str,
         prompt: str,
         memories: list[dict[str, object]],
-        participants: list[dict[str, str]] | None = None,
-        mention_profiles: list[dict[str, str]] | None = None,
+        participants: list[dict[str, Any]] | None = None,
+        mention_profiles: list[dict[str, Any]] | None = None,
         persona_lore: list[object] | tuple[object, ...] | None = None,
         passive_capability_forbidden: bool = False,
         passive_sticker_collect_forbidden: bool = False,
         passive_sticker_send_forbidden: bool = False,
         stickers_block: str = "",
+        profile_card_level: int = 0,
     ) -> dict[str, str]:
         # 时钟唯一注入点：信封以外的 prompt 组装全链路无时钟。返回分段分解，
         # join 由 TurnRequestAssembler 统一执行（字节口径单点）。
+        mp_cfg = self.config.member_profiles
+        effective_card_level = (
+            profile_card_level
+            if self.is_profiles_enabled(group_id, chat_type)
+            else max(profile_card_level, 2)
+        )
         return build_turn_envelope_segments(
             now=datetime.now(ZoneInfo(BEIJING_TIMEZONE)),
             prompt=prompt,
@@ -534,6 +547,10 @@ class LLMService(
             passive_sticker_collect_forbidden=passive_sticker_collect_forbidden,
             passive_sticker_send_forbidden=passive_sticker_send_forbidden,
             stickers_block=stickers_block,
+            profile_card_level=effective_card_level,
+            envelope_max_participants=mp_cfg.envelope_max_participants,
+            envelope_max_summary_chars=mp_cfg.envelope_max_summary_chars,
+            envelope_max_tokens=mp_cfg.envelope_max_tokens,
         )
 
     def _collect_mention_profiles(
@@ -548,8 +565,11 @@ class LLMService(
         scene_patch: list[dict[str, str]] | None,
         current_user_id: str,
         quoted_user_id: str,
-    ) -> list[dict[str, str]]:
+    ) -> list[dict[str, Any]]:
         """信封档案编排下沉薄委托：本体在 ``llm/identity.py``。"""
+        profile_svc = getattr(self, "profile_service", None)
+        if profile_svc is not None and not self.is_profiles_enabled(chat_id, "group"):
+            profile_svc = None
         return collect_mention_profiles(
             self._resolve_identities(str(chat_id)),
             mentioned_qq_ids=mentioned_qq_ids,
@@ -560,6 +580,8 @@ class LLMService(
             scene_patch=scene_patch,
             current_user_id=current_user_id,
             quoted_user_id=quoted_user_id,
+            profile_service=profile_svc,
+            group_id=str(chat_id),
         )
 
     @snapshot_entry
@@ -731,8 +753,11 @@ class LLMService(
         quoted_sender_name: str = "",
         quoted_user_id: str = "",
         group_id: str = "",
-    ) -> list[dict[str, str]]:
+    ) -> list[dict[str, Any]]:
         """信封参与者编排下沉薄委托：本体在 ``llm/identity.py``。"""
+        profile_svc = getattr(self, "profile_service", None)
+        if profile_svc is not None and group_id and not self.is_profiles_enabled(group_id, "group"):
+            profile_svc = None
         return collect_known_participants(
             self._resolve_identities(group_id),
             user_id=user_id,
@@ -741,6 +766,8 @@ class LLMService(
             recent_messages=recent_messages,
             quoted_sender_name=quoted_sender_name,
             quoted_user_id=quoted_user_id,
+            profile_service=profile_svc,
+            group_id=group_id,
         )
 
     def _loop_missing_or_superseded(self, recorder: TurnRecorder | None) -> bool:
@@ -1017,17 +1044,22 @@ class LLMService(
             group_id=str(chat_id),
         )
         if sensitive.is_loaded and participants:
-            participants = [
-                {
-                    **p,
-                    **{
-                        k: sensitive.scrub(str(v), SCRUB_PLACEHOLDER)
-                        for k, v in p.items()
-                        if k in ("sender_name", "canonical_name", "display_name", "name") and v
-                    },
-                }
-                for p in participants
-            ]
+            scrubbed_participants: list[dict[str, Any]] = []
+            for p in participants:
+                copied = dict(p)
+                for key in ("sender_name", "canonical_name", "display_name", "name", "bio", "note"):
+                    val = copied.get(key)
+                    if isinstance(val, str) and val:
+                        copied[key] = sensitive.scrub(val, SCRUB_PLACEHOLDER)
+                for list_key in ("aliases", "facts"):
+                    vals = copied.get(list_key)
+                    if isinstance(vals, list) and vals:
+                        copied[list_key] = [
+                            sensitive.scrub(str(item), SCRUB_PLACEHOLDER)
+                            for item in vals
+                        ]
+                scrubbed_participants.append(copied)
+            participants = scrubbed_participants
         return history, participants, recent_messages, projected_segments
 
     def _projected_history_segments(
@@ -1588,8 +1620,8 @@ class LLMService(
             animated_media_collage_enabled=self.config.runtime.animated_media_collage_enabled,
         )
 
-        # §8.3 先降级再拒绝：超限时按 stickers -> memories -> dialogue_examples ->
-        # 锚点缩到热水位的顺序降级重建；仍超限才终止本轮。
+        # §8.3 先降级再拒绝：超限时按 stickers -> 成员卡 L0->L1 -> memories ->
+        # dialogue_examples -> 成员卡 L1->L2 -> 锚点缩到热水位的顺序降级重建；仍超限才终止本轮。
         llm_request = assembler.assemble()
         budget_retry_used = False
         while True:
@@ -1606,12 +1638,20 @@ class LLMService(
                     assembler.stickers_dropped = True
                     llm_request = assembler.assemble()
                     continue
+                if assembler.profile_card_level < 1:
+                    assembler.profile_card_level = 1
+                    llm_request = assembler.assemble()
+                    continue
                 if assembler.memories:
                     assembler.memories = []
                     llm_request = assembler.assemble()
                     continue
                 if assembler.dialogue_examples:
                     assembler.dialogue_examples = ()
+                    llm_request = assembler.assemble()
+                    continue
+                if assembler.profile_card_level < 2:
+                    assembler.profile_card_level = 2
                     llm_request = assembler.assemble()
                     continue
                 if budget_retry_used:
@@ -1668,6 +1708,21 @@ class LLMService(
                 if item.get("message_id") and item.get("role", "user") == "user"
             }
 
+        from quickquip.profiles.sanitize import QQ_PATTERN
+
+        resolved_memory_sources = memory_sources()
+        ring1_qqs: set[str] = set()
+        for raw_qq in (
+            request.user_id,
+            request.quoted_user_id,
+            *(request.mentioned_qq_ids or ()),
+            *(meta.get("source_user_id", "") for meta in resolved_memory_sources.values()),
+            *(item.get("user_id", "") for item in (assembler.scene_patch or ())),
+        ):
+            qq_str = str(raw_qq or "").strip()
+            if QQ_PATTERN.fullmatch(qq_str):
+                ring1_qqs.add(qq_str)
+
         skill_catalog = dict(self._skills_catalog_by_name)
         tool_context = ToolExecutionContext(
             group_id=request.chat_id,
@@ -1683,13 +1738,14 @@ class LLMService(
                 if history_enabled and self.group_history_service is not None
                 else None
             ),
-            memory_sources=memory_sources(),
+            memory_sources=resolved_memory_sources,
             skill_catalog=skill_catalog,
             surface_plan=surface_plan,
             skill_activations=self.visible_skill_activations(
                 scope_key, skill_catalog, assembler.messages,
             ),
             media_sources=dict(sticker_turn.media_sources),
+            trusted_qqs=frozenset(ring1_qqs),
             is_non_vision=is_non_vision,
             trigger_kind=request.trigger_kind,
             parent_cancel_check=check_session,
@@ -2199,6 +2255,9 @@ def _degraded_llm_service(error: Exception) -> LLMService:
     service.sticker_service = None
     service._sticker_recall_checker = None
     service._sticker_collect_rate_limiter = None
+    service.profile_service = None
+    service._profile_recall_checker = None
+    service._profile_write_rate_limiter = None
     service.subagent_runner = SubAgentRunner()
     service._init_mcp_lifecycle()
     service._configuration_gate = asyncio.Lock()
