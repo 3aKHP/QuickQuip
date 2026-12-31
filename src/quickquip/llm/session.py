@@ -65,3 +65,7 @@ class SessionStoreError(RuntimeError):
 
 class SessionInvalidated(RuntimeError):
     """The captured chat session or its write generation is no longer current."""
+
+
+class ParentCancelled(RuntimeError):
+    """Raised when the parent turn or session is cancelled or invalidated."""

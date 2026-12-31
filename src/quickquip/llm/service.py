@@ -37,6 +37,7 @@ from quickquip.llm.capability_pack import (
     USE_CAPABILITY_TOOL_NAME,
     CapabilityPackConcurrencyPool,
 )
+from quickquip.llm.subagents import SubAgentRunner
 
 from quickquip.llm.config import (
     DISABLED_PROVIDER_REPLY,
@@ -259,6 +260,9 @@ class LLMService(
         self.sticker_service = None
         self._sticker_recall_checker = None
         self._sticker_collect_rate_limiter = None
+        # v1.18 成员档案服务占位（待 PR 3 绑定）与薄型 SubAgent 运行器
+        self._profile_service = None
+        self.subagent_runner = SubAgentRunner()
         self._init_mcp_lifecycle()
         self._session_presets: dict[str, str] = {}
         # 会话纪元锚点表（进程内）：进程重启 = 冷一次缓存，首请求按 CTX 跨度懒初始化
@@ -336,6 +340,22 @@ class LLMService(
                 self._init_error = f"词表加载失败：{exc}"
 
         self._group_vocabs: OrderedDict[str, VocabIndex] = OrderedDict()
+
+    async def shutdown(self, *, timeout: float | None = None) -> None:
+        started = monotonic()
+        runner = getattr(self, "subagent_runner", None)
+        if runner is not None:
+            subagent_timeout = None if timeout is None else min(timeout, 3.0)
+            try:
+                await runner.shutdown(timeout=subagent_timeout)
+            except Exception:
+                logger.exception("subagent_runner.shutdown failed")
+        remaining = (
+            None
+            if timeout is None
+            else max(min(timeout, 0.5), timeout - (monotonic() - started))
+        )
+        await super().shutdown(timeout=remaining)
 
     def _resolve_vocab(self, group_id: str) -> VocabIndex:
         if not group_id:
@@ -2175,6 +2195,8 @@ def _degraded_llm_service(error: Exception) -> LLMService:
     service.sticker_service = None
     service._sticker_recall_checker = None
     service._sticker_collect_rate_limiter = None
+    service._profile_service = None
+    service.subagent_runner = SubAgentRunner()
     service._init_mcp_lifecycle()
     service._configuration_gate = asyncio.Lock()
     service._session_presets = {}
