@@ -1058,7 +1058,7 @@ test('Responses instructions placeholder shows with developer_input or existing 
   assert.equal(panel.supportsInstructionsPlaceholder(panel.current.value), false)
 })
 
-test('llmConfig defines complete labels for member_profiles and subagents without auto_dream shell card', () => {
+test('llmConfig defines complete labels for member_profiles, auto_dream, and subagents including roles.auto_dream', () => {
   for (const field of [
     'enabled',
     'archivist_write_enabled',
@@ -1070,6 +1070,22 @@ test('llmConfig defines complete labels for member_profiles and subagents withou
     'max_self_facts_per_member',
   ]) {
     assert.ok(library.SETTINGS_FIELD_LABELS.member_profiles?.[field]?.label, `missing member_profiles.${field} label`)
+  }
+  for (const field of [
+    'enabled',
+    'tick_interval_minutes',
+    'min_new_messages',
+    'idle_minutes',
+    'min_interval_hours',
+    'max_scan_messages',
+    'max_group_runs_per_day',
+    'max_global_runs_per_day',
+    'idle_consolidation_enabled',
+    'tombstone_ttl_days',
+    'tombstone_prompt_limit',
+    'run_retention_days',
+  ]) {
+    assert.ok(library.SETTINGS_FIELD_LABELS.auto_dream?.[field]?.label, `missing auto_dream.${field} label`)
   }
   for (const field of [
     'enabled',
@@ -1102,8 +1118,10 @@ test('llmConfig defines complete labels for member_profiles and subagents withou
 
   const viewSource = readFileSync(path.join(__dirname, '../src/views/LlmConfigView.vue'), 'utf8')
   assert.ok(viewSource.includes("member_profiles: { section: 'conversation', subTab: 'memory' }"))
+  assert.ok(viewSource.includes("auto_dream: { section: 'conversation', subTab: 'memory' }"))
   assert.ok(viewSource.includes("subagents: { section: 'tools', subTab: 'subagents' }"))
   assert.ok(viewSource.includes('MemberProfilesConfigPanel'))
+  assert.ok(viewSource.includes('AutoDreamConfigPanel'))
   assert.ok(viewSource.includes('SubAgentsConfigPanel'))
 
   const subAgentsPanelSource = readFileSync(
@@ -1111,5 +1129,5 @@ test('llmConfig defines complete labels for member_profiles and subagents withou
     'utf8',
   )
   assert.ok(subAgentsPanelSource.includes('roles.archivist'))
-  assert.equal(subAgentsPanelSource.includes('auto_dream'), false)
+  assert.ok(subAgentsPanelSource.includes('roles.auto_dream'))
 })

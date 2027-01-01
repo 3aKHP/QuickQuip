@@ -150,7 +150,7 @@ export const MODEL_FIELD_LABELS: Record<string, FieldLabel> = {
 /** settings 各 section 的中文名 */
 export const SETTINGS_SECTION_LABELS: Record<string, string> = {
   runtime: '总开关与默认', triggers: '触发与回复', auto_search: '自动搜索', quick_judge: '快速判定',
-  tools: '工具', skills: 'Skill', group_history: '群历史查询', stickers: '表情包子系统', subagents: 'SubAgent 委派', member_profiles: '成员档案', mcp: 'MCP 服务', daily_summary: '每日总结', daily_briefing: '每日播报',
+  tools: '工具', skills: 'Skill', group_history: '群历史查询', stickers: '表情包子系统', subagents: 'SubAgent 委派', member_profiles: '成员档案', auto_dream: '后台静默整理', mcp: 'MCP 服务', daily_summary: '每日总结', daily_briefing: '每日播报',
   weekly_report: '每周报告', monthly_report: '每月报告', image_preprocessing: '图片预处理',
 }
 
@@ -390,6 +390,66 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
       label: '单人自助事实上限',
       unit: '条',
       hint: '普通成员本人自助写入的活跃 facts 配额上限（默认 10 条）。',
+    },
+  },
+  auto_dream: {
+    enabled: {
+      label: '启用后台静默整理',
+      hint: '全局默认开关（默认关闭）。推荐先在群 LLM 设置或 /llm dream 按群 Opt-in 试点。',
+    },
+    tick_interval_minutes: {
+      label: '巡检调度间隔',
+      unit: '分钟',
+      hint: 'APScheduler 后台巡检漏斗的执行周期（默认 15 分钟，范围 5–1440）。',
+    },
+    min_new_messages: {
+      label: '触发所需新消息门槛',
+      unit: '条',
+      hint: '上次整理之后累积的有效新人类消息条数门槛（默认 25 条，范围 5–500，建议不大于最大扫描窗口）。',
+    },
+    idle_minutes: {
+      label: '群静默空闲门槛',
+      unit: '分钟',
+      hint: '群内最近一条发言距今至少经过该时长才会触发定时整理（默认 20 分钟，避免与活跃对话冲突）。',
+    },
+    min_interval_hours: {
+      label: '同群最小整理间隔',
+      unit: '小时',
+      hint: '同一群两次定时整理成功或部分完成之间的最小冷却时长（默认 12 小时，范围 1–168）。',
+    },
+    max_scan_messages: {
+      label: '单次最大扫描窗口',
+      unit: '条',
+      hint: '单次整理尾部锚定扫描的最大未撤回消息条数（默认 300 条，范围 20–1000）。',
+    },
+    max_group_runs_per_day: {
+      label: '单群每日定时上限',
+      unit: '次',
+      hint: '单个群每日（北京时间日界）允许定时整理的最大次数（默认 2 次，范围 1–24）。',
+    },
+    max_global_runs_per_day: {
+      label: '全局每日定时上限',
+      unit: '次',
+      hint: '所有群每日（北京时间日界）合计允许定时整理的最大次数（默认 10 次，范围 1–100）。',
+    },
+    idle_consolidation_enabled: {
+      label: '允许无新消息时定时存量复核',
+      hint: '默认关闭。开启后即使未达新消息门槛也允许按冷却周期对存量记忆与事实进行定时整理。',
+    },
+    tombstone_ttl_days: {
+      label: '遗忘墓碑保留天数',
+      unit: '天',
+      hint: '单条删除群记忆写入遗忘墓碑的自动过期天数（默认 90 天，范围 7–365）。',
+    },
+    tombstone_prompt_limit: {
+      label: '提示词注入墓碑上限',
+      unit: '条',
+      hint: '每次后台整理最多注入提示词的最近未过期墓碑条数（默认 50 条，范围 0–100）。',
+    },
+    run_retention_days: {
+      label: '运行记录保留天数',
+      unit: '天',
+      hint: '后台整理运行记录与变更账本（Diff）的保留天数（默认 90 天，范围 7–365）。',
     },
   },
   subagents: {

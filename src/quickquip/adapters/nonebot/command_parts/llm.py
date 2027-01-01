@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timedelta, timezone
+import logging
 import math
 import time
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from quickquip.adapters.nonebot.command_parts._chat_utils import (
     _allow_global_management,
@@ -18,10 +21,17 @@ from quickquip.adapters.nonebot.command_parts.common import (
     _strip_command_name,
 )
 from quickquip.app.message_pipeline import _ensure_llm_bindings, get_llm_service, rate_limiter
+from quickquip.common.admins import check_global_admin_authority
+from quickquip.llm.auto_dream.context_builder import beijing_date_str
+from quickquip.llm.auto_dream.prompt import is_meaningful_human_message
 from quickquip.llm.config import REASONING_EFFORT_CHOICES
 from quickquip.llm.epoch import DEFAULT_EPOCH_MAX_ROWS
 from quickquip.llm.settings import DeliveryDomain
 from quickquip.search.web_search import SearXNGSearchClient, WebSearchError, format_search_response
+
+logger = logging.getLogger(__name__)
+_BEIJING_TZ = timezone(timedelta(hours=8))
+_DREAM_RECEIPT_TASKS: set[asyncio.Task[Any]] = set()
 
 
 _PROBE_COOLDOWN_SECONDS = 30.0
@@ -126,6 +136,305 @@ async def _handle_delivery_command(
                 f"{scope_label}{_DELIVERY_DOMAIN_LABELS[domain]}：{current}"
                 f"（全局默认 {_domain_default(domain)}）"
             )
+
+
+def _get_bot():
+    import nonebot
+
+    return nonebot.get_bot()
+
+
+def _fmt_bj_time(ts: float | None) -> str:
+    if not ts:
+        return "从未"
+    return datetime.fromtimestamp(float(ts), tz=_BEIJING_TZ).strftime("%Y-%m-%d %H:%M")
+
+
+def _format_dream_status(svc, group_id: int | str) -> str:
+    gid = str(group_id).strip()
+    store = getattr(svc, "store", None)
+    cfg = svc.config.auto_dream
+    now = time.time()
+
+    explicit = store.get_auto_dream_group_flag(gid) if store is not None else None
+    global_enabled = bool(cfg.enabled)
+    effective = global_enabled if explicit is None else bool(explicit)
+    if explicit is True:
+        switch_text = "开（显式开启）"
+    elif explicit is False:
+        switch_text = "关（显式关闭）"
+    else:
+        switch_text = f"{'开' if effective else '关'}（继承全局）"
+
+    dream_svc = getattr(svc, "auto_dream_service", None)
+    if dream_svc is not None:
+        can_memory, can_profiles = dream_svc.resolve_write_domains(gid)
+        bot_self_id = dream_svc.get_bot_self_id()
+        archive = dream_svc.chat_archive
+    else:
+        settings = svc.get_chat_settings(gid, chat_type="group")
+        can_memory = bool(settings.memory_enabled)
+        psvc = getattr(svc, "profile_service", None)
+        if psvc is not None:
+            pflags = psvc.resolve_effective_flags(gid, svc.config.member_profiles)
+            can_profiles = bool(pflags.enabled and pflags.archivist_write_enabled)
+            bot_self_id = psvc._bot_self_id()
+        else:
+            can_profiles = False
+            bot_self_id = ""
+        from quickquip.app.message_pipeline import chat_archive as default_archive
+
+        archive = default_archive
+
+    state = store.get_auto_dream_state(gid) if store is not None else None
+    recent_runs = store.list_auto_dream_runs(group_id=gid, limit=1) if store is not None else []
+    latest_run = recent_runs[0] if recent_runs else None
+
+    if latest_run is not None:
+        run_mode = "试跑" if latest_run.get("dry_run") else "实跑"
+        run_ts = latest_run.get("finished_at") or latest_run.get("started_at")
+        run_status = latest_run.get("status") or "unknown"
+        last_run_text = f"{_fmt_bj_time(run_ts)}（{run_mode} / {run_status}）"
+    elif state and state.get("last_run_at"):
+        last_run_text = (
+            f"{_fmt_bj_time(state.get('last_run_at'))}（{state.get('last_status') or 'unknown'}）"
+        )
+    else:
+        last_run_text = "从未运行"
+
+    today_bj = beijing_date_str(now)
+    group_used = (
+        int(state.get("daily_runs") or 0)
+        if state and str(state.get("daily_date") or "") == today_bj
+        else 0
+    )
+    global_used = 0
+    if store is not None:
+        for row in store.list_auto_dream_states():
+            if str(row.get("daily_date") or "") == today_bj:
+                global_used += int(row.get("daily_runs") or 0)
+
+    pending_text = "未知（归档库不可用）"
+    drifted = False
+    try:
+        db_path = getattr(archive, "db_path", None)
+        if db_path is None or db_path.is_file():
+            cur_uuid, max_row_id = archive.read_group_head(gid)
+            state_uuid = str(state.get("archive_uuid") or "") if state else ""
+            if state_uuid and cur_uuid and state_uuid != cur_uuid:
+                drifted = True
+            floor = (
+                max(
+                    int(state.get("last_archive_id") or 0),
+                    int(state.get("cleared_before_archive_id") or 0),
+                )
+                if (state and not drifted)
+                else 0
+            )
+            if cur_uuid:
+                tail_rows = archive.fetch_incremental_window(
+                    gid,
+                    floor,
+                    limit=cfg.max_scan_messages,
+                    include_recalled=False,
+                    max_row_id=max_row_id,
+                )
+                pending_count = sum(
+                    1
+                    for row in tail_rows
+                    if is_meaningful_human_message(row, bot_self_id=bot_self_id)
+                )
+                min_needed = min(cfg.min_new_messages, cfg.max_scan_messages)
+                pending_text = f"{pending_count} 条（定时触发门槛 {min_needed} 条）"
+                if drifted:
+                    pending_text += "；归档库已变更，下次整理时自动对账"
+    except Exception:
+        logger.debug("auto_dream status: failed to inspect pending messages", exc_info=True)
+
+    mem_flag = "开" if can_memory else "关"
+    prof_flag = "开" if can_profiles else "关"
+    lines = [
+        f"本群后台整理状态：{switch_text}",
+        f"写侧域状态：记忆 {mem_flag} ｜ 成员档案 {prof_flag}",
+        f"最近整理：{last_run_text}",
+        (
+            f"今日定时配额：本群 {group_used}/{cfg.max_group_runs_per_day}"
+            f" ｜ 全局 {global_used}/{cfg.max_global_runs_per_day}"
+        ),
+        f"待消化新消息：{pending_text}",
+    ]
+    if not can_memory and not can_profiles:
+        lines.append("提示：记忆与成员档案写侧均已关闭，定时与手动整理将直接跳过。")
+    return "\n".join(lines)
+
+
+def _format_dream_history(svc, group_id: int | str, limit: int = 5) -> str:
+    gid = str(group_id).strip()
+    store = getattr(svc, "store", None)
+    runs = store.list_auto_dream_runs(group_id=gid, limit=limit) if store is not None else []
+    if not runs:
+        return "本群暂无后台整理运行记录。"
+
+    lines = [f"本群最近 {len(runs)} 次后台整理记录："]
+    for row in runs:
+        short_id = str(row.get("id") or "")[:11]
+        trigger = "手动" if row.get("trigger_kind") == "manual" else "定时"
+        mode = "试跑" if row.get("dry_run") else "实跑"
+        status = str(row.get("status") or "unknown")
+        reverted = " [已回滚]" if row.get("reverted_at") is not None else ""
+        started = float(row.get("started_at") or 0.0)
+        finished = row.get("finished_at")
+        dur = f"{max(0.0, float(finished) - started):.1f}s" if finished is not None else "运行中"
+        mc = int(row.get("memory_created") or 0)
+        mu = int(row.get("memory_updated") or 0)
+        md = int(row.get("memory_deleted") or 0)
+        fc = int(row.get("fact_created") or 0)
+        fu = int(row.get("fact_updated") or 0)
+        fr = int(row.get("fact_retired") or 0)
+        lines.append(
+            f"- {short_id} [{trigger}/{mode}] {status}{reverted} ({dur}) "
+            f"记忆 +{mc}/~{mu}/-{md} ｜ 档案 +{fc}/~{fu}/-{fr}"
+        )
+    return "\n".join(lines)
+
+
+def _format_dream_receipt(
+    run_id: str,
+    dry_run: bool,
+    result: dict[str, Any] | None,
+    error: str = "",
+) -> str:
+    short_id = str(run_id or "")[:11]
+    mode = "试跑" if dry_run else "实跑"
+    if error:
+        return f"后台整理（{mode}）执行异常｜Run {short_id}｜状态：{error}"
+    if not isinstance(result, dict):
+        return f"后台整理（{mode}）已结束｜Run {short_id}"
+    status = str(result.get("status") or "unknown")
+    mc = int(result.get("memory_created") or 0)
+    mu = int(result.get("memory_updated") or 0)
+    md = int(result.get("memory_deleted") or 0)
+    fc = int(result.get("fact_created") or 0)
+    fu = int(result.get("fact_updated") or 0)
+    fr = int(result.get("fact_retired") or 0)
+    return (
+        f"后台整理已结束（{mode}）｜Run {short_id}｜状态：{status}\n"
+        f"记忆：+{mc} / ~{mu} / -{md} ｜ 成员档案：+{fc} / ~{fu} / -{fr}"
+    )
+
+
+async def _send_dream_group_receipt(group_id: str, text: str) -> None:
+    try:
+        bot = _get_bot()
+        await bot.send_group_msg(group_id=int(group_id), message=text)
+    except Exception:
+        logger.debug(
+            "auto_dream: failed to send completion receipt to group %s",
+            group_id,
+            exc_info=True,
+        )
+
+
+def _schedule_dream_receipt(
+    group_id: str,
+    run_id: str,
+    dry_run: bool,
+    run_task: asyncio.Task[Any],
+) -> None:
+    async def _watch() -> None:
+        try:
+            result = await run_task
+            receipt = _format_dream_receipt(run_id, dry_run, result)
+        except asyncio.CancelledError:
+            receipt = _format_dream_receipt(run_id, dry_run, None, error="cancelled")
+        except Exception as exc:
+            receipt = _format_dream_receipt(run_id, dry_run, None, error=type(exc).__name__)
+        await _send_dream_group_receipt(group_id, receipt)
+
+    watcher = asyncio.create_task(_watch(), name=f"quickquip-auto-dream-receipt-{run_id[:11]}")
+    _DREAM_RECEIPT_TASKS.add(watcher)
+    watcher.add_done_callback(_DREAM_RECEIPT_TASKS.discard)
+
+
+async def _handle_dream_command(
+    llm_cmd, svc, event, *, chat_id, chat_type: str, sub_tokens: list[str]
+) -> None:
+    if chat_type != "group":
+        await llm_cmd.finish("后台整理功能仅支持群聊")
+
+    gid = str(chat_id).strip()
+    lower_tokens = [tok.lower() for tok in sub_tokens]
+
+    if not lower_tokens or lower_tokens == ["status"]:
+        await llm_cmd.finish(_format_dream_status(svc, gid))
+
+    action = lower_tokens[0]
+
+    if action in {"on", "off", "reset"} and len(lower_tokens) == 1:
+        if not _allow_scope_management(event):
+            await llm_cmd.finish("仅管理员可执行此操作")
+        store = getattr(svc, "store", None)
+        if store is None:
+            await llm_cmd.finish("LLM 存储不可用")
+        if action == "reset":
+            store.delete_auto_dream_group_flag(gid)
+            prefix = "已恢复本群后台整理开关为继承全局。"
+        elif action == "on":
+            store.set_auto_dream_group_flag(gid, True)
+            prefix = "已开启本群后台整理。"
+        else:
+            store.set_auto_dream_group_flag(gid, False)
+            prefix = "已关闭本群后台整理。"
+        await llm_cmd.finish(f"{prefix}\n{_format_dream_status(svc, gid)}")
+
+    if action == "history":
+        if not _allow_scope_management(event):
+            await llm_cmd.finish("仅管理员可执行此操作")
+        limit = 5
+        if len(lower_tokens) > 2:
+            await llm_cmd.finish("用法：/llm dream history [1-10]")
+        if len(lower_tokens) == 2:
+            try:
+                limit = int(lower_tokens[1])
+            except ValueError:
+                await llm_cmd.finish("用法：/llm dream history [1-10]")
+            limit = max(1, min(limit, 10))
+        await llm_cmd.finish(_format_dream_history(svc, gid, limit=limit))
+
+    if action == "run":
+        if not check_global_admin_authority(event, command="/llm dream run"):
+            await llm_cmd.finish("仅全局管理员可执行 /llm dream run")
+        dry_run = False
+        rescan_tail = False
+        for flag in lower_tokens[1:]:
+            if flag == "--dry-run":
+                dry_run = True
+            elif flag in {"--rescan", "--rescan-tail"}:
+                rescan_tail = True
+            else:
+                await llm_cmd.finish(
+                    "用法：/llm dream run [--dry-run] [--rescan|--rescan-tail]"
+                )
+        dream_svc = getattr(svc, "auto_dream_service", None)
+        if dream_svc is None:
+            await llm_cmd.finish("后台整理服务尚未就绪")
+        start_res = dream_svc.start_manual_run(
+            gid, dry_run=dry_run, rescan_tail=rescan_tail
+        )
+        if not start_res.ok:
+            await llm_cmd.finish(start_res.message or f"无法启动后台整理（{start_res.status}）")
+        if start_res.task is not None:
+            _schedule_dream_receipt(gid, start_res.run_id, dry_run, start_res.task)
+        mode_desc = "试跑" if dry_run else "实跑"
+        rescan_desc = "，重扫近期窗口" if rescan_tail else ""
+        await llm_cmd.finish(
+            f"已启动后台整理（{mode_desc}{rescan_desc}），"
+            f"Run ID：{start_res.run_id}，完成后将发送简短回执。"
+        )
+
+    await llm_cmd.finish(
+        "用法：/llm dream [status|on|off|reset|history [1-10]|run [--dry-run] [--rescan]]"
+    )
 
 
 def register_llm_commands(on_command, Message, MessageSegment) -> None:
@@ -292,6 +601,16 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
 
             await llm_cmd.finish(
                 "用法：/llm profiles [status|on|off|reset|write on|off|reset]"
+            )
+
+        if tokens[:1] == ["dream"]:
+            await _handle_dream_command(
+                llm_cmd,
+                svc,
+                event,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                sub_tokens=tokens[1:],
             )
 
         if tokens[:1] == ["effort"]:
@@ -525,6 +844,7 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
             "history status|history on|off|reset|"
             "stickers [status|on|off|reset|auto on|off|reset|public on|off|reset]|"
             "profiles [status|on|off|reset|write on|off|reset]|"
+            "dream [status|on|off|reset|history|run]|"
             "auto_memory on|off|reset|status|"
             "effort <档>|effort default|effort clear|effort status|"
             "delivery intermediate|final|all <on|off|reset>|delivery status|"

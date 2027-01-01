@@ -1116,3 +1116,25 @@ def read_group_head_readonly(
             if conn.in_transaction:
                 conn.rollback()
             conn.close()
+
+
+def list_group_ids_readonly(db_path: Path | str) -> list[str]:
+    """纯只读列出归档库中的全部群号；文件缺失或异常时返回空列表，绝不建空库或写 WAL。"""
+    path = Path(db_path)
+    if not path.is_file():
+        return []
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"file:{path.resolve().as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        rows = conn.execute(
+            "SELECT DISTINCT group_id FROM archive_messages ORDER BY group_id ASC"
+        ).fetchall()
+        return [str(r["group_id"]) for r in rows]
+    except (sqlite3.Error, OSError):
+        return []
+    finally:
+        if conn is not None:
+            conn.close()

@@ -8,7 +8,7 @@ QuickQuip（双 Q 谐音 = QQ + Quip／妙语）是一套面向个人与熟人�
 
 - **有求才应的交互边界**：规则互动受群开关与滑动窗口限流约束，AI 对话默认仅由显式指令、艾特或引用触发，平时安静待机，需要时随时响应。
 - **双层协同的群聊能力**：确定性规则层以零延迟承接作息时区、文字彩蛋、复读接龙与金币小游戏；按需 AI 层兼容四类主流协议，支持人格与群内黑话、长期记忆、本群历史与语录检索、MCP／Skill 工具扩展、多模态处理及周期回顾。
-- **面向长期运行的运维底座**：提供 32 页 Web 管理后台、凭据热更新、`qqconf`／`qqsync` 配置同步与多层敏感词防线，配置生效、模型开销与调用链路全程可见可控。
+- **面向长期运行的运维底座**：提供 33 页 Web 管理后台、凭据热更新、`qqconf`／`qqsync` 配置同步与多层敏感词防线，配置生效、模型开销与调用链路全程可见可控。
 
 ---
 
@@ -30,7 +30,7 @@ QuickQuip（双 Q 谐音 = QQ + Quip／妙语）是一套面向个人与熟人�
 
 ### LLM 对话、工具与多模态
 
-- **多协议群聊 Agent** — 兼容 OpenAI / Claude / Gemini / OpenAI Responses 四类协议，支持按群切换渠道、模型与人格（含 Persona v3 拓扑与按需角色百科），提供长期记忆、MCP 桥接、只读能力包委派、Skill 扩展包、联网搜索（SearXNG 及 Gemini / Claude / Responses 原生搜索）、本群历史与语录按需检索。详见 [docs/dev/llm-module.md](docs/dev/llm-module.md)
+- **多协议群聊 Agent** — 兼容 OpenAI / Claude / Gemini / OpenAI Responses 四类协议，支持按群切换渠道、模型与人格（含 Persona v3 拓扑与按需角色百科），提供长期记忆、成员档案与后台静默整理、MCP 桥接、只读能力包委派、Skill 扩展包、联网搜索（SearXNG 及 Gemini / Claude / Responses 原生搜索）、本群历史与语录按需检索。详见 [docs/dev/llm-module.md](docs/dev/llm-module.md)
 - **思考档位与客户端 Profile** — `/llm effort` 按群或私聊调整思考深度；会话身份跨轮次和重启自动延续，四类协议均支持可编辑的[请求指纹 Profile](docs/admin/client-fingerprints.md) 与 HTTP 调用追踪
 - **自然的群聊交互节奏** — AI 回复默认引用触发消息，`@名字` 在身份唯一匹配时转为真实艾特（带防打扰冷却）；支持 `/llm delivery` 控制工具过程消息与长回复分段，以及按群配置[低频主动唤醒](docs/admin/configuration.md#configawakeningtoml--群聊低频主动唤醒)
 - **多模态输入与创作** — 支持图片理解（含引用与合并转发图片）、语音消息自动转写，以及图片生成、语音合成、写词成曲与 SVG 矢量图本地渲染（统一在 `config/generation.toml` 配置）
@@ -38,7 +38,7 @@ QuickQuip（双 Q 谐音 = QQ + Quip／妙语）是一套面向个人与熟人�
 
 ### 可视化后台与配置运维
 
-- **Web 管理后台** — 基于 Vue 3 的 32 页管理面板：涵盖 LLM 分区配置工作台（草稿保存、独立发布、Bot 加载确认与渠道定价）、环境变量只写管理与凭据热更新、统计与成本看板、规则与唤醒开关、成员档案与长期记忆编辑、表情包库管理、对话与 Trace 浏览、Skill 管理及诊断探活。详见 [docs/admin/web-admin.md](docs/admin/web-admin.md)
+- **Web 管理后台** — 基于 Vue 3 的 33 页管理面板：涵盖 LLM 分区配置工作台（草稿保存、独立发布、Bot 加载确认与渠道定价）、环境变量只写管理与凭据热更新、统计与成本看板、规则与唤醒开关、成员档案、长期记忆与后台静默整理（试跑、Diff 审计与一键回滚）、表情包库管理、对话与 Trace 浏览、Skill 管理及诊断探活。详见 [docs/admin/web-admin.md](docs/admin/web-admin.md)
 - **工程化配置同步** — 用 [`qqconf`](docs/admin/config-workspace.md)（`unpack`、`refresh`、`pack`）在本地工作副本编辑数据库与原格式配置，配合 [`qqsync`](docs/admin/config-sync.md) 完成三方字段合并、远程同步与中断自动恢复
 - **安全与限流防线** — 群级／全局滑动窗口频率限制，配合覆盖模型输入、工具链路、词云及 OneBot 出站接口的[敏感词过滤器](docs/admin/sensitive-filter.md)
 

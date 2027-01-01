@@ -9,7 +9,7 @@ import type {
 /** 可编辑字段表：草稿/原始快照/diff 的键集合唯一来源 */
 export const GROUP_OVERRIDE_FIELDS: readonly GroupOverrideField[] = [
   'enabled', 'memory_enabled', 'auto_memory_enabled', 'agent_delivery_intermediate_enabled', 'agent_delivery_final_enabled', 'provider_id', 'model', 'persona_id',
-  'trigger_prefix', 'allow_prefix', 'allow_at', 'history_limit', 'history_enabled', 'recalled_visible_to_llm', 'stickers_enabled', 'stickers_auto_collect_enabled', 'stickers_use_public_pool', 'member_profiles_enabled', 'member_profiles_archivist_write_enabled', 'reasoning_effort',
+  'trigger_prefix', 'allow_prefix', 'allow_at', 'history_limit', 'history_enabled', 'recalled_visible_to_llm', 'stickers_enabled', 'stickers_auto_collect_enabled', 'stickers_use_public_pool', 'member_profiles_enabled', 'member_profiles_archivist_write_enabled', 'auto_dream_enabled', 'reasoning_effort',
 ]
 
 const FIELDS = GROUP_OVERRIDE_FIELDS
@@ -24,6 +24,7 @@ function emptyDraft(): GroupOverrideDraft {
     history_enabled: null, recalled_visible_to_llm: null,
     stickers_enabled: null, stickers_auto_collect_enabled: null, stickers_use_public_pool: null,
     member_profiles_enabled: null, member_profiles_archivist_write_enabled: null,
+    auto_dream_enabled: null,
     reasoning_effort: null,
   }
 }

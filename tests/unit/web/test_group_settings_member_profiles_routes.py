@@ -9,6 +9,7 @@ import pytest
 fastapi = pytest.importorskip("fastapi")
 
 from quickquip.app.web.routes import group_settings as routes  # noqa: E402
+from quickquip.llm.config import AutoDreamConfig  # noqa: E402
 from quickquip.llm.store import LLMStore  # noqa: E402
 from quickquip.profiles.config import MemberProfilesConfig  # noqa: E402
 from quickquip.profiles.store import ProfileStore  # noqa: E402
@@ -36,6 +37,7 @@ def test_options_defaults_carry_member_profiles(monkeypatch):
         triggers=types.SimpleNamespace(default_prefix="/", allow_prefix=True, allow_at=True),
         group_history=types.SimpleNamespace(enabled=False, recalled_visible_to_llm=True),
         member_profiles=MemberProfilesConfig(enabled=False, archivist_write_enabled=True),
+        auto_dream=AutoDreamConfig(enabled=True),
         load_error=None,
     )
     monkeypatch.setattr(
@@ -44,6 +46,7 @@ def test_options_defaults_carry_member_profiles(monkeypatch):
     opts = routes.get_options()
     assert opts["defaults"]["member_profiles_enabled"] is False
     assert opts["defaults"]["member_profiles_archivist_write_enabled"] is True
+    assert opts["defaults"]["auto_dream_enabled"] is True
 
 
 def test_put_list_get_and_delete_member_profile_flags(monkeypatch, tmp_path):
@@ -64,6 +67,7 @@ def test_put_list_get_and_delete_member_profile_flags(monkeypatch, tmp_path):
         routes.GroupSettingsBody(
             member_profiles_enabled=True,
             member_profiles_archivist_write_enabled=False,
+            auto_dream_enabled=True,
         ),
         object(),
     )
@@ -71,8 +75,9 @@ def test_put_list_get_and_delete_member_profile_flags(monkeypatch, tmp_path):
     detail = routes.get_group_settings("10001")
     assert detail["member_profiles_enabled"] is True
     assert detail["member_profiles_archivist_write_enabled"] is False
+    assert detail["auto_dream_enabled"] is True
 
-    # Clear only archivist write flag -> enabled stays untouched
+    # Clear only archivist write flag -> enabled & auto_dream_enabled stay untouched
     routes.put_group_settings(
         "10001",
         routes.GroupSettingsBody(member_profiles_archivist_write_enabled=None),
@@ -81,8 +86,9 @@ def test_put_list_get_and_delete_member_profile_flags(monkeypatch, tmp_path):
     detail2 = routes.get_group_settings("10001")
     assert detail2["member_profiles_enabled"] is True
     assert detail2["member_profiles_archivist_write_enabled"] is None
+    assert detail2["auto_dream_enabled"] is True
 
-    # List merges profile flags and discovers groups only present in member_profile_group_flags
+    # List merges profile & auto_dream flags and discovers groups
     import quickquip.app.message_pipeline as message_pipeline
 
     monkeypatch.setattr(
@@ -96,12 +102,14 @@ def test_put_list_get_and_delete_member_profile_flags(monkeypatch, tmp_path):
     assert "10001" in by_id
     assert by_id["10001"]["member_profiles_enabled"] is True
     assert by_id["10001"]["member_profiles_archivist_write_enabled"] is None
+    assert by_id["10001"]["auto_dream_enabled"] is True
 
-    # DELETE clears member_profile_group_flags too
+    # DELETE clears member_profile_group_flags & auto_dream_group_flags too
     routes.delete_group_settings("10001", object())
     cleared = routes.get_group_settings("10001")
     assert cleared["member_profiles_enabled"] is None
     assert cleared["member_profiles_archivist_write_enabled"] is None
+    assert cleared["auto_dream_enabled"] is None
 
 
 @pytest.mark.parametrize(
@@ -111,6 +119,9 @@ def test_put_list_get_and_delete_member_profile_flags(monkeypatch, tmp_path):
         {"member_profiles_enabled": None},
         {"member_profiles_archivist_write_enabled": False},
         {"member_profiles_archivist_write_enabled": None},
+        {"auto_dream_enabled": True},
+        {"auto_dream_enabled": False},
+        {"auto_dream_enabled": None},
     ],
 )
 def test_private_scope_rejects_member_profile_flags_with_422(monkeypatch, tmp_path, kwargs):
@@ -150,6 +161,7 @@ def test_put_writes_config_db_before_auxiliary_dbs_on_failure(monkeypatch, tmp_p
         stickers_enabled=True,
         member_profiles_enabled=False,
         member_profiles_archivist_write_enabled=False,
+        auto_dream_enabled=True,
     )
     with pytest.raises(ValueError, match="invalid provider_id"):
         routes.put_group_settings("10099", body, object())
@@ -158,6 +170,7 @@ def test_put_writes_config_db_before_auxiliary_dbs_on_failure(monkeypatch, tmp_p
     llm_store = LLMStore(llm_db_path)
     assert llm_store.get_group_history_flag("10099") is None
     assert llm_store.get_group_recalled_visibility_flag("10099") is None
+    assert llm_store.get_auto_dream_group_flag("10099") is None
     assert s_store.get_group_flags("10099").enabled is None
     assert p_store.get_group_flags("10099").enabled is None
     assert p_store.get_group_flags("10099").archivist_write_enabled is None

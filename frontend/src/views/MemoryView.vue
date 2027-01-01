@@ -2,6 +2,9 @@
   <div class="memory-view">
     <UiPageHeader title="记忆管理" subtitle="群内记忆由全群共享，私聊记忆独立保存">
       <template #actions>
+        <router-link to="/auto-dream" custom v-slot="{ navigate }">
+          <UiButton variant="ghost" size="sm" icon="MoonStar" @click="navigate">后台整理</UiButton>
+        </router-link>
         <router-link to="/llm-config?section=context" custom v-slot="{ navigate }">
           <UiButton variant="ghost" size="sm" icon="SlidersHorizontal" @click="navigate">配置记忆与容量</UiButton>
         </router-link>
