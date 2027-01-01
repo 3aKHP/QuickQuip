@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
 import re
-import sqlite3
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -15,7 +13,6 @@ from pydantic import BaseModel, Field
 
 from quickquip.app.web import auth
 from quickquip.app.web.audit import audit_logger
-from quickquip.common.paths import CHAT_ARCHIVE_DB_PATH
 from quickquip.llm.config_service import get_config_service
 from quickquip.profiles.config import GLOBAL_SCOPE_KEY, MAX_IMPORT_BYTES
 from quickquip.profiles.models import (
@@ -36,7 +33,6 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 _GROUP_SCOPE_RE = re.compile(r"^\d{5,12}$")
-_CHAT_ARCHIVE_DB = CHAT_ARCHIVE_DB_PATH
 
 
 def _get_profile_service() -> ProfileService:
@@ -44,6 +40,12 @@ def _get_profile_service() -> ProfileService:
 
     ensure_profiles_initialized()
     return profile_service
+
+
+def _get_chat_archive():
+    from quickquip.app.message_pipeline import chat_archive
+
+    return chat_archive
 
 
 def _get_stats_tracker():
@@ -202,6 +204,20 @@ def _serialize_member(
         }
         for b in member.qq_bindings
     ]
+    aliases = [
+        {
+            "id": a.id,
+            "scope_key": a.scope_key,
+            "alias": a.alias,
+            "status": a.status,
+            "sticky_level": a.sticky_level,
+            "writer": a.writer,
+            "source_kind": a.source_kind,
+            "created_at": a.created_at,
+            "updated_at": a.updated_at,
+        }
+        for a in member.alias_records
+    ]
     facts = [_serialize_fact(f) for f in member.facts]
     return {
         "id": member.member_id,
@@ -227,7 +243,7 @@ def _serialize_member(
         "qq_ids": list(member.qq_ids),
         "primary_qq": primary_qq,
         "qq_bindings": qq_bindings,
-        "aliases": list(member.aliases),
+        "aliases": aliases,
         "facts": facts,
         "active_fact_count": sum(1 for f in member.facts if f.status == "active"),
         "writer": writer,
@@ -254,79 +270,6 @@ def _load_member_dto(
         return None
     prov = svc.store.get_provenance_map(scope, [member.member_id])
     return _serialize_member(member, provenance=prov.get(member.member_id, ("", "")))
-
-
-def _query_recent_archive_messages(
-    db_path: Path,
-    scope: str,
-    qq_id: str,
-    limit: int,
-) -> list[dict[str, Any]]:
-    if not db_path.exists():
-        return []
-    conn = sqlite3.connect(
-        f"{db_path.as_uri()}?mode=ro",
-        uri=True,
-        timeout=5.0,
-    )
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA query_only=ON")
-        tables = {
-            str(r["name"])
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        }
-        if "archive_messages" not in tables:
-            return []
-        cols = {
-            str(r["name"])
-            for r in conn.execute("PRAGMA table_info(archive_messages)").fetchall()
-        }
-        content_col = "text" if "text" in cols else "content"
-        order_clause = "ORDER BY m.ts DESC, m.id DESC" if "ts" in cols else "ORDER BY m.id DESC"
-        where_parts = ["m.group_id = ?", "m.user_id = ?"]
-        join_clause = ""
-        if "recalled_messages" in tables:
-            join_clause = (
-                "LEFT JOIN recalled_messages r "
-                "ON r.group_id = m.group_id AND r.message_id = m.message_id"
-            )
-            where_parts.append("r.message_id IS NULL")
-        if "recalled" in cols:
-            where_parts.append("COALESCE(m.recalled, 0) = 0")
-
-        sql = (
-            f"SELECT m.message_id, m.sender_name, m.{content_col} AS content, m.created_at "
-            f"FROM archive_messages m {join_clause} "
-            f"WHERE {' AND '.join(where_parts)} "
-            f"{order_clause} LIMIT ?"
-        )
-        cur = conn.execute(sql, (scope, qq_id, int(limit)))
-        try:
-            rows = cur.fetchall()
-        finally:
-            cur.close()
-        return [
-            {
-                "message_id": str(r["message_id"] or ""),
-                "sender_name": str(r["sender_name"] or ""),
-                "content": str(r["content"] or ""),
-                "created_at": str(r["created_at"] or ""),
-            }
-            for r in rows
-        ]
-    except sqlite3.Error as exc:
-        logger.warning(
-            "member_profiles: 查询 chat_archive 失败 scope=%s qq=%s: %s",
-            scope,
-            qq_id,
-            exc,
-        )
-        return []
-    finally:
-        conn.close()
 
 
 # ── Pydantic Request Bodies ──────────────────────────────────────────────────
@@ -560,13 +503,12 @@ async def get_discovery_recent_messages(
 ):
     norm_scope = _validate_scope(scope, allow_global=False)
     clean_qq = _validate_qq_param(qq_id)
-    items = await asyncio.to_thread(
-        _query_recent_archive_messages,
-        Path(_CHAT_ARCHIVE_DB),
-        norm_scope,
-        clean_qq,
-        limit,
-    )
+
+    def _work() -> list[dict[str, Any]]:
+        archive = _get_chat_archive()
+        return archive.read_recent_user_messages(norm_scope, clean_qq, limit=limit)
+
+    items = await asyncio.to_thread(_work)
     return {
         "scope": norm_scope,
         "qq_id": clean_qq,

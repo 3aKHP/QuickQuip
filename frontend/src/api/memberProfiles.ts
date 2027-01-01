@@ -205,6 +205,16 @@ export async function listMemberProfiles(
   return request(`/api/member-profiles?${qs.toString()}`)
 }
 
+interface MemberEnvelopeResponse {
+  ok?: boolean
+  member: EffectiveMember
+}
+
+async function unwrapMember(promise: Promise<MemberEnvelopeResponse>): Promise<EffectiveMember> {
+  const data = await promise
+  return data.member
+}
+
 export async function fetchMemberProfile(
   memberId: string,
   scope = 'global',
@@ -214,26 +224,34 @@ export async function fetchMemberProfile(
     scope,
     include_inactive_facts: includeInactiveFacts ? 'true' : 'false',
   })
-  return request(`/api/member-profiles/${encodeURIComponent(memberId)}?${qs.toString()}`)
+  return unwrapMember(
+    request<MemberEnvelopeResponse>(
+      `/api/member-profiles/${encodeURIComponent(memberId)}?${qs.toString()}`,
+    ),
+  )
 }
 
 export async function createMemberProfile(
   body: CreateMemberProfileBody,
 ): Promise<EffectiveMember> {
-  return request('/api/member-profiles', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  })
+  return unwrapMember(
+    request<MemberEnvelopeResponse>('/api/member-profiles', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  )
 }
 
 export async function patchMemberProfile(
   memberId: string,
   body: PatchMemberProfileBody,
 ): Promise<EffectiveMember> {
-  return request(`/api/member-profiles/${encodeURIComponent(memberId)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(body),
-  })
+  return unwrapMember(
+    request<MemberEnvelopeResponse>(`/api/member-profiles/${encodeURIComponent(memberId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  )
 }
 
 export async function deleteMemberProfile(
@@ -254,24 +272,31 @@ export async function resetMemberProfileOverride(
   memberId: string,
   scope: string,
 ): Promise<EffectiveMember> {
-  return request(`/api/member-profiles/${encodeURIComponent(memberId)}/reset-override`, {
-    method: 'POST',
-    body: JSON.stringify({ scope }),
-  })
+  return unwrapMember(
+    request<MemberEnvelopeResponse>(
+      `/api/member-profiles/${encodeURIComponent(memberId)}/reset-override`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ scope }),
+      },
+    ),
+  )
 }
 
 export async function addMemberQQ(
   memberId: string,
   body: { scope: string; qq_id: string; is_primary?: boolean },
 ): Promise<EffectiveMember> {
-  return request(`/api/member-profiles/${encodeURIComponent(memberId)}/qqs`, {
-    method: 'POST',
-    body: JSON.stringify({
-      scope: body.scope,
-      qq_id: body.qq_id,
-      is_primary: Boolean(body.is_primary),
+  return unwrapMember(
+    request<MemberEnvelopeResponse>(`/api/member-profiles/${encodeURIComponent(memberId)}/qqs`, {
+      method: 'POST',
+      body: JSON.stringify({
+        scope: body.scope,
+        qq_id: body.qq_id,
+        is_primary: Boolean(body.is_primary),
+      }),
     }),
-  })
+  )
 }
 
 export async function setPrimaryMemberQQ(
@@ -279,12 +304,14 @@ export async function setPrimaryMemberQQ(
   qqId: string,
   scope: string,
 ): Promise<EffectiveMember> {
-  return request(
-    `/api/member-profiles/${encodeURIComponent(memberId)}/qqs/${encodeURIComponent(qqId)}/primary`,
-    {
-      method: 'PUT',
-      body: JSON.stringify({ scope }),
-    },
+  return unwrapMember(
+    request<MemberEnvelopeResponse>(
+      `/api/member-profiles/${encodeURIComponent(memberId)}/qqs/${encodeURIComponent(qqId)}/primary`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ scope }),
+      },
+    ),
   )
 }
 
@@ -294,9 +321,11 @@ export async function deleteMemberQQ(
   scope: string,
 ): Promise<EffectiveMember> {
   const qs = new URLSearchParams({ scope })
-  return request(
-    `/api/member-profiles/${encodeURIComponent(memberId)}/qqs/${encodeURIComponent(qqId)}?${qs.toString()}`,
-    { method: 'DELETE' },
+  return unwrapMember(
+    request<MemberEnvelopeResponse>(
+      `/api/member-profiles/${encodeURIComponent(memberId)}/qqs/${encodeURIComponent(qqId)}?${qs.toString()}`,
+      { method: 'DELETE' },
+    ),
   )
 }
 
@@ -304,10 +333,15 @@ export async function addMemberAlias(
   memberId: string,
   body: { scope: string; alias: string },
 ): Promise<EffectiveMember> {
-  return request(`/api/member-profiles/${encodeURIComponent(memberId)}/aliases`, {
-    method: 'POST',
-    body: JSON.stringify(body),
-  })
+  return unwrapMember(
+    request<MemberEnvelopeResponse>(
+      `/api/member-profiles/${encodeURIComponent(memberId)}/aliases`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+  )
 }
 
 export async function deleteMemberAlias(
@@ -316,9 +350,11 @@ export async function deleteMemberAlias(
   scope: string,
 ): Promise<EffectiveMember> {
   const qs = new URLSearchParams({ scope })
-  return request(
-    `/api/member-profiles/${encodeURIComponent(memberId)}/aliases/${encodeURIComponent(alias)}?${qs.toString()}`,
-    { method: 'DELETE' },
+  return unwrapMember(
+    request<MemberEnvelopeResponse>(
+      `/api/member-profiles/${encodeURIComponent(memberId)}/aliases/${encodeURIComponent(alias)}?${qs.toString()}`,
+      { method: 'DELETE' },
+    ),
   )
 }
 
@@ -326,15 +362,20 @@ export async function addMemberFact(
   memberId: string,
   body: { scope: string; content: string; category?: FactCategory | string; fact_key?: string },
 ): Promise<EffectiveMember> {
-  return request(`/api/member-profiles/${encodeURIComponent(memberId)}/facts`, {
-    method: 'POST',
-    body: JSON.stringify({
-      scope: body.scope,
-      content: body.content,
-      category: body.category || 'general',
-      fact_key: body.fact_key || '',
-    }),
-  })
+  return unwrapMember(
+    request<MemberEnvelopeResponse>(
+      `/api/member-profiles/${encodeURIComponent(memberId)}/facts`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          scope: body.scope,
+          content: body.content,
+          category: body.category || 'general',
+          fact_key: body.fact_key || '',
+        }),
+      },
+    ),
+  )
 }
 
 export async function patchMemberFact(
@@ -342,10 +383,15 @@ export async function patchMemberFact(
   factId: number,
   body: { scope: string; expected_version: number; content: string; category?: FactCategory | string },
 ): Promise<EffectiveMember> {
-  return request(`/api/member-profiles/${encodeURIComponent(memberId)}/facts/${factId}`, {
-    method: 'PATCH',
-    body: JSON.stringify(body),
-  })
+  return unwrapMember(
+    request<MemberEnvelopeResponse>(
+      `/api/member-profiles/${encodeURIComponent(memberId)}/facts/${factId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+    ),
+  )
 }
 
 export async function deleteMemberFact(
@@ -358,9 +404,11 @@ export async function deleteMemberFact(
     scope,
     expected_version: String(expectedVersion),
   })
-  return request(
-    `/api/member-profiles/${encodeURIComponent(memberId)}/facts/${factId}?${qs.toString()}`,
-    { method: 'DELETE' },
+  return unwrapMember(
+    request<MemberEnvelopeResponse>(
+      `/api/member-profiles/${encodeURIComponent(memberId)}/facts/${factId}?${qs.toString()}`,
+      { method: 'DELETE' },
+    ),
   )
 }
 

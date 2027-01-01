@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import sqlite3
 import time
 import types
 
@@ -59,6 +58,17 @@ def mp_env(monkeypatch, tmp_path: Path):
     tracker = GroupStatsTracker()
     audit_events: list[dict] = []
 
+    archive_holder: dict[str, ChatArchive | None] = {"archive": None}
+
+    def _fake_get_chat_archive():
+        if archive_holder["archive"] is not None:
+            return archive_holder["archive"]
+        # Lightweight proxy pointing at non-existent DB without creating it
+        inst = object.__new__(ChatArchive)
+        inst.db_path = tmp_path / "chat_archive.db"
+        inst._unavailable = False
+        return inst
+
     monkeypatch.setattr(mp_routes, "_get_profile_service", lambda: svc)
     monkeypatch.setattr(mp_routes, "_get_stats_tracker", lambda: tracker)
     monkeypatch.setattr(
@@ -66,7 +76,7 @@ def mp_env(monkeypatch, tmp_path: Path):
         "_get_scope_settings_store",
         lambda: types.SimpleNamespace(list=lambda: [{"group_id": "20002"}]),
     )
-    monkeypatch.setattr(mp_routes, "_CHAT_ARCHIVE_DB", tmp_path / "chat_archive.db")
+    monkeypatch.setattr(mp_routes, "_get_chat_archive", _fake_get_chat_archive)
     monkeypatch.setattr(
         mp_routes.audit_logger,
         "log",
@@ -88,6 +98,7 @@ def mp_env(monkeypatch, tmp_path: Path):
         admin_qqs=admin_qqs,
         bot_id_holder=bot_id_holder,
         audit_events=audit_events,
+        archive_holder=archive_holder,
         tmp_path=tmp_path,
     )
 
@@ -134,7 +145,13 @@ def sudo_mp_env(monkeypatch, tmp_path: Path):
         "_get_scope_settings_store",
         lambda: types.SimpleNamespace(list=lambda: []),
     )
-    monkeypatch.setattr(mp_routes, "_CHAT_ARCHIVE_DB", tmp_path / "chat_archive.db")
+    def _fake_sudo_chat_archive():
+        inst = object.__new__(ChatArchive)
+        inst.db_path = tmp_path / "chat_archive.db"
+        inst._unavailable = False
+        return inst
+
+    monkeypatch.setattr(mp_routes, "_get_chat_archive", _fake_sudo_chat_archive)
     monkeypatch.setattr(
         mp_routes.audit_logger,
         "log",
@@ -505,13 +522,19 @@ class TestSubResourcesCrud:
             assert r_del_qq.status_code == 200
             assert r_del_qq.json()["member"]["qq_ids"] == ["30002"]
 
-            # Aliases add/reject wildcard/remove
-            assert (
-                client.post(
-                    f"/ops/api/member-profiles/{mid}/aliases",
-                    json={"scope": "10001", "alias": "阿明"},
-                ).status_code
-                == 200
+            # Aliases add/reject wildcard/remove (verify structured MemberAliasRecord objects)
+            r_add_a = client.post(
+                f"/ops/api/member-profiles/{mid}/aliases",
+                json={"scope": "10001", "alias": "阿明"},
+            )
+            assert r_add_a.status_code == 200
+            added_aliases = r_add_a.json()["member"]["aliases"]
+            assert any(
+                a["alias"] == "阿明"
+                and a["status"] == "active"
+                and a["scope_key"] == "10001"
+                and isinstance(a["id"], int)
+                for a in added_aliases
             )
             assert (
                 client.post(
@@ -524,7 +547,7 @@ class TestSubResourcesCrud:
                 f"/ops/api/member-profiles/{mid}/aliases/阿明?scope=10001"
             )
             assert r_del_a.status_code == 200
-            assert "阿明" not in r_del_a.json()["member"]["aliases"]
+            assert "阿明" not in [a["alias"] for a in r_del_a.json()["member"]["aliases"]]
 
             # Facts create / patch (preserving category when omitted) / conflict / delete
             r_f = client.post(
@@ -653,6 +676,7 @@ class TestDiscoveryAndRecalledFilter:
 
             # Real ChatArchive with recalled message via recalled_messages table
             archive = ChatArchive(db_path)
+            mp_env.archive_holder["archive"] = archive
             archive.record(
                 "60001", "小王", "第一条普通消息", ts=100.0, user_id="20001", message_id="m1"
             )
@@ -675,13 +699,8 @@ class TestDiscoveryAndRecalledFilter:
             assert [i["message_id"] for i in items] == ["m3", "m1"]
             assert all("敏感已撤回秘密" not in i["content"] for i in items)
 
-            # Also verify direct `recalled` column filter if present in schema
-            with sqlite3.connect(db_path) as conn:
-                conn.execute("ALTER TABLE archive_messages ADD COLUMN recalled INTEGER DEFAULT 0")
-                conn.execute(
-                    "UPDATE archive_messages SET recalled = 1 WHERE message_id = 'm1'"
-                )
-                conn.commit()
+            # Recall another message and verify immediate exclusion
+            archive.record_recall("60001", "m1")
             res2 = client.get(
                 "/ops/api/member-profiles/discovery/60001/20001/recent-messages?limit=10"
             )
@@ -993,21 +1012,40 @@ class TestInLockTotpSudoEnforcement:
         assert call_count >= 2
         assert env.svc.list_members("global") == []
 
-    def test_concurrent_promotion_to_special_account_caught_inside_lock(self, sudo_mp_env):
+    def test_concurrent_promotion_to_special_account_caught_inside_lock(
+        self, sudo_mp_env, monkeypatch
+    ):
         env = sudo_mp_env
         env.login(with_sudo=False)
         m = env.svc.create_member(
             "global", actor=_admin_actor(), canonical_name="原本普通人", qq_ids=["61001"]
         )
-        # Another admin promotes m to special_account before our non-Sudo PATCH enters lock
-        env.svc.update_member_scalars(
-            "global", m.member_id, actor=_admin_actor(), account_kind="special_account"
-        )
+        assert m.version == 1
+
+        # Inject a real race: when the non-Sudo PATCH enters write_tx, a concurrent
+        # writer promotes the target to special_account right before the PATCH acquires
+        # BEGIN IMMEDIATE, proving assert_target_allowed evaluates live state inside the lock.
+        real_write_tx = env.store.write_tx
+        injected = False
+
+        def _racing_write_tx(*args, **kwargs):
+            nonlocal injected
+            if not injected:
+                injected = True
+                with real_write_tx() as race_conn:
+                    race_conn.execute(
+                        "UPDATE members SET account_kind = 'special_account' WHERE id = ?",
+                        (m.member_id,),
+                    )
+            return real_write_tx(*args, **kwargs)
+
+        monkeypatch.setattr(env.store, "write_tx", _racing_write_tx)
         resp = env.client.patch(
             f"/ops/api/member-profiles/{m.member_id}",
-            json={"scope": "global", "expected_version": 2, "bio": "试图绕过"},
+            json={"scope": "global", "expected_version": 1, "bio": "试图绕过"},
             headers=_ORIGIN,
         )
+        assert injected is True
         assert resp.status_code == 403
         assert resp.json()["code"] == "sudo_required"
         assert env.svc.get_member("global", m.member_id).bio == ""

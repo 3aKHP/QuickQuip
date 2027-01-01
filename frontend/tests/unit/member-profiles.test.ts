@@ -167,12 +167,16 @@ describe('api/memberProfiles contract', () => {
       '/api/member-profiles?scope=123456&q=%E5%BC%A0%E4%B8%89&account_kind=person&status=active',
     )
 
-    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(makeMember()), { status: 200 }))
-    await patchMemberProfile('m_001', {
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, member: makeMember() }), { status: 200 }),
+    )
+    const patched = await patchMemberProfile('m_001', {
       scope: '123456',
       expected_version: 2,
       canonical_name: null,
     })
+    expect(patched.id).toBe('m_001')
+    expect(patched.qq_ids).toEqual(['10001'])
     const [, init] = fetchMock.mock.calls[1]!
     expect((init as RequestInit).method).toBe('PATCH')
     expect(JSON.parse(String((init as RequestInit).body))).toEqual({
@@ -277,17 +281,20 @@ describe('MemberProfilesView 3-tab workflow', () => {
         )
       }
       if (u.includes('/api/member-profiles/m_001') && (!init?.method || init.method === 'GET')) {
-        return new Response(JSON.stringify(memberOverridden), { status: 200 })
+        return new Response(JSON.stringify({ member: memberOverridden }), { status: 200 })
       }
       if (u.includes('/api/member-profiles/m_001') && init?.method === 'PATCH') {
         return new Response(
           JSON.stringify({
-            ...memberOverridden,
-            canonical_name: '全局张三',
-            override_version: 3,
-            inherited: {
-              ...memberOverridden.inherited!,
-              canonical_name_overridden: false,
+            ok: true,
+            member: {
+              ...memberOverridden,
+              canonical_name: '全局张三',
+              override_version: 3,
+              inherited: {
+                ...memberOverridden.inherited!,
+                canonical_name_overridden: false,
+              },
             },
           }),
           { status: 200 },
