@@ -146,14 +146,20 @@ def _setup_deploy_project(tmp_path: Path) -> tuple[Path, Path]:
     (project / "src/quickquip/app.py").write_text("print('ok')\n")
     # Retired local identities.yaml must never be uploaded and mask server $Prev seeds,
     # while _example/identities.yaml, identities.yaml.example, and vocab.yaml remain uploaded.
-    (project / "llm_about/identities.yaml").write_text("people:\n  - name: LocalStale\n")
+    (project / "llm_about/identities.yaml").write_text(
+        "people:\n  - name: LocalStale\n", encoding="utf-8"
+    )
     (project / "llm_about/123456").mkdir(parents=True, exist_ok=True)
-    (project / "llm_about/123456/identities.yaml").write_text("people:\n  - name: LocalGroup\n")
-    (project / "llm_about/123456/vocab.yaml").write_text("部分黑话解析: {}\n")
+    (project / "llm_about/123456/identities.yaml").write_text(
+        "people:\n  - name: LocalGroup\n", encoding="utf-8"
+    )
+    (project / "llm_about/123456/vocab.yaml").write_text(
+        "部分黑话解析: {}\n", encoding="utf-8"
+    )
     (project / "llm_about/_example").mkdir(parents=True, exist_ok=True)
-    (project / "llm_about/_example/identities.yaml").write_text("people: []\n")
-    (project / "llm_about/identities.yaml.example").write_text("people: []\n")
-    (project / "llm_about/vocab.yaml").write_text("部分黑话解析: {}\n")
+    (project / "llm_about/_example/identities.yaml").write_text("people: []\n", encoding="utf-8")
+    (project / "llm_about/identities.yaml.example").write_text("people: []\n", encoding="utf-8")
+    (project / "llm_about/vocab.yaml").write_text("部分黑话解析: {}\n", encoding="utf-8")
     for rel in EXCLUDED_RESIDUE:
         path = project / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -236,13 +242,14 @@ def test_bash_deploy_excludes_packaging_and_cache_artifacts(tmp_path, dry_run):
     assert result.returncode == 0, result.stdout + result.stderr
     if dry_run:
         listing = result.stdout + result.stderr
+        listing_lines = {line.strip().lstrip("./") for line in listing.splitlines()}
         assert "src/quickquip/app.py" in listing
-        assert "llm_about/_example/identities.yaml" in listing
-        assert "llm_about/identities.yaml.example" in listing
-        assert "llm_about/vocab.yaml" in listing
-        assert "llm_about/123456/vocab.yaml" in listing
-        assert "llm_about/identities.yaml\n" not in listing
-        assert "llm_about/123456/identities.yaml" not in listing
+        assert "llm_about/_example/identities.yaml" in listing_lines
+        assert "llm_about/identities.yaml.example" in listing_lines
+        assert "llm_about/vocab.yaml" in listing_lines
+        assert "llm_about/123456/vocab.yaml" in listing_lines
+        assert "llm_about/identities.yaml" not in listing_lines
+        assert "llm_about/123456/identities.yaml" not in listing_lines
         for rel in EXCLUDED_RESIDUE:
             assert rel not in listing
             top_entry = Path(rel).parts[1]
@@ -289,14 +296,15 @@ def test_powershell_deploy_dry_run_excludes_packaging_and_cache_artifacts(tmp_pa
     )
     assert result.returncode == 0, result.stdout + result.stderr
     listing = result.stdout + result.stderr
+    listing_lines = {line.strip().lstrip("./") for line in listing.splitlines()}
     assert "src/quickquip/app.py" in listing
     assert "foo.pyc" not in listing
-    assert "llm_about/_example/identities.yaml" in listing
-    assert "llm_about/identities.yaml.example" in listing
-    assert "llm_about/vocab.yaml" in listing
-    assert "llm_about/123456/vocab.yaml" in listing
-    assert "llm_about/identities.yaml\n" not in listing
-    assert "llm_about/123456/identities.yaml" not in listing
+    assert "llm_about/_example/identities.yaml" in listing_lines
+    assert "llm_about/identities.yaml.example" in listing_lines
+    assert "llm_about/vocab.yaml" in listing_lines
+    assert "llm_about/123456/vocab.yaml" in listing_lines
+    assert "llm_about/identities.yaml" not in listing_lines
+    assert "llm_about/123456/identities.yaml" not in listing_lines
     for rel in EXCLUDED_RESIDUE:
         assert rel not in listing
         top_entry = Path(rel).parts[1]
