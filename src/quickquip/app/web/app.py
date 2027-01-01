@@ -39,6 +39,7 @@ from quickquip.app.web.routes import (
     skills,
     stickers,
     member_profiles,
+    auto_dream,
     llm_configuration,
     environment,
 )
@@ -481,6 +482,9 @@ def create_app() -> FastAPI:
     )
     app.include_router(
         member_profiles.router, prefix="/ops/api", dependencies=auth.protected_dependencies
+    )
+    app.include_router(
+        auto_dream.router, prefix="/ops/api", dependencies=auth.protected_dependencies
     )
 
     app.include_router(

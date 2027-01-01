@@ -56,6 +56,7 @@ export const NAV_ITEMS: NavItem[] = [
   { key: 'members',            path: '/members',            label: '成员档案',   icon: 'ContactRound',      section: 'llm',      group: '语境与会话', component: () => import('../views/MemberProfilesView.vue') },
   { key: 'llm-about',          path: '/llm-about',          label: '群黑话词表', icon: 'BookUser',          section: 'llm',      group: '语境与会话', component: () => import('../views/LlmAboutView.vue') },
   { key: 'memory',             path: '/memory',             label: '长期记忆',   icon: 'Brain',             section: 'llm',      group: '语境与会话', component: () => import('../views/MemoryView.vue') },
+  { key: 'auto-dream',         path: '/auto-dream',         label: '后台整理',   icon: 'MoonStar',          section: 'llm',      group: '语境与会话', component: () => import('../views/AutoDreamView.vue') },
   { key: 'conversations',      path: '/conversations',      label: '对话记录',   icon: 'MessageCircle',     section: 'llm',      group: '语境与会话', component: () => import('../views/ConversationsView.vue') },
 
   // 内容流

@@ -127,6 +127,76 @@
         />
       </div>
     </UiCard>
+
+    <UiCard padding="lg" class="sa-card">
+      <div class="sa-card__head">
+        <div>
+          <h3 class="sa-card__title">
+            Auto-Dream 角色覆盖（后台静默整理）
+            <UiTag size="sm" variant="info">roles.auto_dream</UiTag>
+            <UiInfoTip text="后台静默整理群长期记忆与低粘滞成员事实使用的 SubAgent 角色覆盖。预算字段留空时采用角色内置默认（120s / 12 model / 24 tool / 32k in / 96k total）。" />
+          </h3>
+          <p class="sa-card__desc">
+            默认预算：120s / 12 model / 24 tool / 32k in / 96k total；留空即继承默认路由与内置预算。
+          </p>
+        </div>
+        <UiButton
+          v-if="hasAutoDreamOverrides"
+          size="sm"
+          variant="ghost"
+          icon="RotateCcw"
+          @click="resetAutoDreamRole"
+        >
+          恢复默认
+        </UiButton>
+      </div>
+
+      <div class="sa-grid">
+        <SettingField
+          class="sa-grid__wide"
+          :label="roleLabel('enabled').label"
+          :hint="roleLabel('enabled').hint"
+          :meta="{ type: 'boolean', default: true }"
+          :model-value="autoDreamRole.enabled !== false"
+          @update:model-value="patchAutoDream({ enabled: $event })"
+        />
+
+        <div class="sa-grid__wide">
+          <p class="sa-sub-label">
+            {{ roleLabel('provider_id').label }}
+            <UiInfoTip v-if="roleLabel('provider_id').hint" :text="roleLabel('provider_id').hint" />
+          </p>
+          <ProviderPicker
+            :provider-id="String(autoDreamRole.provider_id ?? '')"
+            :model="String(autoDreamRole.model ?? '')"
+            :providers="providers"
+            empty-provider-label="继承 SubAgent 全局默认渠道"
+            @update:provider-id="patchAutoDream({ provider_id: $event })"
+            @update:model="patchAutoDream({ model: $event })"
+          />
+        </div>
+
+        <SettingField
+          :label="roleLabel('reasoning_effort').label"
+          :hint="roleLabel('reasoning_effort').hint"
+          :options="ROLE_EFFORT_OPTIONS"
+          :model-value="String(autoDreamRole.reasoning_effort ?? '')"
+          @update:model-value="patchAutoDream({ reasoning_effort: $event })"
+        />
+
+        <SettingField
+          v-for="item in AUTO_DREAM_BUDGET_FIELDS"
+          :key="item.field"
+          :label="roleLabel(item.field).label"
+          :hint="roleLabel(item.field).hint"
+          :unit="roleLabel(item.field).unit"
+          :placeholder="item.placeholder"
+          :meta="item.meta"
+          :model-value="autoDreamRole[item.field] ?? null"
+          @update:model-value="patchAutoDream({ [item.field]: $event })"
+        />
+      </div>
+    </UiCard>
   </div>
 </template>
 
@@ -192,7 +262,15 @@ const ROLE_BUDGET_FIELDS: Array<{ field: string; placeholder: string; meta: Fiel
   { field: 'max_total_tokens', placeholder: '留空继承全局', meta: { type: 'integer', nullable: true, minimum: 2048, maximum: 2000000 } },
 ]
 
-const DEFAULT_ARCHIVIST_ROLE: JsonObject = {
+const AUTO_DREAM_BUDGET_FIELDS: Array<{ field: string; placeholder: string; meta: FieldMetadata }> = [
+  { field: 'timeout_seconds', placeholder: '默认 120 秒', meta: { type: 'integer', nullable: true, minimum: 1, maximum: 600 } },
+  { field: 'max_model_calls', placeholder: '默认 12 次', meta: { type: 'integer', nullable: true, minimum: 1, maximum: 32 } },
+  { field: 'max_tool_calls', placeholder: '默认 24 次', meta: { type: 'integer', nullable: true, minimum: 1, maximum: 128 } },
+  { field: 'max_input_tokens', placeholder: '默认 32000 token', meta: { type: 'integer', nullable: true, minimum: 1024, maximum: 262144 } },
+  { field: 'max_total_tokens', placeholder: '默认 96000 token', meta: { type: 'integer', nullable: true, minimum: 2048, maximum: 2000000 } },
+]
+
+const DEFAULT_EMPTY_ROLE_CONFIG: JsonObject = {
   enabled: true,
   provider_id: '',
   model: '',
@@ -224,13 +302,26 @@ const rolesMap = computed<JsonObject>(() =>
 
 const archivistRole = computed<JsonObject>(() => {
   const raw = rolesMap.value.archivist
-  return isObject(raw) ? { ...DEFAULT_ARCHIVIST_ROLE, ...raw } : { ...DEFAULT_ARCHIVIST_ROLE }
+  return isObject(raw) ? { ...DEFAULT_EMPTY_ROLE_CONFIG, ...raw } : { ...DEFAULT_EMPTY_ROLE_CONFIG }
 })
 
 const hasArchivistOverrides = computed(() => {
   const raw = rolesMap.value.archivist
   if (!isObject(raw)) return false
-  return Object.entries(DEFAULT_ARCHIVIST_ROLE).some(
+  return Object.entries(DEFAULT_EMPTY_ROLE_CONFIG).some(
+    ([key, def]) => raw[key] !== undefined && raw[key] !== def,
+  )
+})
+
+const autoDreamRole = computed<JsonObject>(() => {
+  const raw = rolesMap.value.auto_dream
+  return isObject(raw) ? { ...DEFAULT_EMPTY_ROLE_CONFIG, ...raw } : { ...DEFAULT_EMPTY_ROLE_CONFIG }
+})
+
+const hasAutoDreamOverrides = computed(() => {
+  const raw = rolesMap.value.auto_dream
+  if (!isObject(raw)) return false
+  return Object.entries(DEFAULT_EMPTY_ROLE_CONFIG).some(
     ([key, def]) => raw[key] !== undefined && raw[key] !== def,
   )
 })
@@ -270,6 +361,26 @@ function patchArchivist(fields: JsonObject) {
 function resetArchivistRole() {
   const nextRoles: JsonObject = { ...rolesMap.value }
   delete nextRoles.archivist
+  store.updateSettingsSection('subagents', {
+    ...data.value,
+    roles: nextRoles,
+  })
+}
+
+function patchAutoDream(fields: JsonObject) {
+  const nextRole: JsonObject = { ...autoDreamRole.value, ...fields }
+  store.updateSettingsSection('subagents', {
+    ...data.value,
+    roles: {
+      ...rolesMap.value,
+      auto_dream: nextRole,
+    },
+  })
+}
+
+function resetAutoDreamRole() {
+  const nextRoles: JsonObject = { ...rolesMap.value }
+  delete nextRoles.auto_dream
   store.updateSettingsSection('subagents', {
     ...data.value,
     roles: nextRoles,

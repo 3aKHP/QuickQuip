@@ -14,6 +14,8 @@ from quickquip.app.message_pipeline import (
 from quickquip.app.web.action_queue import WebAdminAction, action_queue
 from quickquip.chat.daily_briefing import normalize_period
 from quickquip.common.sanitize import sanitize_error_message
+from quickquip.llm.auto_dream.config import AUTO_DREAM_RANGES
+from quickquip.llm.auto_dream.service import is_valid_group_scope
 from quickquip.llm.epoch_snapshot import build_epoch_snapshot
 from quickquip.llm.store_parts.agent_records import HistoryMutation, StaleRevision
 
@@ -152,10 +154,74 @@ async def _execute_runtime_action(action: WebAdminAction) -> dict[str, Any]:
         cancelled = runner.cancel_for_scope(group_id) if runner is not None else 0
         return {"ok": True, "group_id": group_id, "cancelled": int(cancelled or 0)}
 
+    if action.action_type == "auto_dream_now":
+        return _execute_auto_dream_now(svc, action.payload)
+
     if action.action_type == "sticker_auto_tag":
         return await _execute_sticker_auto_tag(svc, action.payload)
 
     raise ValueError(f"unknown runtime action: {action.action_type}")
+
+
+def _execute_auto_dream_now(svc: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """非阻塞派发一次手动后台整理或试跑：毫秒级返回 run_id，绝不阻塞动作队列。"""
+    group_id = str(payload.get("group_id") or "").strip()
+    if not is_valid_group_scope(group_id):
+        return {
+            "ok": False,
+            "status": "invalid_scope",
+            "error": "仅支持纯数字群聊作用域，不支持私聊",
+        }
+    dry_run = bool(payload.get("dry_run", False))
+    rescan_tail = bool(payload.get("rescan_tail", False))
+    raw_max_scan = payload.get("max_scan_messages")
+    max_scan_messages: int | None = None
+    if raw_max_scan is not None:
+        if isinstance(raw_max_scan, bool):
+            raise ValueError("max_scan_messages must be an integer")
+        try:
+            parsed_scan = int(raw_max_scan)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("max_scan_messages must be an integer") from exc
+        min_scan, max_scan = AUTO_DREAM_RANGES["max_scan_messages"]
+        if parsed_scan < min_scan or parsed_scan > max_scan:
+            raise ValueError(
+                f"max_scan_messages must be between {min_scan} and {max_scan}"
+            )
+        max_scan_messages = parsed_scan
+
+    dream_svc = getattr(svc, "auto_dream_service", None)
+    if dream_svc is None:
+        return {
+            "ok": False,
+            "status": "disabled",
+            "error": "后台整理服务尚未就绪",
+            "group_id": group_id,
+            "dry_run": dry_run,
+        }
+
+    start_res = dream_svc.start_manual_run(
+        group_id,
+        dry_run=dry_run,
+        rescan_tail=rescan_tail,
+        max_scan_messages=max_scan_messages,
+    )
+    if start_res.ok:
+        return {
+            "ok": True,
+            "run_id": start_res.run_id,
+            "status": "started",
+            "group_id": group_id,
+            "dry_run": dry_run,
+            "rescan_tail": rescan_tail,
+        }
+    return {
+        "ok": False,
+        "status": start_res.status,
+        "error": start_res.message,
+        "group_id": group_id,
+        "dry_run": dry_run,
+    }
 
 
 async def _execute_sticker_auto_tag(svc: Any, payload: dict[str, Any]) -> dict[str, Any]:

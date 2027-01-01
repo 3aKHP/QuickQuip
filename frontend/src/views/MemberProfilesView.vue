@@ -9,6 +9,9 @@
           <UiIcon :name="sudo.active ? 'ShieldCheck' : 'Lock'" :size="12" class="tag-ico" />
           {{ sudo.active ? 'Sudo 已解锁' : '高危操作需 TOTP Sudo' }}
         </UiTag>
+        <router-link to="/auto-dream" custom v-slot="{ navigate }">
+          <UiButton variant="ghost" size="sm" icon="MoonStar" @click="navigate">后台整理</UiButton>
+        </router-link>
         <UiButton icon="RefreshCw" :loading="loading" :disabled="loading" @click="refreshCurrentTab">
           刷新
         </UiButton>

@@ -48,6 +48,8 @@ describe('commandSearch', () => {
   it('matches Chinese labels, legacy aliases, pinyin initials, paths, and quick actions', () => {
     expect(searchCommandEntries(entries, '牛牛')[0]?.path).toBe('/niuniu')
     expect(searchCommandEntries(entries, '成员档案')[0]?.path).toBe('/members')
+    expect(searchCommandEntries(entries, '后台整理')[0]?.path).toBe('/auto-dream')
+    expect(searchCommandEntries(entries, 'autodream')[0]?.path).toBe('/auto-dream')
     expect(searchCommandEntries(entries, 'members')[0]?.path).toBe('/members')
     expect(searchCommandEntries(entries, 'QQ映射')[0]?.path).toBe('/members')
     expect(searchCommandEntries(entries, 'identities')[0]?.path).toBe('/members')

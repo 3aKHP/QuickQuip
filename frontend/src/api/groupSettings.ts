@@ -21,6 +21,7 @@ export type GroupOverrideField =
   | 'stickers_use_public_pool'
   | 'member_profiles_enabled'
   | 'member_profiles_archivist_write_enabled'
+  | 'auto_dream_enabled'
   | 'reasoning_effort'
 
 /** 单字段取值：布尔开关 / 字符串 id 或前缀 / 数值上限；null 见下方三态约定 */
@@ -61,6 +62,8 @@ export interface GroupOverrideDraft {
   member_profiles_enabled: boolean | null
   /** 对话自动维护成员档案（Archivist）开关覆盖（member_profiles.db；仅群聊可写，null = 继承全局） */
   member_profiles_archivist_write_enabled: boolean | null
+  /** 后台静默整理开关覆盖（llm.db auto_dream_group_flags；仅群聊可写，null = 继承全局） */
+  auto_dream_enabled: boolean | null
   /** 思考档位覆盖：六档词表之一；null = 跟随 provider 配置档 */
   reasoning_effort: string | null
 }
@@ -116,6 +119,7 @@ export interface GroupSettingsDefaults {
   stickers_use_public_pool?: boolean
   member_profiles_enabled?: boolean
   member_profiles_archivist_write_enabled?: boolean
+  auto_dream_enabled?: boolean
 }
 
 export interface GroupSettingsOptions {

@@ -35,6 +35,7 @@ export const NAV_KEYWORDS: Record<string, string[]> = {
   members:              ['members', 'member', 'profile', 'identity', 'cy', 'cyda', 'sf', '成员档案', '成员', '档案', '身份', '人物', 'QQ映射', 'identities'],
   'llm-about':          ['zl', 'sfcb', 'sfycb', 'qhhcb', 'hhcb', 'about', 'vocab', '群黑话词表', '黑话词表', '词表', '黑话', '资料', '身份与词表', '自我介绍', '资料卡'],
   memory:               ['jy', 'cqjy', 'mem', '记忆', '长期记忆', '印象'],
+  'auto-dream':         ['dream', 'autodream', 'auto_dream', 'htzl', 'zl', 'mb', '后台整理', '静默整理', '遗忘墓碑', '回滚', '试跑'],
   conversations:        ['dh', 'dhjl', 'chat', 'history', '对话', '会话', '聊天记录'],
   summary:              ['zj', 'qlzj', 'report', '总结', '日报', '周报', '月报'],
   quotes:               ['yl', 'myyl', 'quote', '语录', '名言', '语录库'],

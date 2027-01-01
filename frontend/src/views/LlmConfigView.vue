@@ -167,6 +167,7 @@
             <EpochPanel v-show="activeSubTab === 'all' || activeSubTab === 'epoch'" />
             <SettingsGroup v-show="activeSubTab === 'all' || activeSubTab === 'memory'" :blocks="SETTINGS_BLOCKS.context" />
             <MemberProfilesConfigPanel v-show="activeSubTab === 'all' || activeSubTab === 'memory'" />
+            <AutoDreamConfigPanel v-show="activeSubTab === 'all' || activeSubTab === 'memory'" />
             <StylesPanel v-show="activeSubTab === 'all' || activeSubTab === 'styles'" />
           </template>
           <template v-else-if="section === 'tools'">
@@ -314,6 +315,7 @@ import McpPanel from '../components/llm-config/McpPanel.vue'
 import CapabilityPacksPanel from '../components/llm-config/CapabilityPacksPanel.vue'
 import StickersConfigPanel from '../components/llm-config/StickersConfigPanel.vue'
 import MemberProfilesConfigPanel from '../components/llm-config/MemberProfilesConfigPanel.vue'
+import AutoDreamConfigPanel from '../components/llm-config/AutoDreamConfigPanel.vue'
 import SubAgentsConfigPanel from '../components/llm-config/SubAgentsConfigPanel.vue'
 import ReportsPanel from '../components/llm-config/ReportsPanel.vue'
 import PublishPanel from '../components/llm-config/PublishPanel.vue'
@@ -354,6 +356,7 @@ const SECTION_ALIASES: Record<string, { section: string; subTab?: string }> = {
   epoch: { section: 'conversation', subTab: 'epoch' },
   context: { section: 'conversation', subTab: 'memory' },
   member_profiles: { section: 'conversation', subTab: 'memory' },
+  auto_dream: { section: 'conversation', subTab: 'memory' },
   styles: { section: 'conversation', subTab: 'styles' },
   mcp: { section: 'tools', subTab: 'mcp' },
   packs: { section: 'tools', subTab: 'packs' },
@@ -438,6 +441,7 @@ const SIDEBAR_WORKSHOP_LINKS = [
   { label: '成员档案', path: '/members', icon: 'ContactRound', desc: '管理全局与分群成员身份、QQ 映射、别名与画像' },
   { label: '群黑话词表', path: '/llm-about', icon: 'BookUser', desc: '编辑全局与分群黑话词表 vocab.yaml' },
   { label: '长期记忆', path: '/memory', icon: 'Brain', desc: '按群查看与编辑长期记忆条目' },
+  { label: '后台整理', path: '/auto-dream', icon: 'MoonStar', desc: '查看群整理状态、试跑与回滚、遗忘墓碑' },
   { label: '纪元看板', path: '/epochs', icon: 'Hourglass', desc: '查看各群上下文压缩水位与锚点时间轴' },
   { label: 'LLM 用量', path: '/llm-usage', icon: 'Activity', desc: '查看 Token 消耗、费用统计与未定价调用' },
   { label: '运维诊断', path: '/diagnostics', icon: 'Stethoscope', desc: '批量探活、样本请求与运行时重载' },

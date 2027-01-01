@@ -66,6 +66,7 @@ AI 在对话中检索资料作答时，会自动隐藏冗长的参考来源长�
 | `/llm providers`、`/llm models [provider]` | 列出模型来源与模型（provider 即 AI 服务来源，如 Gemini、OpenAI） |
 | `/llm personas` | 列出可用人格 |
 | `/llm memory status` | 记忆注入与长期记忆概况 |
+| `/llm dream [status]` | 查看本群后台静默整理开关、双域可写状态、最近整理结果、今日配额与待消化新消息数（仅群聊可用） |
 | `/llm profiles [status]` | 查看本群成员档案总开关、自动写入（Archivist）与本人自助简介开关状态 |
 | `/member`、`/member me` | 查看自己在本群的成员档案（标准名、QQ 绑定、别名、简介与活跃个人事实） |
 | `/member info <@某人\|名字\|别名\|QQ>` | 查看指定群友的成员档案；存在重名或歧义时列出候选供改用 `@某人` 或 QQ 号 |
@@ -168,6 +169,9 @@ AI 在对话中检索资料作答时，会自动隐藏冗长的参考来源长�
 | `/llm trigger prefix_mode on / off` | 开关前缀触发 |
 | `/llm trigger at on / off` | 开关艾特触发（仅群聊有此命令） |
 | `/llm memory on / off` | 开关记忆注入 |
+| `/llm dream on / off / reset` | 开启、关闭本群后台静默整理，或恢复跟随全局默认（仅群聊可用） |
+| `/llm dream history [1-10]` | 查看本群最近后台整理运行记录（默认 5 条，上限 10 条；仅群聊可用） |
+| `/llm dream run [--dry-run] [--rescan-tail]` | 仅全局管理员可用；立即异步发起一次后台整理或试跑（`--rescan-tail`／`--rescan` 重扫近期窗口），完成后在群内发送简短回执 |
 | `/llm profiles on / off / reset` | 开启、关闭本群成员档案，或恢复跟随全局默认 |
 | `/llm profiles write on / off / reset` | 开启、关闭本群成员档案自动写入（Archivist），或恢复跟随全局默认 |
 | `/llm history on / off / reset` | 开启、关闭本群历史消息查询，或恢复跟随全局默认（开启后 AI 可按需只读搜索本群过往聊天记录） |

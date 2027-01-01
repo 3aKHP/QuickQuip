@@ -407,7 +407,7 @@ describe('MemberProfilesView 3-tab workflow', () => {
 })
 
 describe('SubAgentsConfigPanel & MemberProfilesConfigPanel', () => {
-  it('edits settings.subagents + roles.archivist without auto_dream card and preserves sibling roles', async () => {
+  it('edits settings.subagents + roles.archivist and roles.auto_dream while preserving sibling roles', async () => {
     const store = createLlmConfigStore({} as unknown as typeof llmApi)
     store.accept({
       revision: 1,
@@ -456,7 +456,7 @@ describe('SubAgentsConfigPanel & MemberProfilesConfigPanel', () => {
 
     expect(wrapper.text()).toContain('成员档案')
     expect(wrapper.text()).toContain('Archivist 角色覆盖')
-    expect(wrapper.text()).not.toContain('auto_dream')
+    expect(wrapper.text()).toContain('roles.auto_dream')
 
     // Change Archivist role timeout override
     const timeoutInput = wrapper.find<HTMLInputElement>('input[placeholder="默认 18 秒"]')

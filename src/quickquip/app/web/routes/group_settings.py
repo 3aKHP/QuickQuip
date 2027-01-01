@@ -106,6 +106,9 @@ class GroupSettingsBody(BaseModel):
     # 均仅群聊 scope 可写；private:* scope 发送返回 422。
     member_profiles_enabled: bool | None = None
     member_profiles_archivist_write_enabled: bool | None = None
+    # 后台整理（auto-dream）三态覆盖（存 llm.db auto_dream_group_flags；null = 继承全局）。
+    # 仅群聊 scope 可写；private:* scope 发送返回 422。
+    auto_dream_enabled: bool | None = None
     # 思考档位覆盖（六档词表单源 REASONING_EFFORT_CHOICES；null = 跟随 provider 配置档）
     reasoning_effort: str | None = None
 
@@ -150,6 +153,7 @@ def get_options():
     ]
     stickers_cfg = getattr(cfg, "stickers", None)
     profiles_cfg = getattr(cfg, "member_profiles", None)
+    auto_dream_cfg = getattr(cfg, "auto_dream", None)
     defaults = {
         "enabled": cfg.runtime.enabled,
         "memory_enabled": cfg.runtime.memory_enabled,
@@ -171,6 +175,7 @@ def get_options():
         "member_profiles_archivist_write_enabled": getattr(
             profiles_cfg, "archivist_write_enabled", True
         ),
+        "auto_dream_enabled": getattr(auto_dream_cfg, "enabled", False),
     }
     return {
         "providers": providers,
@@ -204,6 +209,7 @@ def _format_group_entry(group_id: str, row) -> dict:
         "stickers_use_public_pool": None,
         "member_profiles_enabled": None,
         "member_profiles_archivist_write_enabled": None,
+        "auto_dream_enabled": None,
         "reasoning_effort": None,
         "updated_at": None,
     }
@@ -242,16 +248,18 @@ def _format_group_entry(group_id: str, row) -> dict:
 
 
 def _merge_history_flags(entries: list[dict]) -> None:
-    """把 llm.db 群历史开关与已撤回可见性并入列表条目（group 专属，private 恒 None）。"""
+    """把 llm.db 群历史、已撤回可见性与后台整理开关并入条目（group 专属，private 恒 None）。"""
     store = _llm_store() if _DB.exists() else None
     flags = store.list_group_history_flags() if store is not None else {}
     recalled_flags = (
         store.list_group_recalled_visibility_flags() if store is not None else {}
     )
+    auto_dream_flags = store.list_auto_dream_group_flags() if store is not None else {}
     for entry in entries:
         if entry["type"] == "group":
             entry["history_enabled"] = flags.get(entry["group_id"])
             entry["recalled_visible_to_llm"] = recalled_flags.get(entry["group_id"])
+            entry["auto_dream_enabled"] = auto_dream_flags.get(entry["group_id"])
 
 
 def _merge_sticker_flags(entries: list[dict]) -> None:
@@ -296,9 +304,14 @@ def list_group_settings():
     active_groups = set(stats_tracker.to_dict().keys())
 
     db_entries = {row["group_id"]: row for row in _store().list()}
-    states = _llm_store().list_private_chat_states() if _DB.exists() else {}
+    llm_db = _llm_store() if _DB.exists() else None
+    states = llm_db.list_private_chat_states() if llm_db is not None else {}
     for scope in states:
         db_entries.setdefault(scope, None)
+    if llm_db is not None:
+        for scope in llm_db.list_auto_dream_group_flags():
+            if _SCOPE_KEY_RE.match(scope) and not scope.startswith("private:"):
+                db_entries.setdefault(scope, None)
     try:
         sticker_flag_scopes = _sticker_store().list_all_group_flags()
     except Exception:
@@ -353,6 +366,11 @@ def get_group_settings(group_id: str):
         if not group_id.startswith("private:") and llm_store is not None
         else None
     )
+    result["auto_dream_enabled"] = (
+        llm_store.get_auto_dream_group_flag(group_id)
+        if not group_id.startswith("private:") and llm_store is not None
+        else None
+    )
     try:
         sticker_flag = _sticker_store().get_group_flags(group_id)
     except Exception:
@@ -397,6 +415,7 @@ def put_group_settings(group_id: str, body: GroupSettingsBody, request: Request)
     stickers_use_public = payload.pop("stickers_use_public_pool", None)
     profiles_enabled = payload.pop("member_profiles_enabled", None)
     profiles_write = payload.pop("member_profiles_archivist_write_enabled", None)
+    auto_dream_enabled = payload.pop("auto_dream_enabled", None)
     has_history = "history_enabled" in body.model_fields_set
     has_recalled = "recalled_visible_to_llm" in body.model_fields_set
     has_stickers_enabled = "stickers_enabled" in body.model_fields_set
@@ -404,6 +423,7 @@ def put_group_settings(group_id: str, body: GroupSettingsBody, request: Request)
     has_stickers_public = "stickers_use_public_pool" in body.model_fields_set
     has_profiles_enabled = "member_profiles_enabled" in body.model_fields_set
     has_profiles_write = "member_profiles_archivist_write_enabled" in body.model_fields_set
+    has_auto_dream = "auto_dream_enabled" in body.model_fields_set
     if has_history and group_id.startswith("private:"):
         raise HTTPException(status_code=422, detail="history_enabled is group-only")
     if has_recalled and group_id.startswith("private:"):
@@ -421,6 +441,11 @@ def put_group_settings(group_id: str, body: GroupSettingsBody, request: Request)
             status_code=422,
             detail="member_profiles_archivist_write_enabled is group-only",
         )
+    if has_auto_dream and group_id.startswith("private:"):
+        raise HTTPException(
+            status_code=422,
+            detail="auto_dream_enabled is group-only",
+        )
     has_any_sticker = has_stickers_enabled or has_stickers_auto or has_stickers_public
     has_any_profiles = has_profiles_enabled or has_profiles_write
     if (
@@ -429,6 +454,7 @@ def put_group_settings(group_id: str, body: GroupSettingsBody, request: Request)
         and not has_recalled
         and not has_any_sticker
         and not has_any_profiles
+        and not has_auto_dream
     ):
         raise HTTPException(status_code=400, detail="no fields to update")
     # Write config.db BEFORE auxiliary DBs (llm.db, stickers.db, member_profiles.db) so
@@ -439,6 +465,8 @@ def put_group_settings(group_id: str, body: GroupSettingsBody, request: Request)
         _llm_store().set_group_history_flag(group_id, history_enabled)
     if has_recalled:
         _llm_store().set_group_recalled_visibility_flag(group_id, recalled_visible)
+    if has_auto_dream:
+        _llm_store().set_auto_dream_group_flag(group_id, auto_dream_enabled)
     if has_any_sticker:
         sticker_db = _sticker_store()
         current_flags = sticker_db.get_group_flags(group_id)
@@ -490,6 +518,7 @@ def delete_group_settings(group_id: str, request: Request):
         store_db = _llm_store()
         store_db.set_group_history_flag(group_id, None)
         store_db.set_group_recalled_visibility_flag(group_id, None)
+        store_db.delete_auto_dream_group_flag(group_id)
     try:
         _sticker_store().clear_group_flags(group_id)
     except Exception:

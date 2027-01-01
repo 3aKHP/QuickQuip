@@ -258,6 +258,18 @@
                     <option :value="false">关</option>
                   </select>
                 </div>
+                <div v-if="!selectedIsPrivate" class="field" :class="{ 'field--overridden': draftTriState.auto_dream_enabled !== null }">
+                  <label>
+                    后台静默整理（Auto-Dream）
+                    <span v-if="draftTriState.auto_dream_enabled !== null" class="override-badge">已覆盖</span>
+                    <UiInfoTip text="仅群聊可用（等效 /llm dream on|off|reset）。开启后按定时漏斗静默补录与整理本群长期记忆及低粘滞成员事实；全局默认关闭，可在 LLM 配置「对话与上下文 → 上下文与记忆」调整漏斗阈值。" />
+                  </label>
+                  <select v-model="draftTriState.auto_dream_enabled">
+                    <option :value="null">跟随默认（{{ defaultHint('auto_dream_enabled') }}）</option>
+                    <option :value="true">开</option>
+                    <option :value="false">关</option>
+                  </select>
+                </div>
                 <div class="field" :class="{ 'field--overridden': draftTriState.agent_delivery_intermediate_enabled !== null }">
                   <label>
                     中间轮发送

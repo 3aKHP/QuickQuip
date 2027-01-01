@@ -12,6 +12,7 @@ from quickquip.adapters.nonebot.command_parts._chat_utils import (
     _chat_type,
     _global_management_denied_message,
 )
+from quickquip.adapters.nonebot.command_parts.auto_dream import handle_dream_command
 from quickquip.adapters.nonebot.command_parts.common import (
     _parse_preset,
     _parse_resume,
@@ -294,6 +295,16 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
                 "用法：/llm profiles [status|on|off|reset|write on|off|reset]"
             )
 
+        if tokens[:1] == ["dream"]:
+            await handle_dream_command(
+                llm_cmd,
+                svc,
+                event,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                sub_tokens=tokens[1:],
+            )
+
         if tokens[:1] == ["effort"]:
             # 查询无门槛；变更走内联管理门（probe 先例），早于下方的总闸门。
             action = tokens[1].lower() if len(tokens) >= 2 else "status"
@@ -525,6 +536,7 @@ def register_llm_commands(on_command, Message, MessageSegment) -> None:
             "history status|history on|off|reset|"
             "stickers [status|on|off|reset|auto on|off|reset|public on|off|reset]|"
             "profiles [status|on|off|reset|write on|off|reset]|"
+            "dream [status|on|off|reset|history|run]|"
             "auto_memory on|off|reset|status|"
             "effort <档>|effort default|effort clear|effort status|"
             "delivery intermediate|final|all <on|off|reset>|delivery status|"

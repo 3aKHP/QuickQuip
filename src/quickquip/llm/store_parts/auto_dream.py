@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import closing
 import hashlib
 import json
@@ -562,6 +562,40 @@ class AutoDreamStoreMixin:
             ).fetchone()
         return row is not None
 
+    def count_active_tombstones(
+        self,
+        group_id: int | str,
+        *,
+        now: float | None = None,
+    ) -> int:
+        if self._unavailable:
+            return 0
+        ts = time.time() if now is None else float(now)
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM memory_tombstones
+                WHERE group_id = ? AND expires_at > ?
+                """,
+                (str(group_id).strip(), ts),
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def list_tombstone_group_ids(self, *, now: float | None = None) -> list[str]:
+        if self._unavailable:
+            return []
+        ts = time.time() if now is None else float(now)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT group_id FROM memory_tombstones
+                WHERE expires_at > ?
+                ORDER BY group_id ASC
+                """,
+                (ts,),
+            ).fetchall()
+        return [str(row["group_id"]) for row in rows]
+
     def delete_tombstone(self, group_id: int | str, tombstone_id: int) -> bool:
         if self._unavailable:
             raise RuntimeError("LLMStore 数据库不可用")
@@ -573,11 +607,18 @@ class AutoDreamStoreMixin:
             )
             return cur.rowcount > 0
 
-    def clear_tombstones(self, group_id: int | str) -> int:
+    def clear_tombstones(
+        self,
+        group_id: int | str,
+        *,
+        before_commit_check: Callable[[], None] | None = None,
+    ) -> int:
         if self._unavailable:
             raise RuntimeError("LLMStore 数据库不可用")
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            if before_commit_check is not None:
+                before_commit_check()
             cur = conn.execute(
                 "DELETE FROM memory_tombstones WHERE group_id = ?",
                 (str(group_id).strip(),),
@@ -715,6 +756,63 @@ class AutoDreamStoreMixin:
                 tuple(params),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def count_auto_dream_runs(
+        self,
+        *,
+        group_id: int | str | None = None,
+        status: str | None = None,
+        dry_run: bool | None = None,
+        trigger_kind: str | None = None,
+    ) -> int:
+        if self._unavailable:
+            return 0
+        clauses: list[str] = []
+        params: list[Any] = []
+        if group_id is not None:
+            clauses.append("group_id = ?")
+            params.append(str(group_id).strip())
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(str(status))
+        if dry_run is not None:
+            clauses.append("dry_run = ?")
+            params.append(1 if dry_run else 0)
+        if trigger_kind is not None:
+            clauses.append("trigger_kind = ?")
+            params.append(str(trigger_kind))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM auto_dream_runs {where}",
+                tuple(params),
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def get_latest_auto_dream_runs_by_group(self) -> dict[str, dict[str, Any]]:
+        if self._unavailable:
+            return {}
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT r.*
+                FROM auto_dream_runs r
+                JOIN (
+                    SELECT group_id, MAX(started_at) AS max_started_at
+                    FROM auto_dream_runs
+                    GROUP BY group_id
+                ) latest
+                  ON r.group_id = latest.group_id
+                 AND r.started_at = latest.max_started_at
+                ORDER BY r.started_at DESC, r.id DESC
+                """
+            ).fetchall()
+        result: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            gid = str(row["group_id"])
+            if gid not in result:
+                result[gid] = dict(row)
+        return result
 
     def has_running_auto_dream_run(self, group_id: int | str) -> bool:
         if self._unavailable:
