@@ -1057,3 +1057,59 @@ test('Responses instructions placeholder shows with developer_input or existing 
   assert.equal('responses_instructions_placeholder' in panel.current.value, false)
   assert.equal(panel.supportsInstructionsPlaceholder(panel.current.value), false)
 })
+
+test('llmConfig defines complete labels for member_profiles and subagents without auto_dream shell card', () => {
+  for (const field of [
+    'enabled',
+    'archivist_write_enabled',
+    'self_bio_enabled',
+    'envelope_max_participants',
+    'envelope_max_summary_chars',
+    'envelope_max_tokens',
+    'max_facts_per_member',
+    'max_self_facts_per_member',
+  ]) {
+    assert.ok(library.SETTINGS_FIELD_LABELS.member_profiles?.[field]?.label, `missing member_profiles.${field} label`)
+  }
+  for (const field of [
+    'enabled',
+    'default_provider_id',
+    'default_model',
+    'default_reasoning_effort',
+    'timeout_seconds',
+    'max_model_calls',
+    'max_tool_calls',
+    'max_input_tokens',
+    'max_total_tokens',
+    'max_concurrent_global',
+    'max_concurrent_per_scope',
+  ]) {
+    assert.ok(library.SETTINGS_FIELD_LABELS.subagents?.[field]?.label, `missing subagents.${field} label`)
+  }
+  for (const field of [
+    'enabled',
+    'provider_id',
+    'model',
+    'reasoning_effort',
+    'timeout_seconds',
+    'max_model_calls',
+    'max_tool_calls',
+    'max_input_tokens',
+    'max_total_tokens',
+  ]) {
+    assert.ok(library.SUBAGENT_ROLE_FIELD_LABELS?.[field]?.label, `missing role.${field} label`)
+  }
+
+  const viewSource = readFileSync(path.join(__dirname, '../src/views/LlmConfigView.vue'), 'utf8')
+  assert.ok(viewSource.includes("member_profiles: { section: 'conversation', subTab: 'memory' }"))
+  assert.ok(viewSource.includes("subagents: { section: 'tools', subTab: 'subagents' }"))
+  assert.ok(viewSource.includes('MemberProfilesConfigPanel'))
+  assert.ok(viewSource.includes('SubAgentsConfigPanel'))
+
+  const subAgentsPanelSource = readFileSync(
+    path.join(__dirname, '../src/components/llm-config/SubAgentsConfigPanel.vue'),
+    'utf8',
+  )
+  assert.ok(subAgentsPanelSource.includes('roles.archivist'))
+  assert.equal(subAgentsPanelSource.includes('auto_dream'), false)
+})

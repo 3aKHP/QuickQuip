@@ -63,6 +63,7 @@ LLM 相关核心模块与职责如下：
 | `src/quickquip/llm/tool_registry.py` | 工具白名单注册、参数 JSON Schema 校验、调度执行，以及结果保留策略（`ephemeral`）与落库参数脱敏器声明 |
 | `src/quickquip/llm/surface_plan.py` | 编译主面工具声明、协议预算、能力包目录与 MCP 执行绑定 |
 | `src/quickquip/llm/capability_pack.py` | 同步只读能力包执行器：以独立私有工具循环与预算上限驱动专用模型调用指定 MCP 工具并产出有界报告与证据 |
+| `src/quickquip/llm/subagents/`、`archivist_tools.py`、`service_parts/profile_tools.py` | 薄型 SubAgent 底座（同步与后台静默模式、并发池、预算隔离与停机排空）、成员档案整理员私有工具集，以及主面双轨工具 `member_profile` |
 | `src/quickquip/llm/tool_result_pipeline.py` | 工具执行前后的统一安全管线：参数与结果敏感词扫描、单请求工具图片字节预算、非视觉模型图片转述与降级 |
 | `src/quickquip/llm/history_tools.py`、`history_investigation.py` | 群历史查询工具（`search_group_history` / `read_group_history`）与独立上下文受限历史调查子代理（`investigate_group_history`，见 [ADR-0027](adr/0027-history-investigation-executor.md)） |
 | `src/quickquip/chat/history_query.py` | `chat_archive.db` 之上的同群只读查询层：SQL 过滤、keyset 游标分页、来源引用标记与已撤回消息屏蔽 |
@@ -295,7 +296,7 @@ LLM 对话默认仅在三类显式入口触发：
 - **发送边界与回执**：同一会话串行交付每个 Turn 的分段消息与最终单条回复，发送回执按该 Turn 写入的助手行 ID 回填。切换模型、人格或清空会话后，尚在排队的请求按新设置重新装配，已失效的旧轮次立即停止派发剩余正文。
 - **触发消息引用**：群级开关 `llm_quote_reply` 默认开启，开启时每个 Turn 的首段和最终单条回复都会引用群内触发消息；OneBot 明确拒绝引用段时自动补发纯正文，超时等传输结果未决的情况则保留原发送尝试不重复补发。
 - **周期报告读时解析**：日报、周报、月报与每日播报在序列化归档消息时实时查询最新身份索引替换标准名，仅当不同 QQ 发生同名碰撞时才为碰撞者附加 QQ 号后缀以节省输入体积。
-- **静态前缀与当轮信封边界**：当前时间、星期、节日、窗口内发言参与者、被艾特成员档案、自动召回记忆、命中词表、Persona v3 命中角色百科（`lore`）以及被动触发轮次禁用 `use_capability` 的当轮约束提示均汇总在当轮 `user` 消息头部的 `【轮次上下文】` 信封中动态渲染。只要配置、人格、准入工具与 Skill 清单未变，`system_prompt` 跨轮跨日保持字节级恒定。`envelope_meter` 将当轮信封体积记入用量表的 `envelope_tokens`（同一 Agent Loop 内多次模型调用记录同一信封值，统计单轮平均开销时应取 **AVG**）。`identities.yaml` 缺失、为空或成功加载条目数均在启动和重载时输出明确日志。
+- **静态前缀与当轮信封边界**：当前时间、星期、节日、窗口内发言参与者、被艾特成员档案、自动召回记忆、命中词表、Persona v3 命中角色百科（`lore`）以及被动触发轮次禁用 `use_capability` 的当轮约束提示均汇总在当轮 `user` 消息头部的 `【轮次上下文】` 信封中动态渲染。只要配置、人格、准入工具与 Skill 清单未变，`system_prompt` 跨轮跨日保持字节级恒定。`envelope_meter` 将当轮信封体积记入用量表的 `envelope_tokens`（同一 Agent Loop 内多次模型调用记录同一信封值，统计单轮平均开销时应取 **AVG**）。运行期由 `ProfileSnapshotBackend` 通过只读观察连接感知 `data/member_profiles.db` 修订变更并按域刷新；首次装配存在历史 `llm_about/` 文件时自动执行幂等迁移并将报告写入 `profile_meta`（异常输出告警日志）；数据库缺失或后端异常时回退读取 `identities.yaml` 并输出加载条目数或缺失日志。
 
 ---
 
@@ -420,6 +421,7 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 - `/llm history status` / `/llm history on|off|reset`：查看或设置本群归档历史只读查询开关（仅群聊；`on`／`off` 显式覆盖全局 `settings.group_history.enabled`，`reset` 恢复跟随全局默认）。
 - `/llm recalled status` / `/llm recalled on|off|reset`：查看或设置本群归档消费侧已撤回消息可见性（仅群聊；`on`／`off` 显式覆盖全局 `settings.group_history.recalled_visible_to_llm`，默认开启并标注 `[已撤回]`，`reset` 恢复跟随全局默认）。
 - `/llm stickers [status|on|off|reset|auto on|off|reset|public on|off|reset]` 与 `/stickers [list|info|del]`：查看或覆盖当前会话表情包开关（私聊仅全局管理员可修改开关且禁用 `auto`）以及管理本会话私有表情库。
+- `/llm profiles [status|on|off|reset|write on|off|reset]` 与 `/member [me|info|list|bio|name|alias|fact|lock|unlock|reset]`：查看或设置本群成员档案与 Archivist 自动写入三态开关（私聊仅只读查看全局状态），以及在群内查询、本人自助维护简介或由管理员维护成员档案（全局管理员追加 `--global` 修改全局基础档案）。
 - `/llm context_limit <n>` / `/llm context_limit reset`：将当前会话改为保留最新 `n` 行（`1–1024`）的固定滚动窗口，或恢复会话纪元自动管理。
 - `/llm clear_context` / `/llm delete_msg [消息ID]`：清空当前会话全部短期上下文，或通过引用／指定消息 ID 从短期上下文中移除单条消息。
 - `/remember [--id <编号>] <内容>`：新增一条长期记忆，或指定 `--id` 覆写已有条目正文（正文以 `--` 开头时可用 `/remember -- <正文>` 转义）。
@@ -462,7 +464,7 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 - 在 Web Admin“LLM 配置”确认默认渠道、默认模型、默认人格及 Bot 实际加载修订号，核对密钥状态显示为已配置。
 - 在测试群执行 `/llm current`、`/llm health` 与前缀／艾特对话，确认回复正常送达后再测试 `/llm clear_context`。
 - 按需抽测长期记忆读写、群历史查询（`/llm history status`）、图片输入、语音转写与 MCP 状态（`/llm mcp status`）。
-- 检查启动日志中的 `identities.yaml` 与 `vocab.yaml` 加载条数，确认成员标准身份解析符合预期。
+- 通过 `/llm profiles status`、`/member list` 或 Web Admin“成员档案”页确认 `data/member_profiles.db` 成员档案与首启迁移结果符合预期，并检查启动日志无 `profiles`／`vocab` 读取或迁移告警。
 
 ## 11. 请求结构排障
 
@@ -506,8 +508,8 @@ LLM 核心配置采用“草稿编辑 → 独立应用／离线发布 → 运行
 |---|---|
 | 角色设定、三段式声腔与角色百科 | `config/personas/*.toml`、`persona_compiler.py` 及渠道／模型风格参数 |
 | 群成员档案、认人与出站艾特还原 | `profiles/`、`service_parts/profile_tools.py`、`llm/identity.py` 与 `_llm_reply.py` |
-| 昵称别名与群内黑话释义 | `llm_about/vocab.yaml` 与 `llm/vocab.py` |
+| 群内黑话释义 | `llm_about/vocab.yaml` 与 `llm/vocab.py` |
 | 主面工具可见范围和代际 | `settings.tools`、`service_parts/tools.py`、`surface_plan.py` 与 `epoch.py` |
 | 长期记忆、群历史与群语录检索 | `service_parts/memory_tools.py`、`history_tools.py`、`quote_tools.py` 及对应存储层 |
 
-受管数据库配置经草稿保存与独立应用任务生效，人格与 `llm_about/` 资料可通过 `/llm reload` 或后台动作重载。动手改动前先对照 Trace 与生效参数定位问题所在层，保持协议适配、上下文编排与业务存储之间的单向边界。
+受管数据库配置经草稿保存与独立应用任务生效，人格与 `llm_about/` 群黑话词表可通过 `/llm reload` 或后台动作重载，成员档案经 `data/member_profiles.db` 只读观察后端自动生效。动手改动前先对照 Trace 与生效参数定位问题所在层，保持协议适配、上下文编排与业务存储之间的单向边界。

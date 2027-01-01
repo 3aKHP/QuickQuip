@@ -8,10 +8,10 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from filelock import FileLock
 from pydantic import BaseModel, Field
+import yaml
 
 from quickquip.app.web.audit import audit_logger
 from quickquip.common.paths import LLM_ABOUT_DIR
-from quickquip.llm.identity import IdentityIndex
 from quickquip.llm.vocab import VocabIndex
 
 router = APIRouter()
@@ -22,13 +22,8 @@ _GROUP_RE = re.compile(r"^\d{5,12}$")
 _KINDS = {
     "vocab": {
         "filename": "vocab.yaml",
-        "label": "词表",
-        "description": "群成员称呼、别名和群内黑话",
-    },
-    "identities": {
-        "filename": "identities.yaml",
-        "label": "身份",
-        "description": "QQ 号到标准身份的映射",
+        "label": "群黑话词表",
+        "description": "群内黑话、缩写和梗的释义",
     },
 }
 _VOCAB_SECTIONS = {"核心成员", "次核心成员", "次核心成员追加", "部分黑话解析"}
@@ -97,12 +92,17 @@ def _file_meta(scope: str, kind: str) -> dict:
 def _validate_vocab_content(content: str) -> None:
     if not content.strip():
         return
-    sections = {
-        line.split(":", 1)[0].strip()
-        for line in content.splitlines()
-        if line and not line.startswith(" ") and ":" in line
-    }
-    if not sections.intersection(_VOCAB_SECTIONS):
+    try:
+        raw = yaml.safe_load(content)
+    except yaml.YAMLError as exc:
+        raise HTTPException(status_code=400, detail=f"invalid YAML in vocab.yaml: {exc}") from None
+    if raw is None:
+        return
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="vocab.yaml root must be a YAML mapping")
+    if not raw:
+        return
+    if not set(raw).intersection(_VOCAB_SECTIONS):
         raise HTTPException(status_code=400, detail="vocab.yaml must contain a known vocab section")
 
     tmp_path = ""
@@ -117,36 +117,8 @@ def _validate_vocab_content(content: str) -> None:
             tmp_path = tmp.name
             tmp.write(content)
         VocabIndex.from_file(tmp_path)
-    finally:
-        if tmp_path:
-            Path(tmp_path).unlink(missing_ok=True)
-
-
-def _validate_identities_content(content: str) -> None:
-    if not content.strip():
-        return
-    sections = {
-        line.split(":", 1)[0].strip()
-        for line in content.splitlines()
-        if line and not line.startswith(" ") and ":" in line
-    }
-    if not sections.intersection({"people", "special_accounts"}):
-        raise HTTPException(
-            status_code=400, detail="identities.yaml must contain people or special_accounts"
-        )
-
-    tmp_path = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            prefix="quickquip.identities.validate.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_path = tmp.name
-            tmp.write(content)
-        IdentityIndex.from_file(tmp_path)
+    except (ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as exc:
+        raise HTTPException(status_code=400, detail=f"invalid vocab.yaml: {exc}") from None
     finally:
         if tmp_path:
             Path(tmp_path).unlink(missing_ok=True)
@@ -155,9 +127,6 @@ def _validate_identities_content(content: str) -> None:
 def _validate_content(kind: str, content: str) -> None:
     if kind == "vocab":
         _validate_vocab_content(content)
-        return
-    if kind == "identities":
-        _validate_identities_content(content)
         return
     _validate_kind(kind)
 

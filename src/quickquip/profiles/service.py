@@ -216,12 +216,15 @@ class ProfileService:
         scope_key: str,
         guarded_message_ids: Iterable[str] | None,
         extra_check: Callable[[], None] | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
     ) -> Callable[[], None] | None:
         mids = [str(m).strip() for m in (guarded_message_ids or ()) if str(m).strip()]
-        if not mids and extra_check is None:
+        if not mids and extra_check is None and assert_write_allowed is None:
             return None
 
         def _guard() -> None:
+            if assert_write_allowed is not None:
+                assert_write_allowed()
             if mids:
                 self.assert_messages_not_recalled(scope_key, mids)
             if extra_check is not None:
@@ -405,6 +408,7 @@ class ProfileService:
         enforce_trusted_qqs: bool = False,
         guarded_message_ids: Iterable[str] = (),
         before_commit_check: Callable[[], None] | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
         check_sensitive: bool = True,
     ) -> EffectiveMember:
         norm_scope = normalize_scope_key(scope_key)
@@ -478,7 +482,9 @@ class ProfileService:
                 enforce_trusted_qqs=enforce_trusted_qqs,
             )
 
-        guard = self._build_recall_guard(norm_scope, guarded_message_ids, before_commit_check)
+        guard = self._build_recall_guard(
+            norm_scope, guarded_message_ids, before_commit_check, assert_write_allowed
+        )
         now = time.time()
         with self.store.write_tx(before_commit_check=guard) as conn:
             rec = ProfileStore.insert_member_tx(
@@ -537,14 +543,17 @@ class ProfileService:
         canonical_name: str | None | object = _UNSET,
         bio: str | None | object = _UNSET,
         account_kind: str | object = _UNSET,
+        locked_level: int | None | object = _UNSET,
         bio_source_message_id: str = "",
         evidence_refs: Sequence[str] | None = None,
         config: MemberProfilesConfig | None = None,
         guarded_message_ids: Iterable[str] = (),
         before_commit_check: Callable[[], None] | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
+        assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
         check_sensitive: bool = True,
     ) -> EffectiveMember:
-        """Update scalar fields (`canonical_name`, `bio`, `account_kind`) with sticky/lock checks.
+        """Update scalar fields (`canonical_name`, `bio`, `account_kind`, `locked_level`).
 
         When editing a ``global`` member in a group scope, updates ``member_scope_overrides``
         (passing ``None`` reverts that field to inherit global; passing ``""`` for ``bio``
@@ -558,6 +567,7 @@ class ProfileService:
             norm_scope,
             [*guarded_message_ids, *([bio_source_message_id] if bio_source_message_id else [])],
             before_commit_check,
+            assert_write_allowed,
         )
         now = time.time()
         with self.store.write_tx(before_commit_check=guard) as conn:
@@ -567,6 +577,8 @@ class ProfileService:
             if not eff_list:
                 raise ProfileNotFoundError(f"成员档案不存在：{member_id}")
             eff = eff_list[0]
+            if assert_target_allowed is not None:
+                assert_target_allowed(eff)
             is_self = bool(actor.user_id and actor.user_id in eff.qq_ids)
             floor = self.target_privilege_floor(
                 account_kind=eff.account_kind,
@@ -639,6 +651,8 @@ class ProfileService:
 
             new_kind: str | None = None
             if account_kind is not _UNSET:
+                if is_group_override:
+                    raise ProfileValidationError("仅可在成员所属作用域修改 account_kind")
                 check_field_permission(
                     actor,
                     scope_key=norm_scope,
@@ -649,6 +663,34 @@ class ProfileService:
                 if str(account_kind) not in VALID_ACCOUNT_KINDS:
                     raise ProfileValidationError(f"非法的 account_kind：{account_kind!r}")
                 new_kind = str(account_kind)
+
+            new_lock_val: int | None = None
+            set_lock = locked_level is not _UNSET
+            if set_lock:
+                if locked_level is None:
+                    if not is_group_override:
+                        raise ProfileValidationError("全局/本群自有成员的 locked_level 不能为空")
+                    check_field_permission(
+                        actor,
+                        scope_key=norm_scope,
+                        field_name="unlock",
+                        target_floor=floor,
+                        locked_level=eff.locked_level,
+                        new_lock_level=0,
+                    )
+                    new_lock_val = None
+                else:
+                    validated_lock = validate_lock_level(locked_level)  # type: ignore[arg-type]
+                    lock_field = "unlock" if validated_lock == 0 else "lock"
+                    check_field_permission(
+                        actor,
+                        scope_key=norm_scope,
+                        field_name=lock_field,
+                        target_floor=floor,
+                        locked_level=eff.locked_level,
+                        new_lock_level=validated_lock,
+                    )
+                    new_lock_val = validated_lock
 
             if is_group_override:
                 # Check expected_version cleanly: before override exists, allow None/0/base_version.
@@ -680,6 +722,8 @@ class ProfileService:
                     canonical_name=new_name_val,
                     set_bio=set_bio,
                     bio=new_bio_val,
+                    set_locked_level=set_lock,
+                    locked_level=new_lock_val,
                     name_sticky_level=(
                         ratchet_sticky_level(eff.override_name_sticky_level, actor.tier)
                         if set_name
@@ -708,13 +752,14 @@ class ProfileService:
                     canonical_name=new_name_val if set_name else None,
                     bio=new_bio_val if set_bio else None,
                     account_kind=new_kind,
+                    locked_level=new_lock_val if set_lock else None,
                     name_sticky_level=(
-                        ratchet_sticky_level(eff.override_name_sticky_level, actor.tier)
+                        ratchet_sticky_level(eff.name_sticky_level, actor.tier)
                         if set_name
                         else None
                     ),
                     bio_sticky_level=(
-                        ratchet_sticky_level(eff.override_bio_sticky_level, actor.tier)
+                        ratchet_sticky_level(eff.bio_sticky_level, actor.tier)
                         if set_bio
                         else None
                     ),
@@ -741,37 +786,54 @@ class ProfileService:
         member_id: str,
         *,
         actor: ProfileActor,
-        locked_level: int,
+        locked_level: int | None,
         expected_version: int | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
+        assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
     ) -> EffectiveMember:
         norm_scope = normalize_scope_key(scope_key)
-        validated_lock = validate_lock_level(locked_level)
+        validated_lock = None if locked_level is None else validate_lock_level(locked_level)
         now = time.time()
-        with self.store.write_tx() as conn:
+        with self.store.write_tx(before_commit_check=assert_write_allowed) as conn:
             eff_list = query_effective_members(
                 conn, norm_scope, member_id=member_id, include_hidden=True
             )
             if not eff_list:
                 raise ProfileNotFoundError(f"成员档案不存在：{member_id}")
             eff = eff_list[0]
+            if assert_target_allowed is not None:
+                assert_target_allowed(eff)
+            is_group_override = (
+                norm_scope != GLOBAL_SCOPE_KEY and eff.owner_scope == GLOBAL_SCOPE_KEY
+            )
+            if validated_lock is None and not is_group_override:
+                raise ProfileValidationError("全局/本群自有成员的 locked_level 不能为空")
             floor = self.target_privilege_floor(
                 account_kind=eff.account_kind,
                 qq_ids=eff.qq_ids,
                 scope_key=norm_scope,
             )
-            field_name = "unlock" if validated_lock == 0 else "lock"
+            field_name = "unlock" if (validated_lock is None or validated_lock == 0) else "lock"
             check_field_permission(
                 actor,
                 scope_key=norm_scope,
                 field_name=field_name,
                 target_floor=floor,
                 locked_level=eff.locked_level,
-                new_lock_level=validated_lock,
+                new_lock_level=0 if validated_lock is None else validated_lock,
             )
-            if norm_scope != GLOBAL_SCOPE_KEY and eff.owner_scope == GLOBAL_SCOPE_KEY:
+            if is_group_override:
                 ov_expected = expected_version
                 if eff.override_version is None and expected_version in (0, eff.base_version):
                     ov_expected = None
+                elif eff.override_version is None and expected_version is not None:
+                    raise ProfileConflictError(
+                        f"版本冲突（期望 v{expected_version}，"
+                        f"当前无群覆写基线 v{eff.base_version}）",
+                        code="version_conflict",
+                        expected_version=expected_version,
+                        actual_version=eff.base_version,
+                    )
                 ProfileStore.upsert_override_tx(
                     conn,
                     member_id,
@@ -814,6 +876,8 @@ class ProfileService:
         enforce_trusted_qqs: bool = False,
         guarded_message_ids: Iterable[str] = (),
         before_commit_check: Callable[[], None] | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
+        assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
     ) -> QQBindingRecord:
         norm_scope = normalize_scope_key(scope_key)
         clean_qq = validate_qq_id(qq_id)
@@ -824,7 +888,9 @@ class ProfileService:
             ring1_qqs=ring1_qqs,
             enforce_trusted_qqs=enforce_trusted_qqs,
         )
-        guard = self._build_recall_guard(norm_scope, guarded_message_ids, before_commit_check)
+        guard = self._build_recall_guard(
+            norm_scope, guarded_message_ids, before_commit_check, assert_write_allowed
+        )
         now = time.time()
         with self.store.write_tx(before_commit_check=guard) as conn:
             eff_list = query_effective_members(
@@ -833,6 +899,8 @@ class ProfileService:
             if not eff_list:
                 raise ProfileNotFoundError(f"成员档案不存在：{member_id}")
             eff = eff_list[0]
+            if assert_target_allowed is not None:
+                assert_target_allowed(eff)
             # Check floor against BOTH existing QQs and the newly added QQ!
             floor = self.target_privilege_floor(
                 account_kind=eff.account_kind,
@@ -877,10 +945,14 @@ class ProfileService:
         actor: ProfileActor,
         guarded_message_ids: Iterable[str] = (),
         before_commit_check: Callable[[], None] | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
+        assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
     ) -> QQBindingRecord:
         norm_scope = normalize_scope_key(scope_key)
         clean_qq = validate_qq_id(qq_id)
-        guard = self._build_recall_guard(norm_scope, guarded_message_ids, before_commit_check)
+        guard = self._build_recall_guard(
+            norm_scope, guarded_message_ids, before_commit_check, assert_write_allowed
+        )
         now = time.time()
         with self.store.write_tx(before_commit_check=guard) as conn:
             eff_list = query_effective_members(
@@ -889,6 +961,8 @@ class ProfileService:
             if not eff_list:
                 raise ProfileNotFoundError(f"成员档案不存在：{member_id}")
             eff = eff_list[0]
+            if assert_target_allowed is not None:
+                assert_target_allowed(eff)
             existing_binding = next((b for b in eff.qq_bindings if b.qq_id == clean_qq), None)
             binding_sticky = (
                 existing_binding.sticky_level
@@ -938,6 +1012,8 @@ class ProfileService:
         qq_id: str,
         *,
         actor: ProfileActor,
+        assert_write_allowed: Callable[[], None] | None = None,
+        assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
     ) -> QQBindingRecord:
         return self.add_qq_binding(
             scope_key,
@@ -945,6 +1021,8 @@ class ProfileService:
             qq_id,
             actor=actor,
             is_primary=True,
+            assert_write_allowed=assert_write_allowed,
+            assert_target_allowed=assert_target_allowed,
         )
 
     def add_alias(
@@ -956,6 +1034,8 @@ class ProfileService:
         actor: ProfileActor,
         guarded_message_ids: Iterable[str] = (),
         before_commit_check: Callable[[], None] | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
+        assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
         check_sensitive: bool = True,
     ) -> AliasRecord:
         norm_scope = normalize_scope_key(scope_key)
@@ -966,7 +1046,9 @@ class ProfileService:
             check_sensitive=check_sensitive,
             sensitive_filter=self._sensitive_filter,
         )
-        guard = self._build_recall_guard(norm_scope, guarded_message_ids, before_commit_check)
+        guard = self._build_recall_guard(
+            norm_scope, guarded_message_ids, before_commit_check, assert_write_allowed
+        )
         now = time.time()
         with self.store.write_tx(before_commit_check=guard) as conn:
             eff_list = query_effective_members(
@@ -975,6 +1057,8 @@ class ProfileService:
             if not eff_list:
                 raise ProfileNotFoundError(f"成员档案不存在：{member_id}")
             eff = eff_list[0]
+            if assert_target_allowed is not None:
+                assert_target_allowed(eff)
             floor = self.target_privilege_floor(
                 account_kind=eff.account_kind,
                 qq_ids=eff.qq_ids,
@@ -1020,6 +1104,8 @@ class ProfileService:
         actor: ProfileActor,
         guarded_message_ids: Iterable[str] = (),
         before_commit_check: Callable[[], None] | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
+        assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
     ) -> AliasRecord:
         norm_scope = normalize_scope_key(scope_key)
         clean_alias = validate_alias(
@@ -1028,7 +1114,9 @@ class ProfileService:
             is_admin=True,
             check_sensitive=False,
         )
-        guard = self._build_recall_guard(norm_scope, guarded_message_ids, before_commit_check)
+        guard = self._build_recall_guard(
+            norm_scope, guarded_message_ids, before_commit_check, assert_write_allowed
+        )
         now = time.time()
         with self.store.write_tx(before_commit_check=guard) as conn:
             eff_list = query_effective_members(
@@ -1037,6 +1125,8 @@ class ProfileService:
             if not eff_list:
                 raise ProfileNotFoundError(f"成员档案不存在：{member_id}")
             eff = eff_list[0]
+            if assert_target_allowed is not None:
+                assert_target_allowed(eff)
             existing = next(
                 (a for a in eff.alias_records if a.alias_norm == clean_alias.casefold()),
                 None,
@@ -1090,7 +1180,7 @@ class ProfileService:
         content: str,
         fact_id: int | None = None,
         expected_version: int | None = None,
-        category: str = "general",
+        category: str | None = None,
         fact_key: str = "",
         confidence: float = 1.0,
         source_message_id: str = "",
@@ -1099,11 +1189,13 @@ class ProfileService:
         config: MemberProfilesConfig | None = None,
         guarded_message_ids: Iterable[str] = (),
         before_commit_check: Callable[[], None] | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
+        assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
         check_sensitive: bool = True,
     ) -> MemberFactRecord:
         norm_scope = normalize_scope_key(scope_key)
         cfg = config or MemberProfilesConfig()
-        if category not in VALID_FACT_CATEGORIES:
+        if category is not None and category not in VALID_FACT_CATEGORIES:
             raise ProfileValidationError(f"非法的事实分类：{category!r}")
         clean_content = validate_fact_content(
             content,
@@ -1117,7 +1209,9 @@ class ProfileService:
             *([source_message_id] if source_message_id else []),
             *evidence_refs,
         ]
-        guard = self._build_recall_guard(norm_scope, all_guarded, before_commit_check)
+        guard = self._build_recall_guard(
+            norm_scope, all_guarded, before_commit_check, assert_write_allowed
+        )
         now = time.time()
         with self.store.write_tx(before_commit_check=guard) as conn:
             eff_list = query_effective_members(
@@ -1126,6 +1220,8 @@ class ProfileService:
             if not eff_list:
                 raise ProfileNotFoundError(f"成员档案不存在：{member_id}")
             eff = eff_list[0]
+            if assert_target_allowed is not None:
+                assert_target_allowed(eff)
             is_self = bool(actor.user_id and actor.user_id in eff.qq_ids)
             floor = self.target_privilege_floor(
                 account_kind=eff.account_kind,
@@ -1138,7 +1234,16 @@ class ProfileService:
                 existing_fact = next((f for f in eff.facts if f.id == int(fact_id)), None)
                 if existing_fact is None:
                     raw_fact = self.store.get_fact_record(int(fact_id))
-                    if raw_fact is None or raw_fact.member_id != member_id:
+                    allowed_scopes = (
+                        {GLOBAL_SCOPE_KEY}
+                        if norm_scope == GLOBAL_SCOPE_KEY
+                        else {GLOBAL_SCOPE_KEY, norm_scope}
+                    )
+                    if (
+                        raw_fact is None
+                        or raw_fact.member_id != member_id
+                        or raw_fact.scope_key not in allowed_scopes
+                    ):
                         raise ProfileNotFoundError(f"事实条目不存在：#{fact_id}")
                     existing_fact = raw_fact
             elif fact_key:
@@ -1146,6 +1251,12 @@ class ProfileService:
                     (f for f in eff.facts if f.fact_key == fact_key and f.status == "active"),
                     None,
                 )
+
+            eff_category = (
+                category
+                if category is not None
+                else (existing_fact.category if existing_fact is not None else "general")
+            )
 
             is_edit = existing_fact is not None
             fact_sticky = (
@@ -1212,7 +1323,7 @@ class ProfileService:
                 content=clean_content,
                 fact_id=target_fact_id,
                 expected_version=expected_version,
-                category=category,
+                category=eff_category,
                 fact_key=fact_key,
                 confidence=confidence,
                 status="active",
@@ -1239,9 +1350,13 @@ class ProfileService:
         expected_version: int | None = None,
         guarded_message_ids: Iterable[str] = (),
         before_commit_check: Callable[[], None] | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
+        assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
     ) -> MemberFactRecord:
         norm_scope = normalize_scope_key(scope_key)
-        guard = self._build_recall_guard(norm_scope, guarded_message_ids, before_commit_check)
+        guard = self._build_recall_guard(
+            norm_scope, guarded_message_ids, before_commit_check, assert_write_allowed
+        )
         now = time.time()
         with self.store.write_tx(before_commit_check=guard) as conn:
             eff_list = query_effective_members(
@@ -1250,6 +1365,8 @@ class ProfileService:
             if not eff_list:
                 raise ProfileNotFoundError(f"成员档案不存在：{member_id}")
             eff = eff_list[0]
+            if assert_target_allowed is not None:
+                assert_target_allowed(eff)
             existing = next((f for f in eff.facts if f.id == int(fact_id)), None)
             if existing is None:
                 raise ProfileNotFoundError(f"事实条目不存在：#{fact_id}")
@@ -1329,16 +1446,20 @@ class ProfileService:
         *,
         actor: ProfileActor,
         expected_version: int | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
+        assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
     ) -> None:
         norm_scope = normalize_scope_key(scope_key)
         now = time.time()
-        with self.store.write_tx() as conn:
+        with self.store.write_tx(before_commit_check=assert_write_allowed) as conn:
             eff_list = query_effective_members(
                 conn, norm_scope, member_id=member_id, include_hidden=True
             )
             if not eff_list:
                 raise ProfileNotFoundError(f"成员档案不存在：{member_id}")
             eff = eff_list[0]
+            if assert_target_allowed is not None:
+                assert_target_allowed(eff)
             floor = self.target_privilege_floor(
                 account_kind=eff.account_kind,
                 qq_ids=eff.qq_ids,
@@ -1403,12 +1524,16 @@ class ProfileService:
         actor: ProfileActor,
         guarded_message_ids: Iterable[str] = (),
         before_commit_check: Callable[[], None] | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
+        assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
     ) -> EffectiveMember:
         """Remove all group-scoped overrides/tombstones/bindings for a global member in a group."""
         norm_scope = normalize_scope_key(scope_key)
         if norm_scope == GLOBAL_SCOPE_KEY:
             raise ProfileValidationError("仅群级作用域支持重置覆写")
-        guard = self._build_recall_guard(norm_scope, guarded_message_ids, before_commit_check)
+        guard = self._build_recall_guard(
+            norm_scope, guarded_message_ids, before_commit_check, assert_write_allowed
+        )
         now = time.time()
         with self.store.write_tx(before_commit_check=guard) as conn:
             eff_list = query_effective_members(
@@ -1417,6 +1542,8 @@ class ProfileService:
             if not eff_list:
                 raise ProfileNotFoundError(f"成员档案不存在：{member_id}")
             eff = eff_list[0]
+            if assert_target_allowed is not None:
+                assert_target_allowed(eff)
             if eff.owner_scope != GLOBAL_SCOPE_KEY:
                 raise ProfileValidationError("该成员属于本群自有档案，非全局继承覆写")
             floor = self.target_privilege_floor(
@@ -1453,6 +1580,29 @@ class ProfileService:
             )
             assert restored
             return restored[0]
+
+    def clear_scope(
+        self,
+        scope_key: int | str,
+        *,
+        actor: ProfileActor,
+        assert_write_allowed: Callable[[], None] | None = None,
+    ) -> int:
+        """Atomically clear all members and group overrides belonging to ``scope_key``."""
+        norm_scope = normalize_scope_key(scope_key)
+        check_scope_write_permission(actor, norm_scope)
+        if not actor.is_global_admin:
+            raise ProfilePermissionError("仅全局管理员可执行作用域批量清空")
+        now = time.time()
+        with self.store.write_tx(before_commit_check=assert_write_allowed) as conn:
+            return ProfileStore.clear_scope_tx(
+                conn,
+                norm_scope,
+                writer=actor.writer,
+                source_kind=actor.source_kind,
+                owner_user_id=actor.user_id,
+                now=now,
+            )
 
     # ── Recall Handling ──────────────────────────────────────────────────────
 
@@ -1559,6 +1709,7 @@ class ProfileService:
         mode: Literal["merge", "replace_scope"] = "merge",
         dry_run: bool = True,
         actor: ProfileActor | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
         check_sensitive: bool = True,
     ) -> ImportPreview:
         """Preview or atomically import YAML v2/v1 into ``scope_key``."""
@@ -1665,7 +1816,7 @@ class ProfileService:
             return preview
 
         now = time.time()
-        with self.store.write_tx() as conn:
+        with self.store.write_tx(before_commit_check=assert_write_allowed) as conn:
             self._apply_import_tx(
                 conn,
                 norm_scope,

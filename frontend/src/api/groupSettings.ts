@@ -19,6 +19,8 @@ export type GroupOverrideField =
   | 'stickers_enabled'
   | 'stickers_auto_collect_enabled'
   | 'stickers_use_public_pool'
+  | 'member_profiles_enabled'
+  | 'member_profiles_archivist_write_enabled'
   | 'reasoning_effort'
 
 /** 单字段取值：布尔开关 / 字符串 id 或前缀 / 数值上限；null 见下方三态约定 */
@@ -55,6 +57,10 @@ export interface GroupOverrideDraft {
   stickers_auto_collect_enabled: boolean | null
   /** 表情包公共池继承开关覆盖（stickers.db；null = 继承全局） */
   stickers_use_public_pool: boolean | null
+  /** 成员档案总开关覆盖（member_profiles.db；仅群聊可写，null = 继承全局） */
+  member_profiles_enabled: boolean | null
+  /** 对话自动维护成员档案（Archivist）开关覆盖（member_profiles.db；仅群聊可写，null = 继承全局） */
+  member_profiles_archivist_write_enabled: boolean | null
   /** 思考档位覆盖：六档词表之一；null = 跟随 provider 配置档 */
   reasoning_effort: string | null
 }
@@ -108,6 +114,8 @@ export interface GroupSettingsDefaults {
   stickers_enabled?: boolean
   stickers_auto_collect_enabled?: boolean
   stickers_use_public_pool?: boolean
+  member_profiles_enabled?: boolean
+  member_profiles_archivist_write_enabled?: boolean
 }
 
 export interface GroupSettingsOptions {

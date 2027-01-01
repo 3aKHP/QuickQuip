@@ -467,7 +467,7 @@ describe('LlmConfigView tools sub-tabs and sticky apply bar', () => {
 
     // Dedicated sub-tabs present and 'MCP 服务与状态' is active by default
     const subtabs = wrapper.findAll('.section-subtab')
-    expect(subtabs.map(t => t.text())).toEqual(['MCP 服务与状态', '能力包', '工具与搜索', 'Skill 运行时', '表情包', '全部视图'])
+    expect(subtabs.map(t => t.text())).toEqual(['MCP 服务与状态', '能力包', '工具与搜索', 'Skill 运行时', '表情包', 'SubAgent', '全部视图'])
     expect(subtabs[0]!.classes()).toContain('active')
 
     // Saved draft (rev 5) != published (rev 4) => sticky bottom bar offers '应用到 Bot' without scrolling to top

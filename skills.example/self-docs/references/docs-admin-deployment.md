@@ -370,9 +370,9 @@ bash scripts/deploy/deploy-v4.sh --rollback --host-alias quickquip-prod
 
 | 宿主机路径或命名卷 | 容器内路径 | `web-admin` 权限 | 用途说明 |
 |---|---|---|---|
-| `../data` | `/app/data` | **读写** | 业务库、日志、Trace 库等运行期数据 |
+| `../data` | `/app/data` | **读写** | 业务库（含成员档案库 `member_profiles.db`）、日志、Trace 库等运行期数据 |
 | `../config` | `/app/config` | **读写** | 在线编辑独立 TOML 配置及首次迁移提取资产（同目录下的 `sensitive_words.toml` 不开放 Web 读写） |
-| `../llm_about` | `/app/llm_about` | **读写** | 在后台“身份与词表”页在线编辑群词表与成员身份 |
+| `../llm_about` | `/app/llm_about` | **读写** | 在后台“群黑话词表”页在线编辑全局与按群 `vocab.yaml`（成员档案持久化在 `data/member_profiles.db`，通过后台“成员档案”页维护） |
 | `${QUICKQUIP_ROOT:-..}/skills`（扁平安装即 `../skills`） | `/app/skills` | **读写** | 在后台“Skill”页在线安装、编辑和同步预置技能包 |
 | `web-admin-state`（命名卷） | `/var/lib/quickquip-web` | **读写** | Web Admin 私有运行状态目录 |
 | `env-agent-state`（命名卷） | `/var/lib/quickquip-env-agent` | —（仅 `env-agent`） | `env-agent` 私有运行状态目录 |
@@ -458,6 +458,13 @@ docker compose --env-file ../.env build quickquip
 docker compose --env-file ../.env up -d
 ```
 
+### 升级备份与回退要点（含 v1.17 → v1.18）
+
+跨版本升级或维护前，先停止 Bot 与 Web 服务（或使用 SQLite Backup API）成组备份 `config/managed/config.db`、`data/config_runtime.db`、业务数据目录 `data/`（含 `data/member_profiles.db`）以及 `llm_about/`：
+
+- **v1.17 升至 v1.18**：`deploy-v4` 在保留阶段会自动从上一发行目录无覆盖复制既有 `llm_about/**/identities.yaml` 作为只读迁移种子；新版 Bot 首次启动时自动将 `identities.yaml` 与 `vocab.yaml` 成员段幂等迁入 `data/member_profiles.db`，不改写源文件。升级完成后运行 `bash scripts/ops/check_bot.sh storage`，核验 `data/member_profiles.db` 及其他业务库的属主权限与健康状态。
+- **版本回退**：首启迁移保持 `llm_about/**/identities.yaml` 原样不动，回退至 `v1.17` 时旧程序继续读取原 YAML 文件，`data/member_profiles.db` 保留在 `data/` 供再次升级复用；回退数据库时须保持停服，并将 `config/managed/config.db` 与 `data/config_runtime.db` 成对恢复。
+
 ### 安全只读查询 SQLite 数据库
 
 运行期业务数据库大多采用 WAL 日志模式（包括 `data/chat_archive.db`、`data/daily_summaries.db`、`data/period_reports.db`、`data/llm.db`、`data/llm_trace.db`、`data/llm_usage.db`、`data/quotes.db`、`data/offline_messages.db`、`data/member_profiles.db`、`data/game_economy.db`、`data/niuniu.db`、`data/tieba/pool.db` 与 `config/managed/config.db` 等）。在宿主机直接以运维用户运行 `sqlite3` 读取容器属主的 WAL 库，可能在库旁残留跨 UID 的 `-wal` / `-shm` 文件，使容器后续写入报 `attempt to write a readonly database`。
@@ -510,5 +517,5 @@ QuickQuip 直接通过模型 API 提供对话能力，并通过 MCP 协议接入
 4. **检查群身份数据源（`data/member_profiles.db` 与 `identities.yaml`）**：运行期身份快照优先读取 `data/member_profiles.db`；若尚未生成该数据库，Bot 启动时会自动对既有 `llm_about/identities.yaml`（及群级 `llm_about/{群号}/identities.yaml`）执行幂等首启迁移，并在无库时回退读取 YAML。可在 Bot 启动日志中检查迁移与加载状态。
 5. **查看容器报错日志**：运行 `docker compose --env-file ../.env logs -f quickquip`，检查是否有配置文件缺失或 API Key 缺失的明确报错。
 6. **重载独立资产与执行模型探活**：
-   - 如果你修改的是本地人格（Persona）或词表文件，需在群内发送 `/llm reload`（或通过对应重载入口）使其生效。
+   - 如果你修改的是本地人格（Persona）或群黑话词表（`llm_about/**/vocab.yaml`），需在群内发送 `/llm reload`（或在“运维诊断”页触发重载）使其生效；通过“成员档案”页维护的成员身份与档案写入 `data/member_profiles.db` 并自动生效。
    - `/llm reload` 会在重载后自动探活当前群实际生效的 `provider/model`；如果你需要对所有渠道做全量连通性巡检，可在群内发送 `/llm probe`，或在 Web Admin “运维诊断”页点击“**探活 Provider**”（这会对所有已配置的 provider 各发送一次 `max_tokens=16` 的真实请求，可能按渠道计费）。

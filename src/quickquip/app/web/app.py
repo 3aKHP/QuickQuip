@@ -38,6 +38,7 @@ from quickquip.app.web.routes import (
     scheduled_messages,
     skills,
     stickers,
+    member_profiles,
     llm_configuration,
     environment,
 )
@@ -81,6 +82,7 @@ _SECURITY_HEADERS = {
 
 
 _BODY_LIMIT_LOGIN_BYTES = 64 * 1024
+_BODY_LIMIT_MEMBER_PROFILES_IMPORT_BYTES = 512 * 1024
 _BODY_LIMIT_SKILL_INSPECT_BYTES = 48 * 1024 * 1024
 _BODY_LIMIT_STICKERS_UPLOAD_BYTES = 8 * 1024 * 1024
 _BODY_LIMIT_DEFAULT_API_BYTES = 4 * 1024 * 1024
@@ -99,6 +101,11 @@ def _body_limit_for_path(path: str) -> int | None:
         or normalized.startswith("/ops/api/auth/sudo/")
     ):
         return _BODY_LIMIT_LOGIN_BYTES
+    if (
+        normalized == "/ops/api/member-profiles/import"
+        or normalized.startswith("/ops/api/member-profiles/import/")
+    ):
+        return _BODY_LIMIT_MEMBER_PROFILES_IMPORT_BYTES
     if normalized == "/ops/api/skills/import/inspect":
         return _BODY_LIMIT_SKILL_INSPECT_BYTES
     if normalized == "/ops/api/stickers/upload":
@@ -471,6 +478,9 @@ def create_app() -> FastAPI:
     app.include_router(skills.router, prefix="/ops/api", dependencies=auth.protected_dependencies)
     app.include_router(
         stickers.router, prefix="/ops/api", dependencies=auth.protected_dependencies
+    )
+    app.include_router(
+        member_profiles.router, prefix="/ops/api", dependencies=auth.protected_dependencies
     )
 
     app.include_router(

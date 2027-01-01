@@ -667,6 +667,67 @@ class ChatArchive:
         finally:
             conn.close()
 
+    def read_recent_user_messages(
+        self,
+        group_id: int | str,
+        user_id: int | str,
+        *,
+        limit: int = 10,
+    ) -> list[dict]:
+        """Return up to ``limit`` most-recent non-recalled messages for ``(group_id, user_id)``.
+
+        Always excludes recalled messages via ``recalled_messages`` and returns ``[]``
+        without creating the database when the archive file does not exist.
+        """
+        capped = max(1, min(int(limit), 10))
+        if self._unavailable or not self.db_path.exists():
+            return []
+        uid = str(user_id).strip()
+        if not uid:
+            return []
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(
+                f"{self.db_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=5.0,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            rows = conn.execute(
+                """
+                SELECT m.message_id, m.sender_name, m.text, m.created_at
+                FROM archive_messages m
+                LEFT JOIN recalled_messages r
+                  ON r.group_id = m.group_id AND r.message_id = m.message_id
+                WHERE m.group_id = ?
+                  AND m.user_id = ?
+                  AND r.message_id IS NULL
+                ORDER BY m.ts DESC, m.id DESC
+                LIMIT ?
+                """,
+                (_safe_group_id(group_id), uid, capped),
+            ).fetchall()
+            return [
+                {
+                    "message_id": str(r["message_id"] or ""),
+                    "sender_name": str(r["sender_name"] or ""),
+                    "content": str(r["text"] or ""),
+                    "created_at": str(r["created_at"] or ""),
+                }
+                for r in rows
+            ]
+        except sqlite3.Error:
+            logger.warning(
+                "chat_archive: could not read recent user messages for group %s user %s",
+                group_id,
+                uid,
+            )
+            return []
+        finally:
+            if conn is not None:
+                conn.close()
+
     @staticmethod
     def _filter_excluded(
         messages: list[dict], exclude_user_ids: Iterable[str] | None
