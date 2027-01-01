@@ -994,6 +994,103 @@ class ProfileStore:
             )
             return int(row["revision"]) if row is not None else 0
 
+    def list_scopes(self) -> list[str]:
+        """Return sorted unique non-global numeric scopes present in the database."""
+        with self.read_conn() as conn:
+            rows = _fetchall_closed(
+                conn,
+                """
+                SELECT owner_scope AS scope_key FROM members WHERE status = 'active'
+                UNION
+                SELECT scope_key FROM member_scope_overrides
+                UNION
+                SELECT scope_key FROM member_qq_bindings WHERE status = 'active'
+                UNION
+                SELECT scope_key FROM member_aliases WHERE status = 'active'
+                UNION
+                SELECT scope_key FROM member_facts WHERE status = 'active'
+                UNION
+                SELECT scope_key FROM member_profile_group_flags
+                UNION
+                SELECT scope_key FROM scope_revisions
+                """,
+            )
+            scopes = {
+                str(r["scope_key"]).strip()
+                for r in rows
+                if str(r["scope_key"]).strip()
+                and str(r["scope_key"]).strip() != GLOBAL_SCOPE_KEY
+                and str(r["scope_key"]).strip().isascii()
+                and str(r["scope_key"]).strip().isdigit()
+            }
+            return sorted(scopes)
+
+    def get_provenance_map(
+        self,
+        scope_key: str,
+        member_ids: Sequence[str] | None = None,
+    ) -> dict[str, tuple[str, str]]:
+        """Return ``{member_id: (writer, source_kind)}`` for effective view in ``scope_key``."""
+        norm_scope = normalize_scope_key(scope_key)
+        with self.read_conn() as conn:
+            if member_ids is not None:
+                ids = [str(mid) for mid in member_ids if str(mid)]
+                if not ids:
+                    return {}
+                placeholders = ",".join("?" for _ in ids)
+                member_rows = _fetchall_closed(
+                    conn,
+                    f"SELECT id, writer, source_kind FROM members WHERE id IN ({placeholders})",
+                    tuple(ids),
+                )
+                result = {
+                    str(r["id"]): (str(r["writer"]), str(r["source_kind"]))
+                    for r in member_rows
+                }
+                if norm_scope != GLOBAL_SCOPE_KEY:
+                    ov_rows = _fetchall_closed(
+                        conn,
+                        f"SELECT member_id, writer, source_kind FROM member_scope_overrides "
+                        f"WHERE scope_key = ? AND member_id IN ({placeholders})",
+                        (norm_scope, *ids),
+                    )
+                    for r in ov_rows:
+                        result[str(r["member_id"])] = (str(r["writer"]), str(r["source_kind"]))
+                return result
+
+            member_rows = _fetchall_closed(
+                conn,
+                "SELECT id, writer, source_kind FROM members WHERE status = 'active'",
+            )
+            result = {
+                str(r["id"]): (str(r["writer"]), str(r["source_kind"]))
+                for r in member_rows
+            }
+            if norm_scope != GLOBAL_SCOPE_KEY:
+                ov_rows = _fetchall_closed(
+                    conn,
+                    "SELECT member_id, writer, source_kind FROM member_scope_overrides "
+                    "WHERE scope_key = ?",
+                    (norm_scope,),
+                )
+                for r in ov_rows:
+                    result[str(r["member_id"])] = (str(r["writer"]), str(r["source_kind"]))
+            return result
+
+    def get_member_global_active_qqs(self, member_id: str) -> tuple[str, ...]:
+        """Return active global QQ bindings for ``member_id``."""
+        with self.read_conn() as conn:
+            rows = _fetchall_closed(
+                conn,
+                """
+                SELECT qq_id FROM member_qq_bindings
+                WHERE member_id = ? AND scope_key = 'global' AND status = 'active'
+                ORDER BY is_primary DESC, id ASC
+                """,
+                (member_id,),
+            )
+            return tuple(str(r["qq_id"]) for r in rows)
+
     def get_meta(self, key: str) -> str | None:
         with self.read_conn() as conn:
             row = _fetchone_closed(
@@ -1092,6 +1189,92 @@ class ProfileStore:
                 archivist_write_enabled=new_write,
                 updated_at=now,
             )
+
+    def list_all_group_flags(self) -> dict[str, MemberProfileGroupFlags]:
+        with self.read_conn() as conn:
+            rows = _fetchall_closed(
+                conn,
+                "SELECT * FROM member_profile_group_flags ORDER BY scope_key ASC",
+            )
+            return {
+                str(row["scope_key"]): MemberProfileGroupFlags(
+                    scope_key=str(row["scope_key"]),
+                    enabled=None if row["enabled"] is None else bool(row["enabled"]),
+                    archivist_write_enabled=(
+                        None
+                        if row["archivist_write_enabled"] is None
+                        else bool(row["archivist_write_enabled"])
+                    ),
+                    updated_at=float(row["updated_at"]),
+                )
+                for row in rows
+            }
+
+    def clear_group_flags(self, scope_key: str) -> bool:
+        norm = str(scope_key or "").strip()
+        with self.write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM member_profile_group_flags WHERE scope_key = ?",
+                (norm,),
+            )
+            return cur.rowcount > 0
+
+    @staticmethod
+    def clear_scope_tx(
+        conn: sqlite3.Connection,
+        scope_key: str,
+        *,
+        writer: str = "web",
+        source_kind: str = "manual",
+        owner_user_id: str = "",
+        now: float | None = None,
+    ) -> int:
+        """Atomically clear all members (and group overrides) in ``scope_key``."""
+        norm_scope = normalize_scope_key(scope_key)
+        ts = time.time() if now is None else float(now)
+        affected_ids: set[str] = set()
+
+        owned_rows = _fetchall_closed(
+            conn,
+            "SELECT id FROM members WHERE owner_scope = ? AND status = 'active'",
+            (norm_scope,),
+        )
+        for row in owned_rows:
+            mid = str(row["id"])
+            affected_ids.add(mid)
+            ProfileStore.update_member_tx(
+                conn,
+                mid,
+                status="deleted",
+                writer=writer,
+                source_kind=source_kind,
+                owner_user_id=owner_user_id,
+                now=ts,
+            )
+            conn.execute(
+                "UPDATE member_qq_bindings SET status = 'deleted', is_primary = 0, "
+                "updated_at = ? WHERE member_id = ? AND status = 'active'",
+                (ts, mid),
+            )
+
+        if norm_scope != GLOBAL_SCOPE_KEY:
+            for table in (
+                "member_scope_overrides",
+                "member_qq_bindings",
+                "member_aliases",
+                "member_facts",
+            ):
+                rows = _fetchall_closed(
+                    conn,
+                    f"SELECT DISTINCT member_id FROM {table} WHERE scope_key = ?",
+                    (norm_scope,),
+                )
+                for row in rows:
+                    affected_ids.add(str(row["member_id"]))
+                conn.execute(f"DELETE FROM {table} WHERE scope_key = ?", (norm_scope,))
+
+        ProfileStore.bump_scope_revision(conn, norm_scope, ts)
+        return len(affected_ids)
 
     # ── Legacy Import Ledger ─────────────────────────────────────────────────
 

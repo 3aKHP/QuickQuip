@@ -69,6 +69,12 @@ def _sticker_store():
     return sticker_store
 
 
+def _profile_store():
+    from quickquip.app.message_pipeline import profile_store
+
+    return profile_store
+
+
 class GroupSettingsBody(BaseModel):
     # Each field is optional. Pydantic model_dump(exclude_unset=True) is used
     # to distinguish "client omitted" from "client sent null". Sending null
@@ -96,6 +102,10 @@ class GroupSettingsBody(BaseModel):
     stickers_enabled: bool | None = None
     stickers_auto_collect_enabled: bool | None = None
     stickers_use_public_pool: bool | None = None
+    # 成员档案三态覆盖（存 member_profiles.db member_profile_group_flags；null = 继承全局）。
+    # 均仅群聊 scope 可写；private:* scope 发送返回 422。
+    member_profiles_enabled: bool | None = None
+    member_profiles_archivist_write_enabled: bool | None = None
     # 思考档位覆盖（六档词表单源 REASONING_EFFORT_CHOICES；null = 跟随 provider 配置档）
     reasoning_effort: str | None = None
 
@@ -139,6 +149,7 @@ def get_options():
         for p in cfg.personas.values()
     ]
     stickers_cfg = getattr(cfg, "stickers", None)
+    profiles_cfg = getattr(cfg, "member_profiles", None)
     defaults = {
         "enabled": cfg.runtime.enabled,
         "memory_enabled": cfg.runtime.memory_enabled,
@@ -156,6 +167,10 @@ def get_options():
         "stickers_enabled": getattr(stickers_cfg, "enabled", False),
         "stickers_auto_collect_enabled": getattr(stickers_cfg, "auto_collect_enabled", False),
         "stickers_use_public_pool": getattr(stickers_cfg, "use_public_pool_default", True),
+        "member_profiles_enabled": getattr(profiles_cfg, "enabled", True),
+        "member_profiles_archivist_write_enabled": getattr(
+            profiles_cfg, "archivist_write_enabled", True
+        ),
     }
     return {
         "providers": providers,
@@ -187,6 +202,8 @@ def _format_group_entry(group_id: str, row) -> dict:
         "stickers_enabled": None,
         "stickers_auto_collect_enabled": None,
         "stickers_use_public_pool": None,
+        "member_profiles_enabled": None,
+        "member_profiles_archivist_write_enabled": None,
         "reasoning_effort": None,
         "updated_at": None,
     }
@@ -253,6 +270,22 @@ def _merge_sticker_flags(entries: list[dict]) -> None:
             entry["stickers_auto_collect_enabled"] = flag.auto_collect_enabled
 
 
+def _merge_profile_flags(entries: list[dict]) -> None:
+    """把 member_profiles.db 的成员档案三态覆盖并入列表条目（仅群聊有效）。"""
+    try:
+        profile_flags = _profile_store().list_all_group_flags()
+    except Exception:
+        profile_flags = {}
+    for entry in entries:
+        if entry["type"] != "group":
+            continue
+        flag = profile_flags.get(entry["group_id"])
+        if flag is None:
+            continue
+        entry["member_profiles_enabled"] = flag.enabled
+        entry["member_profiles_archivist_write_enabled"] = flag.archivist_write_enabled
+
+
 @router.get("/group-settings")
 def list_group_settings():
     # Collect all known active group IDs from stats_tracker.
@@ -273,6 +306,13 @@ def list_group_settings():
     for scope in sticker_flag_scopes:
         if _SCOPE_KEY_RE.match(scope):
             db_entries.setdefault(scope, None)
+    try:
+        profile_flag_scopes = _profile_store().list_all_group_flags()
+    except Exception:
+        profile_flag_scopes = {}
+    for scope in profile_flag_scopes:
+        if _SCOPE_KEY_RE.match(scope) and not scope.startswith("private:"):
+            db_entries.setdefault(scope, None)
 
     result: list[dict] = []
 
@@ -292,6 +332,7 @@ def list_group_settings():
             entry["session_active"] = states.get(entry["group_id"], False)
     _merge_history_flags(result)
     _merge_sticker_flags(result)
+    _merge_profile_flags(result)
     return {"groups": result}
 
 
@@ -325,6 +366,20 @@ def get_group_settings(group_id: str):
     result["stickers_use_public_pool"] = (
         sticker_flag.use_public_pool if sticker_flag is not None else None
     )
+    try:
+        profile_flag = (
+            _profile_store().get_group_flags(group_id)
+            if not group_id.startswith("private:")
+            else None
+        )
+    except Exception:
+        profile_flag = None
+    result["member_profiles_enabled"] = (
+        profile_flag.enabled if profile_flag is not None else None
+    )
+    result["member_profiles_archivist_write_enabled"] = (
+        profile_flag.archivist_write_enabled if profile_flag is not None else None
+    )
     if group_id.startswith("private:"):
         result["session_active"] = _llm_store().private_chat_active(group_id.split(":", 1)[1])
     return result
@@ -340,11 +395,15 @@ def put_group_settings(group_id: str, body: GroupSettingsBody, request: Request)
     stickers_enabled = payload.pop("stickers_enabled", None)
     stickers_auto_collect = payload.pop("stickers_auto_collect_enabled", None)
     stickers_use_public = payload.pop("stickers_use_public_pool", None)
+    profiles_enabled = payload.pop("member_profiles_enabled", None)
+    profiles_write = payload.pop("member_profiles_archivist_write_enabled", None)
     has_history = "history_enabled" in body.model_fields_set
     has_recalled = "recalled_visible_to_llm" in body.model_fields_set
     has_stickers_enabled = "stickers_enabled" in body.model_fields_set
     has_stickers_auto = "stickers_auto_collect_enabled" in body.model_fields_set
     has_stickers_public = "stickers_use_public_pool" in body.model_fields_set
+    has_profiles_enabled = "member_profiles_enabled" in body.model_fields_set
+    has_profiles_write = "member_profiles_archivist_write_enabled" in body.model_fields_set
     if has_history and group_id.startswith("private:"):
         raise HTTPException(status_code=422, detail="history_enabled is group-only")
     if has_recalled and group_id.startswith("private:"):
@@ -353,9 +412,29 @@ def put_group_settings(group_id: str, body: GroupSettingsBody, request: Request)
         raise HTTPException(
             status_code=422, detail="stickers_auto_collect_enabled is group-only"
         )
+    if has_profiles_enabled and group_id.startswith("private:"):
+        raise HTTPException(
+            status_code=422, detail="member_profiles_enabled is group-only"
+        )
+    if has_profiles_write and group_id.startswith("private:"):
+        raise HTTPException(
+            status_code=422,
+            detail="member_profiles_archivist_write_enabled is group-only",
+        )
     has_any_sticker = has_stickers_enabled or has_stickers_auto or has_stickers_public
-    if not payload and not has_history and not has_recalled and not has_any_sticker:
+    has_any_profiles = has_profiles_enabled or has_profiles_write
+    if (
+        not payload
+        and not has_history
+        and not has_recalled
+        and not has_any_sticker
+        and not has_any_profiles
+    ):
         raise HTTPException(status_code=400, detail="no fields to update")
+    # Write config.db BEFORE auxiliary DBs (llm.db, stickers.db, member_profiles.db) so
+    # validation/conflict failures in config.db never leave partial auxiliary state behind.
+    if payload:
+        get_config_service().update_group_override(group_id, **payload)
     if has_history:
         _llm_store().set_group_history_flag(group_id, history_enabled)
     if has_recalled:
@@ -382,8 +461,14 @@ def put_group_settings(group_id: str, body: GroupSettingsBody, request: Request)
             ),
             replace=True,
         )
-    if payload:
-        get_config_service().update_group_override(group_id, **payload)
+    if has_any_profiles:
+        _profile_store().set_group_flags(
+            group_id,
+            enabled=profiles_enabled,
+            archivist_write_enabled=profiles_write,
+            update_enabled=has_profiles_enabled,
+            update_archivist_write=has_profiles_write,
+        )
     logger.info("group_settings updated: group=%s fields=%s", group_id, updated_fields)
     audit_logger.log(
         request,
@@ -409,6 +494,13 @@ def delete_group_settings(group_id: str, request: Request):
         _sticker_store().clear_group_flags(group_id)
     except Exception:
         logger.warning("group_settings: 清理表情包三态覆盖失败 group=%s", group_id, exc_info=True)
+    if not group_id.startswith("private:"):
+        try:
+            _profile_store().clear_group_flags(group_id)
+        except Exception:
+            logger.warning(
+                "group_settings: 清理成员档案三态覆盖失败 group=%s", group_id, exc_info=True
+            )
     logger.warning("group_settings cleared: group=%s deleted=%d", group_id, deleted)
     audit_logger.log(
         request,
