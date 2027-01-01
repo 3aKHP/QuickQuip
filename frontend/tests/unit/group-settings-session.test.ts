@@ -19,14 +19,20 @@ beforeEach(() => {
     enabled: null, memory_enabled: null, auto_memory_enabled: null,
     agent_delivery_intermediate_enabled: null, agent_delivery_final_enabled: null,
     provider_id: null, model: null, persona_id: null, trigger_prefix: null,
-    allow_prefix: null, allow_at: null, history_limit: null, reasoning_effort: null,
+    allow_prefix: null, allow_at: null, history_limit: null, history_enabled: null,
+    recalled_visible_to_llm: null, stickers_enabled: null, stickers_auto_collect_enabled: null,
+    stickers_use_public_pool: null, member_profiles_enabled: null,
+    member_profiles_archivist_write_enabled: null, reasoning_effort: null,
     updated_at: null,
   }] }))
   vi.mocked(api.fetchGroupSettings).mockResolvedValue({
     enabled: null, memory_enabled: null, auto_memory_enabled: null,
     agent_delivery_intermediate_enabled: null, agent_delivery_final_enabled: null,
     provider_id: null, model: null, persona_id: null, trigger_prefix: null,
-    allow_prefix: null, allow_at: null, history_limit: null, reasoning_effort: null,
+    allow_prefix: null, allow_at: null, history_limit: null, history_enabled: null,
+    recalled_visible_to_llm: null, stickers_enabled: null, stickers_auto_collect_enabled: null,
+    stickers_use_public_pool: null, member_profiles_enabled: null,
+    member_profiles_archivist_write_enabled: null, reasoning_effort: null,
   })
   vi.mocked(api.setPrivateSessionState).mockImplementation(async (_userId, active) => {
     sessionActive = active

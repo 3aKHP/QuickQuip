@@ -234,6 +234,30 @@
                     <option :value="false">关</option>
                   </select>
                 </div>
+                <div v-if="!selectedIsPrivate" class="field" :class="{ 'field--overridden': draftTriState.member_profiles_enabled !== null }">
+                  <label>
+                    成员档案开关
+                    <span v-if="draftTriState.member_profiles_enabled !== null" class="override-badge">已覆盖</span>
+                    <UiInfoTip text="仅群聊可用（等效 /llm profiles on|off|reset）。控制本群是否在 Turn Envelope 注入成员档案卡并开放 member_profile 工具；全局默认在 LLM 配置「对话与上下文 → 上下文与记忆」中设置。" />
+                  </label>
+                  <select v-model="draftTriState.member_profiles_enabled">
+                    <option :value="null">跟随默认（{{ defaultHint('member_profiles_enabled') }}）</option>
+                    <option :value="true">开</option>
+                    <option :value="false">关</option>
+                  </select>
+                </div>
+                <div v-if="!selectedIsPrivate" class="field" :class="{ 'field--overridden': draftTriState.member_profiles_archivist_write_enabled !== null }">
+                  <label>
+                    对话自动维护档案（Archivist）
+                    <span v-if="draftTriState.member_profiles_archivist_write_enabled !== null" class="override-badge">已覆盖</span>
+                    <UiInfoTip text="仅群聊可用（等效 /llm profiles write on|off|reset）。控制本群对话期主模型是否允许委派 Archivist SubAgent 维护成员档案；关闭后仍可使用只读查人与人工 /member 指令或 Web 管理台。" />
+                  </label>
+                  <select v-model="draftTriState.member_profiles_archivist_write_enabled">
+                    <option :value="null">跟随默认（{{ defaultHint('member_profiles_archivist_write_enabled') }}）</option>
+                    <option :value="true">开</option>
+                    <option :value="false">关</option>
+                  </select>
+                </div>
                 <div class="field" :class="{ 'field--overridden': draftTriState.agent_delivery_intermediate_enabled !== null }">
                   <label>
                     中间轮发送
@@ -595,6 +619,8 @@ async function onSave() {
     delete diff.history_enabled
     delete diff.recalled_visible_to_llm
     delete diff.stickers_auto_collect_enabled
+    delete diff.member_profiles_enabled
+    delete diff.member_profiles_archivist_write_enabled
   }
   if (!Object.keys(diff).length) return
   saving.value = true

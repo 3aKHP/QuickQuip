@@ -166,6 +166,7 @@
             <SettingsGroup v-show="activeSubTab === 'all' || activeSubTab === 'triggers'" :blocks="SETTINGS_BLOCKS.conversation" />
             <EpochPanel v-show="activeSubTab === 'all' || activeSubTab === 'epoch'" />
             <SettingsGroup v-show="activeSubTab === 'all' || activeSubTab === 'memory'" :blocks="SETTINGS_BLOCKS.context" />
+            <MemberProfilesConfigPanel v-show="activeSubTab === 'all' || activeSubTab === 'memory'" />
             <StylesPanel v-show="activeSubTab === 'all' || activeSubTab === 'styles'" />
           </template>
           <template v-else-if="section === 'tools'">
@@ -243,6 +244,7 @@
             </UiCard>
             <SettingsGroup v-show="activeSubTab === 'all' || activeSubTab === 'skills'" :blocks="SETTINGS_BLOCKS.skills" />
             <StickersConfigPanel v-show="activeSubTab === 'all' || activeSubTab === 'stickers'" />
+            <SubAgentsConfigPanel v-show="activeSubTab === 'all' || activeSubTab === 'subagents'" />
           </template>
           <template v-else-if="section === 'reports'">
             <RoutesPanel />
@@ -311,6 +313,8 @@ import EpochPanel from '../components/llm-config/EpochPanel.vue'
 import McpPanel from '../components/llm-config/McpPanel.vue'
 import CapabilityPacksPanel from '../components/llm-config/CapabilityPacksPanel.vue'
 import StickersConfigPanel from '../components/llm-config/StickersConfigPanel.vue'
+import MemberProfilesConfigPanel from '../components/llm-config/MemberProfilesConfigPanel.vue'
+import SubAgentsConfigPanel from '../components/llm-config/SubAgentsConfigPanel.vue'
 import ReportsPanel from '../components/llm-config/ReportsPanel.vue'
 import PublishPanel from '../components/llm-config/PublishPanel.vue'
 import ExchangePanel from '../components/llm-config/ExchangePanel.vue'
@@ -349,12 +353,14 @@ const SECTION_ALIASES: Record<string, { section: string; subTab?: string }> = {
   retry: { section: 'conversation', subTab: 'triggers' },
   epoch: { section: 'conversation', subTab: 'epoch' },
   context: { section: 'conversation', subTab: 'memory' },
+  member_profiles: { section: 'conversation', subTab: 'memory' },
   styles: { section: 'conversation', subTab: 'styles' },
   mcp: { section: 'tools', subTab: 'mcp' },
   packs: { section: 'tools', subTab: 'packs' },
   capability_packs: { section: 'tools', subTab: 'packs' },
   skills: { section: 'tools', subTab: 'skills' },
   stickers: { section: 'tools', subTab: 'stickers' },
+  subagents: { section: 'tools', subTab: 'subagents' },
   group_history: { section: 'tools', subTab: 'tools' },
   routes: { section: 'reports' },
   exchange: { section: 'publish', subTab: 'exchange' },
@@ -383,6 +389,7 @@ const SUB_TABS: Record<string, { key: string; label: string }[]> = {
     { key: 'tools', label: '工具与搜索' },
     { key: 'skills', label: 'Skill 运行时' },
     { key: 'stickers', label: '表情包' },
+    { key: 'subagents', label: 'SubAgent' },
     { key: 'all', label: '全部视图' },
   ],
   publish: [
@@ -428,7 +435,8 @@ const SIDEBAR_WORKSHOP_LINKS = [
   { label: '人格管理', path: '/personas', icon: 'Drama', desc: '编辑 config/personas/*.toml 角色设定' },
   { label: 'Skill 仓库', path: '/skills', icon: 'Sparkles', desc: '在线编辑 skills/ 目录下的技能文档与脚本' },
   { label: '表情包管理', path: '/stickers', icon: 'Smile', desc: '管理公共与各群表情包库、上传与负库清理' },
-  { label: '身份与词表', path: '/llm-about', icon: 'BookUser', desc: '编辑群友身份与群内黑话 YAML' },
+  { label: '成员档案', path: '/members', icon: 'ContactRound', desc: '管理全局与分群成员身份、QQ 映射、别名与画像' },
+  { label: '群黑话词表', path: '/llm-about', icon: 'BookUser', desc: '编辑全局与分群黑话词表 vocab.yaml' },
   { label: '长期记忆', path: '/memory', icon: 'Brain', desc: '按群查看与编辑长期记忆条目' },
   { label: '纪元看板', path: '/epochs', icon: 'Hourglass', desc: '查看各群上下文压缩水位与锚点时间轴' },
   { label: 'LLM 用量', path: '/llm-usage', icon: 'Activity', desc: '查看 Token 消耗、费用统计与未定价调用' },

@@ -150,7 +150,7 @@ export const MODEL_FIELD_LABELS: Record<string, FieldLabel> = {
 /** settings 各 section 的中文名 */
 export const SETTINGS_SECTION_LABELS: Record<string, string> = {
   runtime: '总开关与默认', triggers: '触发与回复', auto_search: '自动搜索', quick_judge: '快速判定',
-  tools: '工具', skills: 'Skill', group_history: '群历史查询', stickers: '表情包子系统', mcp: 'MCP 服务', daily_summary: '每日总结', daily_briefing: '每日播报',
+  tools: '工具', skills: 'Skill', group_history: '群历史查询', stickers: '表情包子系统', subagents: 'SubAgent 委派', member_profiles: '成员档案', mcp: 'MCP 服务', daily_summary: '每日总结', daily_briefing: '每日播报',
   weekly_report: '每周报告', monthly_report: '每月报告', image_preprocessing: '图片预处理',
 }
 
@@ -353,6 +353,83 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
     send_group_daily_limit: { label: '同会话每日发表情上限', unit: '张' },
     allow_in_passive: { label: '允许被动/定时轮次发表情', hint: '关闭后无聊唤醒、接话等被动轮次禁止主动发表情包。' },
   },
+  member_profiles: {
+    enabled: {
+      label: '启用成员档案',
+      hint: '总默认开关（默认开启）。开启后在 Turn Envelope 注入在场成员紧凑档案卡，并启用 member_profile 工具；单群可在群 LLM 设置或 /llm profiles 覆盖。',
+    },
+    archivist_write_enabled: {
+      label: '允许对话自动维护档案（Archivist）',
+      hint: '开启后主模型可在对话中将显式档案维护委派给内置 Archivist SubAgent；关闭后仅保留只读查人与人工指令/Web 管理。',
+    },
+    self_bio_enabled: {
+      label: '允许普通群友自助修改本人简介与事实',
+      hint: '开启后已建档且未锁定的群友可通过 /member bio 或对话更新自己的简介与本人事实（限额独立控制）。',
+    },
+    envelope_max_participants: {
+      label: '信封在场成员卡人数上限',
+      unit: '人',
+      hint: '每轮 Turn Envelope 最多注入的在场成员条目数（默认 6 人，超出部分折叠为计数提示）。',
+    },
+    envelope_max_summary_chars: {
+      label: '单人摘要字符上限',
+      unit: '字',
+      hint: 'Turn Envelope 中每位在场成员档案摘要的最大字符数（默认 40 字）。',
+    },
+    envelope_max_tokens: {
+      label: '信封成员档案段预算上限',
+      unit: 'token',
+      hint: '成员档案在 Turn Envelope 中的总 token 预算上限（默认 250 tokens），超预算按 L0→L1→L2 逐级降级。',
+    },
+    max_facts_per_member: {
+      label: '单人活跃事实上限',
+      unit: '条',
+      hint: '每位成员在同一作用域内允许保留的活跃 member_facts 条目上限（默认 20 条）。',
+    },
+    max_self_facts_per_member: {
+      label: '单人自助事实上限',
+      unit: '条',
+      hint: '普通成员本人自助写入的活跃 facts 配额上限（默认 10 条）。',
+    },
+  },
+  subagents: {
+    enabled: {
+      label: '启用 SubAgent 底座',
+      hint: '总开关。关闭后所有基于 SubAgent 底座的内置角色（如 Archivist 档案管理员）均停止委派执行。',
+    },
+    default_provider_id: {
+      label: '默认执行渠道',
+      hint: '留空时同步角色（如 Archivist）继承当前对话渠道，后台静默角色回退默认对话渠道。',
+    },
+    default_model: {
+      label: '默认执行模型',
+      hint: '留空使用所选渠道的默认模型；填写模型前须先指定执行渠道。',
+    },
+    default_reasoning_effort: {
+      label: '默认思考档位',
+      hint: '留空表示不发送思考参数，遵循模型默认行为。',
+    },
+    timeout_seconds: { label: '默认单次超时', unit: '秒', hint: '单次 SubAgent 运行的全局默认超时上限。' },
+    max_model_calls: { label: '默认模型调用上限', unit: '次', hint: '单次 SubAgent 最多执行的模型推理轮次。' },
+    max_tool_calls: { label: '默认工具调用上限', unit: '次', hint: '单次 SubAgent 最多执行的内部工具调用总次数。' },
+    max_input_tokens: { label: '默认单次输入预算', unit: 'token', hint: '子循环单次模型调用的输入 token 上限。' },
+    max_total_tokens: { label: '默认总 token 预算', unit: 'token', hint: '子循环累计消耗的输入+输出 token 上限。' },
+    max_concurrent_global: { label: '全局并发上限', hint: '全实例同时运行的 SubAgent 数量上限；满池立即返回 busy 不排队。' },
+    max_concurrent_per_scope: { label: '单会话并发上限', hint: '单个群/会话同时允许运行的 SubAgent 数量上限。' },
+  },
+}
+
+/** SubAgent 角色级覆盖字段标签（供 SubAgentsConfigPanel 复用） */
+export const SUBAGENT_ROLE_FIELD_LABELS: Record<string, FieldLabel> = {
+  enabled: { label: '启用该角色', hint: '关闭后仅停用该角色委派，不影响其他 SubAgent 角色。' },
+  provider_id: { label: '角色专用渠道', hint: '留空继承 SubAgent 全局默认渠道（全局留空时继承当前对话渠道）。' },
+  model: { label: '角色专用模型', hint: '留空使用角色渠道默认模型；填写模型前须先指定渠道。' },
+  reasoning_effort: { label: '思考档位覆盖', hint: '留空继承 SubAgent 全局默认思考档位。' },
+  timeout_seconds: { label: '超时上限覆盖', unit: '秒', hint: '留空使用角色内置默认（Archivist 默认 18 秒）。' },
+  max_model_calls: { label: '模型调用上限覆盖', unit: '次', hint: '留空使用角色内置默认（Archivist 默认 4 次）。' },
+  max_tool_calls: { label: '工具调用上限覆盖', unit: '次', hint: '留空使用角色内置默认（Archivist 默认 6 次）。' },
+  max_input_tokens: { label: '单次输入预算覆盖', unit: 'token', hint: '留空继承 SubAgent 全局默认。' },
+  max_total_tokens: { label: '总 token 预算覆盖', unit: 'token', hint: '留空继承 SubAgent 全局默认。' },
 }
 
 export const ROUTE_LABELS: Record<string, FieldLabel> = {
@@ -370,6 +447,7 @@ export const MCP_NEGOTIATION_OPTIONS = ['legacy', 'auto', 'modern']
 export const ENUM_OPTION_LABELS: Record<string, Record<string, string>> = {
   'tools.enabled_mode': { append: '追加（默认集合之上追加）', replace: '替换（只用列表内工具）' },
   'stickers.capture_scope': { emoji_only: '仅表情段（动画表情与商城表情）', all_images: '全部群图片（含普通图片）' },
+  'subagents.default_reasoning_effort': { '': '不覆盖（默认）', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max', ultra: 'ultra' },
 }
 
 /* ────────────────────────────────────────────────────────────────────────

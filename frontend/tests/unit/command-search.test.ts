@@ -47,6 +47,13 @@ describe('commandSearch', () => {
 
   it('matches Chinese labels, legacy aliases, pinyin initials, paths, and quick actions', () => {
     expect(searchCommandEntries(entries, '牛牛')[0]?.path).toBe('/niuniu')
+    expect(searchCommandEntries(entries, '成员档案')[0]?.path).toBe('/members')
+    expect(searchCommandEntries(entries, 'members')[0]?.path).toBe('/members')
+    expect(searchCommandEntries(entries, 'QQ映射')[0]?.path).toBe('/members')
+    expect(searchCommandEntries(entries, 'identities')[0]?.path).toBe('/members')
+    expect(searchCommandEntries(entries, '群黑话词表')[0]?.path).toBe('/llm-about')
+    expect(searchCommandEntries(entries, '黑话')[0]?.path).toBe('/llm-about')
+    expect(searchCommandEntries(entries, 'vocab')[0]?.path).toBe('/llm-about')
     expect(searchCommandEntries(entries, '资料')[0]?.path).toBe('/llm-about')
     expect(searchCommandEntries(entries, '身份与词表')[0]?.path).toBe('/llm-about')
     expect(searchCommandEntries(entries, 'ssrz')[0]?.path).toBe('/logs-live')

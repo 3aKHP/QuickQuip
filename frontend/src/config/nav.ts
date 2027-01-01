@@ -53,7 +53,8 @@ export const NAV_ITEMS: NavItem[] = [
   { key: 'llm-config',         path: '/llm-config',         label: 'LLM 配置',   icon: 'SlidersHorizontal', section: 'llm',      group: '配置与能力', component: () => import('../views/LlmConfigView.vue') },
   { key: 'personas',           path: '/personas',           label: '人格',       icon: 'Drama',             section: 'llm',      group: '配置与能力', component: () => import('../views/PersonasView.vue') },
   { key: 'skills',             path: '/skills',             label: 'Skill',      icon: 'Sparkles',          section: 'llm',      group: '配置与能力', component: () => import('../views/SkillsView.vue') },
-  { key: 'llm-about',          path: '/llm-about',          label: '身份与词表', icon: 'BookUser',          section: 'llm',      group: '语境与会话', component: () => import('../views/LlmAboutView.vue') },
+  { key: 'members',            path: '/members',            label: '成员档案',   icon: 'ContactRound',      section: 'llm',      group: '语境与会话', component: () => import('../views/MemberProfilesView.vue') },
+  { key: 'llm-about',          path: '/llm-about',          label: '群黑话词表', icon: 'BookUser',          section: 'llm',      group: '语境与会话', component: () => import('../views/LlmAboutView.vue') },
   { key: 'memory',             path: '/memory',             label: '长期记忆',   icon: 'Brain',             section: 'llm',      group: '语境与会话', component: () => import('../views/MemoryView.vue') },
   { key: 'conversations',      path: '/conversations',      label: '对话记录',   icon: 'MessageCircle',     section: 'llm',      group: '语境与会话', component: () => import('../views/ConversationsView.vue') },
 
