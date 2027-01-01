@@ -685,13 +685,14 @@ class ChatArchive:
         uid = str(user_id).strip()
         if not uid:
             return []
-        conn = sqlite3.connect(
-            f"{self.db_path.as_uri()}?mode=ro",
-            uri=True,
-            timeout=5.0,
-        )
-        conn.row_factory = sqlite3.Row
+        conn: sqlite3.Connection | None = None
         try:
+            conn = sqlite3.connect(
+                f"{self.db_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=5.0,
+            )
+            conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             rows = conn.execute(
                 """
@@ -724,7 +725,8 @@ class ChatArchive:
             )
             return []
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     @staticmethod
     def _filter_excluded(

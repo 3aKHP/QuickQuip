@@ -133,6 +133,8 @@ try {
             '--exclude=config/llm.toml',
             '--exclude=config/managed',
             '--exclude=config/managed/**',
+            '--exclude=llm_about/identities.yaml',
+            '--exclude=llm_about/[0-9]*/identities.yaml',
             '--exclude=*.db',
             '--exclude=*.db-wal',
             '--exclude=*.db-shm',

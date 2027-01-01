@@ -144,6 +144,16 @@ def _setup_deploy_project(tmp_path: Path) -> tuple[Path, Path]:
         (project / "scripts/ops" / script).write_text("#!/bin/sh\nexit 0\n")
     (project / "src/quickquip").mkdir(parents=True, exist_ok=True)
     (project / "src/quickquip/app.py").write_text("print('ok')\n")
+    # Retired local identities.yaml must never be uploaded and mask server $Prev seeds,
+    # while _example/identities.yaml, identities.yaml.example, and vocab.yaml remain uploaded.
+    (project / "llm_about/identities.yaml").write_text("people:\n  - name: LocalStale\n")
+    (project / "llm_about/123456").mkdir(parents=True, exist_ok=True)
+    (project / "llm_about/123456/identities.yaml").write_text("people:\n  - name: LocalGroup\n")
+    (project / "llm_about/123456/vocab.yaml").write_text("部分黑话解析: {}\n")
+    (project / "llm_about/_example").mkdir(parents=True, exist_ok=True)
+    (project / "llm_about/_example/identities.yaml").write_text("people: []\n")
+    (project / "llm_about/identities.yaml.example").write_text("people: []\n")
+    (project / "llm_about/vocab.yaml").write_text("部分黑话解析: {}\n")
     for rel in EXCLUDED_RESIDUE:
         path = project / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -227,6 +237,12 @@ def test_bash_deploy_excludes_packaging_and_cache_artifacts(tmp_path, dry_run):
     if dry_run:
         listing = result.stdout + result.stderr
         assert "src/quickquip/app.py" in listing
+        assert "llm_about/_example/identities.yaml" in listing
+        assert "llm_about/identities.yaml.example" in listing
+        assert "llm_about/vocab.yaml" in listing
+        assert "llm_about/123456/vocab.yaml" in listing
+        assert "llm_about/identities.yaml\n" not in listing
+        assert "llm_about/123456/identities.yaml" not in listing
         for rel in EXCLUDED_RESIDUE:
             assert rel not in listing
             top_entry = Path(rel).parts[1]
@@ -234,6 +250,12 @@ def test_bash_deploy_excludes_packaging_and_cache_artifacts(tmp_path, dry_run):
                 assert top_entry not in listing
     else:
         assert (tree_dest / "src/quickquip/app.py").read_text() == "print('ok')\n"
+        assert (tree_dest / "llm_about/_example/identities.yaml").exists()
+        assert (tree_dest / "llm_about/identities.yaml.example").exists()
+        assert (tree_dest / "llm_about/vocab.yaml").exists()
+        assert (tree_dest / "llm_about/123456/vocab.yaml").exists()
+        assert not (tree_dest / "llm_about/identities.yaml").exists()
+        assert not (tree_dest / "llm_about/123456/identities.yaml").exists()
         for rel in EXCLUDED_RESIDUE:
             assert not (tree_dest / rel).exists()
             top_entry = Path(rel).parts[1]
@@ -269,6 +291,12 @@ def test_powershell_deploy_dry_run_excludes_packaging_and_cache_artifacts(tmp_pa
     listing = result.stdout + result.stderr
     assert "src/quickquip/app.py" in listing
     assert "foo.pyc" not in listing
+    assert "llm_about/_example/identities.yaml" in listing
+    assert "llm_about/identities.yaml.example" in listing
+    assert "llm_about/vocab.yaml" in listing
+    assert "llm_about/123456/vocab.yaml" in listing
+    assert "llm_about/identities.yaml\n" not in listing
+    assert "llm_about/123456/identities.yaml" not in listing
     for rel in EXCLUDED_RESIDUE:
         assert rel not in listing
         top_entry = Path(rel).parts[1]
