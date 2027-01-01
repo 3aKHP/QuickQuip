@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from quickquip.llm.auto_dream.config import (
+    AUTO_DREAM_RANGES as AUTO_DREAM_RANGES,
     AutoDreamConfig as AutoDreamConfig,
-    parse_auto_dream as parse_auto_dream,
 )
 from quickquip.llm.epoch import EpochParams
 from quickquip.profiles.config import MemberProfilesConfig as MemberProfilesConfig

@@ -21,7 +21,6 @@ from quickquip.llm.auto_dream import (
     AutoDreamToolset,
     AutoDreamToolsetDeps,
     EvidenceResolver,
-    parse_auto_dream,
 )
 from quickquip.llm.config import LLMConfig
 from quickquip.llm.config_document import (
@@ -95,8 +94,10 @@ def test_auto_dream_zero_schema_projection_and_field_registry(monkeypatch):
         assert ad_fields[field_name]["maximum"] == high
 
 
-def test_parse_auto_dream_defaults_types_and_ranges():
-    default_cfg = parse_auto_dream({})
+def test_validate_document_auto_dream_defaults_types_and_ranges(tmp_path):
+    base = _doc_with_provider()
+    compiled_default = compile_document(validate_document(base), tmp_path)
+    default_cfg = compiled_default.auto_dream
     assert default_cfg == AutoDreamConfig()
     assert default_cfg.enabled is False
     assert default_cfg.tick_interval_minutes == 15
@@ -111,30 +112,51 @@ def test_parse_auto_dream_defaults_types_and_ranges():
     assert default_cfg.tombstone_prompt_limit == 50
     assert default_cfg.run_retention_days == 90
 
+    doc_non_dict = deepcopy(base)
+    doc_non_dict["settings"]["auto_dream"] = ["bad"]
     with pytest.raises(ConfigError) as exc_non_dict:
-        parse_auto_dream(["bad"])
+        validate_document(doc_non_dict)
     assert exc_non_dict.value.field_path == "settings.auto_dream"
 
+    doc_unknown = deepcopy(base)
+    doc_unknown["settings"]["auto_dream"]["unknown_field"] = 1
     with pytest.raises(ConfigError) as exc_unknown:
-        parse_auto_dream({"unknown_field": 1})
+        validate_document(doc_unknown)
     assert exc_unknown.value.field_path == "settings.auto_dream.unknown_field"
 
+    doc_bool_as_int = deepcopy(base)
+    doc_bool_as_int["settings"]["auto_dream"]["tick_interval_minutes"] = True
     with pytest.raises(ConfigError) as exc_bool_as_int:
-        parse_auto_dream({"tick_interval_minutes": True})
+        validate_document(doc_bool_as_int)
     assert exc_bool_as_int.value.field_path == "settings.auto_dream.tick_interval_minutes"
 
+    doc_int_as_bool = deepcopy(base)
+    doc_int_as_bool["settings"]["auto_dream"]["enabled"] = 1
     with pytest.raises(ConfigError) as exc_int_as_bool:
-        parse_auto_dream({"enabled": 1})
+        validate_document(doc_int_as_bool)
     assert exc_int_as_bool.value.field_path == "settings.auto_dream.enabled"
 
     for field_name, (low, high) in AUTO_DREAM_RANGES.items():
-        assert getattr(parse_auto_dream({field_name: low}), field_name) == low
-        assert getattr(parse_auto_dream({field_name: high}), field_name) == high
+        doc_low_ok = deepcopy(base)
+        doc_low_ok["settings"]["auto_dream"][field_name] = low
+        compiled_low = compile_document(validate_document(doc_low_ok), tmp_path)
+        assert getattr(compiled_low.auto_dream, field_name) == low
+
+        doc_high_ok = deepcopy(base)
+        doc_high_ok["settings"]["auto_dream"][field_name] = high
+        compiled_high = compile_document(validate_document(doc_high_ok), tmp_path)
+        assert getattr(compiled_high.auto_dream, field_name) == high
+
+        doc_too_low = deepcopy(base)
+        doc_too_low["settings"]["auto_dream"][field_name] = low - 1
         with pytest.raises(ConfigError) as exc_low:
-            parse_auto_dream({field_name: low - 1})
+            validate_document(doc_too_low)
         assert exc_low.value.field_path == f"settings.auto_dream.{field_name}"
+
+        doc_too_high = deepcopy(base)
+        doc_too_high["settings"]["auto_dream"][field_name] = high + 1
         with pytest.raises(ConfigError) as exc_high:
-            parse_auto_dream({field_name: high + 1})
+            validate_document(doc_too_high)
         assert exc_high.value.field_path == f"settings.auto_dream.{field_name}"
 
 

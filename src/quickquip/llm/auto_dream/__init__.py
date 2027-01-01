@@ -16,7 +16,6 @@ from quickquip.llm.auto_dream.config import (
     AutoDreamConfig,
     MAX_DELETES_PER_RUN,
     MAX_EVIDENCE_REFS,
-    parse_auto_dream,
 )
 from quickquip.llm.auto_dream.models import (
     AutoDreamGroupState,
@@ -34,6 +33,16 @@ from quickquip.llm.auto_dream.models import (
 
 if TYPE_CHECKING:
     from quickquip.llm.auto_dream.evidence import EvidenceResolver
+    from quickquip.llm.auto_dream.ledger import AutoDreamRunLedger
+    from quickquip.llm.auto_dream.memory_tools import (
+        AutoDreamMemoryToolset,
+        AutoDreamMemoryToolsetDeps,
+    )
+    from quickquip.llm.auto_dream.profile_tools import (
+        ARCHIVIST_RETIRE_FACT_TOOL,
+        AutoDreamProfileToolset,
+        AutoDreamProfileToolsetDeps,
+    )
     from quickquip.llm.auto_dream.prompt import (
         build_auto_dream_system_prompt,
         build_auto_dream_user_prompt,
@@ -55,12 +64,32 @@ if TYPE_CHECKING:
         tombstone_sha256,
     )
     from quickquip.llm.auto_dream.toolset import (
-        AutoDreamRunLedger,
         AutoDreamToolset,
         AutoDreamToolsetDeps,
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ARCHIVIST_RETIRE_FACT_TOOL": (
+        "quickquip.llm.auto_dream.profile_tools",
+        "ARCHIVIST_RETIRE_FACT_TOOL",
+    ),
+    "AutoDreamMemoryToolset": (
+        "quickquip.llm.auto_dream.memory_tools",
+        "AutoDreamMemoryToolset",
+    ),
+    "AutoDreamMemoryToolsetDeps": (
+        "quickquip.llm.auto_dream.memory_tools",
+        "AutoDreamMemoryToolsetDeps",
+    ),
+    "AutoDreamProfileToolset": (
+        "quickquip.llm.auto_dream.profile_tools",
+        "AutoDreamProfileToolset",
+    ),
+    "AutoDreamProfileToolsetDeps": (
+        "quickquip.llm.auto_dream.profile_tools",
+        "AutoDreamProfileToolsetDeps",
+    ),
+    "AutoDreamRunLedger": ("quickquip.llm.auto_dream.ledger", "AutoDreamRunLedger"),
     "EvidenceResolver": ("quickquip.llm.auto_dream.evidence", "EvidenceResolver"),
     "build_auto_dream_system_prompt": (
         "quickquip.llm.auto_dream.prompt",
@@ -94,7 +123,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "single_line_truncate": ("quickquip.llm.auto_dream.tombstone", "single_line_truncate"),
     "tombstone_sha256": ("quickquip.llm.auto_dream.tombstone", "tombstone_sha256"),
-    "AutoDreamRunLedger": ("quickquip.llm.auto_dream.toolset", "AutoDreamRunLedger"),
     "AutoDreamToolset": ("quickquip.llm.auto_dream.toolset", "AutoDreamToolset"),
     "AutoDreamToolsetDeps": ("quickquip.llm.auto_dream.toolset", "AutoDreamToolsetDeps"),
 }
@@ -112,11 +140,16 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "ARCHIVIST_RETIRE_FACT_TOOL",
     "AUTO_DREAM_RANGES",
     "AUTO_DREAM_ROLE_ID",
     "AutoDreamConfig",
     "AutoDreamGroupState",
+    "AutoDreamMemoryToolset",
+    "AutoDreamMemoryToolsetDeps",
     "AutoDreamMutation",
+    "AutoDreamProfileToolset",
+    "AutoDreamProfileToolsetDeps",
     "AutoDreamRun",
     "AutoDreamRunLedger",
     "AutoDreamScheduler",
@@ -143,7 +176,6 @@ __all__ = [
     "is_memory_auto_dream_mutable",
     "is_valid_group_scope",
     "normalize_tombstone_text",
-    "parse_auto_dream",
     "revert_run",
     "single_line_truncate",
     "tombstone_sha256",

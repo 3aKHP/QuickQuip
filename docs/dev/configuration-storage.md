@@ -20,7 +20,7 @@
 
 配置修订号、版本备注与历史快照属于当前环境的本地管理元数据：导入导出或跨环境配置交换只传输可编辑的业务配置内容，目标环境继续按自身的修订序列、历史记录与发布流程演进。
 
-渠道与模型的请求策略参数以及无关系查询需求的设置子域统一保存在 LLM 配置文档 JSON 及不可变发布快照中。`config.db` 内的 `provider_parameters`、`model_parameters` 与各设置关系投影表维持 schema 4 的固定列结构：列入 `DOCUMENT_ONLY_PARAMETERS`（`responses_system_prompt_placement`、`gemini_empty_response_recovery`、`gemini_empty_response_recovery_max_output_tokens`、`moderation_rejection_patterns`、`persona_few_shot`）与 `DOCUMENT_ONLY_SETTINGS`（`runtime` 中的 `claude_code_device_id`／`gemini_cli_install_id`／`group_max_concurrency`／`animated_media_collage_enabled`、`tools` 中的 `pinned_packs`／`max_main_tools`／`max_main_schema_tokens`、整段 `group_history`、整段 `stickers`、整段 `subagents`、整段 `member_profiles` 及整段 `capability_packs`）的字段均直接随文档 JSON 持久化，无需变更 SQLite 表结构即可通过共享字段注册表参与校验、导入导出和层级继承解析。
+渠道与模型的请求策略参数以及无关系查询需求的设置子域统一保存在 LLM 配置文档 JSON 及不可变发布快照中。`config.db` 内的 `provider_parameters`、`model_parameters` 与各设置关系投影表维持 schema 4 的固定列结构：列入 `DOCUMENT_ONLY_PARAMETERS`（`responses_system_prompt_placement`、`gemini_empty_response_recovery`、`gemini_empty_response_recovery_max_output_tokens`、`moderation_rejection_patterns`、`persona_few_shot`）与 `DOCUMENT_ONLY_SETTINGS`（`runtime` 中的 `claude_code_device_id`／`gemini_cli_install_id`／`group_max_concurrency`／`animated_media_collage_enabled`、`tools` 中的 `pinned_packs`／`max_main_tools`／`max_main_schema_tokens`、整段 `group_history`、整段 `stickers`、整段 `subagents`、整段 `member_profiles`、整段 `auto_dream` 及整段 `capability_packs`）的字段均直接随文档 JSON 持久化，无需变更 SQLite 表结构即可通过共享字段注册表参与校验、导入导出和层级继承解析。
 
 ## 配置读写入口
 

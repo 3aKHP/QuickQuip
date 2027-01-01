@@ -273,8 +273,12 @@ async def test_llm_service_shutdown_order_and_adapter_wiring(tmp_path: Path, mon
     await svc.shutdown(timeout=2.0)
     assert order == ["auto_dream_scheduler", "subagent_runner"]
 
-    # 2. group_messages._observe_group_role_cache: zero SQLite writes on ordinary member messages
-    p_store = ProfileStore(tmp_path / "member_profiles.db")
+    # 2. ProfileStore.observe_group_member_role + group_messages._observe_group_role_cache:
+    #    - ordinary member messages cause zero SQLite writes
+    #    - demotion after replace_group_roles() (api_refresh) clears SQLite
+    #    - demotion after fresh ProfileStore instance (process restart) clears SQLite
+    db_path = tmp_path / "member_profiles.db"
+    p_store = ProfileStore(db_path)
     write_calls: list[tuple] = []
     orig_upsert = p_store.upsert_group_member_role
 
@@ -284,8 +288,6 @@ async def test_llm_service_shutdown_order_and_adapter_wiring(tmp_path: Path, mon
 
     monkeypatch.setattr(p_store, "upsert_group_member_role", _spy_upsert)
     monkeypatch.setattr(group_messages, "profile_store", p_store)
-    monkeypatch.setattr(group_messages, "_cached_bot_self_id", "")
-    group_messages._cached_group_roles.clear()
 
     def _ev(uid: str, role: str):
         return types.SimpleNamespace(
@@ -308,7 +310,44 @@ async def test_llm_service_shutdown_order_and_adapter_wiring(tmp_path: Path, mon
     assert len(write_calls) == 2
     assert p_store.get_group_roles(G1) == (set(), set())
 
-    # 3. config_control reschedules auto_dream_scan when tick_interval_minutes changes
+    # After api_refresh (replace_group_roles), demotion via event clears SQLite immediately
+    p_store.replace_group_roles(G1, owners=["800002"], admins=["800003"], source="api_refresh")
+    group_messages._observe_group_role_cache(_ev("800003", "member"))
+    assert p_store.get_group_roles(G1) == ({"800002"}, set())
+
+    # After simulated process restart (new ProfileStore instance), demotion still clears SQLite
+    restarted_store = ProfileStore(db_path)
+    restart_writes: list[tuple] = []
+    orig_restart_upsert = restarted_store.upsert_group_member_role
+
+    def _spy_restart_upsert(*args, **kwargs):
+        restart_writes.append(args)
+        return orig_restart_upsert(*args, **kwargs)
+
+    monkeypatch.setattr(restarted_store, "upsert_group_member_role", _spy_restart_upsert)
+    monkeypatch.setattr(group_messages, "profile_store", restarted_store)
+    group_messages._observe_group_role_cache(_ev("100001", "member"))
+    assert restart_writes == []  # ordinary member after restart -> zero write!
+    group_messages._observe_group_role_cache(_ev("800002", "member"))  # former owner demoted!
+    assert len(restart_writes) == 1
+    assert restarted_store.get_group_roles(G1) == (set(), set())
+
+    # 3. Blocking #1 regression: real LLMService.get_group_settings(gid) wired via message_pipeline
+    from quickquip.app import message_pipeline
+
+    real_svc = LLMService(db_path=tmp_path / "llm_wire.db", config=_make_config(enabled=True))
+    monkeypatch.setattr(message_pipeline, "_llm_bindings_done", False)
+    monkeypatch.setattr(message_pipeline, "auto_dream_service", None)
+    monkeypatch.setattr(message_pipeline, "auto_dream_scheduler", None)
+    monkeypatch.setattr(message_pipeline, "get_llm_service", lambda: real_svc)
+    monkeypatch.setattr(message_pipeline, "ensure_profiles_initialized", lambda: None)
+    message_pipeline._ensure_llm_bindings()
+    assert real_svc.auto_dream_service is not None
+    can_mem, can_prof = real_svc.auto_dream_service.resolve_write_domains(G1)
+    assert can_mem is True
+    assert can_prof is False
+
+    # 4. config_control reschedules auto_dream_scan when tick_interval_minutes changes
     ap_sched = AsyncIOScheduler()
     monkeypatch.setitem(
         sys.modules, "nonebot_plugin_apscheduler", types.SimpleNamespace(scheduler=ap_sched)

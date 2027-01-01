@@ -14,7 +14,6 @@ from quickquip.llm.agent_records import TriggerKind
 from quickquip.llm.archivist_tools import (
     ARCHIVIST_DELETE_ITEM_TOOL,
     ARCHIVIST_GET_MEMBER_TOOL,
-    ARCHIVIST_RETIRE_FACT_TOOL,
     ARCHIVIST_SEARCH_MEMBERS_TOOL,
     ARCHIVIST_UPSERT_FACT_TOOL,
     ARCHIVIST_UPSERT_MEMBER_TOOL,
@@ -589,7 +588,7 @@ def test_archivist_toolset_dynamic_role_pruning(tmp_path: Path):
     ).build_registry()
     assert not no_bio_reg.has_tool(ARCHIVIST_UPSERT_MEMBER_TOOL)
 
-    # auto_dream gets search, get, upsert_fact, and retire_fact
+    # auto_dream only gets search, get, upsert_fact
     dream_reg = ArchivistToolset(
         ArchivistDeps(
             profile_service=profile_svc,
@@ -601,7 +600,6 @@ def test_archivist_toolset_dynamic_role_pruning(tmp_path: Path):
         ARCHIVIST_SEARCH_MEMBERS_TOOL,
         ARCHIVIST_GET_MEMBER_TOOL,
         ARCHIVIST_UPSERT_FACT_TOOL,
-        ARCHIVIST_RETIRE_FACT_TOOL,
     }
 
 

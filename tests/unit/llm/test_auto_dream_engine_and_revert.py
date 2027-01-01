@@ -10,9 +10,10 @@ import pytest
 
 from quickquip.chat.archive import ChatArchive
 from quickquip.chat.history_query import HistoryQueryService
-from quickquip.llm.archivist_tools import ArchivistDeps, ArchivistToolset
 from quickquip.llm.auto_dream import (
     AutoDreamConfig,
+    AutoDreamProfileToolset,
+    AutoDreamProfileToolsetDeps,
     AutoDreamRunLedger,
     AutoDreamService,
     AutoDreamToolset,
@@ -190,13 +191,12 @@ async def test_archivist_auto_dream_g1_g2_decision3_and_two_step_ledger(tmp_path
         bot_self_id=BOT_ID,
         recall_checker=recall,
     )
-    archivist = ArchivistToolset(
-        ArchivistDeps(
+    archivist = AutoDreamProfileToolset(
+        AutoDreamProfileToolsetDeps(
             profile_service=p_svc,
             group_id=G1,
-            writer="auto_dream",
             evidence_resolver=resolver,
-            mutation_ledger=ledger,
+            ledger=ledger,
         )
     )
     ctx = _dummy_ctx(G1)
@@ -477,21 +477,23 @@ async def test_decision4_memory_permissions_conflict_tombstone_and_delete_cap(tm
     )
 
     # Protected entries hard-denied for update & delete
+    mem_tools = toolset.memory_tools
+    assert mem_tools is not None
     for pid in (web_id, cmd_id, admin_model_id):
         upd = json.loads(
-            await toolset.handle_write_memory(
+            await mem_tools.handle_write_memory(
                 {"id": pid, "version": 1, "content": "试图覆盖", "reason": "test"}, ctx
             )
         )
         assert upd["ok"] is False and upd["error"] == "permission_denied"
         dlt = json.loads(
-            await toolset.handle_delete_memory({"id": pid, "version": 1, "reason": "test"}, ctx)
+            await mem_tools.handle_delete_memory({"id": pid, "version": 1, "reason": "test"}, ctx)
         )
         assert dlt["ok"] is False and dlt["error"] == "permission_denied"
 
     # Mutable model/MEMBER memory update preserves owner_user_id & origin_role='MEMBER'
     upd_ok = json.loads(
-        await toolset.handle_write_memory(
+        await mem_tools.handle_write_memory(
             {
                 "id": member_model_id,
                 "version": 1,
@@ -510,7 +512,7 @@ async def test_decision4_memory_permissions_conflict_tombstone_and_delete_cap(tm
 
     # Version conflict increments skipped_conflict without overwriting
     conflict = json.loads(
-        await toolset.handle_write_memory(
+        await mem_tools.handle_write_memory(
             {"id": member_model_id, "version": 1, "content": "旧版本写入", "reason": "stale"},
             ctx,
         )
@@ -522,7 +524,7 @@ async def test_decision4_memory_permissions_conflict_tombstone_and_delete_cap(tm
     to_forget = store.add_memory(G1, "被遗忘的敏感话题", writer="command")
     store.delete_memory(G1, to_forget, version=1, deleted_by="command")
     tomb_res = json.loads(
-        await toolset.handle_write_memory(
+        await mem_tools.handle_write_memory(
             {
                 "content": "被遗忘的敏感话题",
                 "evidence_refs": [refs["m_alice_1"]],
@@ -541,13 +543,15 @@ async def test_decision4_memory_permissions_conflict_tombstone_and_delete_cap(tm
     ]
     for idx in range(6):
         res = json.loads(
-            await toolset.handle_delete_memory(
+            await mem_tools.handle_delete_memory(
                 {"id": del_ids[idx], "version": 1, "reason": "清理"}, ctx
             )
         )
         assert res["ok"] is True
     seventh = json.loads(
-        await toolset.handle_delete_memory({"id": del_ids[6], "version": 1, "reason": "超限"}, ctx)
+        await mem_tools.handle_delete_memory(
+            {"id": del_ids[6], "version": 1, "reason": "超限"}, ctx
+        )
     )
     assert seventh["ok"] is False and seventh["error"] == "delete_limit_reached"
 
@@ -599,8 +603,10 @@ async def test_in_lock_recall_race_and_watermark_archive_uuid_fences(tmp_path: P
             recall_checker=recall,
         )
     )
+    mem_tools = toolset.memory_tools
+    assert mem_tools is not None
     res = json.loads(
-        await toolset.handle_write_memory(
+        await mem_tools.handle_write_memory(
             {
                 "content": "撤回竞态测试记忆",
                 "evidence_refs": [refs["m_alice_1"]],
@@ -618,7 +624,7 @@ async def test_in_lock_recall_race_and_watermark_archive_uuid_fences(tmp_path: P
     recall.recalled.clear()
     store.clear_memories(G1, archive_head=(archive.archive_uuid, 5))
     with pytest.raises(ParentCancelled, match="cleared_watermark"):
-        await toolset.handle_write_memory(
+        await mem_tools.handle_write_memory(
             {
                 "content": "越水位写入",
                 "evidence_refs": [refs["m_alice_1"]],
@@ -804,17 +810,20 @@ async def test_revert_run_chained_mutations_conflict_propagation_recall_and_resc
         )
     )
     ctx = _dummy_ctx(G1)
+    mem_tools = toolset.memory_tools
+    prof_tools = toolset.profile_tools
+    assert mem_tools is not None and prof_tools is not None
 
     # Chain 1: create -> update (memory)
     c1 = json.loads(
-        await toolset.handle_write_memory(
+        await mem_tools.handle_write_memory(
             {"content": "新建记忆初版", "evidence_refs": [refs["m_alice_1"]], "reason": "create"},
             ctx,
         )
     )
     m_cu_id = c1["id"]
     u1 = json.loads(
-        await toolset.handle_write_memory(
+        await mem_tools.handle_write_memory(
             {
                 "id": m_cu_id,
                 "version": 1,
@@ -829,7 +838,7 @@ async def test_revert_run_chained_mutations_conflict_propagation_recall_and_resc
 
     # Chain 2: update -> delete (memory)
     u2 = json.loads(
-        await toolset.handle_write_memory(
+        await mem_tools.handle_write_memory(
             {
                 "id": mem_del_chain,
                 "version": 1,
@@ -842,7 +851,7 @@ async def test_revert_run_chained_mutations_conflict_propagation_recall_and_resc
     )
     assert u2["ok"] is True
     d2 = json.loads(
-        await toolset.handle_delete_memory(
+        await mem_tools.handle_delete_memory(
             {"id": mem_del_chain, "version": 2, "reason": "delete"}, ctx
         )
     )
@@ -850,14 +859,14 @@ async def test_revert_run_chained_mutations_conflict_propagation_recall_and_resc
 
     # Chain 3: create -> update (memory), then external user edits it -> conflict propagation!
     c3 = json.loads(
-        await toolset.handle_write_memory(
+        await mem_tools.handle_write_memory(
             {"content": "外部冲突初版", "evidence_refs": [refs["m_alice_1"]], "reason": "c3"},
             ctx,
         )
     )
     m_conflict_id = c3["id"]
     u3 = json.loads(
-        await toolset.handle_write_memory(
+        await mem_tools.handle_write_memory(
             {
                 "id": m_conflict_id,
                 "version": 1,
@@ -872,7 +881,7 @@ async def test_revert_run_chained_mutations_conflict_propagation_recall_and_resc
 
     # Chain 4: delete of single-source memory whose evidence gets recalled before revert
     d4 = json.loads(
-        await toolset.handle_delete_memory(
+        await mem_tools.handle_delete_memory(
             {"id": mem_recalled_del, "version": 1, "reason": "delete recalled"}, ctx
         )
     )
@@ -880,7 +889,7 @@ async def test_revert_run_chained_mutations_conflict_propagation_recall_and_resc
 
     # Chain 5: member_fact create -> update -> retire
     f_c = json.loads(
-        await toolset._archivist.handle_upsert_fact(
+        await prof_tools.handle_upsert_fact(
             {
                 "member_id": members["alice"].member_id,
                 "content": "Rust 初版",
@@ -892,7 +901,7 @@ async def test_revert_run_chained_mutations_conflict_propagation_recall_and_resc
     )
     fid = f_c["fact"]["fact_id"]
     f_u = json.loads(
-        await toolset._archivist.handle_upsert_fact(
+        await prof_tools.handle_upsert_fact(
             {
                 "member_id": members["alice"].member_id,
                 "fact_id": fid,
@@ -906,7 +915,7 @@ async def test_revert_run_chained_mutations_conflict_propagation_recall_and_resc
     )
     assert f_u["ok"] is True
     f_r = json.loads(
-        await toolset._archivist.handle_retire_fact(
+        await prof_tools.handle_retire_fact(
             {
                 "member_id": members["alice"].member_id,
                 "fact_id": fid,

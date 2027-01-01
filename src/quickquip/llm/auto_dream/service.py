@@ -22,6 +22,7 @@ from quickquip.common.sensitive_filter import (
     get_filter as get_sensitive_filter,
 )
 from quickquip.llm.auto_dream.config import (
+    AUTO_DREAM_RANGES,
     AUTO_DREAM_ROLE_ID,
     PROMPT_MAX_ACTIVE_MEMBERS,
     RETRY_BACKOFF_BASE_SECONDS,
@@ -30,6 +31,7 @@ from quickquip.llm.auto_dream.config import (
     ROLE_SYNC_STALE_FAIL_CLOSED_SECONDS,
 )
 from quickquip.llm.auto_dream.evidence import EvidenceResolver
+from quickquip.llm.auto_dream.ledger import AutoDreamRunLedger
 from quickquip.llm.auto_dream.models import ManualRunStartResult
 from quickquip.llm.auto_dream.prompt import (
     build_auto_dream_system_prompt,
@@ -37,7 +39,6 @@ from quickquip.llm.auto_dream.prompt import (
 )
 from quickquip.llm.auto_dream.revert import revert_run
 from quickquip.llm.auto_dream.toolset import (
-    AutoDreamRunLedger,
     AutoDreamToolset,
     AutoDreamToolsetDeps,
 )
@@ -389,15 +390,16 @@ class AutoDreamService:
         effective_run_id = run_id or generate_run_id()
         now = self._now_fn()
         effective_rescan = bool(rescan_tail and trigger_kind == "manual")
+        min_scan, max_scan = AUTO_DREAM_RANGES["max_scan_messages"]
         scan_limit = max(
-            20,
+            min_scan,
             min(
                 int(
                     max_scan_messages
                     if max_scan_messages is not None
                     else config.auto_dream.max_scan_messages
                 ),
-                1000,
+                max_scan,
             ),
         )
         run_created = _run_row_created

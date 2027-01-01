@@ -56,55 +56,27 @@ from quickquip.stickers.curator import ObservedMediaItem
 logger = logging.getLogger(__name__)
 _DEFAULT_EXTRACT_FORWARD_CONTENT = extract_forward_content
 
-# In-process deduplication cache for passive role & bot_self_id observation (zero SQLite
-# writes on ordinary group messages; writes only on bot_self_id discovery or role transitions).
-_cached_bot_self_id: str = ""
-_cached_group_roles: dict[tuple[str, str], str] = {}
+# Passive role & bot_self_id observation delegates to ProfileStore's bounded lock-guarded cache.
 
 
 def _observe_group_role_cache(event) -> None:
-    """Passively mirror bot_self_id and sender owner/admin transitions into group_role_cache."""
-    global _cached_bot_self_id
+    """Passively forward bot_self_id and sender role into ProfileStore's bounded cache."""
     gid = str(getattr(event, "group_id", "") or "").strip()
     if not gid or not gid.isdigit():
         return
     bot_id = str(getattr(event, "self_id", "") or "").strip()
-    if bot_id and bot_id != _cached_bot_self_id:
-        try:
-            profile_store.set_bot_self_id(bot_id)
-            _cached_bot_self_id = bot_id
-        except Exception:
-            logger.debug("group_messages: failed to persist bot_self_id", exc_info=True)
-
     uid = str(getattr(event, "user_id", "") or "").strip()
-    if not uid or uid == bot_id:
-        return
     sender = getattr(event, "sender", None)
     raw_role = str(getattr(sender, "role", "") or "").strip().lower()
-    if not raw_role:
-        return
-    key = (gid, uid)
-    prev_role = _cached_group_roles.get(key)
-    if raw_role in ("owner", "admin"):
-        if prev_role != raw_role:
-            try:
-                profile_store.upsert_group_member_role(gid, uid, raw_role, source="event")
-                _cached_group_roles[key] = raw_role
-            except Exception:
-                logger.debug(
-                    "group_messages: failed to cache role group=%s user=%s", gid, uid,
-                    exc_info=True,
-                )
-    elif raw_role == "member":
-        if prev_role in ("owner", "admin"):
-            try:
-                profile_store.upsert_group_member_role(gid, uid, "member", source="event")
-                _cached_group_roles.pop(key, None)
-            except Exception:
-                logger.debug(
-                    "group_messages: failed to clear demoted role group=%s user=%s", gid, uid,
-                    exc_info=True,
-                )
+    try:
+        profile_store.observe_group_member_role(gid, bot_id, uid, raw_role)
+    except Exception:
+        logger.debug(
+            "group_messages: failed to observe role cache group=%s user=%s",
+            gid,
+            uid,
+            exc_info=True,
+        )
 
 
 def _remember_recent_message(

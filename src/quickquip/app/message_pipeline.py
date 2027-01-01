@@ -390,7 +390,7 @@ def _ensure_llm_bindings() -> None:
             subagent_runner=svc.subagent_runner,
             get_profile_service=lambda: profile_service,
             get_memory_enabled=lambda gid: bool(
-                get_llm_service().get_group_settings(gid, chat_type="group").memory_enabled
+                get_llm_service().get_group_settings(gid).memory_enabled
             ),
             get_identity_index=lambda gid: get_llm_service().group_identities(gid),
             recall_checker=profile_recall_checker,

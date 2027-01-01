@@ -21,7 +21,6 @@ from quickquip.common.sensitive_filter import (
     SensitiveFilter,
     get_filter as get_sensitive_filter,
 )
-from quickquip.llm.session import ParentCancelled
 from quickquip.llm.subagents.definition import ARCHIVIST_SPEC
 from quickquip.llm.tool_registry import ToolRegistry
 from quickquip.llm.tools import LLMToolSpec, ToolExecutionContext
@@ -49,13 +48,11 @@ from quickquip.profiles.permissions import (
     ProfileStickyLevel,
     actor_role_to_sticky_level,
     can_edit_fact,
-    check_field_permission,
 )
 from quickquip.profiles.sanitize import (
     QQ_PATTERN,
     neutralize_profile_text,
     validate_alias,
-    validate_fact_content,
     validate_qq_id,
 )
 from quickquip.profiles.service import ProfileService
@@ -64,7 +61,6 @@ ARCHIVIST_SEARCH_MEMBERS_TOOL = "archivist_search_members"
 ARCHIVIST_GET_MEMBER_TOOL = "archivist_get_member"
 ARCHIVIST_UPSERT_MEMBER_TOOL = "archivist_upsert_member"
 ARCHIVIST_UPSERT_FACT_TOOL = "archivist_upsert_fact"
-ARCHIVIST_RETIRE_FACT_TOOL = "archivist_retire_fact"
 ARCHIVIST_DELETE_ITEM_TOOL = "archivist_delete_item"
 
 ARCHIVIST_TOOL_NAMES: frozenset[str] = frozenset({
@@ -72,7 +68,6 @@ ARCHIVIST_TOOL_NAMES: frozenset[str] = frozenset({
     ARCHIVIST_GET_MEMBER_TOOL,
     ARCHIVIST_UPSERT_MEMBER_TOOL,
     ARCHIVIST_UPSERT_FACT_TOOL,
-    ARCHIVIST_RETIRE_FACT_TOOL,
     ARCHIVIST_DELETE_ITEM_TOOL,
 })
 
@@ -286,13 +281,10 @@ class ArchivistDeps:
     assert_write_allowed: Callable[[Iterable[str]], Any] | None = None
     profiles_config: MemberProfilesConfig | None = None
     sensitive_filter: SensitiveFilter | None = None
-    evidence_resolver: Any = None
-    dry_run: bool = False
-    force_self_authored_for_all: bool = False
-    mutation_ledger: Any = None
 
 
-def _fact_to_snapshot(fact: MemberFactRecord) -> dict[str, Any]:
+def fact_to_snapshot(fact: MemberFactRecord) -> dict[str, Any]:
+    """Serialize a :class:`MemberFactRecord` into an auditable JSON-ready snapshot."""
     return {
         "id": fact.id,
         "member_id": fact.member_id,
@@ -319,7 +311,8 @@ def _json_dumps(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _scrub_text(text: str, sensitive: SensitiveFilter | None) -> str:
+def scrub_profile_text(text: str, sensitive: SensitiveFilter | None = None) -> str:
+    """Neutralize profile control tokens and scrub configured sensitive words."""
     cleaned = neutralize_profile_text(text)
     if not cleaned:
         return ""
@@ -327,6 +320,128 @@ def _scrub_text(text: str, sensitive: SensitiveFilter | None) -> str:
     if active_filter is not None and active_filter.is_loaded:
         cleaned = active_filter.scrub(cleaned, SCRUB_PLACEHOLDER)
     return cleaned
+
+
+_scrub_text = scrub_profile_text
+
+
+def parse_optional_int(raw: Any, field_name: str) -> int | None:
+    """Validate an optional strict integer argument (rejecting booleans)."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ProfileValidationError(f"{field_name} 必须为整数")
+    return raw
+
+
+def search_members_payload(
+    profile_service: ProfileService,
+    group_id: str,
+    query: str,
+    *,
+    limit: int = 5,
+    sensitive_filter: SensitiveFilter | None = None,
+) -> list[dict[str, Any]]:
+    """Shared read-only member search payload reused by Archivist and auto-dream."""
+    matches = profile_service.search_members(group_id, query, limit=limit)
+    return [
+        {
+            "member_id": m.member_id,
+            "canonical_name": scrub_profile_text(m.canonical_name, sensitive_filter),
+            "qq_ids": list(m.qq_ids),
+            "aliases": [scrub_profile_text(a, sensitive_filter) for a in m.aliases],
+            "bio": scrub_profile_text(m.bio, sensitive_filter),
+            "version": m.version,
+            "locked_level": m.locked_level,
+        }
+        for m in matches
+    ]
+
+
+def serialize_member_for_tools(
+    profile_service: ProfileService,
+    group_id: str,
+    member: EffectiveMember,
+    *,
+    actor: ProfileActor,
+    config: MemberProfilesConfig,
+    sensitive_filter: SensitiveFilter | None = None,
+    is_target_self: bool = False,
+    include_auto_dream_fields: bool = False,
+    force_self_authored_for_all: bool = False,
+) -> dict[str, Any]:
+    """Shared effective-member serializer honoring Decision 3 capability introspection (G2)."""
+    editable_fields, locked_fields = profile_service.get_editable_fields(
+        group_id,
+        member.member_id,
+        actor,
+        config=config,
+    )
+    floor = profile_service.target_privilege_floor(
+        account_kind=member.account_kind,
+        qq_ids=member.qq_ids,
+        scope_key=group_id,
+    )
+    protected_non_human = profile_service.is_target_protected_non_human(
+        account_kind=member.account_kind,
+        qq_ids=member.qq_ids,
+    )
+    self_authored_required = bool(
+        include_auto_dream_fields
+        and editable_fields
+        and (
+            force_self_authored_for_all
+            or profile_service.is_self_authored_required(group_id, member, actor)
+        )
+    )
+    active_facts = []
+    for fact in member.facts:
+        if fact.status != "active":
+            continue
+        fact_editable = can_edit_fact(
+            actor,
+            fact,
+            scope_key=group_id,
+            target_floor=floor,
+            locked_level=member.locked_level,
+            is_target_self=is_target_self,
+            is_protected_non_human=protected_non_human,
+            self_authored_evidence_verified=include_auto_dream_fields,
+        )
+        fact_payload: dict[str, Any] = {
+            "fact_id": fact.id,
+            "version": fact.version,
+            "category": fact.category,
+            "content": scrub_profile_text(fact.content, sensitive_filter),
+            "owner_user_id": fact.owner_user_id,
+            "sticky_level": fact.sticky_level,
+            "source_message_id": fact.source_message_id,
+            "editable": fact_editable,
+        }
+        if include_auto_dream_fields:
+            fact_payload.update({
+                "writer": fact.writer,
+                "fact_key": fact.fact_key,
+                "last_verified_at": fact.last_verified_at,
+                "updated_at": fact.updated_at,
+            })
+        active_facts.append(fact_payload)
+    payload: dict[str, Any] = {
+        "member_id": member.member_id,
+        "owner_scope": member.owner_scope,
+        "canonical_name": scrub_profile_text(member.canonical_name, sensitive_filter),
+        "qq_ids": list(member.qq_ids),
+        "aliases": [scrub_profile_text(alias, sensitive_filter) for alias in member.aliases],
+        "bio": scrub_profile_text(member.bio, sensitive_filter),
+        "version": member.version,
+        "locked_level": member.locked_level,
+        "editable_fields": editable_fields,
+        "locked_fields": locked_fields,
+        "facts": active_facts,
+    }
+    if include_auto_dream_fields:
+        payload["self_authored_required"] = self_authored_required
+    return payload
 
 
 def _validate_string_list(
@@ -353,12 +468,7 @@ def _validate_string_list(
     return result
 
 
-def _parse_optional_int(raw: Any, field_name: str) -> int | None:
-    if raw is None:
-        return None
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        raise ProfileValidationError(f"{field_name} 必须为整数")
-    return raw
+_parse_optional_int = parse_optional_int
 
 
 def _invoke_assert_write_allowed(
@@ -517,82 +627,16 @@ class ArchivistToolset:
     def _serialize_member(self, member: EffectiveMember) -> dict[str, Any]:
         is_self = self._is_target_self(member)
         actor = self._make_actor(is_self=is_self)
-        editable_fields, locked_fields = self.deps.profile_service.get_editable_fields(
+        return serialize_member_for_tools(
+            self.deps.profile_service,
             self._group_id,
-            member.member_id,
-            actor,
+            member,
+            actor=actor,
             config=self._config,
+            sensitive_filter=self.deps.sensitive_filter,
+            is_target_self=is_self,
+            include_auto_dream_fields=self.is_auto_dream,
         )
-        floor = self.deps.profile_service.target_privilege_floor(
-            account_kind=member.account_kind,
-            qq_ids=member.qq_ids,
-            scope_key=self._group_id,
-        )
-        protected_non_human = self.deps.profile_service.is_target_protected_non_human(
-            account_kind=member.account_kind,
-            qq_ids=member.qq_ids,
-        )
-        self_authored_required = bool(
-            self.is_auto_dream
-            and editable_fields
-            and (
-                self.deps.force_self_authored_for_all
-                or self.deps.profile_service.is_self_authored_required(
-                    self._group_id, member, actor
-                )
-            )
-        )
-        active_facts = []
-        for fact in member.facts:
-            if fact.status != "active":
-                continue
-            fact_editable = can_edit_fact(
-                actor,
-                fact,
-                scope_key=self._group_id,
-                target_floor=floor,
-                locked_level=member.locked_level,
-                is_target_self=is_self,
-                is_protected_non_human=protected_non_human,
-                self_authored_evidence_verified=self.is_auto_dream,
-            )
-            fact_payload: dict[str, Any] = {
-                "fact_id": fact.id,
-                "version": fact.version,
-                "category": fact.category,
-                "content": _scrub_text(fact.content, self.deps.sensitive_filter),
-                "owner_user_id": fact.owner_user_id,
-                "sticky_level": fact.sticky_level,
-                "source_message_id": fact.source_message_id,
-                "editable": fact_editable,
-            }
-            if self.is_auto_dream:
-                fact_payload.update({
-                    "writer": fact.writer,
-                    "fact_key": fact.fact_key,
-                    "last_verified_at": fact.last_verified_at,
-                    "updated_at": fact.updated_at,
-                })
-            active_facts.append(fact_payload)
-        payload: dict[str, Any] = {
-            "member_id": member.member_id,
-            "owner_scope": member.owner_scope,
-            "canonical_name": _scrub_text(member.canonical_name, self.deps.sensitive_filter),
-            "qq_ids": list(member.qq_ids),
-            "aliases": [
-                _scrub_text(alias, self.deps.sensitive_filter)
-                for alias in member.aliases
-            ],
-            "bio": _scrub_text(member.bio, self.deps.sensitive_filter),
-            "version": member.version,
-            "locked_level": member.locked_level,
-            "editable_fields": editable_fields,
-            "locked_fields": locked_fields,
-            "facts": active_facts,
-        }
-        if self.is_auto_dream:
-            payload["self_authored_required"] = self_authored_required
-        return payload
 
     def _conflict_response(self, target_key: str, member_id: str, exc: ProfileConflictError) -> str:
         count = self._conflict_counts.get(target_key, 0) + 1
@@ -710,19 +754,13 @@ class ArchivistToolset:
         except ProfileValidationError as exc:
             return _json_dumps({"ok": False, "error": "validation_error", "message": str(exc)})
         limit = max(1, min(limit_raw if limit_raw is not None else 5, 10))
-        matches = self.deps.profile_service.search_members(self._group_id, query, limit=limit)
-        items = [
-            {
-                "member_id": m.member_id,
-                "canonical_name": _scrub_text(m.canonical_name, self.deps.sensitive_filter),
-                "qq_ids": list(m.qq_ids),
-                "aliases": [_scrub_text(a, self.deps.sensitive_filter) for a in m.aliases],
-                "bio": _scrub_text(m.bio, self.deps.sensitive_filter),
-                "version": m.version,
-                "locked_level": m.locked_level,
-            }
-            for m in matches
-        ]
+        items = search_members_payload(
+            self.deps.profile_service,
+            self._group_id,
+            query,
+            limit=limit,
+            sensitive_filter=self.deps.sensitive_filter,
+        )
         return _json_dumps({"ok": True, "count": len(items), "items": items})
 
     async def handle_get_member(
@@ -1047,20 +1085,13 @@ class ArchivistToolset:
         is_self = self._is_target_self(existing)
         actor = self._make_actor(is_self=is_self)
         fact_key = str(arguments.get("fact_key") or "").strip()[:64]
-        reason = str(arguments.get("reason") or "").strip()[:120]
 
         if self.is_auto_dream:
-            return await self._handle_auto_dream_upsert_fact(
-                existing=existing,
-                actor=actor,
-                content=content,
-                fact_id=fact_id,
-                expected_version=expected_version,
-                category=category,
-                fact_key=fact_key,
-                raw_evidence_refs=arguments.get("evidence_refs"),
-                reason=reason,
-            )
+            return _json_dumps({
+                "ok": False,
+                "error": "invalid_evidence_ref",
+                "message": "auto-dream 事实写入须经 AutoDreamProfileToolset 的归档证据反解器执行",
+            })
 
         try:
             source_mid, evidence_refs = self._validate_evidence_refs(
@@ -1117,534 +1148,6 @@ class ArchivistToolset:
                 "content": _scrub_text(fact_rec.content, self.deps.sensitive_filter),
                 "source_message_id": fact_rec.source_message_id,
                 "sticky_level": fact_rec.sticky_level,
-            },
-        })
-
-    async def _handle_auto_dream_upsert_fact(
-        self,
-        *,
-        existing: EffectiveMember,
-        actor: ProfileActor,
-        content: str,
-        fact_id: int | None,
-        expected_version: int | None,
-        category: str,
-        fact_key: str,
-        raw_evidence_refs: Any,
-        reason: str,
-    ) -> str:
-        from quickquip.llm.auto_dream.models import EvidenceResolutionError
-
-        ledger = self.deps.mutation_ledger
-        member_id = existing.member_id
-        resolver = self.deps.evidence_resolver
-        if resolver is None:
-            return _json_dumps({
-                "ok": False,
-                "error": "invalid_evidence_ref",
-                "message": "未配置归档证据反解器，禁止写入成员事实",
-            })
-
-        floor = self.deps.profile_service.target_privilege_floor(
-            account_kind=existing.account_kind,
-            qq_ids=existing.qq_ids,
-            scope_key=self._group_id,
-        )
-        protected_non_human = self.deps.profile_service.is_target_protected_non_human(
-            account_kind=existing.account_kind,
-            qq_ids=existing.qq_ids,
-        )
-
-        # Locate existing fact (mirrors ProfileService.upsert_fact lookup)
-        existing_fact: MemberFactRecord | None = None
-        if fact_id is not None:
-            existing_fact = next((f for f in existing.facts if f.id == int(fact_id)), None)
-            if existing_fact is None:
-                raw_fact = self.deps.profile_service.store.get_fact_record(int(fact_id))
-                if (
-                    raw_fact is None
-                    or raw_fact.member_id != member_id
-                    or raw_fact.scope_key not in {"global", self._group_id}
-                ):
-                    return _json_dumps({
-                        "ok": False,
-                        "error": "not_found",
-                        "message": f"事实条目不存在：#{fact_id}",
-                    })
-                existing_fact = raw_fact
-        elif fact_key:
-            existing_fact = next(
-                (f for f in existing.facts if f.fact_key == fact_key and f.status == "active"),
-                None,
-            )
-
-        is_edit = existing_fact is not None
-        action = "update" if is_edit else "create"
-
-        # Fast-reject protected non-human / locked / non-editable facts before resolving evidence
-        try:
-            check_field_permission(
-                actor,
-                scope_key=self._group_id,
-                field_name="fact_edit" if is_edit else "fact_add",
-                target_floor=floor,
-                locked_level=existing.locked_level,
-                field_sticky=existing_fact.sticky_level if existing_fact is not None else 0,
-                is_target_self=False,
-                is_protected_non_human=protected_non_human,
-                fact_writer=existing_fact.writer if existing_fact is not None else "",
-                fact_scope_key=existing_fact.scope_key if existing_fact is not None else "",
-                self_authored_evidence_verified=True,
-            )
-        except ProfilePermissionError as exc:
-            return _json_dumps({"ok": False, "error": "permission_denied", "message": str(exc)})
-
-        require_self_authored = (
-            self.deps.force_self_authored_for_all
-            or self.deps.profile_service.is_self_authored_required(
-                self._group_id, existing, actor
-            )
-        )
-        try:
-            resolved = resolver.resolve(
-                raw_evidence_refs,
-                target_qq_ids=existing.qq_ids,
-                require_self_authored=require_self_authored,
-                reject_bot_only=True,
-            )
-        except EvidenceResolutionError as exc:
-            if exc.code == "source_recalled" and ledger is not None:
-                ledger.record_skip("recalled")
-            return _json_dumps({"ok": False, "error": exc.code, "message": exc.message})
-
-        platform_refs = list(resolved.platform_message_ids)
-        primary_mid = resolved.primary_message_id
-        before_commit = self._make_before_commit_check(platform_refs)
-        before_json = (
-            _json_dumps(_fact_to_snapshot(existing_fact)) if existing_fact is not None else None
-        )
-
-        if self.deps.dry_run:
-            try:
-                clean_content = validate_fact_content(
-                    content,
-                    scope_key=self._group_id,
-                    is_admin=False,
-                    check_sensitive=True,
-                    sensitive_filter=self.deps.sensitive_filter,
-                )
-                check_field_permission(
-                    actor,
-                    scope_key=self._group_id,
-                    field_name="fact_edit" if is_edit else "fact_add",
-                    target_floor=floor,
-                    locked_level=existing.locked_level,
-                    field_sticky=existing_fact.sticky_level if existing_fact is not None else 0,
-                    is_target_self=False,
-                    is_protected_non_human=protected_non_human,
-                    fact_writer=existing_fact.writer if existing_fact is not None else "",
-                    fact_scope_key=existing_fact.scope_key if existing_fact is not None else "",
-                    self_authored_evidence_verified=resolved.all_self_authored,
-                )
-                if is_edit and existing_fact is not None:
-                    if (
-                        expected_version is not None
-                        and existing_fact.version != int(expected_version)
-                    ):
-                        raise ProfileConflictError(
-                            f"事实条目版本冲突（期望 v{expected_version}，"
-                            f"实际 v{existing_fact.version}）",
-                            code="version_conflict",
-                            expected_version=int(expected_version),
-                            actual_version=existing_fact.version,
-                        )
-                else:
-                    active_count = sum(1 for f in existing.facts if f.status == "active")
-                    if active_count >= self._config.max_facts_per_member:
-                        limit = self._config.max_facts_per_member
-                        raise ProfileValidationError(
-                            f"该成员在本群的活跃事实已达上限（{limit} 条）"
-                        )
-                before_commit()
-            except ParentCancelled:
-                raise
-            except ProfileRecallBlockedError as exc:
-                if ledger is not None:
-                    ledger.record_skip("recalled")
-                return _json_dumps({"ok": False, "error": "source_recalled", "message": str(exc)})
-            except ProfileConflictError as exc:
-                if ledger is not None:
-                    ledger.record_skip("conflict")
-                if exc.code == "version_conflict":
-                    return self._conflict_response(f"fact:{fact_id or member_id}", member_id, exc)
-                return _json_dumps({
-                    "ok": False,
-                    "error": exc.code or "conflict",
-                    "message": str(exc),
-                })
-            except ProfilePermissionError as exc:
-                return _json_dumps({"ok": False, "error": "permission_denied", "message": str(exc)})
-            except ProfileValidationError as exc:
-                return _json_dumps({"ok": False, "error": "validation_error", "message": str(exc)})
-
-            sim_version = (existing_fact.version + 1) if existing_fact is not None else 1
-            dry_target_id = (
-                f"dry:fact:{existing_fact.id}"
-                if existing_fact is not None
-                else f"dry:fact:new:{ledger.peek_next_seq() if ledger is not None else 0}"
-            )
-            after_snap = {
-                "id": existing_fact.id if existing_fact is not None else None,
-                "member_id": member_id,
-                "scope_key": self._group_id,
-                "category": category,
-                "fact_key": fact_key or (existing_fact.fact_key if existing_fact else ""),
-                "content": clean_content,
-                "status": "active",
-                "version": sim_version,
-                "sticky_level": 0,
-                "source_message_id": primary_mid,
-                "writer": "auto_dream",
-                "evidence_refs": platform_refs,
-            }
-            if ledger is not None:
-                ledger.record_dry_run_mutation(
-                    target_domain="member_fact",
-                    action=action,
-                    target_id=dry_target_id,
-                    member_id=member_id,
-                    before_json=before_json,
-                    after_json=_json_dumps(after_snap),
-                    evidence_refs=resolved.raw_refs,
-                    reason=reason,
-                )
-            return _json_dumps({
-                "ok": True,
-                "dry_run": True,
-                "fact": {
-                    "fact_id": dry_target_id,
-                    "member_id": member_id,
-                    "version": sim_version,
-                    "category": category,
-                    "content": _scrub_text(clean_content, self.deps.sensitive_filter),
-                    "source_message_id": primary_mid,
-                    "sticky_level": 0,
-                },
-            })
-
-        # Two-step intent ledger protocol (design-spec §4.3 step 3)
-        intent_id: int | None = None
-        if ledger is not None:
-            intent_id = ledger.begin_fact_mutation(
-                action=action,
-                target_id=str(existing_fact.id) if existing_fact is not None else "pending",
-                member_id=member_id,
-                before_json=before_json,
-                evidence_refs=resolved.raw_refs,
-                reason=reason,
-            )
-
-        try:
-            fact_rec = self.deps.profile_service.upsert_fact(
-                self._group_id,
-                member_id,
-                actor=actor,
-                content=content,
-                fact_id=fact_id,
-                expected_version=expected_version,
-                category=category,
-                fact_key=fact_key,
-                source_message_id=primary_mid,
-                evidence_refs=platform_refs,
-                config=self._config,
-                guarded_message_ids=platform_refs,
-                before_commit_check=before_commit,
-                self_authored_evidence_verified=resolved.all_self_authored,
-            )
-        except ParentCancelled:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            raise
-        except ProfileRecallBlockedError as exc:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            if ledger is not None:
-                ledger.record_skip("recalled")
-            return _json_dumps({"ok": False, "error": "source_recalled", "message": str(exc)})
-        except ProfileConflictError as exc:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            if ledger is not None:
-                ledger.record_skip("conflict")
-            if exc.code == "version_conflict":
-                return self._conflict_response(f"fact:{fact_id or member_id}", member_id, exc)
-            return _json_dumps({"ok": False, "error": exc.code or "conflict", "message": str(exc)})
-        except ProfilePermissionError as exc:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            return _json_dumps({"ok": False, "error": "permission_denied", "message": str(exc)})
-        except ProfileNotFoundError as exc:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            return _json_dumps({"ok": False, "error": "not_found", "message": str(exc)})
-        except ProfileValidationError as exc:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            return _json_dumps({"ok": False, "error": "validation_error", "message": str(exc)})
-        except BaseException:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            raise
-
-        if ledger is not None and intent_id is not None:
-            ledger.confirm_fact_mutation(
-                intent_id,
-                action=action,
-                target_id=str(fact_rec.id),
-                after_json=_json_dumps(_fact_to_snapshot(fact_rec)),
-            )
-
-        return _json_dumps({
-            "ok": True,
-            "fact": {
-                "fact_id": fact_rec.id,
-                "member_id": fact_rec.member_id,
-                "version": fact_rec.version,
-                "category": fact_rec.category,
-                "content": _scrub_text(fact_rec.content, self.deps.sensitive_filter),
-                "source_message_id": fact_rec.source_message_id,
-                "sticky_level": fact_rec.sticky_level,
-            },
-        })
-
-    async def handle_retire_fact(
-        self, arguments: dict[str, Any], _context: ToolExecutionContext
-    ) -> str:
-        if not self.is_auto_dream:
-            return _json_dumps({
-                "ok": False,
-                "error": "permission_denied",
-                "message": "archivist_retire_fact 仅允许 auto-dream 调用",
-            })
-        member_id = str(arguments.get("member_id") or "").strip()
-        if not member_id:
-            return _json_dumps({
-                "ok": False,
-                "error": "invalid_arguments",
-                "message": "member_id 不能为空",
-            })
-        try:
-            fact_id = _parse_optional_int(arguments.get("fact_id"), "fact_id")
-            expected_version = _parse_optional_int(
-                arguments.get("expected_version"), "expected_version"
-            )
-        except ProfileValidationError as exc:
-            return _json_dumps({"ok": False, "error": "validation_error", "message": str(exc)})
-        if fact_id is None or fact_id < 1:
-            return _json_dumps({
-                "ok": False,
-                "error": "invalid_arguments",
-                "message": "fact_id 须为正整数",
-            })
-        if expected_version is None or expected_version < 1:
-            return _json_dumps({
-                "ok": False,
-                "error": "invalid_arguments",
-                "message": "expected_version 须为正整数",
-            })
-        status = str(arguments.get("status") or "superseded").strip() or "superseded"
-        if status not in ("superseded", "deleted"):
-            return _json_dumps({
-                "ok": False,
-                "error": "validation_error",
-                "message": "status 仅允许 superseded 或 deleted",
-            })
-        reason = str(arguments.get("reason") or "").strip()[:120]
-
-        existing = self.deps.profile_service.get_member(
-            self._group_id, member_id, include_hidden=False
-        )
-        if existing is None:
-            return _json_dumps({
-                "ok": False,
-                "error": "not_found",
-                "message": f"成员档案不存在：{member_id}",
-            })
-        existing_fact = next((f for f in existing.facts if f.id == int(fact_id)), None)
-        if existing_fact is None:
-            raw_fact = self.deps.profile_service.store.get_fact_record(int(fact_id))
-            if raw_fact is None or raw_fact.member_id != member_id:
-                return _json_dumps({
-                    "ok": False,
-                    "error": "not_found",
-                    "message": f"事实条目不存在：#{fact_id}",
-                })
-            existing_fact = raw_fact
-
-        actor = self._make_actor(is_self=False)
-        before_commit = self._make_before_commit_check()
-        ledger = self.deps.mutation_ledger
-        before_json = _json_dumps(_fact_to_snapshot(existing_fact))
-
-        if self.deps.dry_run:
-            try:
-                if existing_fact.scope_key != self._group_id:
-                    raise ProfilePermissionError("auto-dream 仅允许操作本群自写的低粘滞事实")
-                if existing_fact.status != "active":
-                    raise ProfileConflictError(
-                        f"事实条目 #{fact_id} 当前状态为 {existing_fact.status}，无法退役",
-                        code="state_conflict",
-                        expected_version=expected_version,
-                        actual_version=existing_fact.version,
-                    )
-                floor = self.deps.profile_service.target_privilege_floor(
-                    account_kind=existing.account_kind,
-                    qq_ids=existing.qq_ids,
-                    scope_key=self._group_id,
-                )
-                protected_non_human = self.deps.profile_service.is_target_protected_non_human(
-                    account_kind=existing.account_kind,
-                    qq_ids=existing.qq_ids,
-                )
-                check_field_permission(
-                    actor,
-                    scope_key=self._group_id,
-                    field_name="fact_retire",
-                    target_floor=floor,
-                    locked_level=existing.locked_level,
-                    field_sticky=existing_fact.sticky_level,
-                    is_target_self=False,
-                    is_protected_non_human=protected_non_human,
-                    fact_writer=existing_fact.writer,
-                    fact_scope_key=existing_fact.scope_key,
-                )
-                if existing_fact.version != expected_version:
-                    raise ProfileConflictError(
-                        f"事实条目版本冲突（期望 v{expected_version}，"
-                        f"实际 v{existing_fact.version}）",
-                        code="version_conflict",
-                        expected_version=expected_version,
-                        actual_version=existing_fact.version,
-                    )
-                before_commit()
-            except ParentCancelled:
-                raise
-            except ProfileRecallBlockedError as exc:
-                if ledger is not None:
-                    ledger.record_skip("recalled")
-                return _json_dumps({"ok": False, "error": "source_recalled", "message": str(exc)})
-            except ProfileConflictError as exc:
-                if ledger is not None:
-                    ledger.record_skip("conflict")
-                if exc.code == "version_conflict":
-                    return self._conflict_response(f"fact:{fact_id}", member_id, exc)
-                return _json_dumps({
-                    "ok": False,
-                    "error": exc.code or "conflict",
-                    "message": str(exc),
-                })
-            except ProfilePermissionError as exc:
-                return _json_dumps({"ok": False, "error": "permission_denied", "message": str(exc)})
-
-            after_snap = {
-                **_fact_to_snapshot(existing_fact),
-                "status": status,
-                "version": existing_fact.version + 1,
-            }
-            dry_target_id = f"dry:fact:{fact_id}"
-            if ledger is not None:
-                ledger.record_dry_run_mutation(
-                    target_domain="member_fact",
-                    action="retire",
-                    target_id=dry_target_id,
-                    member_id=member_id,
-                    before_json=before_json,
-                    after_json=_json_dumps(after_snap),
-                    evidence_refs=(),
-                    reason=reason,
-                )
-            return _json_dumps({
-                "ok": True,
-                "dry_run": True,
-                "fact": {
-                    "fact_id": dry_target_id,
-                    "member_id": member_id,
-                    "status": status,
-                    "version": existing_fact.version + 1,
-                },
-            })
-
-        intent_id: int | None = None
-        if ledger is not None:
-            intent_id = ledger.begin_fact_mutation(
-                action="retire",
-                target_id=str(fact_id),
-                member_id=member_id,
-                before_json=before_json,
-                evidence_refs=(),
-                reason=reason,
-            )
-
-        try:
-            _before_rec, after_rec = self.deps.profile_service.retire_auto_dream_fact(
-                self._group_id,
-                member_id,
-                fact_id,
-                actor=actor,
-                expected_version=expected_version,
-                status=status,  # type: ignore[arg-type]
-                before_commit_check=before_commit,
-            )
-        except ParentCancelled:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            raise
-        except ProfileRecallBlockedError as exc:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            if ledger is not None:
-                ledger.record_skip("recalled")
-            return _json_dumps({"ok": False, "error": "source_recalled", "message": str(exc)})
-        except ProfileConflictError as exc:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            if ledger is not None:
-                ledger.record_skip("conflict")
-            if exc.code == "version_conflict":
-                return self._conflict_response(f"fact:{fact_id}", member_id, exc)
-            return _json_dumps({"ok": False, "error": exc.code or "conflict", "message": str(exc)})
-        except ProfilePermissionError as exc:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            return _json_dumps({"ok": False, "error": "permission_denied", "message": str(exc)})
-        except ProfileNotFoundError as exc:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            return _json_dumps({"ok": False, "error": "not_found", "message": str(exc)})
-        except ProfileValidationError as exc:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            return _json_dumps({"ok": False, "error": "validation_error", "message": str(exc)})
-        except BaseException:
-            if ledger is not None and intent_id is not None:
-                ledger.abort_fact_mutation(intent_id)
-            raise
-
-        if ledger is not None and intent_id is not None:
-            ledger.confirm_fact_mutation(
-                intent_id,
-                action="retire",
-                target_id=str(after_rec.id),
-                after_json=_json_dumps(_fact_to_snapshot(after_rec)),
-            )
-
-        return _json_dumps({
-            "ok": True,
-            "fact": {
-                "fact_id": after_rec.id,
-                "member_id": after_rec.member_id,
-                "status": after_rec.status,
-                "version": after_rec.version,
             },
         })
 
@@ -1829,83 +1332,7 @@ class ArchivistToolset:
         ]
 
         if self.is_auto_dream:
-            dream_upsert_fact_spec = LLMToolSpec(
-                name=ARCHIVIST_UPSERT_FACT_TOOL,
-                description=(
-                    "新增或更新一条本群成员低粘滞个人事实（<=120 字）。"
-                    "必须提供来自增量窗口或历史工具的非空 hr1. 证据引用列表（evidence_refs）"
-                    "与简短理由（reason）。更新既有自写事实时须传 fact_id 与 expected_version。"
-                ),
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "member_id": {"type": "string", "description": "目标成员 ID。"},
-                        "fact_id": {
-                            "type": "integer",
-                            "description": "更新既有本群自写事实时传入其 ID。",
-                        },
-                        "expected_version": {
-                            "type": "integer",
-                            "description": "更新既有事实时的整数乐观锁版本。",
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "客观简洁的个人事实（<=120 字）。",
-                        },
-                        "category": {
-                            "type": "string",
-                            "enum": _FACT_CATEGORIES_LIST,
-                            "description": "事实分类，默认 general。",
-                        },
-                        "fact_key": {
-                            "type": "string",
-                            "description": "可选事实键名，用于同主题去重更新。",
-                        },
-                        "evidence_refs": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "必填：1-8 条真实 hr1.<uuid8>.<row_id> 证据引用。",
-                        },
-                        "reason": {
-                            "type": "string",
-                            "description": "本次写入或更新的简短整理理由（<=120 字）。",
-                        },
-                    },
-                    "required": ["member_id", "content", "evidence_refs", "reason"],
-                },
-            )
-            retire_fact_spec = LLMToolSpec(
-                name=ARCHIVIST_RETIRE_FACT_TOOL,
-                description=(
-                    "退役一条本群由 auto-dream 自写的过时低粘滞事实"
-                    "（仅限 sticky=0 且 writer=auto_dream）。"
-                ),
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "member_id": {"type": "string", "description": "目标成员 ID。"},
-                        "fact_id": {"type": "integer", "description": "待退役的事实 ID。"},
-                        "expected_version": {
-                            "type": "integer",
-                            "description": "待退役事实的当前整数版本号。",
-                        },
-                        "status": {
-                            "type": "string",
-                            "enum": ["superseded", "deleted"],
-                            "description": "退役状态，默认 superseded。",
-                        },
-                        "reason": {
-                            "type": "string",
-                            "description": "退役该事实的简短理由（<=120 字）。",
-                        },
-                    },
-                    "required": ["member_id", "fact_id", "expected_version", "reason"],
-                },
-            )
-            pairs.extend([
-                (dream_upsert_fact_spec, self.handle_upsert_fact),
-                (retire_fact_spec, self.handle_retire_fact),
-            ])
+            pairs.append((upsert_fact_spec, self.handle_upsert_fact))
             return pairs
 
         if self.is_admin_actor:
@@ -2051,7 +1478,6 @@ class ArchivistToolset:
 __all__ = [
     "ARCHIVIST_DELETE_ITEM_TOOL",
     "ARCHIVIST_GET_MEMBER_TOOL",
-    "ARCHIVIST_RETIRE_FACT_TOOL",
     "ARCHIVIST_SEARCH_MEMBERS_TOOL",
     "ARCHIVIST_SPEC",
     "ARCHIVIST_TOOL_NAMES",
@@ -2064,9 +1490,14 @@ __all__ = [
     "MIN_UPDATE_INSTRUCTION_CHARS",
     "build_archivist_system_prompt",
     "build_archivist_user_prompt",
+    "fact_to_snapshot",
     "format_member_profile_lookup_identities",
     "format_member_profile_lookup_members",
     "is_pure_lookup_instruction",
+    "parse_optional_int",
     "redact_member_profile_arguments",
+    "scrub_profile_text",
+    "search_members_payload",
+    "serialize_member_for_tools",
     "summarize_archivist_receipt",
 ]

@@ -28,6 +28,51 @@ class MemoryConflict(ValueError):
     """条目已被其他写入修改或删除，需要重新读取版本。"""
 
 
+class AutoDreamFenceError(RuntimeError):
+    """auto-dream 写事务围栏失效（archive_uuid 变更或 cleared_before_archive_id 推进）。"""
+
+
+class AutoDreamMemoryTxError(ValueError):
+    """auto-dream 记忆域原子写事务的受控业务拒收错误。"""
+
+    def __init__(
+        self, code: str, message: str, *, actual_version: int | None = None
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.actual_version = actual_version
+
+
+def _check_auto_dream_fence_tx(
+    conn: sqlite3.Connection,
+    group_id: str,
+    *,
+    initial_archive_uuid: str,
+    initial_cleared_before_archive_id: int,
+    read_disk_archive_uuid: Callable[[], str] | None,
+) -> int:
+    """Verify ``archive_uuid`` and ``cleared_before_archive_id`` inside ``BEGIN IMMEDIATE``."""
+    state_row = conn.execute(
+        "SELECT archive_uuid, cleared_before_archive_id "
+        "FROM auto_dream_state WHERE group_id = ?",
+        (group_id,),
+    ).fetchone()
+    state_uuid = str(state_row["archive_uuid"] or "").strip() if state_row is not None else ""
+    state_cleared = (
+        int(state_row["cleared_before_archive_id"] or 0) if state_row is not None else 0
+    )
+    if initial_archive_uuid and state_uuid != initial_archive_uuid:
+        raise AutoDreamFenceError("auto_dream_archive_uuid_changed")
+    if state_cleared != int(initial_cleared_before_archive_id or 0):
+        raise AutoDreamFenceError("auto_dream_cleared_watermark_advanced")
+    if read_disk_archive_uuid is not None:
+        disk_uuid = str(read_disk_archive_uuid() or "").strip()
+        if initial_archive_uuid and disk_uuid != initial_archive_uuid:
+            raise AutoDreamFenceError("auto_dream_disk_archive_uuid_changed")
+    return state_cleared
+
+
 def _is_group_scope(group_id: int | str) -> bool:
     return not str(group_id).strip().startswith("private:")
 
@@ -968,6 +1013,332 @@ class MemoryStoreMixin:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
+
+    def auto_dream_write_memory_tx(
+        self,
+        group_id: int | str,
+        *,
+        run_id: str,
+        seq: int,
+        content: str | None = None,
+        content_parts: dict[str, Any] | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        memory_id: int | None = None,
+        expected_version: int | None = None,
+        max_items: int = 1000,
+        new_platform_refs: Sequence[str] = (),
+        raw_evidence_refs: Sequence[str] = (),
+        evidence_row_ids: Sequence[int] = (),
+        reason: str = "",
+        initial_archive_uuid: str = "",
+        initial_cleared_before_archive_id: int = 0,
+        read_disk_archive_uuid: Callable[[], str] | None = None,
+        is_recalled: Callable[[str], bool] | None = None,
+        is_mutable: Callable[[dict[str, Any]], bool] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """6-step linearized auto-dream memory create/update + mutation ledger in one tx."""
+        if self._unavailable:
+            raise RuntimeError("LLM存储 数据库不可用")
+        gid = str(group_id)
+        ts = time.time() if now is None else float(now)
+        now_iso = _utc_now()
+        is_update = memory_id is not None
+        action = "update" if is_update else "create"
+        has_parts = content_parts is not None
+        body = validate(content_parts) if has_parts else plain(str(content or ""))
+        rendered_content = render(body) if has_parts else str(content or "")
+        final_title, final_desc = metadata(rendered_content, title, description)
+        snapshot = self.identity_repository.snapshot(gid)
+        platform_refs = [str(r).strip() for r in new_platform_refs if str(r).strip()]
+        raw_refs = [str(r).strip() for r in raw_evidence_refs if str(r).strip()]
+        clean_reason = single_line_truncate(reason, 120)
+
+        with closing(self._connect()) as conn:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # 1. Fence & watermark check
+                state_cleared = _check_auto_dream_fence_tx(
+                    conn,
+                    gid,
+                    initial_archive_uuid=initial_archive_uuid,
+                    initial_cleared_before_archive_id=initial_cleared_before_archive_id,
+                    read_disk_archive_uuid=read_disk_archive_uuid,
+                )
+                if any(int(rid) <= state_cleared for rid in evidence_row_ids):
+                    raise AutoDreamMemoryTxError(
+                        "watermark_blocked", "证据位于清空水位之下，禁止写入"
+                    )
+
+                # 2. In-lock recall check (linearized with recall_handler BEGIN IMMEDIATE)
+                if is_recalled is not None:
+                    for mid in platform_refs:
+                        if is_recalled(mid):
+                            raise AutoDreamMemoryTxError(
+                                "source_recalled", f"证据消息 {mid} 在落库前已被撤回"
+                            )
+
+                # 3. Tombstone check
+                tombstone_hit = conn.execute(
+                    """
+                    SELECT 1 FROM memory_tombstones
+                    WHERE group_id = ? AND content_sha256 = ? AND expires_at > ?
+                    LIMIT 1
+                    """,
+                    (gid, tombstone_sha256(rendered_content), ts),
+                ).fetchone()
+                if tombstone_hit is not None:
+                    raise AutoDreamMemoryTxError(
+                        "tombstone_blocked", "内容命中近期遗忘墓碑，禁止重新写入"
+                    )
+
+                # 4 & 5. Permission matrix + optimistic lock + memories & refs mutation
+                before_json: str | None = None
+                if not is_update:
+                    count = conn.execute(
+                        "SELECT COUNT(*) FROM memories WHERE group_id = ?", (gid,)
+                    ).fetchone()[0]
+                    if int(count) >= int(max_items):
+                        raise AutoDreamMemoryTxError(
+                            "capacity_full", f"记忆容量已满：{count}/{max_items}"
+                        )
+                    primary_mid, normalized_refs = _merge_evidence_refs((), platform_refs, None)
+                    cur = conn.execute(
+                        """
+                        INSERT INTO memories (
+                            group_id, user_id, scope, content, tags_json,
+                            source, confidence, created_at, updated_at,
+                            title, description, version, source_role,
+                            source_user_id, source_message_id, writer,
+                            owner_user_id, origin_role, origin_group_id,
+                            evidence_refs_json
+                        )
+                        VALUES (?, NULL, 'group', ?, '[]', 'dream', 1.0, ?, ?,
+                                ?, ?, 1, 'MEMBER', NULL, ?, 'auto_dream',
+                                '', 'MEMBER', ?, ?)
+                        """,
+                        (
+                            gid,
+                            rendered_content,
+                            now_iso,
+                            now_iso,
+                            final_title,
+                            final_desc,
+                            primary_mid or "",
+                            gid,
+                            encode_evidence_refs(normalized_refs),
+                        ),
+                    )
+                    target_id = int(cur.lastrowid)
+                    save_parts(conn, "memories", target_id, gid, body)
+                else:
+                    assert memory_id is not None and expected_version is not None
+                    row = conn.execute(
+                        "SELECT * FROM memories WHERE group_id = ? AND id = ?",
+                        (gid, int(memory_id)),
+                    ).fetchone()
+                    if row is None:
+                        raise AutoDreamMemoryTxError(
+                            "not_found", f"记忆 #{memory_id} 不存在或已被删除"
+                        )
+                    before_item = self._memory_row(row, snapshot)
+                    if is_mutable is not None and not is_mutable(before_item):
+                        raise AutoDreamMemoryTxError(
+                            "permission_denied", "该记忆条目受只读保护，auto-dream 禁止修改"
+                        )
+                    if int(row["version"]) != int(expected_version):
+                        raise AutoDreamMemoryTxError(
+                            "version_conflict",
+                            "记忆已被其他写入修改，已跳过",
+                            actual_version=int(row["version"]),
+                        )
+                    if references(before_item["content_parts"]) and not has_parts:
+                        raise AutoDreamMemoryTxError(
+                            "validation_error",
+                            "原条目包含明确艾特，请基于 read_memory 返回的 content_parts 编辑",
+                        )
+                    existing_refs = decode_evidence_refs(row["evidence_refs_json"])
+                    existing_src = str(row["source_message_id"] or "").strip()
+                    if existing_src and existing_src not in existing_refs:
+                        existing_refs.insert(0, existing_src)
+                    surviving_refs = [
+                        r for r in existing_refs if is_recalled is None or not is_recalled(r)
+                    ]
+                    if existing_refs and not surviving_refs and not platform_refs:
+                        raise AutoDreamMemoryTxError(
+                            "source_recalled", "原记忆的证据消息已全部撤回，中止更新"
+                        )
+                    primary_mid, merged_refs = _merge_evidence_refs(
+                        surviving_refs,
+                        platform_refs,
+                        platform_refs[0] if platform_refs else None,
+                    )
+                    before_json = json.dumps(before_item, ensure_ascii=False)
+                    cur = conn.execute(
+                        """
+                        UPDATE memories
+                        SET content = ?,
+                            title = ?,
+                            description = ?,
+                            source_role = 'MEMBER',
+                            source_message_id = ?,
+                            writer = 'auto_dream',
+                            owner_user_id = ?,
+                            origin_role = ?,
+                            origin_group_id = ?,
+                            evidence_refs_json = ?,
+                            version = version + 1,
+                            updated_at = ?
+                        WHERE id = ? AND group_id = ? AND version = ?
+                        """,
+                        (
+                            rendered_content,
+                            final_title,
+                            final_desc,
+                            primary_mid or "",
+                            str(row["owner_user_id"] or ""),
+                            str(row["origin_role"] or "MEMBER"),
+                            str(row["origin_group_id"] or gid),
+                            encode_evidence_refs(merged_refs),
+                            now_iso,
+                            int(memory_id),
+                            gid,
+                            int(expected_version),
+                        ),
+                    )
+                    if cur.rowcount == 0:
+                        raise AutoDreamMemoryTxError(
+                            "version_conflict", "记忆已被并发修改，已跳过"
+                        )
+                    target_id = int(memory_id)
+                    save_parts(conn, "memories", target_id, gid, body)
+
+                after_row = conn.execute(
+                    "SELECT * FROM memories WHERE id = ?", (target_id,)
+                ).fetchone()
+                assert after_row is not None
+                after_item = self._memory_row(after_row, snapshot)
+
+                # 6. Same-transaction Mutation Ledger row (applied=1)
+                conn.execute(
+                    """
+                    INSERT INTO auto_dream_mutations (
+                        run_id, seq, group_id, target_domain, action, target_id,
+                        member_id, before_json, after_json, evidence_refs_json,
+                        reason, dry_run, applied, created_at
+                    )
+                    VALUES (?, ?, ?, 'memory', ?, ?, '', ?, ?, ?, ?, 0, 1, ?)
+                    """,
+                    (
+                        str(run_id),
+                        int(seq),
+                        gid,
+                        action,
+                        str(target_id),
+                        before_json,
+                        json.dumps(after_item, ensure_ascii=False),
+                        encode_evidence_refs(raw_refs),
+                        clean_reason,
+                        ts,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+        return {"id": target_id, "version": int(after_item["version"]), "action": action}
+
+    def auto_dream_delete_memory_tx(
+        self,
+        group_id: int | str,
+        *,
+        run_id: str,
+        seq: int,
+        memory_id: int,
+        expected_version: int,
+        reason: str = "",
+        initial_archive_uuid: str = "",
+        initial_cleared_before_archive_id: int = 0,
+        read_disk_archive_uuid: Callable[[], str] | None = None,
+        is_mutable: Callable[[dict[str, Any]], bool] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Linearized auto-dream memory delete + mutation ledger in one BEGIN IMMEDIATE tx."""
+        if self._unavailable:
+            raise RuntimeError("LLM存储 数据库不可用")
+        gid = str(group_id)
+        ts = time.time() if now is None else float(now)
+        snapshot = self.identity_repository.snapshot(gid)
+        clean_reason = single_line_truncate(reason, 120)
+
+        with closing(self._connect()) as conn:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _check_auto_dream_fence_tx(
+                    conn,
+                    gid,
+                    initial_archive_uuid=initial_archive_uuid,
+                    initial_cleared_before_archive_id=initial_cleared_before_archive_id,
+                    read_disk_archive_uuid=read_disk_archive_uuid,
+                )
+                row = conn.execute(
+                    "SELECT * FROM memories WHERE group_id = ? AND id = ?",
+                    (gid, int(memory_id)),
+                ).fetchone()
+                if row is None:
+                    raise AutoDreamMemoryTxError(
+                        "not_found", f"记忆 #{memory_id} 不存在或已被删除"
+                    )
+                before_item = self._memory_row(row, snapshot)
+                if is_mutable is not None and not is_mutable(before_item):
+                    raise AutoDreamMemoryTxError(
+                        "permission_denied", "该记忆条目受只读保护，auto-dream 禁止删除"
+                    )
+                if int(row["version"]) != int(expected_version):
+                    raise AutoDreamMemoryTxError(
+                        "version_conflict",
+                        "记忆已被其他写入修改，已跳过删除",
+                        actual_version=int(row["version"]),
+                    )
+                cur = conn.execute(
+                    "DELETE FROM memories WHERE group_id = ? AND id = ? AND version = ?",
+                    (gid, int(memory_id), int(expected_version)),
+                )
+                if cur.rowcount == 0:
+                    raise AutoDreamMemoryTxError(
+                        "version_conflict", "记忆已被并发修改，已跳过删除"
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO auto_dream_mutations (
+                        run_id, seq, group_id, target_domain, action, target_id,
+                        member_id, before_json, after_json, evidence_refs_json,
+                        reason, dry_run, applied, created_at
+                    )
+                    VALUES (?, ?, ?, 'memory', 'delete', ?, '', ?, NULL, '[]', ?, 0, 1, ?)
+                    """,
+                    (
+                        str(run_id),
+                        int(seq),
+                        gid,
+                        str(int(memory_id)),
+                        json.dumps(before_item, ensure_ascii=False),
+                        clean_reason,
+                        ts,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+        return {"deleted": 1, "id": int(memory_id)}
 
     def count_memories(self, group_id: int | str) -> int:
         if self._unavailable:

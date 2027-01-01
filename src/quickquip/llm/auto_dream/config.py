@@ -1,11 +1,8 @@
-"""Configuration model, validation ranges, and domain constants for auto-dream."""
+"""Configuration model, authoritative numeric ranges, and domain constants for auto-dream."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
-
-from quickquip.llm.config_errors import ConfigError
 
 AUTO_DREAM_ROLE_ID = "auto_dream"
 
@@ -24,6 +21,7 @@ PROMPT_PROFILES_TOKEN_BUDGET = 4_000
 PROMPT_TOMBSTONES_TOKEN_BUDGET = 1_000
 PROMPT_MAX_ACTIVE_MEMBERS = 25
 
+# Single source of truth for numeric constraints (referenced by config_fields, service, lifecycle).
 AUTO_DREAM_RANGES: dict[str, tuple[int, int]] = {
     "tick_interval_minutes": (5, 1440),
     "min_new_messages": (5, 500),
@@ -36,10 +34,6 @@ AUTO_DREAM_RANGES: dict[str, tuple[int, int]] = {
     "tombstone_prompt_limit": (0, 100),
     "run_retention_days": (7, 365),
 }
-
-_BOOL_FIELDS = frozenset({"enabled", "idle_consolidation_enabled"})
-_INT_FIELDS = frozenset(AUTO_DREAM_RANGES)
-_ALL_FIELDS = _BOOL_FIELDS | _INT_FIELDS
 
 
 @dataclass(slots=True)
@@ -64,34 +58,6 @@ class AutoDreamConfig:
     run_retention_days: int = 90
 
 
-def parse_auto_dream(raw: Any, *, path: str = "settings.auto_dream") -> AutoDreamConfig:
-    """Validate and construct :class:`AutoDreamConfig` from a raw JSON/dict payload."""
-    if not isinstance(raw, dict):
-        raise ConfigError("invalid_field", "需要对象", path)
-    kwargs: dict[str, Any] = {}
-    for key, value in raw.items():
-        field_path = f"{path}.{key}"
-        if key not in _ALL_FIELDS:
-            raise ConfigError("invalid_field", "未知字段", field_path)
-        if key in _BOOL_FIELDS:
-            if type(value) is not bool:
-                raise ConfigError("invalid_field", "字段类型无效", field_path)
-            kwargs[key] = value
-        else:
-            if type(value) is not int:
-                raise ConfigError("invalid_field", "字段类型无效", field_path)
-            low, high = AUTO_DREAM_RANGES[key]
-            if value < low or value > high:
-                raise ConfigError(
-                    "invalid_field",
-                    "数值超出允许范围",
-                    field_path,
-                    {"minimum": low, "maximum": high},
-                )
-            kwargs[key] = value
-    return AutoDreamConfig(**kwargs)
-
-
 __all__ = [
     "AUTO_DREAM_RANGES",
     "AUTO_DREAM_ROLE_ID",
@@ -107,5 +73,4 @@ __all__ = [
     "RETRY_BACKOFF_CAP_SECONDS",
     "ROLE_SYNC_REFRESH_SECONDS",
     "ROLE_SYNC_STALE_FAIL_CLOSED_SECONDS",
-    "parse_auto_dream",
 ]

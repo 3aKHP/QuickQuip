@@ -267,13 +267,16 @@ def register_auto_dream_scan_job(interval_minutes: int | None = None) -> int | N
         from nonebot_plugin_apscheduler import scheduler
     except ModuleNotFoundError:
         return None
+    from quickquip.llm.auto_dream.config import AUTO_DREAM_RANGES
+
     if interval_minutes is None:
         svc = get_llm_service()
         cfg = getattr(getattr(svc, "config", None), "auto_dream", None)
         minutes = int(getattr(cfg, "tick_interval_minutes", 15) or 15)
     else:
         minutes = int(interval_minutes)
-    minutes = max(5, min(minutes, 1440))
+    min_tick, max_tick = AUTO_DREAM_RANGES["tick_interval_minutes"]
+    minutes = max(min_tick, min(minutes, max_tick))
     scheduler.add_job(
         _run_auto_dream_scan,
         "interval",
