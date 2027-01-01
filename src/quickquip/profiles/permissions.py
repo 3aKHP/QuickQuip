@@ -70,6 +70,21 @@ def ratchet_sticky_level(old_sticky: int, actor_tier: ProfileStickyLevel | int) 
     return max(int(old_sticky), int(actor_tier))
 
 
+def is_protected_non_human(
+    account_kind: str = "person",
+    target_qq_ids: Iterable[str] = (),
+    bot_self_id: str = "",
+) -> bool:
+    """Return True when target is a ``special_account`` or matches ``bot_self_id``."""
+    if account_kind == "special_account":
+        return True
+    bot_key = str(bot_self_id or "").strip()
+    if not bot_key:
+        return False
+    normalized_qqs = {str(qq).strip() for qq in target_qq_ids if str(qq).strip()}
+    return bot_key in normalized_qqs
+
+
 def compute_target_privilege_floor(
     *,
     account_kind: str = "person",
@@ -77,19 +92,21 @@ def compute_target_privilege_floor(
     bot_self_id: str = "",
     global_admin_qqs: Collection[str] = (),
     group_owner_qqs: Collection[str] = (),
+    group_admin_qqs: Collection[str] = (),
 ) -> ProfileStickyLevel:
-    """Compute real-time Target Privilege Floor (design-spec §5.1).
+    """Compute real-time Target Privilege Floor (design-spec §5.1 / §5.2).
 
     - ``special_account``, ``bot_self_id``, or any QQ in ``AdminRegistry`` -> floor 5
     - any QQ belonging to the current group's ``GROUP_OWNER`` -> floor 4
+    - any QQ belonging to the current group's ``GROUP_ADMIN`` -> floor 3
     - otherwise -> floor 0
     """
-    if account_kind == "special_account":
-        return ProfileStickyLevel.GLOBAL_ADMIN
-
     normalized_qqs = {str(qq).strip() for qq in target_qq_ids if str(qq).strip()}
-    bot_key = str(bot_self_id or "").strip()
-    if bot_key and bot_key in normalized_qqs:
+    if is_protected_non_human(
+        account_kind=account_kind,
+        target_qq_ids=normalized_qqs,
+        bot_self_id=bot_self_id,
+    ):
         return ProfileStickyLevel.GLOBAL_ADMIN
 
     if global_admin_qqs:
@@ -101,6 +118,11 @@ def compute_target_privilege_floor(
         owners_set = {str(qq).strip() for qq in group_owner_qqs if str(qq).strip()}
         if normalized_qqs & owners_set:
             return ProfileStickyLevel.GROUP_OWNER
+
+    if group_admin_qqs:
+        group_admins_set = {str(qq).strip() for qq in group_admin_qqs if str(qq).strip()}
+        if normalized_qqs & group_admins_set:
+            return ProfileStickyLevel.GROUP_ADMIN
 
     return ProfileStickyLevel.AUTO_DREAM
 
@@ -137,11 +159,46 @@ def check_field_permission(
     self_bio_enabled: bool = True,
     fact_owner_user_id: str = "",
     new_lock_level: int | None = None,
+    is_protected_non_human: bool = False,
+    fact_writer: str = "",
+    fact_scope_key: str = "",
+    self_authored_evidence_verified: bool = False,
 ) -> None:
     """Raise :class:`ProfilePermissionError` if ``actor`` cannot mutate ``field_name``."""
     check_scope_write_permission(actor, scope_key)
 
     tier = actor.tier
+
+    # Tier 0: AUTO_DREAM — explicit Decision 3 gate evaluated before generic target_floor.
+    if tier == ProfileStickyLevel.AUTO_DREAM:
+        if scope_key == GLOBAL_SCOPE_KEY:
+            raise ProfilePermissionError("auto-dream 禁止写入全局成员档案")
+        if is_protected_non_human:
+            raise ProfilePermissionError("auto-dream 禁止写入特殊账号或 Bot 自身档案")
+        if int(locked_level) > 0:
+            raise ProfilePermissionError(
+                f"目标档案已锁定（等级 {locked_level}），auto-dream 禁止写入"
+            )
+        if field_name not in {"fact_add", "fact_edit", "fact_retire"}:
+            raise ProfilePermissionError(
+                f"auto-dream 仅允许维护本群低粘滞事实，禁止操作 {field_name}"
+            )
+        if field_name in {"fact_edit", "fact_retire"}:
+            if (
+                int(field_sticky) != int(ProfileStickyLevel.AUTO_DREAM)
+                or str(fact_writer or "") != "auto_dream"
+                or str(fact_scope_key or "") != str(scope_key)
+            ):
+                raise ProfilePermissionError(
+                    "auto-dream 仅允许修改或退役本群自写的低粘滞（sticky=0）事实条目"
+                )
+        if (
+            target_floor >= ProfileStickyLevel.GROUP_ADMIN
+            and field_name in {"fact_add", "fact_edit"}
+            and not self_authored_evidence_verified
+        ):
+            raise ProfilePermissionError("高权成员事实仅允许采信本人亲口发言作为证据")
+        return
 
     # Target Privilege Floor and member-level lock apply to every mutation.
     if tier < target_floor:
@@ -174,16 +231,6 @@ def check_field_permission(
                     f"无法设置高于自身权限等级（{int(tier)}）的锁定等级 {validated}"
                 )
         return
-
-    # Tier 0: AUTO_DREAM — group-scoped member_facts only (sticky=0).
-    if tier == ProfileStickyLevel.AUTO_DREAM:
-        if scope_key == GLOBAL_SCOPE_KEY:
-            raise ProfilePermissionError("auto-dream 禁止写入全局成员档案")
-        if field_name == "fact_add":
-            return
-        if field_name == "fact_edit" and int(field_sticky) == int(ProfileStickyLevel.AUTO_DREAM):
-            return
-        raise ProfilePermissionError(f"auto-dream 仅允许维护本群低粘滞事实，禁止操作 {field_name}")
 
     # Tier 1: MEMBER targeting someone else — zero write permission in Track A.
     if tier == ProfileStickyLevel.MEMBER:
@@ -226,6 +273,10 @@ def can_edit_field(
     is_target_registered: bool = True,
     self_bio_enabled: bool = True,
     fact_owner_user_id: str = "",
+    is_protected_non_human: bool = False,
+    fact_writer: str = "",
+    fact_scope_key: str = "",
+    self_authored_evidence_verified: bool = False,
 ) -> bool:
     """Boolean predicate wrapper around :func:`check_field_permission`."""
     try:
@@ -240,10 +291,30 @@ def can_edit_field(
             is_target_registered=is_target_registered,
             self_bio_enabled=self_bio_enabled,
             fact_owner_user_id=fact_owner_user_id,
+            is_protected_non_human=is_protected_non_human,
+            fact_writer=fact_writer,
+            fact_scope_key=fact_scope_key,
+            self_authored_evidence_verified=self_authored_evidence_verified,
         )
         return True
     except ProfilePermissionError:
         return False
+
+
+def is_self_authored_evidence_required(
+    actor: ProfileActor,
+    *,
+    scope_key: str,
+    target_floor: ProfileStickyLevel,
+    is_protected_non_human: bool = False,
+    locked_level: int = 0,
+) -> bool:
+    """Return True when ``AUTO_DREAM`` may write facts only with self-authored evidence."""
+    if actor.tier != ProfileStickyLevel.AUTO_DREAM:
+        return False
+    if scope_key == GLOBAL_SCOPE_KEY or is_protected_non_human or int(locked_level) > 0:
+        return False
+    return target_floor >= ProfileStickyLevel.GROUP_ADMIN
 
 
 def compute_editable_fields(
@@ -253,6 +324,7 @@ def compute_editable_fields(
     scope_key: str,
     target_floor: ProfileStickyLevel,
     self_bio_enabled: bool = True,
+    is_protected_non_human: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Return ``(editable_fields, locked_fields)`` for Archivist / UI capability hints."""
     is_self = bool(actor.user_id and actor.user_id in member.qq_ids)
@@ -277,6 +349,9 @@ def compute_editable_fields(
     )
     editable: list[str] = []
     locked: list[str] = []
+    # Capability introspection for AUTO_DREAM reflects whether fact_add is conditionally
+    # permitted (with self-authored evidence when target_floor >= GROUP_ADMIN).
+    probe_self_authored = actor.tier == ProfileStickyLevel.AUTO_DREAM
     for name, sticky in field_specs:
         if can_edit_field(
             actor,
@@ -288,6 +363,8 @@ def compute_editable_fields(
             is_target_self=is_self,
             is_target_registered=True,
             self_bio_enabled=self_bio_enabled,
+            is_protected_non_human=is_protected_non_human,
+            self_authored_evidence_verified=probe_self_authored,
         ):
             editable.append(name)
         else:
@@ -303,6 +380,8 @@ def can_edit_fact(
     target_floor: ProfileStickyLevel,
     locked_level: int,
     is_target_self: bool,
+    is_protected_non_human: bool = False,
+    self_authored_evidence_verified: bool = False,
 ) -> bool:
     """Convenience check for mutating a specific fact record."""
     return can_edit_field(
@@ -315,6 +394,10 @@ def can_edit_fact(
         is_target_self=is_target_self,
         is_target_registered=True,
         fact_owner_user_id=fact.owner_user_id,
+        is_protected_non_human=is_protected_non_human,
+        fact_writer=fact.writer,
+        fact_scope_key=fact.scope_key,
+        self_authored_evidence_verified=self_authored_evidence_verified,
     )
 
 
@@ -328,6 +411,8 @@ __all__ = [
     "check_scope_write_permission",
     "compute_editable_fields",
     "compute_target_privilege_floor",
+    "is_protected_non_human",
+    "is_self_authored_evidence_required",
     "ratchet_sticky_level",
     "validate_lock_level",
 ]

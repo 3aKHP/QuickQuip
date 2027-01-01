@@ -56,3 +56,14 @@ def migrate_memory_entries(conn) -> None:
             "  ELSE source_role "
             "END"
         )
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+
+    if "evidence_refs_json" not in columns:
+        conn.execute(
+            "ALTER TABLE memories ADD COLUMN evidence_refs_json TEXT NOT NULL DEFAULT '[]'"
+        )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memories_recall "
+        "ON memories(group_id, source_message_id) "
+        "WHERE source_message_id IS NOT NULL AND source_message_id != ''"
+    )

@@ -430,6 +430,7 @@ class StateMixin:
             origin_role=effective_role_name,
             content_parts=content_parts,
             max_items=self.config.runtime.memory_max_items_per_group,
+            clear_tombstone=(chat_type == "group"),
         )
         return memory_id
 
@@ -467,10 +468,24 @@ class StateMixin:
             actor_user_id=actor_user_id,
             actor_role=effective_role,
             return_skipped=return_skipped,
+            deleted_by="command",
         )
 
     def forget_group_memories(self, group_id: int | str, keyword: str) -> int:
         return self.forget_memories(group_id, keyword, chat_type="group")
+
+    def _read_group_archive_head(self, group_id: str) -> tuple[str, int] | None:
+        archive = getattr(self, "chat_archive", None)
+        if archive is None:
+            history_svc = getattr(self, "group_history_service", None)
+            archive = getattr(history_svc, "archive", None) if history_svc is not None else None
+        read_head = getattr(archive, "read_group_head", None)
+        if not callable(read_head):
+            return None
+        try:
+            return read_head(group_id)
+        except Exception:
+            return None
 
     def clear_memories(
         self,
@@ -481,12 +496,20 @@ class StateMixin:
         actor_role=None,
         return_skipped: bool = False,
     ):
+        scope_key = self.build_chat_scope_key(chat_id, chat_type)
         effective_role = actor_role if chat_type == "group" else None
+        archive_head: tuple[str, int] | None = None
+        if chat_type == "group":
+            runner = getattr(self, "subagent_runner", None)
+            if runner is not None:
+                runner.cancel_for_scope(scope_key)
+            archive_head = self._read_group_archive_head(scope_key)
         return self.store.clear_memories(
-            self.build_chat_scope_key(chat_id, chat_type),
+            scope_key,
             actor_user_id=actor_user_id,
             actor_role=effective_role,
             return_skipped=return_skipped,
+            archive_head=archive_head,
         )
 
     def clear_group_memories(self, group_id: int | str) -> int:

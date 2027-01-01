@@ -311,6 +311,10 @@ class ChatArchive:
                 "CREATE INDEX IF NOT EXISTS idx_archive_group_user_ts"
                 " ON archive_messages(group_id, user_id, ts)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_archive_group_id"
+                " ON archive_messages(group_id, id)"
+            )
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS archive_meta (
                     key   TEXT PRIMARY KEY,
@@ -354,6 +358,277 @@ class ChatArchive:
     def archive_uuid(self) -> str:
         """归档库的持久 UUID（不可用时为空串，引用编解码按无效处理）。"""
         return self._archive_uuid
+
+    def read_archive_uuid(self) -> str:
+        """直接从盘上 ``archive_meta`` 读取归档 UUID 并刷新内存缓存。"""
+        if self._unavailable:
+            self._maybe_retry_init()
+            if self._unavailable:
+                return ""
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT value FROM archive_meta WHERE key = 'archive_uuid'"
+            ).fetchone()
+            if row is None:
+                return ""
+            val = str(row["value"] or "").strip()
+            if val:
+                self._archive_uuid = val
+            return val
+        except sqlite3.Error as exc:
+            logger.warning("chat_archive: failed to read archive_uuid: %s", exc)
+            return ""
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def read_group_head(self, group_id: int | str) -> tuple[str, int]:
+        """单连接原子读取盘上 ``archive_uuid`` 与该群 ``COALESCE(MAX(id), 0)``。"""
+        gid = _safe_group_id(group_id)
+        if self._unavailable:
+            self._maybe_retry_init()
+            if self._unavailable:
+                return "", 0
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            conn.execute("BEGIN")
+            meta_row = conn.execute(
+                "SELECT value FROM archive_meta WHERE key = 'archive_uuid'"
+            ).fetchone()
+            current_uuid = str(meta_row["value"] or "").strip() if meta_row is not None else ""
+            head_row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS max_id"
+                " FROM archive_messages WHERE group_id = ?",
+                (gid,),
+            ).fetchone()
+            max_id = int(head_row["max_id"]) if head_row is not None else 0
+            if current_uuid:
+                self._archive_uuid = current_uuid
+            return current_uuid, max_id
+        except sqlite3.Error as exc:
+            logger.warning("chat_archive: failed to read group head for %s: %s", gid, exc)
+            return "", 0
+        finally:
+            if conn is not None:
+                if conn.in_transaction:
+                    conn.rollback()
+                conn.close()
+
+    def list_group_ids(self) -> list[str]:
+        """轻量列出全部已归档群号（走 ``idx_archive_group_id`` 索引，无全表聚合）。"""
+        if self._unavailable:
+            self._maybe_retry_init()
+            if self._unavailable:
+                return []
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            rows = conn.execute(
+                "SELECT DISTINCT group_id FROM archive_messages ORDER BY group_id ASC"
+            ).fetchall()
+            return [str(r["group_id"]) for r in rows]
+        except sqlite3.Error as exc:
+            logger.warning("chat_archive: failed to list group ids: %s", exc)
+            return []
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def max_row_id_for_group(self, group_id: int | str) -> int:
+        """返回指定群当前最大的归档行 ID（无记录返回 0）。"""
+        gid = _safe_group_id(group_id)
+        if self._unavailable:
+            self._maybe_retry_init()
+            if self._unavailable:
+                return 0
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS max_id"
+                " FROM archive_messages WHERE group_id = ?",
+                (gid,),
+            ).fetchone()
+            return int(row["max_id"]) if row is not None else 0
+        except sqlite3.Error as exc:
+            logger.warning("chat_archive: failed to read max row id for %s: %s", gid, exc)
+            return 0
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def group_latest_ts(self, group_id: int | str) -> float | None:
+        """返回指定群最近一条消息的时间戳（走 ``idx_archive_group_ts`` 尾部单行）。"""
+        gid = _safe_group_id(group_id)
+        if self._unavailable:
+            self._maybe_retry_init()
+            if self._unavailable:
+                return None
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT MAX(ts) AS latest_ts FROM archive_messages WHERE group_id = ?",
+                (gid,),
+            ).fetchone()
+            if row is None or row["latest_ts"] is None:
+                return None
+            return float(row["latest_ts"])
+        except sqlite3.Error as exc:
+            logger.warning("chat_archive: failed to read latest ts for %s: %s", gid, exc)
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
+
+    @staticmethod
+    def _row_to_detailed_message(row: sqlite3.Row) -> dict:
+        recalled_at = row["recalled_at"] if "recalled_at" in row.keys() else None
+        row_id = int(row["id"])
+        return {
+            "id": row_id,
+            "row_id": row_id,
+            "group_id": str(row["group_id"]),
+            "sender": row["sender_name"],
+            "sender_name": row["sender_name"],
+            "text": row["text"],
+            "ts": float(row["ts"]),
+            "user_id": row["user_id"],
+            "message_id": row["message_id"],
+            "image_count": int(row["image_count"] or 0),
+            "recalled": recalled_at is not None,
+        }
+
+    def fetch_incremental_window(
+        self,
+        group_id: int | str,
+        after_row_id: int,
+        *,
+        limit: int,
+        include_recalled: bool = False,
+        max_row_id: int | None = None,
+    ) -> list[dict]:
+        """按 ``idx_archive_group_id`` 倒序取最新 ``limit`` 条增量消息，再按 ``id ASC`` 返回。"""
+        gid = _safe_group_id(group_id)
+        capped = int(limit)
+        if capped <= 0:
+            return []
+        if self._unavailable:
+            self._maybe_retry_init()
+            if self._unavailable:
+                return []
+        recall_filter = "" if include_recalled else " AND r.message_id IS NULL"
+        max_clause = " AND m.id <= ?" if max_row_id is not None else ""
+        params: list[object] = [gid, int(after_row_id)]
+        if max_row_id is not None:
+            params.append(int(max_row_id))
+        params.append(capped)
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            rows = conn.execute(
+                f"""
+                SELECT m.*, r.recalled_at
+                FROM archive_messages m
+                LEFT JOIN recalled_messages r
+                  ON r.group_id = m.group_id AND r.message_id = m.message_id
+                WHERE m.group_id = ? AND m.id > ?{max_clause}{recall_filter}
+                ORDER BY m.id DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+            rows.reverse()
+            return [self._row_to_detailed_message(row) for row in rows]
+        except sqlite3.Error as exc:
+            logger.warning(
+                "chat_archive: failed to fetch incremental window for %s: %s", gid, exc
+            )
+            return []
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def count_rows_in_id_range(
+        self,
+        group_id: int | str,
+        after_row_id: int,
+        before_row_id: int,
+    ) -> int:
+        """统计 ``(after_row_id, before_row_id)`` 开区间内的归档行数
+        （纯覆盖索引，不连接撤回表）。"""
+        gid = _safe_group_id(group_id)
+        low = int(after_row_id)
+        high = int(before_row_id)
+        if high <= low + 1:
+            return 0
+        if self._unavailable:
+            self._maybe_retry_init()
+            if self._unavailable:
+                return 0
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM archive_messages
+                WHERE group_id = ? AND id > ? AND id < ?
+                """,
+                (gid, low, high),
+            ).fetchone()
+            return int(row["n"]) if row is not None else 0
+        except sqlite3.Error as exc:
+            logger.warning(
+                "chat_archive: failed to count rows in id range for %s: %s", gid, exc
+            )
+            return 0
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def fetch_rows_by_ids(
+        self,
+        group_id: int | str,
+        row_ids: Iterable[int],
+        *,
+        include_recalled: bool = False,
+    ) -> list[dict]:
+        """按行 ID 集合批量读取指定群归档行（按 ``id ASC`` 返回）。"""
+        gid = _safe_group_id(group_id)
+        ids = sorted({int(x) for x in row_ids if int(x) > 0})
+        if not ids:
+            return []
+        if self._unavailable:
+            self._maybe_retry_init()
+            if self._unavailable:
+                return []
+        recall_filter = "" if include_recalled else " AND r.message_id IS NULL"
+        placeholders = ",".join("?" for _ in ids)
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            rows = conn.execute(
+                f"""
+                SELECT m.*, r.recalled_at
+                FROM archive_messages m
+                LEFT JOIN recalled_messages r
+                  ON r.group_id = m.group_id AND r.message_id = m.message_id
+                WHERE m.group_id = ? AND m.id IN ({placeholders}){recall_filter}
+                ORDER BY m.id ASC
+                """,
+                (gid, *ids),
+            ).fetchall()
+            return [self._row_to_detailed_message(row) for row in rows]
+        except sqlite3.Error as exc:
+            logger.warning("chat_archive: failed to fetch rows by ids for %s: %s", gid, exc)
+            return []
+        finally:
+            if conn is not None:
+                conn.close()
 
     def record_recall(self, group_id: int | str, message_id: int | str) -> bool:
         """记录一条群撤回（旁表，幂等）。撤回可先于消息本体入库；
@@ -799,3 +1074,45 @@ class ChatArchive:
         finally:
             if conn is not None:
                 conn.close()
+
+
+def read_group_head_readonly(
+    db_path: Path | str,
+    group_id: int | str,
+) -> tuple[str, int]:
+    """纯只读查询指定群在归档库中的 ``(archive_uuid, COALESCE(MAX(id), 0))``。
+
+    文件缺失、群号非法或数据库异常时返回 ``("", 0)``，绝不建目录、绝不建空库、绝不写 WAL。
+    """
+    try:
+        gid = _safe_group_id(group_id)
+    except ValueError:
+        return "", 0
+    path = Path(db_path)
+    if not path.is_file():
+        return "", 0
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"file:{path.resolve().as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        meta_row = conn.execute(
+            "SELECT value FROM archive_meta WHERE key = 'archive_uuid'"
+        ).fetchone()
+        archive_uuid = str(meta_row["value"] or "").strip() if meta_row is not None else ""
+        head_row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS max_id"
+            " FROM archive_messages WHERE group_id = ?",
+            (gid,),
+        ).fetchone()
+        max_id = int(head_row["max_id"]) if head_row is not None else 0
+        return archive_uuid, max_id
+    except (sqlite3.Error, OSError):
+        return "", 0
+    finally:
+        if conn is not None:
+            if conn.in_transaction:
+                conn.rollback()
+            conn.close()

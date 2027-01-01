@@ -18,6 +18,7 @@ from quickquip.llm.store_parts._base import _StoreBase
 from quickquip.llm.store_parts._base import _build_query_tokens as _build_query_tokens  # noqa: F401
 from quickquip.llm.store_parts._base import _utc_now as _utc_now  # noqa: F401
 from quickquip.llm.store_parts.agent_records import AgentRecordsStoreMixin
+from quickquip.llm.store_parts.auto_dream import AutoDreamStoreMixin
 from quickquip.llm.store_parts.conversation import ConversationStoreMixin
 from quickquip.llm.store_parts.epoch_events import EpochEventsStoreMixin
 from quickquip.llm.store_parts.memory import MemoryConflict as MemoryConflict, MemoryStoreMixin
@@ -33,6 +34,7 @@ class LLMStore(
     SessionLifecycleMixin,
     AgentRecordsStoreMixin,
     EpochEventsStoreMixin,
+    AutoDreamStoreMixin,
 ):
     """组合各域 mixin的 LLM 存储。
 

@@ -14,13 +14,14 @@ Concurrency & lock-ordering contract:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 import json
 import logging
 from pathlib import Path
 import sqlite3
 import time
+from typing import Any
 import uuid
 
 from quickquip.common.fs_durability import ensure_directory
@@ -199,6 +200,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_fact_key_active
     ON member_facts(member_id, scope_key, fact_key) WHERE fact_key != '' AND status = 'active';
 CREATE INDEX IF NOT EXISTS idx_facts_recall
     ON member_facts(scope_key, source_message_id) WHERE source_message_id != '';
+
+CREATE TABLE IF NOT EXISTS group_role_cache (
+    group_id   TEXT NOT NULL,
+    user_id    TEXT NOT NULL,
+    role       TEXT NOT NULL CHECK (role IN ('owner', 'admin')),
+    source     TEXT NOT NULL DEFAULT 'event',
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (group_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_group_role_cache_group_role
+    ON group_role_cache(group_id, role);
+
+CREATE TABLE IF NOT EXISTS group_role_sync_meta (
+    group_id   TEXT PRIMARY KEY,
+    synced_at  REAL NOT NULL
+);
 """
 
 
@@ -1112,6 +1129,136 @@ class ProfileStore:
                 (key, value, now),
             )
 
+    # ── Bot Self ID & Group Role Cache (design-spec §4.2) ───────────────────
+
+    def get_bot_self_id(self) -> str:
+        """Return cached Bot QQ ID from ``profile_meta`` (empty string if unset)."""
+        val = self.get_meta("bot_self_id")
+        return str(val or "").strip()
+
+    def set_bot_self_id(self, bot_id: int | str) -> None:
+        """Persist Bot QQ ID in ``profile_meta``."""
+        clean = str(bot_id or "").strip()
+        if not clean:
+            return
+        self.set_meta("bot_self_id", clean)
+
+    def get_group_roles(self, group_id: int | str) -> tuple[set[str], set[str]]:
+        """Return ``(owners_set, admins_set)`` cached for ``group_id``."""
+        gid = normalize_scope_key(group_id)
+        if gid == GLOBAL_SCOPE_KEY:
+            return set(), set()
+        with self.read_conn() as conn:
+            rows = _fetchall_closed(
+                conn,
+                "SELECT user_id, role FROM group_role_cache WHERE group_id = ?",
+                (gid,),
+            )
+        owners: set[str] = set()
+        admins: set[str] = set()
+        for row in rows:
+            uid = str(row["user_id"] or "").strip()
+            role = str(row["role"] or "").strip()
+            if not uid:
+                continue
+            if role == "owner":
+                owners.add(uid)
+            elif role == "admin":
+                admins.add(uid)
+        return owners, admins
+
+    def upsert_group_member_role(
+        self,
+        group_id: int | str,
+        user_id: int | str,
+        role: str,
+        *,
+        source: str = "event",
+        now: float | None = None,
+    ) -> None:
+        """Cache a single member's ``owner``/``admin`` role, or remove if demoted."""
+        gid = normalize_scope_key(group_id)
+        uid = str(user_id or "").strip()
+        if gid == GLOBAL_SCOPE_KEY or not uid:
+            return
+        norm_role = str(role or "").strip().lower()
+        ts = time.time() if now is None else float(now)
+        with self.write_tx() as conn:
+            if norm_role in ("owner", "admin"):
+                conn.execute(
+                    """
+                    INSERT INTO group_role_cache(group_id, user_id, role, source, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(group_id, user_id) DO UPDATE SET
+                        role = excluded.role,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at
+                    """,
+                    (gid, uid, norm_role, str(source or "event"), ts),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM group_role_cache WHERE group_id = ? AND user_id = ?",
+                    (gid, uid),
+                )
+
+    def replace_group_roles(
+        self,
+        group_id: int | str,
+        owners: Iterable[str],
+        admins: Iterable[str],
+        *,
+        source: str = "api_refresh",
+        now: float | None = None,
+    ) -> None:
+        """Atomically replace a group's cached owners/admins and update ``synced_at``."""
+        gid = normalize_scope_key(group_id)
+        if gid == GLOBAL_SCOPE_KEY:
+            return
+        ts = time.time() if now is None else float(now)
+        owner_set = {str(u).strip() for u in owners if str(u).strip()}
+        admin_set = {str(u).strip() for u in admins if str(u).strip()} - owner_set
+        src = str(source or "api_refresh")
+        with self.write_tx() as conn:
+            conn.execute("DELETE FROM group_role_cache WHERE group_id = ?", (gid,))
+            for uid in sorted(owner_set):
+                conn.execute(
+                    """
+                    INSERT INTO group_role_cache(group_id, user_id, role, source, updated_at)
+                    VALUES (?, ?, 'owner', ?, ?)
+                    """,
+                    (gid, uid, src, ts),
+                )
+            for uid in sorted(admin_set):
+                conn.execute(
+                    """
+                    INSERT INTO group_role_cache(group_id, user_id, role, source, updated_at)
+                    VALUES (?, ?, 'admin', ?, ?)
+                    """,
+                    (gid, uid, src, ts),
+                )
+            conn.execute(
+                """
+                INSERT INTO group_role_sync_meta(group_id, synced_at)
+                VALUES (?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET synced_at = excluded.synced_at
+                """,
+                (gid, ts),
+            )
+
+    def get_group_role_sync_time(self, group_id: int | str) -> float | None:
+        """Return last full API refresh timestamp for ``group_id``, or ``None``."""
+        gid = normalize_scope_key(group_id)
+        if gid == GLOBAL_SCOPE_KEY:
+            return None
+        with self.read_conn() as conn:
+            row = _fetchone_closed(
+                conn,
+                "SELECT synced_at FROM group_role_sync_meta WHERE group_id = ?",
+                (gid,),
+            )
+            return None if row is None else float(row["synced_at"])
+
     # ── Group Flags ──────────────────────────────────────────────────────────
 
     def get_group_flags(self, scope_key: str) -> MemberProfileGroupFlags:
@@ -2013,6 +2160,139 @@ class ProfileStore:
         row = _fetchone_closed(conn, "SELECT * FROM member_facts WHERE id = ?", (new_id,))
         assert row is not None
         return _row_to_fact(row)
+
+    @staticmethod
+    def revert_fact_mutation_tx(
+        conn: sqlite3.Connection,
+        *,
+        fact_id: int,
+        scope_key: str,
+        action: str,
+        expected_version: int,
+        before_snapshot: dict[str, Any] | None = None,
+        restored_evidence_refs: Sequence[str] | None = None,
+        restored_source_message_id: str | None = None,
+        now: float | None = None,
+    ) -> MemberFactRecord:
+        """Atomically revert a single ``member_facts`` mutation (design-spec §7).
+
+        Verifies integer ``expected_version``, soft-deletes ``create`` or restores
+        ``update``/``retire`` from ``before_snapshot``, and increments ``scope_revisions``.
+        """
+        ts = time.time() if now is None else float(now)
+        norm_scope = normalize_scope_key(scope_key)
+        row = _fetchone_closed(
+            conn,
+            "SELECT * FROM member_facts WHERE id = ? AND scope_key = ?",
+            (int(fact_id), norm_scope),
+        )
+        if row is None:
+            raise ProfileNotFoundError(f"事实条目不存在：#{fact_id}")
+        current = _row_to_fact(row)
+        if current.version != int(expected_version):
+            raise ProfileConflictError(
+                f"事实条目版本冲突（期望 v{expected_version}，实际 v{current.version}）",
+                code="version_conflict",
+                expected_version=int(expected_version),
+                actual_version=current.version,
+            )
+
+        if action == "create":
+            if current.status != "active" or current.writer != "auto_dream":
+                raise ProfileConflictError(
+                    "事实条目已被外部修改，无法回滚新建动作",
+                    code="state_conflict",
+                    expected_version=int(expected_version),
+                    actual_version=current.version,
+                )
+            cur = conn.execute(
+                """
+                UPDATE member_facts
+                SET status = 'deleted',
+                    version = version + 1,
+                    updated_at = ?
+                WHERE id = ? AND scope_key = ? AND version = ?
+                """,
+                (ts, current.id, norm_scope, current.version),
+            )
+        elif action in ("update", "retire"):
+            if before_snapshot is None:
+                raise ValueError("before_snapshot is required to revert update/retire")
+            if restored_evidence_refs is not None:
+                refs = [str(r).strip() for r in restored_evidence_refs if str(r).strip()]
+                if restored_source_message_id is not None:
+                    src_mid = str(restored_source_message_id).strip()
+                else:
+                    src_mid = refs[0] if refs else ""
+            else:
+                if before_snapshot.get("evidence_refs") is not None:
+                    refs = [
+                        str(r).strip()
+                        for r in before_snapshot["evidence_refs"]
+                        if str(r).strip()
+                    ]
+                else:
+                    refs = list(_decode_refs(before_snapshot.get("evidence_refs_json")))
+                if restored_source_message_id is not None:
+                    src_mid = str(restored_source_message_id).strip()
+                else:
+                    src_mid = str(before_snapshot.get("source_message_id") or "").strip()
+            if refs and not src_mid:
+                src_mid = refs[0]
+            if src_mid and src_mid not in refs:
+                refs.insert(0, src_mid)
+
+            cur = conn.execute(
+                """
+                UPDATE member_facts SET
+                    category = ?,
+                    fact_key = ?,
+                    content = ?,
+                    confidence = ?,
+                    status = ?,
+                    sticky_level = ?,
+                    source_message_id = ?,
+                    writer = ?,
+                    source_kind = ?,
+                    owner_user_id = ?,
+                    evidence_refs_json = ?,
+                    last_verified_at = ?,
+                    version = version + 1,
+                    updated_at = ?
+                WHERE id = ? AND scope_key = ? AND version = ?
+                """,
+                (
+                    str(before_snapshot.get("category", current.category)),
+                    str(before_snapshot.get("fact_key", current.fact_key)),
+                    str(before_snapshot["content"]),
+                    float(before_snapshot.get("confidence", current.confidence)),
+                    str(before_snapshot.get("status", "active")),
+                    int(before_snapshot.get("sticky_level", current.sticky_level)),
+                    src_mid,
+                    str(before_snapshot.get("writer", current.writer)),
+                    str(before_snapshot.get("source_kind", current.source_kind)),
+                    str(before_snapshot.get("owner_user_id", current.owner_user_id)),
+                    _encode_refs(refs),
+                    before_snapshot.get("last_verified_at", current.last_verified_at),
+                    ts,
+                    current.id,
+                    norm_scope,
+                    current.version,
+                ),
+            )
+        else:
+            raise ValueError(f"Unsupported revert action: {action!r}")
+
+        if cur.rowcount == 0:
+            raise ProfileConflictError(
+                "事实条目已被并发修改，回滚中止",
+                code="version_conflict",
+                expected_version=current.version,
+            )
+        ProfileStore.bump_scope_revision(conn, norm_scope, ts)
+        updated = _fetchone_closed(conn, "SELECT * FROM member_facts WHERE id = ?", (current.id,))
+        assert updated is not None
+        return _row_to_fact(updated)
 
     # ── Linearized Recall Invalidation (design-spec §5.4) ────────────────────
 
