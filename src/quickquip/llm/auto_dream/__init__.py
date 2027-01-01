@@ -64,7 +64,10 @@ if TYPE_CHECKING:
         is_valid_group_scope,
         resolve_auto_dream_write_domains,
     )
-    from quickquip.llm.auto_dream.status import build_auto_dream_group_status
+    from quickquip.llm.auto_dream.status import (
+        build_auto_dream_group_status,
+        build_auto_dream_groups_overview,
+    )
     from quickquip.llm.auto_dream.tombstone import (
         format_tombstones_for_prompt,
         normalize_tombstone_text,
@@ -124,6 +127,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_auto_dream_group_status": (
         "quickquip.llm.auto_dream.status",
         "build_auto_dream_group_status",
+    ),
+    "build_auto_dream_groups_overview": (
+        "quickquip.llm.auto_dream.status",
+        "build_auto_dream_groups_overview",
     ),
     "resolve_auto_dream_write_domains": (
         "quickquip.llm.auto_dream.service",
@@ -191,6 +198,7 @@ __all__ = [
     "assert_auto_dream_fence",
     "beijing_date_str",
     "build_auto_dream_group_status",
+    "build_auto_dream_groups_overview",
     "build_auto_dream_system_prompt",
     "build_auto_dream_user_prompt",
     "check_auto_dream_fence",

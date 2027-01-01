@@ -221,3 +221,24 @@ def test_history_query_service_min_row_id_enforced_across_all_methods(tmp_path: 
     assert around.status == QueryStatus.OK
     assert [m.row_id for m in around.messages] == [5, 6, 7, 8]
     assert around.older_cursor is None
+
+
+def test_is_recalled_readonly_and_list_group_ids_readonly_zero_create(tmp_path):
+    from quickquip.chat.archive import is_recalled_readonly, list_group_ids_readonly
+
+    missing = tmp_path / "does_not_exist.db"
+    assert is_recalled_readonly(missing, G1, "m1") is False
+    assert list_group_ids_readonly(missing) == []
+    assert not missing.exists()
+
+    db = tmp_path / "archive.db"
+    archive = ChatArchive(db)
+    archive.record(G1, "Alice", "hello", ts=BASE_TS, user_id="10001", message_id="m1")
+    archive.record(G1, "Alice", "recalled", ts=BASE_TS + 1, user_id="10001", message_id="m2")
+    archive.record_recall(G1, "m2")
+
+    assert list_group_ids_readonly(db) == [G1]
+    assert is_recalled_readonly(db, G1, "m1") is False
+    assert is_recalled_readonly(db, G1, "m2") is True
+    assert is_recalled_readonly(db, G1, "") is False
+    assert is_recalled_readonly(db, "private:10001", "m2") is False

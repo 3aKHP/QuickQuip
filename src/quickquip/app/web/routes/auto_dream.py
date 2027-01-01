@@ -8,7 +8,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import sqlite3
 import threading
 import time
 from typing import Any
@@ -21,17 +20,21 @@ from quickquip.app.identities import web_identities
 from quickquip.app.web import auth
 from quickquip.app.web.action_queue import action_queue
 from quickquip.app.web.audit import audit_logger
-from quickquip.chat.archive import list_group_ids_readonly, read_group_head_readonly
+from quickquip.chat.archive import (
+    is_recalled_readonly,
+    list_group_ids_readonly,
+    read_group_head_readonly,
+)
 from quickquip.common.paths import (
     CHAT_ARCHIVE_DB_PATH,
     LLM_DB_PATH,
     MEMBER_PROFILES_DB_PATH,
 )
 from quickquip.llm.auto_dream.config import AUTO_DREAM_RANGES, AUTO_DREAM_ROLE_ID
-from quickquip.llm.auto_dream.context_builder import beijing_date_str
 from quickquip.llm.auto_dream.models import RevertError
 from quickquip.llm.auto_dream.revert import revert_run
 from quickquip.llm.auto_dream.service import resolve_auto_dream_write_domains
+from quickquip.llm.auto_dream.status import build_auto_dream_groups_overview
 from quickquip.llm.config_document import compile_published_document
 from quickquip.llm.config_service import get_config_service
 from quickquip.llm.store import LLMStore
@@ -121,31 +124,13 @@ def _get_profile_service(*, create_if_missing: bool = False) -> ProfileService |
 
 
 class _ReadonlyArchiveRecallChecker:
-    """Web 侧只读撤回检查器：直接以 mode=ro 查询 chat_archive.db，绝不建空库或写 WAL。"""
+    """Web 侧只读撤回检查器：委托 ``chat.archive.is_recalled_readonly``，绝不建空库或写 WAL。"""
 
     def __init__(self, db_path: Path | str) -> None:
         self._db_path = Path(db_path)
 
     def is_recalled(self, group_id: int | str, message_id: int | str) -> bool:
-        mid = str(message_id or "").strip()
-        gid = str(group_id or "").strip()
-        if not mid or not gid or not self._db_path.is_file():
-            return False
-        conn: sqlite3.Connection | None = None
-        try:
-            uri = f"file:{self._db_path.resolve().as_posix()}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-            conn.execute("PRAGMA query_only=ON")
-            row = conn.execute(
-                "SELECT 1 FROM recalled_messages WHERE group_id = ? AND message_id = ? LIMIT 1",
-                (gid, mid),
-            ).fetchone()
-            return row is not None
-        except (sqlite3.Error, OSError):
-            return False
-        finally:
-            if conn is not None:
-                conn.close()
+        return is_recalled_readonly(self._db_path, group_id, message_id)
 
 
 def _get_recall_checker():
@@ -270,23 +255,8 @@ class TriggerAutoDreamBody(BaseModel):
 async def list_auto_dream_groups():
     def _work() -> dict[str, Any]:
         cfg = _get_published_config()
-        ad_cfg = cfg.auto_dream
         now = time.time()
-        today_bj = beijing_date_str(now)
-
         store = _llm_store(create_if_missing=False)
-        flags = store.list_auto_dream_group_flags() if store is not None else {}
-        states = (
-            {str(row["group_id"]): row for row in store.list_auto_dream_states()}
-            if store is not None
-            else {}
-        )
-        latest_runs = (
-            store.get_latest_auto_dream_runs_by_group() if store is not None else {}
-        )
-        tombstone_groups = (
-            store.list_tombstone_group_ids(now=now) if store is not None else []
-        )
 
         scope_rows_by_gid: dict[str, Any] = {}
         try:
@@ -297,17 +267,17 @@ async def list_auto_dream_groups():
         except Exception:
             logger.debug("auto_dream: 读取 scope_settings 失败", exc_info=True)
 
-        known_groups: set[str] = set()
-        for source_iter in (
-            flags.keys(),
-            states.keys(),
-            latest_runs.keys(),
-            tombstone_groups,
-            scope_rows_by_gid.keys(),
-        ):
-            for gid in source_iter:
-                if _GROUP_ID_RE.match(str(gid)):
-                    known_groups.add(str(gid))
+        known_groups: set[str] = set(scope_rows_by_gid.keys())
+        if store is not None:
+            for source_iter in (
+                store.list_auto_dream_group_flags().keys(),
+                (str(row["group_id"]) for row in store.list_auto_dream_states()),
+                store.get_latest_auto_dream_runs_by_group().keys(),
+                store.list_tombstone_group_ids(now=now),
+            ):
+                for gid in source_iter:
+                    if _GROUP_ID_RE.match(str(gid)):
+                        known_groups.add(str(gid))
 
         for gid in list_group_ids_readonly(_CHAT_ARCHIVE_DB_PATH):
             if _GROUP_ID_RE.match(gid):
@@ -321,93 +291,22 @@ async def list_auto_dream_groups():
         except Exception:
             logger.debug("auto_dream: 读取 stats_tracker 群列表失败", exc_info=True)
 
-        psvc = _get_profile_service(create_if_missing=False)
+        def _memory_enabled(gid: str) -> bool:
+            scope_row = scope_rows_by_gid.get(gid)
+            if scope_row is not None and scope_row["memory_enabled"] is not None:
+                return bool(scope_row["memory_enabled"])
+            return bool(cfg.runtime.memory_enabled)
 
-        global_daily_runs = sum(
-            int(row.get("daily_runs") or 0)
-            for row in states.values()
-            if str(row.get("daily_date") or "") == today_bj
+        return build_auto_dream_groups_overview(
+            known_groups,
+            config=cfg,
+            store=store,
+            get_memory_enabled=_memory_enabled,
+            read_group_head=lambda gid: read_group_head_readonly(_CHAT_ARCHIVE_DB_PATH, gid),
+            profile_service=_get_profile_service(create_if_missing=False),
+            serialize_run=_serialize_run,
+            now=now,
         )
-
-        role_cfg = cfg.subagents.roles.get(AUTO_DREAM_ROLE_ID)
-        role_enabled = True if role_cfg is None else bool(role_cfg.enabled)
-
-        items: list[dict[str, Any]] = []
-        for gid in sorted(known_groups):
-            explicit = flags.get(gid)
-            effective = bool(ad_cfg.enabled) if explicit is None else bool(explicit)
-            can_memory, can_profiles = _resolve_write_domains_for_group(
-                cfg,
-                gid,
-                scope_row=scope_rows_by_gid.get(gid),
-                profile_service=psvc,
-            )
-            state = states.get(gid)
-            cur_uuid, max_row_id = read_group_head_readonly(_CHAT_ARCHIVE_DB_PATH, gid)
-            state_uuid = str(state.get("archive_uuid") or "") if state else ""
-            drifted = bool(state_uuid and cur_uuid and state_uuid != cur_uuid)
-
-            role_synced_at: float | None = None
-            if psvc is not None:
-                try:
-                    role_synced_at = psvc.store.get_group_role_sync_time(gid)
-                except Exception:
-                    role_synced_at = None
-
-            daily_runs = (
-                int(state.get("daily_runs") or 0)
-                if state and str(state.get("daily_date") or "") == today_bj
-                else 0
-            )
-            latest_row = latest_runs.get(gid)
-            is_running = store.has_running_auto_dream_run(gid) if store is not None else False
-            active_tombstones = (
-                store.count_active_tombstones(gid, now=now) if store is not None else 0
-            )
-
-            items.append(
-                {
-                    "group_id": gid,
-                    "effective_enabled": effective,
-                    "explicit_flag": explicit,
-                    "can_write_memory": can_memory,
-                    "can_write_profiles": can_profiles,
-                    "last_archive_id": int(state.get("last_archive_id") or 0) if state else 0,
-                    "cleared_before_archive_id": (
-                        int(state.get("cleared_before_archive_id") or 0) if state else 0
-                    ),
-                    "archive_max_row_id": max_row_id,
-                    "archive_uuid_drifted": drifted,
-                    "role_synced_at": role_synced_at,
-                    "last_run_at": float(state.get("last_run_at") or 0.0) if state else 0.0,
-                    "last_run_id": str(state.get("last_run_id") or "") if state else "",
-                    "last_status": str(state.get("last_status") or "") if state else "",
-                    "daily_runs": daily_runs,
-                    "max_group_runs_per_day": ad_cfg.max_group_runs_per_day,
-                    "consecutive_failures": (
-                        int(state.get("consecutive_failures") or 0) if state else 0
-                    ),
-                    "next_retry_after": (
-                        float(state.get("next_retry_after") or 0.0) if state else 0.0
-                    ),
-                    "is_running": is_running,
-                    "active_tombstone_count": active_tombstones,
-                    "latest_run": _serialize_run(latest_row) if latest_row is not None else None,
-                }
-            )
-
-        return {
-            "global_enabled": bool(ad_cfg.enabled),
-            "subagents_enabled": bool(cfg.subagents.enabled),
-            "role_enabled": role_enabled,
-            "today_bj": today_bj,
-            "global_daily_runs": global_daily_runs,
-            "max_global_runs_per_day": ad_cfg.max_global_runs_per_day,
-            "max_group_runs_per_day": ad_cfg.max_group_runs_per_day,
-            "min_new_messages": ad_cfg.min_new_messages,
-            "max_scan_messages": ad_cfg.max_scan_messages,
-            "groups": items,
-        }
 
     return await asyncio.to_thread(_work)
 
