@@ -207,7 +207,27 @@ Bot 进程实际完成装载并投入运行的配置版本（状态字段 `loade
 <a id="member-identity"></a>
 ### 成员身份（Member identity）
 
-以 QQ 号为稳定主键维护的群友身份档案与别名映射，用于识别群友称呼、解析真实艾特，并在长期记忆、语录和离线留言中动态展示最新群名片。见[记录身份契约](dev/record-identities.md)及[正文与成员关联决策](dev/adr/0008-record-content-member-identity.md)。
+以 QQ 号为稳定主键维护的群友标准名、主副号绑定与别名映射（运行期持久化在 `data/member_profiles.db`），用于识别群友称呼、解析真实艾特，并在长期记忆、语录和离线留言中动态展示最新称呼。见[记录身份契约](dev/record-identities.md)及[正文与成员关联决策](dev/adr/0008-record-content-member-identity.md)。
+
+<a id="member-profile"></a>
+### 成员档案（Member profile）
+
+建立在成员身份之上的有界个体画像，包含简短简介（`bio`，最多 80 字）与多条带来源、版本和复核时间的个人事实（`member_facts`，单条最多 120 字），支持全局定义与群级继承覆写。对话时通过当轮信封紧凑成员卡（`L0`/`L1`/`L2`）按预算注入，也可通过 `member_profile` 工具、`/member` 命令或 Web Admin“成员档案”页维护。见[成员档案配置](admin/configuration.md#settingsmember_profiles--成员档案子系统)与[Web 管理后台](admin/web-admin.md)。
+
+<a id="sticky-level"></a>
+### 粘滞位（Sticky level）
+
+成员档案字段级写入保护等级（`ProfileStickyLevel`，0–5 档，依次对应后台归纳、普通成员、本人自助、群管理员、群主与全局管理员）。字段粘滞位随高权限写入单调抬升，并与档案锁定等级、目标权限下界共同约束后续改写，防止低权限主体或自动归纳覆盖高权限维护内容。见[成员档案管理](user/group-commands.md#成员档案管理)与[LLM 模块](dev/llm-module.md#62-内置工具与主面)。
+
+<a id="vocab-glossary"></a>
+### 群黑话词表（Vocab glossary）
+
+维护在 `llm_about/vocab.yaml` 及按群覆盖目录中的群内黑话与缩写释义表（运行期仅生效 `部分黑话解析` 段）。当消息命中词条时，释义按需注入当轮信封 `vocab` 段；可在 Web Admin“群黑话词表”页在线编辑并通过 `/llm reload` 重载。见[词表与角色百科按需注入](dev/llm-module.md#53-词表与角色百科按需注入)与[Web 管理后台](admin/web-admin.md)。
+
+<a id="subagent"></a>
+### 子代理与档案整理员（SubAgent / Archivist）
+
+在独立会话身份、私有工具集与硬预算边界内执行专项任务的薄型子循环运行时（支持同步与后台静默两种模式，由 `settings.subagents` 统一配置默认路由、并发与角色预算）。内置角色 **Archivist**（`archivist`）负责承接群聊内 `member_profile(action="update")` 的成员档案细粒度读写、消歧与撤回核验，仅向主对话返回简短回执。见[SubAgent 配置](admin/configuration.md#settingssubagents--subagent-运行时与角色覆盖)与[成员档案双轨工具](dev/llm-module.md#62-内置工具与主面)。
 
 <a id="tool"></a>
 ### 工具（Tool）

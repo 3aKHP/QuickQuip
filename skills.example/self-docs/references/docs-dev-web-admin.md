@@ -57,7 +57,7 @@ Web Admin 采用服务端持久化 Session 与 `HttpOnly` Cookie 授权，设计
    - 认证接口契约：`GET /ops/api/auth/options`（公开返回 `step_up` 能力）、`GET /ops/api/auth/me`（匿名优先返回 `401`，登录态返回统一 `{authenticated, session_ref, expires_at, sudo, step_up}`）、`POST /ops/api/auth/login`（支持可选 `totp_code`，密码正确但非空 TOTP 失败时原子拒绝不发 Cookie）、`POST /ops/api/auth/sudo`、`POST /ops/api/auth/sudo/revoke`。
 3. **高危路由门禁与 Trace 读侧投影**：
    - **Trace 与诊断**：`GET /ops/api/logs/trace/calls`、SSE 流及默认 `GET /ops/api/llm-configuration/operations[/{id}]` 均经 `project_trace_summary()` / `sanitize_operation_for_response()` 读侧白名单投影（剥离 URL userinfo/query/fragment、原始请求／响应正文、Header 与上游错误正文片段）；明文详情（`/logs/trace/calls/{call_id}`、`/logs/trace/blobs/{sha256}`、`?include_trace_details=true`）、全局 Trace 开关／清空与 `/diagnostics/sample-request` 均要求 Sudo。
-   - **写操作门禁**：环境变量 `/changes` 与 `/retry`、`/llm-runtime/reload`、`/llm-runtime/mcp/reload`、`PUT /config/generation`、涉及可执行脚本文件的 Skill 写入／覆盖／删除／预设应用，以及 `ConfigService` 写锁与入队锁内经 `AuthorizationContext` 原子判定的 `settings.mcp` 与 Provider 凭据投递变更（含草稿与历史快照探测），在 TOTP 启用态均强制校验 Sudo。
+   - **写操作门禁**：环境变量 `/changes` 与 `/retry`、`/llm-runtime/reload`、`/llm-runtime/mcp/reload`、`PUT /config/generation`、涉及可执行脚本文件的 Skill 写入／覆盖／删除／预设应用、`ConfigService` 写锁与入队锁内经 `AuthorizationContext` 原子判定的 `settings.mcp` 与 Provider 凭据投递变更（含草稿与历史快照探测），以及成员档案的高危写入（非 `dry_run` YAML 导入提交、`special_account` 写操作、全局域多 QQ 绑定／删档／涉及全局管理员 QQ 的映射修改与整群／全局批量清空，写锁内二次复核 Sudo），在 TOTP 启用态均强制校验 Sudo。
    - **前端协作**：`frontend/src/api/index.ts` 先解析 JSON 错误码再判定是否触发登出（`invalid_totp` 与 `invalid_password` 绝不登出），并在 `403 sudo_required` 时通过 `useSudo` 的 Single-Flight 队列将并发请求合并为单个 `SudoModal`，提权成功后按原 `body` / `expected_draft_revision` / `request_id` 最多自动重放一次；手动锁定、倒计时归零或退出登录时即时清空 Trace 与诊断明文内存缓存。
 
 ---

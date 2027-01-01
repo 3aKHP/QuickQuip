@@ -56,6 +56,7 @@ provider 指 AI 的服务来源（如 Gemini、OpenAI），一个 provider 下�
 | `/llm providers`、`/llm models [provider]` | 列出可用的模型来源与其下模型 |
 | `/llm personas` | 列出可用人格 |
 | `/llm memory status` | 记忆注入与长期记忆概况 |
+| `/llm profiles [status]` | 查看成员档案全局启用状态（私聊仅只读全局身份，不支持写入与群级开关） |
 | `/llm stickers [status]` | 查看当前私聊的表情包开关与可用统计 |
 | `/stickers [list [页码] \| info <标签> \| del <标签>]` | 浏览、查看或删除当前私聊私有池表情包（公共池用 `pub:<标签>` 查看，仅在 Web Admin 删除） |
 | `/llm effort status` | 思考档位概况：当前生效结果与来源说明（自动折算或未生效时会注明原因） |
@@ -132,6 +133,7 @@ provider 指 AI 的服务来源（如 Gemini、OpenAI），一个 provider 下�
 | 记忆管理 | 仅管理员（全群共享） | 任何人（个人独立） |
 | 群语录（`/quote`）与离线留言（`/tell`） | 可用 | 不可用 |
 | 群历史查询（`/llm history`） | 可用（按群开启） | 不可用 |
+| 成员档案管理（`/member`、`/llm profiles` 开关） | 可用（按群维护，支持群级覆写） | 仅只读全局身份，不可写入 |
 | `/stats`、`/rules` | 可用 | 不可用 |
 | `/tieba` 系列 | 可用 | 不可用 |
 | `/disable`、`/enable` | 可用（管理员） | 不可用 |
