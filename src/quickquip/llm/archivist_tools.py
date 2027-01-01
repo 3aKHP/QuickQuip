@@ -71,7 +71,7 @@ ARCHIVIST_TOOL_NAMES: frozenset[str] = frozenset({
     ARCHIVIST_DELETE_ITEM_TOOL,
 })
 
-_VALID_WRITERS = frozenset({"archivist", "auto_dream"})
+_VALID_WRITERS = frozenset({"archivist"})
 _FACT_CATEGORIES_LIST = sorted(VALID_FACT_CATEGORIES)
 _MAX_VERSION_CONFLICT_RETRIES = 1
 _MAX_EVIDENCE_REFS = 8
@@ -503,14 +503,9 @@ def build_archivist_system_prompt(
     *,
     group_id: str,
     actor_role_label: str,
-    writer: str = "archivist",
 ) -> str:
     """Build system prompt for the Archivist SubAgent with strict data fencing."""
-    role_scope_note = (
-        "当前以 auto-dream 后台静默模式运行，仅允许维护本群低粘滞事实条目。"
-        if writer == "auto_dream"
-        else f"当前群号：{group_id}；触发发言者角色：{actor_role_label}。"
-    )
+    role_scope_note = f"当前群号：{group_id}；触发发言者角色：{actor_role_label}。"
     return (
         "你是 QuickQuip 的成员档案整理员（Archivist），负责在本群安全、克制地维护成员档案。\n"
         f"{role_scope_note}\n"
@@ -574,25 +569,14 @@ class ArchivistToolset:
         self._conflict_counts: dict[str, int] = {}
 
     @property
-    def is_auto_dream(self) -> bool:
-        return self.deps.writer == "auto_dream"
-
-    @property
     def is_admin_actor(self) -> bool:
-        return (not self.is_auto_dream) and self._parsed_role >= ActorRole.GROUP_ADMIN
+        return self._parsed_role >= ActorRole.GROUP_ADMIN
 
     def _effective_self_bio_enabled(self) -> bool:
         flags = self.deps.profile_service.resolve_effective_flags(self._group_id, self._config)
         return bool(flags.enabled and flags.self_bio_enabled)
 
     def _make_actor(self, *, is_self: bool = False) -> ProfileActor:
-        if self.is_auto_dream:
-            return ProfileActor(
-                user_id="",
-                tier=ProfileStickyLevel.AUTO_DREAM,
-                writer="auto_dream",
-                source_kind="history_evidence",
-            )
         tier = actor_role_to_sticky_level(self._parsed_role, is_self=is_self)
         source_kind = "self_claim" if tier == ProfileStickyLevel.SELF else "chat_evidence"
         return ProfileActor(
@@ -635,7 +619,7 @@ class ArchivistToolset:
             config=self._config,
             sensitive_filter=self.deps.sensitive_filter,
             is_target_self=is_self,
-            include_auto_dream_fields=self.is_auto_dream,
+            include_auto_dream_fields=False,
         )
 
     def _conflict_response(self, target_key: str, member_id: str, exc: ProfileConflictError) -> str:
@@ -794,12 +778,6 @@ class ArchivistToolset:
     async def handle_upsert_member(
         self, arguments: dict[str, Any], _context: ToolExecutionContext
     ) -> str:
-        if self.is_auto_dream:
-            return _json_dumps({
-                "ok": False,
-                "error": "permission_denied",
-                "message": "auto-dream 禁止修改成员基础档案字段",
-            })
         member_id = str(arguments.get("member_id") or "").strip()
         try:
             expected_version = _parse_optional_int(
@@ -1086,13 +1064,6 @@ class ArchivistToolset:
         actor = self._make_actor(is_self=is_self)
         fact_key = str(arguments.get("fact_key") or "").strip()[:64]
 
-        if self.is_auto_dream:
-            return _json_dumps({
-                "ok": False,
-                "error": "invalid_evidence_ref",
-                "message": "auto-dream 事实写入须经 AutoDreamProfileToolset 的归档证据反解器执行",
-            })
-
         try:
             source_mid, evidence_refs = self._validate_evidence_refs(
                 raw_source_mid=arguments.get("source_message_id"),
@@ -1154,12 +1125,6 @@ class ArchivistToolset:
     async def handle_delete_item(
         self, arguments: dict[str, Any], _context: ToolExecutionContext
     ) -> str:
-        if self.is_auto_dream:
-            return _json_dumps({
-                "ok": False,
-                "error": "permission_denied",
-                "message": "auto-dream 禁止删除成员档案条目",
-            })
         target_type = str(arguments.get("target_type") or "").strip()
         member_id = str(arguments.get("member_id") or "").strip()
         if target_type not in {"fact", "alias", "group_override"} or not member_id:
@@ -1330,10 +1295,6 @@ class ArchivistToolset:
             (search_spec, self.handle_search_members),
             (get_spec, self.handle_get_member),
         ]
-
-        if self.is_auto_dream:
-            pairs.append((upsert_fact_spec, self.handle_upsert_fact))
-            return pairs
 
         if self.is_admin_actor:
             upsert_member_spec = LLMToolSpec(

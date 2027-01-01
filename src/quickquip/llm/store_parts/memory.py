@@ -77,7 +77,7 @@ def _is_group_scope(group_id: int | str) -> bool:
     return not str(group_id).strip().startswith("private:")
 
 
-def _merge_evidence_refs(
+def merge_memory_evidence_refs(
     existing_refs: Sequence[str],
     incoming_refs: Sequence[str] | None,
     incoming_source_message_id: str | None,
@@ -111,6 +111,9 @@ def _merge_evidence_refs(
     else:
         effective_src = incoming_source_message_id
     return effective_src, merged
+
+
+_merge_evidence_refs = merge_memory_evidence_refs
 
 
 def _insert_tombstone_tx(

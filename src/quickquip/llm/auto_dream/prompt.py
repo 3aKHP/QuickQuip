@@ -27,7 +27,20 @@ from quickquip.llm.auto_dream.tombstone import format_tombstones_for_prompt
 from quickquip.llm.identity import IdentityIndex
 from quickquip.llm.token_estimate import estimate_tokens
 from quickquip.profiles.models import EffectiveMember
+from quickquip.profiles.permissions import (
+    ProfileActor,
+    ProfileStickyLevel,
+    can_edit_fact,
+    is_protected_non_human,
+)
 from quickquip.profiles.sanitize import neutralize_profile_text
+
+_AUTO_DREAM_ACTOR = ProfileActor(
+    user_id="",
+    tier=ProfileStickyLevel.AUTO_DREAM,
+    writer="auto_dream",
+    source_kind="history_evidence",
+)
 
 _BEIJING_TZ = ZoneInfo(BEIJING_TIMEZONE)
 _MEDIA_PLACEHOLDER_RE = re.compile(
@@ -202,6 +215,7 @@ def build_auto_dream_user_prompt(
             _format_members_section(
                 active_members,
                 group_id=group_id,
+                bot_self_id=bot_self_id,
                 sensitive_filter=sensitive_filter,
             )
         )
@@ -325,6 +339,7 @@ def _format_members_section(
     active_members: Sequence[tuple[EffectiveMember, str, bool]],
     *,
     group_id: str,
+    bot_self_id: str = "",
     sensitive_filter: SensitiveFilter | None,
 ) -> str:
     header = "【活跃成员档案卡片】"
@@ -336,7 +351,7 @@ def _format_members_section(
     blocks: list[str] = []
     used = estimate_tokens(header)
     truncated = False
-    for member, privilege_label, _self_req in active_members[:PROMPT_MAX_ACTIVE_MEMBERS]:
+    for member, privilege_label, self_req in active_members[:PROMPT_MAX_ACTIVE_MEMBERS]:
         name = _scrub(member.canonical_name, sensitive_filter)
         qqs = "、".join(member.qq_ids) if member.qq_ids else "未绑定"
         aliases = "、".join(
@@ -352,13 +367,24 @@ def _format_members_section(
             card_lines.append(f"  简介：{bio}")
         active_facts = [f for f in member.facts if f.status == "active"]
         if active_facts:
+            target_protected = privilege_label == "受保护只读" or is_protected_non_human(
+                account_kind=member.account_kind,
+                target_qq_ids=member.qq_ids,
+                bot_self_id=bot_self_id,
+            )
+            target_floor = (
+                ProfileStickyLevel.GROUP_ADMIN if self_req else ProfileStickyLevel.AUTO_DREAM
+            )
             for fact in active_facts[:10]:
-                can_touch = (
-                    fact.sticky_level == 0
-                    and fact.writer == "auto_dream"
-                    and fact.scope_key == group_id
-                    and member.locked_level == 0
-                    and privilege_label != "受保护只读"
+                can_touch = can_edit_fact(
+                    _AUTO_DREAM_ACTOR,
+                    fact,
+                    scope_key=group_id,
+                    target_floor=target_floor,
+                    locked_level=member.locked_level,
+                    is_target_self=False,
+                    is_protected_non_human=target_protected,
+                    self_authored_evidence_verified=True,
                 )
                 f_tag = "可改退" if can_touch else "只读"
                 f_content = _scrub(fact.content, sensitive_filter)

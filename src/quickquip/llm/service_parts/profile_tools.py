@@ -265,7 +265,6 @@ class ProfileToolMixin:
         system_prompt = build_archivist_system_prompt(
             group_id=str(context.group_id),
             actor_role_label=str(context.sender_role or "MEMBER"),
-            writer="archivist",
         )
         user_prompt = build_archivist_user_prompt(
             instruction,

@@ -87,10 +87,14 @@ class AutoDreamScheduler:
         return total
 
     def evaluate_group(self, group_id: str, *, now: float | None = None) -> FunnelDecision:
-        """Evaluate Steps 3-6 of the zero-cost funnel for one candidate group."""
+        """Evaluate Steps 2-6 of the zero-cost funnel for one candidate group."""
         ts = self._now_fn() if now is None else float(now)
         if not is_valid_group_scope(group_id):
             return FunnelDecision(group_id=group_id, eligible=False, reason="invalid_scope")
+
+        effective_enabled, _explicit = self.service.resolve_group_enabled(group_id)
+        if not effective_enabled:
+            return FunnelDecision(group_id=group_id, eligible=False, reason="group_disabled")
 
         # Step 3: Dual-domain write-side short-circuit
         can_memory, can_profiles = self.service.resolve_write_domains(group_id)

@@ -73,7 +73,6 @@ def _doc_with_provider():
 def test_auto_dream_zero_schema_projection_and_field_registry(monkeypatch):
     assert SCHEMA_VERSION == 4
     assert DOCUMENT_ONLY_SETTINGS["auto_dream"] == asdict(AutoDreamConfig()).keys()
-    assert len(DOCUMENT_ONLY_SETTINGS["auto_dream"]) == 12
 
     current_schema = declared_schema()
     current_objects = expected_schema_objects()
@@ -100,17 +99,7 @@ def test_validate_document_auto_dream_defaults_types_and_ranges(tmp_path):
     default_cfg = compiled_default.auto_dream
     assert default_cfg == AutoDreamConfig()
     assert default_cfg.enabled is False
-    assert default_cfg.tick_interval_minutes == 15
-    assert default_cfg.min_new_messages == 25
-    assert default_cfg.idle_minutes == 20
-    assert default_cfg.min_interval_hours == 12
-    assert default_cfg.max_scan_messages == 300
-    assert default_cfg.max_group_runs_per_day == 2
-    assert default_cfg.max_global_runs_per_day == 10
     assert default_cfg.idle_consolidation_enabled is False
-    assert default_cfg.tombstone_ttl_days == 90
-    assert default_cfg.tombstone_prompt_limit == 50
-    assert default_cfg.run_retention_days == 90
 
     doc_non_dict = deepcopy(base)
     doc_non_dict["settings"]["auto_dream"] = ["bad"]

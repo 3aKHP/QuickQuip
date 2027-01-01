@@ -13,6 +13,7 @@ from quickquip.common.record_content import display, plain, references, render, 
 from quickquip.common.sensitive_filter import scan_and_log
 from quickquip.llm.auto_dream.config import MAX_DELETES_PER_RUN
 from quickquip.llm.auto_dream.evidence import EvidenceResolver
+from quickquip.llm.auto_dream.fence import check_auto_dream_fence
 from quickquip.llm.auto_dream.ledger import AutoDreamRunLedger
 from quickquip.llm.auto_dream.models import EvidenceResolutionError, ResolvedEvidence
 from quickquip.llm.auto_dream.prompt import is_memory_auto_dream_mutable
@@ -21,7 +22,11 @@ from quickquip.llm.memory_envelope import excerpt
 from quickquip.llm.session import ParentCancelled
 from quickquip.llm.store import LLMStore
 from quickquip.llm.store_parts.auto_dream import single_line_truncate
-from quickquip.llm.store_parts.memory import AutoDreamFenceError, AutoDreamMemoryTxError
+from quickquip.llm.store_parts.memory import (
+    AutoDreamFenceError,
+    AutoDreamMemoryTxError,
+    merge_memory_evidence_refs,
+)
 from quickquip.llm.tools import LLMToolSpec, ToolExecutionContext
 
 _SEARCH_EXCERPT_TOKENS = 128
@@ -101,19 +106,13 @@ class AutoDreamMemoryToolset:
         return bool(self.deps.chat_archive.is_recalled(self._group_id, clean))
 
     def _assert_fence_for_dry_run(self) -> int:
-        state = self.deps.store.get_auto_dream_state(self._group_id)
-        initial_uuid = self.deps.initial_archive_uuid
-        initial_cleared = self.deps.initial_cleared_before_archive_id
-        state_uuid = str(state["archive_uuid"] or "").strip() if state is not None else ""
-        state_cleared = int(state["cleared_before_archive_id"] or 0) if state is not None else 0
-        if initial_uuid and state_uuid != initial_uuid:
-            raise ParentCancelled("auto_dream_archive_uuid_changed")
-        if state_cleared != initial_cleared:
-            raise ParentCancelled("auto_dream_cleared_watermark_advanced")
-        disk_uuid = self.deps.chat_archive.read_archive_uuid()
-        if initial_uuid and disk_uuid != initial_uuid:
-            raise ParentCancelled("auto_dream_disk_archive_uuid_changed")
-        return state_cleared
+        return check_auto_dream_fence(
+            self.deps.store,
+            self.deps.chat_archive,
+            self._group_id,
+            self.deps.initial_archive_uuid,
+            self.deps.initial_cleared_before_archive_id,
+        )
 
     async def handle_list_memories(
         self, args: dict[str, Any], _context: ToolExecutionContext
@@ -361,7 +360,7 @@ class AutoDreamMemoryToolset:
             })
 
         before_json: str | None = None
-        merged_refs = list(resolved.platform_message_ids) if resolved else []
+        platform_refs = list(resolved.platform_message_ids) if resolved else []
         if not is_update:
             count = self.deps.store.count_memories(self._group_id)
             if count >= self.deps.memory_capacity:
@@ -370,6 +369,7 @@ class AutoDreamMemoryToolset:
                     "error": "capacity_full",
                     "message": f"记忆容量已满：{count}/{self.deps.memory_capacity}",
                 })
+            primary_mid, normalized_refs = merge_memory_evidence_refs((), platform_refs, None)
             dry_target_id = f"dry:memory:new:{self.deps.ledger.peek_next_seq()}"
             sim_version = 1
             action = "create"
@@ -386,8 +386,8 @@ class AutoDreamMemoryToolset:
                 "source_role": "MEMBER",
                 "origin_role": "MEMBER",
                 "owner_user_id": "",
-                "source_message_id": merged_refs[0] if merged_refs else "",
-                "evidence_refs": merged_refs,
+                "source_message_id": primary_mid or "",
+                "evidence_refs": normalized_refs,
             }
         else:
             assert memory_id is not None and expected_version is not None
@@ -425,14 +425,18 @@ class AutoDreamMemoryToolset:
             if src_mid and src_mid not in existing_refs:
                 existing_refs.insert(0, src_mid)
             surviving = [r for r in existing_refs if not self._is_mid_recalled(r)]
-            if existing_refs and not surviving and not merged_refs:
+            if existing_refs and not surviving and not platform_refs:
                 self.deps.ledger.record_skip("recalled")
                 return _json_dumps({
                     "ok": False,
                     "error": "source_recalled",
                     "message": "原记忆的证据消息已全部撤回，中止更新",
                 })
-            combined = list(dict.fromkeys([*surviving, *merged_refs]))
+            primary_mid, combined = merge_memory_evidence_refs(
+                surviving,
+                platform_refs,
+                platform_refs[0] if platform_refs else None,
+            )
             before_json = _json_dumps(existing)
             dry_target_id = f"dry:memory:{memory_id}"
             sim_version = expected_version + 1
@@ -446,7 +450,7 @@ class AutoDreamMemoryToolset:
                 "version": sim_version,
                 "writer": "auto_dream",
                 "source_role": "MEMBER",
-                "source_message_id": combined[0] if combined else "",
+                "source_message_id": primary_mid or "",
                 "evidence_refs": combined,
             }
 

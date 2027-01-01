@@ -12,6 +12,7 @@ from quickquip.chat.history_query import HistoryQueryService
 from quickquip.common.sensitive_filter import SensitiveFilter
 from quickquip.llm.auto_dream.config import MAX_DELETES_PER_RUN
 from quickquip.llm.auto_dream.evidence import EvidenceResolver
+from quickquip.llm.auto_dream.fence import check_auto_dream_fence
 from quickquip.llm.auto_dream.ledger import AutoDreamRunLedger
 from quickquip.llm.auto_dream.memory_tools import (
     AutoDreamMemoryToolset,
@@ -29,7 +30,6 @@ from quickquip.llm.history_tools import (
     run_group_history_read,
     run_group_history_search,
 )
-from quickquip.llm.session import ParentCancelled
 from quickquip.llm.store import LLMStore
 from quickquip.llm.tool_registry import ToolRegistry
 from quickquip.llm.tools import LLMToolSpec, ToolExecutionContext
@@ -180,18 +180,13 @@ class AutoDreamToolset:
 
     def _assert_profile_write_allowed(self, message_ids: Sequence[str]) -> None:
         """Before-commit fence & recall check inside member_profiles.db BEGIN IMMEDIATE."""
-        state = self.deps.store.get_auto_dream_state(self._group_id)
-        initial_uuid = self.deps.initial_archive_uuid
-        initial_cleared = self.deps.initial_cleared_before_archive_id
-        state_uuid = str(state["archive_uuid"] or "").strip() if state is not None else ""
-        state_cleared = int(state["cleared_before_archive_id"] or 0) if state is not None else 0
-        if initial_uuid and state_uuid != initial_uuid:
-            raise ParentCancelled("auto_dream_archive_uuid_changed")
-        if state_cleared != initial_cleared:
-            raise ParentCancelled("auto_dream_cleared_watermark_advanced")
-        disk_uuid = self.deps.chat_archive.read_archive_uuid()
-        if initial_uuid and disk_uuid != initial_uuid:
-            raise ParentCancelled("auto_dream_disk_archive_uuid_changed")
+        check_auto_dream_fence(
+            self.deps.store,
+            self.deps.chat_archive,
+            self._group_id,
+            self.deps.initial_archive_uuid,
+            self.deps.initial_cleared_before_archive_id,
+        )
         if self.deps.recall_checker is not None:
             for raw_mid in message_ids:
                 mid = str(raw_mid or "").strip()

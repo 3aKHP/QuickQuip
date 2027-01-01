@@ -1,36 +1,32 @@
-"""AutoDreamService: single-group consolidation orchestration, role refresh & manual dispatch."""
+"""AutoDreamService: single-group consolidation orchestration and manual run dispatch."""
 
 from __future__ import annotations
 
 import asyncio
-from collections import Counter
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from datetime import datetime
+from collections.abc import Callable
 import logging
 import secrets
 import threading
 import time
 from typing import Any, Literal
-from zoneinfo import ZoneInfo
 
 from quickquip.chat.archive import ChatArchive
-from quickquip.chat.config import BEIJING_TIMEZONE
 from quickquip.chat.history_query import HistoryQueryService
-from quickquip.common.sensitive_filter import (
-    SCRUB_PLACEHOLDER,
-    SensitiveFilter,
-    get_filter as get_sensitive_filter,
-)
+from quickquip.common.sensitive_filter import SensitiveFilter
 from quickquip.llm.auto_dream.config import (
     AUTO_DREAM_RANGES,
     AUTO_DREAM_ROLE_ID,
-    PROMPT_MAX_ACTIVE_MEMBERS,
-    RETRY_BACKOFF_BASE_SECONDS,
-    RETRY_BACKOFF_CAP_SECONDS,
-    ROLE_SYNC_REFRESH_SECONDS,
-    ROLE_SYNC_STALE_FAIL_CLOSED_SECONDS,
+)
+from quickquip.llm.auto_dream.context_builder import (
+    AutoDreamRunContext,
+    RoleRosterFetcher,
+    advance_state_after_run,
+    beijing_date_str,
+    prepare_run_context,
+    sanitize_summary,
 )
 from quickquip.llm.auto_dream.evidence import EvidenceResolver
+from quickquip.llm.auto_dream.fence import assert_auto_dream_fence
 from quickquip.llm.auto_dream.ledger import AutoDreamRunLedger
 from quickquip.llm.auto_dream.models import ManualRunStartResult
 from quickquip.llm.auto_dream.prompt import (
@@ -44,22 +40,12 @@ from quickquip.llm.auto_dream.toolset import (
 )
 from quickquip.llm.config import LLMConfig
 from quickquip.llm.provider import build_provider_client
-from quickquip.llm.session import ParentCancelled
 from quickquip.llm.store import LLMStore
 from quickquip.llm.subagents.definition import AUTO_DREAM_SPEC
 from quickquip.llm.subagents.runner import SubAgentRunner, resolve_subagent_budget
-from quickquip.profiles.models import EffectiveMember
-from quickquip.profiles.permissions import ProfileActor, ProfileStickyLevel
-from quickquip.profiles.sanitize import neutralize_profile_text
 from quickquip.profiles.service import ProfileService
 
 logger = logging.getLogger(__name__)
-_BEIJING_TZ = ZoneInfo(BEIJING_TIMEZONE)
-
-RoleRosterFetcher = Callable[
-    [str],
-    Awaitable[tuple[Collection[str], Collection[str], str] | None],
-]
 
 
 def is_valid_group_scope(group_id: int | str) -> bool:
@@ -68,29 +54,12 @@ def is_valid_group_scope(group_id: int | str) -> bool:
     return bool(gid) and gid.isascii() and gid.isdigit()
 
 
-def beijing_date_str(ts: float) -> str:
-    return datetime.fromtimestamp(float(ts), tz=_BEIJING_TZ).strftime("%Y-%m-%d")
-
-
 def generate_run_id() -> str:
     return f"dr_{secrets.token_hex(12)}"
 
 
-def _sanitize_summary(text: str, sensitive: SensitiveFilter | None) -> str:
-    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
-    active_filter = sensitive if sensitive is not None else get_sensitive_filter()
-    out: list[str] = []
-    for line in lines[:5]:
-        cleaned = neutralize_profile_text(line)
-        if active_filter is not None and active_filter.is_loaded:
-            cleaned = active_filter.scrub(cleaned, SCRUB_PLACEHOLDER)
-        if cleaned:
-            out.append(cleaned[:240])
-    return "\n".join(out)
-
-
 class AutoDreamService:
-    """Single-group orchestration, role roster sync, and non-blocking manual run launcher."""
+    """Single-group orchestration and non-blocking manual run launcher."""
 
     def __init__(
         self,
@@ -215,131 +184,148 @@ class AutoDreamService:
                 pass
         return ""
 
-    # ── Role Roster 6h Refresh & >7d/Unsynced Fail-Closed (§4.2) ─────────────
+    def _validate_run_gate(
+        self, group_id: int | str
+    ) -> tuple[str, LLMConfig, LLMStore, bool, bool] | dict[str, Any]:
+        if not is_valid_group_scope(group_id):
+            return {"ok": False, "status": "invalid_scope", "message": "仅支持纯数字群聊作用域"}
+        gid = str(group_id).strip()
+        config = self.config
+        store = self.store
+        if store is None or store._unavailable:
+            return {"ok": False, "status": "failed", "error_code": "storage_unavailable"}
+        if not config.is_available:
+            return {"ok": False, "status": "failed", "error_code": "llm_unavailable"}
+        if not config.subagents.enabled:
+            return {"ok": False, "status": "failed", "error_code": "subagents_disabled"}
+        role_cfg = config.subagents.roles.get(AUTO_DREAM_ROLE_ID)
+        if role_cfg is not None and not role_cfg.enabled:
+            return {"ok": False, "status": "failed", "error_code": "role_disabled"}
+        can_memory, can_profiles = self.resolve_write_domains(gid)
+        if not can_memory and not can_profiles:
+            return {
+                "ok": False,
+                "status": "disabled",
+                "message": "本群记忆与成员档案写侧均已关闭",
+            }
+        return gid, config, store, can_memory, can_profiles
 
-    async def _ensure_group_roles_fresh(self, group_id: str, now: float) -> bool:
-        """Refresh group role roster if stale (>6h); return True if Fail-Closed (>7d/unsynced)."""
-        psvc = self.profile_service
-        if psvc is None:
-            return True
-        try:
-            synced_at = await asyncio.to_thread(psvc.store.get_group_role_sync_time, group_id)
-        except Exception:
-            synced_at = None
-
-        needs_refresh = (
-            synced_at is None or (now - synced_at) >= ROLE_SYNC_REFRESH_SECONDS
+    def _resolve_scan_limit(self, config: LLMConfig, max_scan_messages: int | None) -> int:
+        min_scan, max_scan = AUTO_DREAM_RANGES["max_scan_messages"]
+        raw = (
+            max_scan_messages
+            if max_scan_messages is not None
+            else config.auto_dream.max_scan_messages
         )
-        if needs_refresh and self._role_roster_fetcher is not None:
-            try:
-                fetched = await self._role_roster_fetcher(group_id)
-            except Exception:
-                logger.warning(
-                    "auto_dream: failed to refresh group role roster for group=%s",
-                    group_id,
-                    exc_info=True,
-                )
-                fetched = None
-            if fetched is not None:
-                owners, admins, bot_self_id = fetched
-                try:
-                    await asyncio.to_thread(
-                        psvc.store.replace_group_roles,
-                        group_id,
-                        owners,
-                        admins,
-                        source="api_refresh",
-                        now=now,
-                    )
-                    if bot_self_id:
-                        await asyncio.to_thread(psvc.store.set_bot_self_id, bot_self_id)
-                    synced_at = now
-                except Exception:
-                    logger.warning(
-                        "auto_dream: failed to persist refreshed group roles for group=%s",
-                        group_id,
-                        exc_info=True,
-                    )
+        return max(min_scan, min(int(raw), max_scan))
 
-        if synced_at is None:
-            return True
-        return (now - synced_at) > ROLE_SYNC_STALE_FAIL_CLOSED_SECONDS
-
-    # ── Active Member Selection for Prompt ───────────────────────────────────
-
-    def _select_active_members(
+    def _build_execution_bundle(
         self,
-        group_id: str,
-        window_rows: Sequence[Mapping[str, Any]],
         *,
-        force_self_authored_for_all: bool,
-    ) -> list[tuple[EffectiveMember, str, bool]]:
-        psvc = self.profile_service
-        if psvc is None:
-            return []
-        all_members = psvc.list_members(group_id, include_hidden=False)
-        if not all_members:
-            return []
-
-        scores: Counter[str] = Counter()
-        by_qq: dict[str, EffectiveMember] = {}
-        for m in all_members:
-            for qq in m.qq_ids:
-                by_qq[qq] = m
-
-        for row in window_rows:
-            uid = str(row.get("user_id") or "").strip()
-            if uid and uid in by_qq:
-                scores[by_qq[uid].member_id] += 3
-            text = str(row.get("text") or "")
-            if not text:
-                continue
-            folded = text.casefold()
-            for m in all_members:
-                if m.canonical_name and m.canonical_name.casefold() in folded:
-                    scores[m.member_id] += 1
-                    continue
-                if any(a and a.casefold() in folded for a in m.aliases):
-                    scores[m.member_id] += 1
-
-        ranked = sorted(
-            all_members,
-            key=lambda m: (-scores.get(m.member_id, 0), m.member_id),
+        gid: str,
+        run_id: str,
+        config: LLMConfig,
+        store: LLMStore,
+        ctx: AutoDreamRunContext,
+        can_write_memory: bool,
+        can_write_profiles: bool,
+        dry_run: bool,
+    ) -> tuple[AutoDreamRunLedger, Any, str, str]:
+        resolver = EvidenceResolver(
+            group_id=gid,
+            chat_archive=self.chat_archive,
+            history_query=self.history_query,
+            cleared_before_archive_id=ctx.fence.initial_cleared_before_archive_id,
+            initial_archive_uuid=ctx.fence.initial_archive_uuid,
+            bot_self_id=ctx.bot_self_id,
+            recall_checker=self.recall_checker,
         )
-        # Prioritize active/mentioned members; if window is empty, include up to Top 25 anyway
-        if scores:
-            selected = [m for m in ranked if scores.get(m.member_id, 0) > 0][
-                :PROMPT_MAX_ACTIVE_MEMBERS
-            ]
-        else:
-            selected = ranked[:PROMPT_MAX_ACTIVE_MEMBERS]
-
-        actor = ProfileActor(
-            user_id="",
-            tier=ProfileStickyLevel.AUTO_DREAM,
-            writer="auto_dream",
-            source_kind="history_evidence",
+        ledger = AutoDreamRunLedger(
+            run_id=run_id,
+            group_id=gid,
+            store=store,
+            dry_run=dry_run,
+            now_fn=self._now_fn,
         )
-        annotated: list[tuple[EffectiveMember, str, bool]] = []
-        for member in selected:
-            editable, _ = psvc.get_editable_fields(
-                group_id, member.member_id, actor, config=self.config.member_profiles
+        toolset = AutoDreamToolset(
+            AutoDreamToolsetDeps(
+                group_id=gid,
+                store=store,
+                chat_archive=self.chat_archive,
+                history_query=self.history_query,
+                evidence_resolver=resolver,
+                ledger=ledger,
+                initial_archive_uuid=ctx.fence.initial_archive_uuid,
+                initial_cleared_before_archive_id=ctx.fence.initial_cleared_before_archive_id,
+                can_write_memory=can_write_memory,
+                can_write_profiles=can_write_profiles,
+                memory_capacity=config.runtime.memory_max_items_per_group,
+                profile_service=self.profile_service,
+                profiles_config=config.member_profiles,
+                recall_checker=self.recall_checker,
+                sensitive_filter=self.sensitive_filter,
+                dry_run=dry_run,
+                force_self_authored_for_all=ctx.force_self_authored_for_all,
+                now_fn=self._now_fn,
             )
-            if not editable:
-                label = "受保护只读"
-                self_req = False
-            else:
-                self_req = force_self_authored_for_all or psvc.is_self_authored_required(
-                    group_id, member, actor
-                )
-                if force_self_authored_for_all:
-                    label = "冷启保守·仅本人证据"
-                elif self_req:
-                    label = "高权成员·仅本人证据"
-                else:
-                    label = "普通成员"
-            annotated.append((member, label, self_req))
-        return annotated
+        )
+        system_prompt = build_auto_dream_system_prompt(
+            group_id=gid,
+            can_write_memory=can_write_memory,
+            can_write_profiles=can_write_profiles,
+            dry_run=dry_run,
+            force_self_authored_for_all=ctx.force_self_authored_for_all,
+        )
+        user_prompt = build_auto_dream_user_prompt(
+            group_id=gid,
+            window_rows=ctx.window_rows,
+            history_query=self.history_query,
+            identity_index=ctx.identity_index,
+            bot_self_id=ctx.bot_self_id,
+            memories=ctx.memories,
+            can_write_memory=can_write_memory,
+            active_members=ctx.active_members,
+            can_write_profiles=can_write_profiles,
+            tombstones=ctx.tombstones,
+            tombstone_prompt_limit=config.auto_dream.tombstone_prompt_limit,
+            skipped_older=ctx.skipped_older,
+            dry_run=dry_run,
+            sensitive_filter=self.sensitive_filter,
+        )
+        return ledger, toolset.build_registry(), system_prompt, user_prompt
+
+    async def _ensure_run_row_initialized(
+        self,
+        *,
+        store: LLMStore,
+        gid: str,
+        run_id: str,
+        trigger_kind: str,
+        dry_run: bool,
+        run_created: bool,
+        ctx: AutoDreamRunContext,
+        started_at: float,
+    ) -> None:
+        if not run_created:
+            await asyncio.to_thread(
+                store.create_auto_dream_run,
+                run_id=run_id,
+                group_id=gid,
+                trigger_kind=trigger_kind,
+                dry_run=dry_run,
+                cursor_start_id=ctx.cursor_start_id,
+                cursor_end_id=ctx.cursor_end_id,
+                boot_id=self.boot_id,
+                started_at=started_at,
+            )
+        await asyncio.to_thread(
+            store.update_auto_dream_run,
+            run_id,
+            cursor_start_id=ctx.cursor_start_id,
+            cursor_end_id=ctx.cursor_end_id,
+            scanned_messages=ctx.scanned_messages,
+            skipped_older=ctx.skipped_older,
+        )
 
     # ── Single-Group Execution ───────────────────────────────────────────────
 
@@ -356,28 +342,10 @@ class AutoDreamService:
         _run_row_created: bool = False,
     ) -> dict[str, Any]:
         """Execute one complete auto-dream consolidation run for ``group_id``."""
-        if not is_valid_group_scope(group_id):
-            return {"ok": False, "status": "invalid_scope", "message": "仅支持纯数字群聊作用域"}
-        gid = str(group_id).strip()
-        config = self.config
-        store = self.store
-        if store is None or store._unavailable:
-            return {"ok": False, "status": "failed", "error_code": "storage_unavailable"}
-        if not config.is_available:
-            return {"ok": False, "status": "failed", "error_code": "llm_unavailable"}
-        if not config.subagents.enabled:
-            return {"ok": False, "status": "failed", "error_code": "subagents_disabled"}
-        role_cfg = config.subagents.roles.get(AUTO_DREAM_ROLE_ID)
-        if role_cfg is not None and not role_cfg.enabled:
-            return {"ok": False, "status": "failed", "error_code": "role_disabled"}
-
-        can_write_memory, can_write_profiles = self.resolve_write_domains(gid)
-        if not can_write_memory and not can_write_profiles:
-            return {
-                "ok": False,
-                "status": "disabled",
-                "message": "本群记忆与成员档案写侧均已关闭",
-            }
+        gate = self._validate_run_gate(group_id)
+        if isinstance(gate, dict):
+            return gate
+        gid, config, store, can_write_memory, can_write_profiles = gate
 
         claimed_here = False
         if not _already_claimed:
@@ -389,195 +357,47 @@ class AutoDreamService:
 
         effective_run_id = run_id or generate_run_id()
         now = self._now_fn()
-        effective_rescan = bool(rescan_tail and trigger_kind == "manual")
-        min_scan, max_scan = AUTO_DREAM_RANGES["max_scan_messages"]
-        scan_limit = max(
-            min_scan,
-            min(
-                int(
-                    max_scan_messages
-                    if max_scan_messages is not None
-                    else config.auto_dream.max_scan_messages
-                ),
-                max_scan,
-            ),
-        )
         run_created = _run_row_created
-        initial_archive_uuid = ""
-        initial_cleared = 0
-        cursor_start_id = 0
-        cursor_end_id = 0
-        scanned_messages = 0
-        skipped_older = 0
+        ctx: AutoDreamRunContext | None = None
 
         try:
-            current_uuid, snapshot_max_id = await asyncio.to_thread(
-                self.chat_archive.read_group_head, gid
-            )
-            state = await asyncio.to_thread(
-                store.sync_archive_uuid, gid, current_uuid, snapshot_max_id, now=now
-            )
-            initial_archive_uuid = current_uuid
-            initial_cleared = int(state["cleared_before_archive_id"]) if state else 0
-            last_archive_id = int(state["last_archive_id"]) if state else 0
-
-            effective_floor_id = (
-                initial_cleared if effective_rescan else max(last_archive_id, initial_cleared)
-            )
-            cursor_start_id = effective_floor_id
-            cursor_end_id = max(effective_floor_id, snapshot_max_id)
-
-            window_rows = await asyncio.to_thread(
-                self.chat_archive.fetch_incremental_window,
-                gid,
-                effective_floor_id,
-                limit=scan_limit,
-                include_recalled=False,
-                max_row_id=snapshot_max_id,
-            )
-            scanned_messages = len(window_rows)
-            if scanned_messages >= scan_limit and window_rows:
-                window_min_id = int(window_rows[0]["row_id"])
-                skipped_older = await asyncio.to_thread(
-                    self.chat_archive.count_rows_in_id_range,
-                    gid,
-                    effective_floor_id,
-                    window_min_id,
-                )
-
-            if not run_created:
-                await asyncio.to_thread(
-                    store.create_auto_dream_run,
-                    run_id=effective_run_id,
-                    group_id=gid,
-                    trigger_kind=trigger_kind,
-                    dry_run=dry_run,
-                    cursor_start_id=cursor_start_id,
-                    cursor_end_id=cursor_end_id,
-                    boot_id=self.boot_id,
-                    started_at=now,
-                )
-                run_created = True
-
-            await asyncio.to_thread(
-                store.update_auto_dream_run,
-                effective_run_id,
-                cursor_start_id=cursor_start_id,
-                cursor_end_id=cursor_end_id,
-                scanned_messages=scanned_messages,
-                skipped_older=skipped_older,
-            )
-
-            force_self_authored_for_all = False
-            if can_write_profiles:
-                force_self_authored_for_all = await self._ensure_group_roles_fresh(gid, now)
-
-            bot_self_id = self.get_bot_self_id()
-            memories: list[dict[str, Any]] = []
-            tombstones: list[dict[str, Any]] = []
-            if can_write_memory:
-                memories = await asyncio.to_thread(store.list_memories, gid, limit=None)
-                if config.auto_dream.tombstone_prompt_limit > 0:
-                    tombstones = await asyncio.to_thread(
-                        store.list_active_tombstones,
-                        gid,
-                        limit=config.auto_dream.tombstone_prompt_limit,
-                        now=now,
-                    )
-
-            active_members = (
-                await asyncio.to_thread(
-                    self._select_active_members,
-                    gid,
-                    window_rows,
-                    force_self_authored_for_all=force_self_authored_for_all,
-                )
-                if can_write_profiles
-                else []
-            )
-
-            identity_index = (
-                self._get_identity_index(gid)
-                if self._get_identity_index is not None
-                else store.identity_repository.snapshot(gid).index
-            )
-
-            resolver = EvidenceResolver(
+            ctx = await prepare_run_context(
                 group_id=gid,
-                chat_archive=self.chat_archive,
-                history_query=self.history_query,
-                cleared_before_archive_id=initial_cleared,
-                initial_archive_uuid=initial_archive_uuid,
-                bot_self_id=bot_self_id,
-                recall_checker=self.recall_checker,
-            )
-            ledger = AutoDreamRunLedger(
-                run_id=effective_run_id,
-                group_id=gid,
+                config=config,
                 store=store,
+                chat_archive=self.chat_archive,
+                profile_service=self.profile_service,
+                can_write_memory=can_write_memory,
+                can_write_profiles=can_write_profiles,
+                effective_rescan=bool(rescan_tail and trigger_kind == "manual"),
+                scan_limit=self._resolve_scan_limit(config, max_scan_messages),
+                bot_self_id=self.get_bot_self_id(),
+                role_roster_fetcher=self._role_roster_fetcher,
+                get_identity_index=self._get_identity_index,
+                now=now,
+            )
+            await self._ensure_run_row_initialized(
+                store=store,
+                gid=gid,
+                run_id=effective_run_id,
+                trigger_kind=trigger_kind,
                 dry_run=dry_run,
-                now_fn=self._now_fn,
+                run_created=run_created,
+                ctx=ctx,
+                started_at=now,
             )
-            toolset = AutoDreamToolset(
-                AutoDreamToolsetDeps(
-                    group_id=gid,
-                    store=store,
-                    chat_archive=self.chat_archive,
-                    history_query=self.history_query,
-                    evidence_resolver=resolver,
-                    ledger=ledger,
-                    initial_archive_uuid=initial_archive_uuid,
-                    initial_cleared_before_archive_id=initial_cleared,
-                    can_write_memory=can_write_memory,
-                    can_write_profiles=can_write_profiles,
-                    memory_capacity=config.runtime.memory_max_items_per_group,
-                    profile_service=self.profile_service,
-                    profiles_config=config.member_profiles,
-                    recall_checker=self.recall_checker,
-                    sensitive_filter=self.sensitive_filter,
-                    dry_run=dry_run,
-                    force_self_authored_for_all=force_self_authored_for_all,
-                    now_fn=self._now_fn,
-                )
-            )
-            tool_registry = toolset.build_registry()
-
-            system_prompt = build_auto_dream_system_prompt(
-                group_id=gid,
+            run_created = True
+            ledger, tool_registry, system_prompt, user_prompt = self._build_execution_bundle(
+                gid=gid,
+                run_id=effective_run_id,
+                config=config,
+                store=store,
+                ctx=ctx,
                 can_write_memory=can_write_memory,
                 can_write_profiles=can_write_profiles,
                 dry_run=dry_run,
-                force_self_authored_for_all=force_self_authored_for_all,
             )
-            user_prompt = build_auto_dream_user_prompt(
-                group_id=gid,
-                window_rows=window_rows,
-                history_query=self.history_query,
-                identity_index=identity_index,
-                bot_self_id=bot_self_id,
-                memories=memories,
-                can_write_memory=can_write_memory,
-                active_members=active_members,
-                can_write_profiles=can_write_profiles,
-                tombstones=tombstones,
-                tombstone_prompt_limit=config.auto_dream.tombstone_prompt_limit,
-                skipped_older=skipped_older,
-                dry_run=dry_run,
-                sensitive_filter=self.sensitive_filter,
-            )
-
-            def _fence_check() -> None:
-                cur_state = store.get_auto_dream_state(gid)
-                cur_uuid = str(cur_state["archive_uuid"] or "").strip() if cur_state else ""
-                cur_cleared = int(cur_state["cleared_before_archive_id"] or 0) if cur_state else 0
-                if initial_archive_uuid and cur_uuid != initial_archive_uuid:
-                    raise ParentCancelled("auto_dream_archive_uuid_changed")
-                if cur_cleared != initial_cleared:
-                    raise ParentCancelled("auto_dream_cleared_watermark_advanced")
-                disk_uuid = self.chat_archive.read_archive_uuid()
-                if initial_archive_uuid and disk_uuid != initial_archive_uuid:
-                    raise ParentCancelled("auto_dream_disk_archive_uuid_changed")
-
+            fence = ctx.fence
             sub_result = await self.subagent_runner.run(
                 config=config,
                 spec=AUTO_DREAM_SPEC,
@@ -586,166 +406,152 @@ class AutoDreamService:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 tool_registry=tool_registry,
-                parent_cancel_check=_fence_check,
+                parent_cancel_check=lambda: assert_auto_dream_fence(
+                    store, self.chat_archive, fence
+                ),
                 build_provider_client_fn=self._build_provider_client_fn,
             )
-
-            finished_at = self._now_fn()
-            final_status = sub_result.status
-            if final_status == "busy":
-                final_status = "cancelled"
-            summary = _sanitize_summary(sub_result.text, self.sensitive_filter)
-            counts = ledger.counts_dict()
-
-            await asyncio.to_thread(
-                store.update_auto_dream_run,
-                effective_run_id,
-                status=final_status,
-                model_calls=sub_result.model_calls,
-                tool_calls=sub_result.tool_calls,
-                total_tokens=sub_result.total_tokens,
-                summary_text=summary,
-                error_code=sub_result.error_code,
-                error_message="",
-                finished_at=finished_at,
-                **counts,
-            )
-
-            await asyncio.to_thread(
-                self._advance_state_after_run,
+            return await self._finalize_run(
                 store=store,
-                group_id=gid,
+                gid=gid,
                 run_id=effective_run_id,
                 trigger_kind=trigger_kind,
                 dry_run=dry_run,
-                final_status=final_status,
-                initial_archive_uuid=initial_archive_uuid,
-                cursor_end_id=cursor_end_id,
-                finished_at=finished_at,
+                ctx=ctx,
+                ledger=ledger,
+                sub_result=sub_result,
             )
-
-            return {
-                "ok": final_status in ("completed", "partial"),
-                "run_id": effective_run_id,
-                "group_id": gid,
-                "trigger_kind": trigger_kind,
-                "dry_run": dry_run,
-                "status": final_status,
-                "error_code": sub_result.error_code,
-                "scanned_messages": scanned_messages,
-                "skipped_older": skipped_older,
-                "summary_text": summary,
-                **counts,
-            }
         except asyncio.CancelledError:
-            if run_created:
-                try:
-                    store.update_auto_dream_run(
-                        effective_run_id,
-                        status="cancelled",
-                        error_code="cancelled",
-                        finished_at=self._now_fn(),
-                    )
-                except Exception:
-                    pass
+            self._mark_run_cancelled(store, effective_run_id, run_created)
             raise
         except Exception as exc:
-            logger.exception("auto_dream: unexpected error for group=%s", gid)
-            finished_at = self._now_fn()
-            if run_created:
-                try:
-                    store.update_auto_dream_run(
-                        effective_run_id,
-                        status="failed",
-                        error_code="internal_error",
-                        error_message=type(exc).__name__,
-                        finished_at=finished_at,
-                    )
-                    self._advance_state_after_run(
-                        store=store,
-                        group_id=gid,
-                        run_id=effective_run_id,
-                        trigger_kind=trigger_kind,
-                        dry_run=dry_run,
-                        final_status="failed",
-                        initial_archive_uuid=initial_archive_uuid,
-                        cursor_end_id=cursor_end_id,
-                        finished_at=finished_at,
-                    )
-                except Exception:
-                    pass
-            return {
-                "ok": False,
-                "run_id": effective_run_id,
-                "group_id": gid,
-                "status": "failed",
-                "error_code": "internal_error",
-            }
+            return self._handle_run_exception(
+                store=store,
+                gid=gid,
+                run_id=effective_run_id,
+                trigger_kind=trigger_kind,
+                dry_run=dry_run,
+                run_created=run_created,
+                ctx=ctx,
+                exc=exc,
+            )
         finally:
             if claimed_here or _already_claimed:
                 self._release_group(gid)
 
-    def _advance_state_after_run(
+    async def _finalize_run(
         self,
         *,
         store: LLMStore,
-        group_id: str,
+        gid: str,
         run_id: str,
         trigger_kind: str,
         dry_run: bool,
-        final_status: str,
-        initial_archive_uuid: str,
-        cursor_end_id: int,
-        finished_at: float,
-    ) -> None:
-        if dry_run:
-            # dry_run never advances cursor, last_run_at, or daily quota (design-spec §4.3 step 4).
-            return
-        state = store.get_auto_dream_state(group_id) or {}
-        state_uuid = str(state.get("archive_uuid") or "").strip()
-        disk_uuid = self.chat_archive.read_archive_uuid()
-        uuid_stable = (
-            not initial_archive_uuid
-            or (state_uuid == initial_archive_uuid and disk_uuid == initial_archive_uuid)
+        ctx: AutoDreamRunContext,
+        ledger: AutoDreamRunLedger,
+        sub_result: Any,
+    ) -> dict[str, Any]:
+        finished_at = self._now_fn()
+        final_status = "cancelled" if sub_result.status == "busy" else sub_result.status
+        summary = sanitize_summary(sub_result.text, self.sensitive_filter)
+        counts = ledger.counts_dict()
+        await asyncio.to_thread(
+            store.update_auto_dream_run,
+            run_id,
+            status=final_status,
+            model_calls=sub_result.model_calls,
+            tool_calls=sub_result.tool_calls,
+            total_tokens=sub_result.total_tokens,
+            summary_text=summary,
+            error_code=sub_result.error_code,
+            error_message="",
+            finished_at=finished_at,
+            **counts,
         )
+        await asyncio.to_thread(
+            advance_state_after_run,
+            store=store,
+            chat_archive=self.chat_archive,
+            group_id=gid,
+            run_id=run_id,
+            trigger_kind=trigger_kind,
+            dry_run=dry_run,
+            final_status=final_status,
+            initial_archive_uuid=ctx.fence.initial_archive_uuid,
+            cursor_end_id=ctx.cursor_end_id,
+            finished_at=finished_at,
+        )
+        return {
+            "ok": final_status in ("completed", "partial"),
+            "run_id": run_id,
+            "group_id": gid,
+            "trigger_kind": trigger_kind,
+            "dry_run": dry_run,
+            "status": final_status,
+            "error_code": sub_result.error_code,
+            "scanned_messages": ctx.scanned_messages,
+            "skipped_older": ctx.skipped_older,
+            "summary_text": summary,
+            **counts,
+        }
 
-        if final_status in ("completed", "partial"):
-            updates: dict[str, Any] = {
-                "last_run_id": run_id,
-                "last_status": final_status,
-                "consecutive_failures": 0,
-                "next_retry_after": 0.0,
-            }
-            if uuid_stable:
-                old_last = int(state.get("last_archive_id") or 0)
-                updates["last_archive_id"] = max(old_last, int(cursor_end_id))
-            else:
-                logger.warning(
-                    "auto_dream: skipping cursor advance for group=%s due to archive_uuid drift",
-                    group_id,
+    def _mark_run_cancelled(self, store: LLMStore, run_id: str, run_created: bool) -> None:
+        if not run_created:
+            return
+        try:
+            store.update_auto_dream_run(
+                run_id,
+                status="cancelled",
+                error_code="cancelled",
+                finished_at=self._now_fn(),
+            )
+        except Exception:
+            pass
+
+    def _handle_run_exception(
+        self,
+        *,
+        store: LLMStore,
+        gid: str,
+        run_id: str,
+        trigger_kind: str,
+        dry_run: bool,
+        run_created: bool,
+        ctx: AutoDreamRunContext | None,
+        exc: Exception,
+    ) -> dict[str, Any]:
+        logger.exception("auto_dream: unexpected error for group=%s", gid)
+        finished_at = self._now_fn()
+        if run_created:
+            try:
+                store.update_auto_dream_run(
+                    run_id,
+                    status="failed",
+                    error_code="internal_error",
+                    error_message=type(exc).__name__,
+                    finished_at=finished_at,
                 )
-            if trigger_kind == "scheduled":
-                today = beijing_date_str(finished_at)
-                prev_date = str(state.get("daily_date") or "")
-                prev_runs = int(state.get("daily_runs") or 0)
-                updates["last_run_at"] = finished_at
-                updates["daily_date"] = today
-                updates["daily_runs"] = (prev_runs + 1) if prev_date == today else 1
-            store.update_auto_dream_state(group_id, now=finished_at, **updates)
-        else:
-            updates = {
-                "last_run_id": run_id,
-                "last_status": final_status,
-            }
-            if final_status in ("failed", "timeout"):
-                n_fail = int(state.get("consecutive_failures") or 0) + 1
-                backoff = min(
-                    RETRY_BACKOFF_BASE_SECONDS * (2 ** (n_fail - 1)),
-                    RETRY_BACKOFF_CAP_SECONDS,
+                advance_state_after_run(
+                    store=store,
+                    chat_archive=self.chat_archive,
+                    group_id=gid,
+                    run_id=run_id,
+                    trigger_kind=trigger_kind,
+                    dry_run=dry_run,
+                    final_status="failed",
+                    initial_archive_uuid=ctx.fence.initial_archive_uuid if ctx else "",
+                    cursor_end_id=ctx.cursor_end_id if ctx else 0,
+                    finished_at=finished_at,
                 )
-                updates["consecutive_failures"] = n_fail
-                updates["next_retry_after"] = finished_at + backoff
-            store.update_auto_dream_state(group_id, now=finished_at, **updates)
+            except Exception:
+                pass
+        return {
+            "ok": False,
+            "run_id": run_id,
+            "group_id": gid,
+            "status": "failed",
+            "error_code": "internal_error",
+        }
 
     # ── Non-Blocking Manual Run Dispatch (§8.2) ──────────────────────────────
 

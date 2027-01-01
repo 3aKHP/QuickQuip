@@ -33,6 +33,11 @@ from quickquip.llm.auto_dream.models import (
 
 if TYPE_CHECKING:
     from quickquip.llm.auto_dream.evidence import EvidenceResolver
+    from quickquip.llm.auto_dream.fence import (
+        AutoDreamFence,
+        assert_auto_dream_fence,
+        check_auto_dream_fence,
+    )
     from quickquip.llm.auto_dream.ledger import AutoDreamRunLedger
     from quickquip.llm.auto_dream.memory_tools import (
         AutoDreamMemoryToolset,
@@ -73,6 +78,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "quickquip.llm.auto_dream.profile_tools",
         "ARCHIVIST_RETIRE_FACT_TOOL",
     ),
+    "AutoDreamFence": ("quickquip.llm.auto_dream.fence", "AutoDreamFence"),
     "AutoDreamMemoryToolset": (
         "quickquip.llm.auto_dream.memory_tools",
         "AutoDreamMemoryToolset",
@@ -110,7 +116,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "revert_run": ("quickquip.llm.auto_dream.revert", "revert_run"),
     "AutoDreamScheduler": ("quickquip.llm.auto_dream.scheduler", "AutoDreamScheduler"),
     "AutoDreamService": ("quickquip.llm.auto_dream.service", "AutoDreamService"),
+    "assert_auto_dream_fence": ("quickquip.llm.auto_dream.fence", "assert_auto_dream_fence"),
     "beijing_date_str": ("quickquip.llm.auto_dream.service", "beijing_date_str"),
+    "check_auto_dream_fence": ("quickquip.llm.auto_dream.fence", "check_auto_dream_fence"),
     "generate_run_id": ("quickquip.llm.auto_dream.service", "generate_run_id"),
     "is_valid_group_scope": ("quickquip.llm.auto_dream.service", "is_valid_group_scope"),
     "format_tombstones_for_prompt": (
@@ -144,6 +152,7 @@ __all__ = [
     "AUTO_DREAM_RANGES",
     "AUTO_DREAM_ROLE_ID",
     "AutoDreamConfig",
+    "AutoDreamFence",
     "AutoDreamGroupState",
     "AutoDreamMemoryToolset",
     "AutoDreamMemoryToolsetDeps",
@@ -167,9 +176,11 @@ __all__ = [
     "RevertError",
     "RevertMutationOutcome",
     "RevertReport",
+    "assert_auto_dream_fence",
     "beijing_date_str",
     "build_auto_dream_system_prompt",
     "build_auto_dream_user_prompt",
+    "check_auto_dream_fence",
     "format_tombstones_for_prompt",
     "generate_run_id",
     "is_meaningful_human_message",

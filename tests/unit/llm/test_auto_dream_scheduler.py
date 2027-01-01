@@ -11,7 +11,7 @@ import types
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import pytest
 
-from quickquip.adapters.nonebot import group_messages, lifecycle
+from quickquip.adapters.nonebot import auto_dream_jobs, group_messages
 from quickquip.adapters.nonebot.config_control import replace_report_schedules
 from quickquip.chat.archive import ChatArchive
 from quickquip.chat.history_query import HistoryQueryService
@@ -141,6 +141,7 @@ async def test_scheduler_eight_step_funnel_tail_anchor_and_fair_order(tmp_path: 
         async def complete(self, request):
             return LLMResponse(text="整理完成。", model="m1")
 
+    memory_enabled_box = {"enabled": True}
     svc = AutoDreamService(
         get_config=lambda: cfg,
         get_store=lambda: store,
@@ -148,6 +149,7 @@ async def test_scheduler_eight_step_funnel_tail_anchor_and_fair_order(tmp_path: 
         history_query=hq,
         subagent_runner=SubAgentRunner(),
         get_profile_service=lambda: p_svc,
+        get_memory_enabled=lambda _gid: memory_enabled_box["enabled"],
         build_provider_client_fn=lambda provider, **kw: _NoopClient(),
         now_fn=lambda: now_box["ts"],
     )
@@ -185,9 +187,11 @@ async def test_scheduler_eight_step_funnel_tail_anchor_and_fair_order(tmp_path: 
     )
     assert sched.evaluate_group(G1, now=now_box["ts"]).reason == "group_active"
 
-    # Dual-domain disabled short-circuit
-    svc._get_memory_enabled = lambda _gid: False
+    # Dual-domain disabled short-circuit via public constructor hooks (scheduler + manual run)
+    memory_enabled_box["enabled"] = False
     assert sched.evaluate_group(G1, now=now_box["ts"]).reason == "domains_disabled"
+    disabled_manual = svc.start_manual_run(G1)
+    assert disabled_manual.ok is False and disabled_manual.status == "disabled"
 
 
 @pytest.mark.asyncio
@@ -205,10 +209,12 @@ async def test_scheduler_daily_cleanup_and_manual_run_non_blocking_exclusivity(t
     )
     store.update_auto_dream_run("dr_old", status="completed", finished_at=200.0)
 
+    entered = asyncio.Event()
     gate = asyncio.Event()
 
     class _BlockingClient:
         async def complete(self, request):
+            entered.set()
             await gate.wait()
             return LLMResponse(text="done", model="m1")
 
@@ -242,6 +248,9 @@ async def test_scheduler_daily_cleanup_and_manual_run_non_blocking_exclusivity(t
     start2 = svc.start_manual_run(G1)
     assert start2.ok is False and start2.status == "busy"
     assert len(store.list_auto_dream_runs(group_id=G1)) == 1  # no noise row for busy!
+
+    # Wait until the background task deterministically reaches the blocked provider call
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
 
     # Shutdown drains scheduler + service cleanly even while model is blocked
     await sched.shutdown(timeout=1.0)
@@ -354,7 +363,7 @@ async def test_llm_service_shutdown_order_and_adapter_wiring(tmp_path: Path, mon
     )
     old_cfg = LLMConfig(auto_dream=AutoDreamConfig(tick_interval_minutes=15))
     new_cfg = replace(old_cfg, auto_dream=AutoDreamConfig(tick_interval_minutes=30))
-    lifecycle.register_auto_dream_scan_job(15)
+    auto_dream_jobs.register_auto_dream_scan_job(15)
     ap_sched.start(paused=True)
     try:
         rollback = replace_report_schedules(old_cfg, new_cfg)

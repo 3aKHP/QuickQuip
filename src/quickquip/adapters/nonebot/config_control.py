@@ -13,9 +13,9 @@ _worker_task: asyncio.Task | None = None
 
 def replace_report_schedules(old, new):
     from nonebot_plugin_apscheduler import scheduler
+    from quickquip.adapters.nonebot import auto_dream_jobs
     from quickquip.adapters.nonebot import daily_briefing_plugin as briefing
     from quickquip.adapters.nonebot import daily_summary_plugin as summary
-    from quickquip.adapters.nonebot import lifecycle as lifecycle_mod
 
     groups = {
         "daily_briefing": ([f"daily_briefing_{p}" for p in ("morning", "noon", "evening")],
@@ -29,7 +29,7 @@ def replace_report_schedules(old, new):
         "auto_dream": (
             ["auto_dream_scan"],
             partial(
-                lifecycle_mod.register_auto_dream_scan_job,
+                auto_dream_jobs.register_auto_dream_scan_job,
                 new.auto_dream.tick_interval_minutes,
             ),
         ),
