@@ -7,6 +7,7 @@
 - 私聊归档 → ``SessionArchiveMixin``
 - Agent 执行记录 → ``AgentRecordsStoreMixin``
 - 纪元推进事件 → ``EpochEventsStoreMixin``
+- 后台整理状态、遗忘墓碑与变更账本 → ``AutoDreamStoreMixin``
 
 对外 import 路径不变：``from quickquip.llm.store import LLMStore, GroupSettingsOverride``。
 """

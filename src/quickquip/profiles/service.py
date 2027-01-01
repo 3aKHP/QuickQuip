@@ -1451,6 +1451,8 @@ class ProfileService:
         Returns ``(before_record, after_record)`` for Mutation Ledger snapshots.
         """
         norm_scope = normalize_scope_key(scope_key)
+        if actor.tier != ProfileStickyLevel.AUTO_DREAM:
+            raise ProfilePermissionError("retire_auto_dream_fact 仅允许 auto_dream 角色调用")
         if status not in ("superseded", "deleted"):
             raise ProfileValidationError(f"非法的退役状态：{status!r}（仅允许 superseded/deleted）")
         if expected_version is None or int(expected_version) < 1:
@@ -1470,9 +1472,11 @@ class ProfileService:
                 assert_target_allowed(eff)
             existing = next((f for f in eff.facts if f.id == int(fact_id)), None)
             if existing is None:
-                raw_fact = self.store.get_fact_record(int(fact_id))
+                raw_fact = ProfileStore.get_fact_record_tx(conn, int(fact_id))
                 if raw_fact is None or raw_fact.member_id != member_id:
                     raise ProfileNotFoundError(f"事实条目不存在：#{fact_id}")
+                if raw_fact.scope_key != norm_scope:
+                    raise ProfilePermissionError("auto_dream 仅允许操作本群自写的低粘滞事实")
                 if raw_fact.status != "active":
                     raise ProfileConflictError(
                         f"事实条目 #{fact_id} 当前状态为 {raw_fact.status}，无法退役",
@@ -1481,6 +1485,8 @@ class ProfileService:
                         actual_version=raw_fact.version,
                     )
                 existing = raw_fact
+            if existing.scope_key != norm_scope:
+                raise ProfilePermissionError("auto_dream 仅允许操作本群自写的低粘滞事实")
             is_self = bool(actor.user_id and actor.user_id in eff.qq_ids)
             floor = self.target_privilege_floor(
                 account_kind=eff.account_kind,
@@ -1507,7 +1513,7 @@ class ProfileService:
             updated = ProfileStore.upsert_fact_tx(
                 conn,
                 member_id=member_id,
-                scope_key=existing.scope_key,
+                scope_key=norm_scope,
                 content=existing.content,
                 fact_id=existing.id,
                 expected_version=int(expected_version),

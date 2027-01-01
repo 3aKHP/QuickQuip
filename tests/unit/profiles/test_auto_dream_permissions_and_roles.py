@@ -314,6 +314,35 @@ def test_decision_3_full_permission_matrix_for_auto_dream(tmp_path: Path):
             expected_version=global_dream_fact.version,
         )
 
+    # Non-auto_dream actors cannot bypass cross-scope isolation via retire_auto_dream_fact
+    with store.write_tx() as conn:
+        other_group_fact = ProfileStore.upsert_fact_tx(
+            conn,
+            member_id=gadmin_m.member_id,
+            scope_key="200002",
+            content="邻群事实",
+            sticky_level=0,
+            writer="auto_dream",
+            source_kind="history_evidence",
+        )
+    with pytest.raises(ProfilePermissionError, match="仅允许 auto_dream"):
+        svc.retire_auto_dream_fact(
+            GID,
+            gadmin_m.member_id,
+            other_group_fact.id,
+            actor=group_admin_actor,
+            expected_version=other_group_fact.version,
+        )
+    with pytest.raises(ProfilePermissionError, match="本群自写"):
+        svc.retire_auto_dream_fact(
+            GID,
+            gadmin_m.member_id,
+            other_group_fact.id,
+            actor=dream,
+            expected_version=other_group_fact.version,
+        )
+    assert store.get_fact_record(other_group_fact.id).status == "active"
+
     # Normal GROUP_ADMIN actor can still edit GROUP_ADMIN target (tier 3 >= floor 3)
     svc.update_member_scalars(GID, admin_m.member_id, actor=group_admin_actor, bio="群管互改允许")
     assert svc.get_member(GID, admin_m.member_id).bio == "群管互改允许"

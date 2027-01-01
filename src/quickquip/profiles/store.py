@@ -963,12 +963,16 @@ class ProfileStore:
             )
             return _row_to_override(row) if row is not None else None
 
+    @staticmethod
+    def get_fact_record_tx(conn: sqlite3.Connection, fact_id: int) -> MemberFactRecord | None:
+        row = _fetchone_closed(
+            conn, "SELECT * FROM member_facts WHERE id = ?", (int(fact_id),)
+        )
+        return _row_to_fact(row) if row is not None else None
+
     def get_fact_record(self, fact_id: int) -> MemberFactRecord | None:
         with self.read_conn() as conn:
-            row = _fetchone_closed(
-                conn, "SELECT * FROM member_facts WHERE id = ?", (int(fact_id),)
-            )
-            return _row_to_fact(row) if row is not None else None
+            return self.get_fact_record_tx(conn, fact_id)
 
     def is_qq_bound_in_group_scope(self, group_id: str, qq_id: str) -> bool:
         """Ring-2 DB check: True ONLY if ``qq_id`` belongs to a group-owned member or has a
