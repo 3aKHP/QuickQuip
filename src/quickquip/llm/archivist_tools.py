@@ -35,6 +35,7 @@ from quickquip.profiles.config import (
 )
 from quickquip.profiles.models import (
     EffectiveMember,
+    MemberFactRecord,
     ProfileConflictError,
     ProfileNotFoundError,
     ProfilePermissionError,
@@ -70,7 +71,7 @@ ARCHIVIST_TOOL_NAMES: frozenset[str] = frozenset({
     ARCHIVIST_DELETE_ITEM_TOOL,
 })
 
-_VALID_WRITERS = frozenset({"archivist", "auto_dream"})
+_VALID_WRITERS = frozenset({"archivist"})
 _FACT_CATEGORIES_LIST = sorted(VALID_FACT_CATEGORIES)
 _MAX_VERSION_CONFLICT_RETRIES = 1
 _MAX_EVIDENCE_REFS = 8
@@ -282,11 +283,36 @@ class ArchivistDeps:
     sensitive_filter: SensitiveFilter | None = None
 
 
+def fact_to_snapshot(fact: MemberFactRecord) -> dict[str, Any]:
+    """Serialize a :class:`MemberFactRecord` into an auditable JSON-ready snapshot."""
+    return {
+        "id": fact.id,
+        "member_id": fact.member_id,
+        "scope_key": fact.scope_key,
+        "category": fact.category,
+        "fact_key": fact.fact_key,
+        "content": fact.content,
+        "confidence": fact.confidence,
+        "status": fact.status,
+        "version": fact.version,
+        "sticky_level": fact.sticky_level,
+        "source_message_id": fact.source_message_id,
+        "writer": fact.writer,
+        "source_kind": fact.source_kind,
+        "owner_user_id": fact.owner_user_id,
+        "evidence_refs": list(fact.evidence_refs),
+        "last_verified_at": fact.last_verified_at,
+        "created_at": fact.created_at,
+        "updated_at": fact.updated_at,
+    }
+
+
 def _json_dumps(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _scrub_text(text: str, sensitive: SensitiveFilter | None) -> str:
+def scrub_profile_text(text: str, sensitive: SensitiveFilter | None = None) -> str:
+    """Neutralize profile control tokens and scrub configured sensitive words."""
     cleaned = neutralize_profile_text(text)
     if not cleaned:
         return ""
@@ -294,6 +320,128 @@ def _scrub_text(text: str, sensitive: SensitiveFilter | None) -> str:
     if active_filter is not None and active_filter.is_loaded:
         cleaned = active_filter.scrub(cleaned, SCRUB_PLACEHOLDER)
     return cleaned
+
+
+_scrub_text = scrub_profile_text
+
+
+def parse_optional_int(raw: Any, field_name: str) -> int | None:
+    """Validate an optional strict integer argument (rejecting booleans)."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ProfileValidationError(f"{field_name} 必须为整数")
+    return raw
+
+
+def search_members_payload(
+    profile_service: ProfileService,
+    group_id: str,
+    query: str,
+    *,
+    limit: int = 5,
+    sensitive_filter: SensitiveFilter | None = None,
+) -> list[dict[str, Any]]:
+    """Shared read-only member search payload reused by Archivist and auto-dream."""
+    matches = profile_service.search_members(group_id, query, limit=limit)
+    return [
+        {
+            "member_id": m.member_id,
+            "canonical_name": scrub_profile_text(m.canonical_name, sensitive_filter),
+            "qq_ids": list(m.qq_ids),
+            "aliases": [scrub_profile_text(a, sensitive_filter) for a in m.aliases],
+            "bio": scrub_profile_text(m.bio, sensitive_filter),
+            "version": m.version,
+            "locked_level": m.locked_level,
+        }
+        for m in matches
+    ]
+
+
+def serialize_member_for_tools(
+    profile_service: ProfileService,
+    group_id: str,
+    member: EffectiveMember,
+    *,
+    actor: ProfileActor,
+    config: MemberProfilesConfig,
+    sensitive_filter: SensitiveFilter | None = None,
+    is_target_self: bool = False,
+    include_auto_dream_fields: bool = False,
+    force_self_authored_for_all: bool = False,
+) -> dict[str, Any]:
+    """Shared effective-member serializer honoring Decision 3 capability introspection (G2)."""
+    editable_fields, locked_fields = profile_service.get_editable_fields(
+        group_id,
+        member.member_id,
+        actor,
+        config=config,
+    )
+    floor = profile_service.target_privilege_floor(
+        account_kind=member.account_kind,
+        qq_ids=member.qq_ids,
+        scope_key=group_id,
+    )
+    protected_non_human = profile_service.is_target_protected_non_human(
+        account_kind=member.account_kind,
+        qq_ids=member.qq_ids,
+    )
+    self_authored_required = bool(
+        include_auto_dream_fields
+        and editable_fields
+        and (
+            force_self_authored_for_all
+            or profile_service.is_self_authored_required(group_id, member, actor)
+        )
+    )
+    active_facts = []
+    for fact in member.facts:
+        if fact.status != "active":
+            continue
+        fact_editable = can_edit_fact(
+            actor,
+            fact,
+            scope_key=group_id,
+            target_floor=floor,
+            locked_level=member.locked_level,
+            is_target_self=is_target_self,
+            is_protected_non_human=protected_non_human,
+            self_authored_evidence_verified=include_auto_dream_fields,
+        )
+        fact_payload: dict[str, Any] = {
+            "fact_id": fact.id,
+            "version": fact.version,
+            "category": fact.category,
+            "content": scrub_profile_text(fact.content, sensitive_filter),
+            "owner_user_id": fact.owner_user_id,
+            "sticky_level": fact.sticky_level,
+            "source_message_id": fact.source_message_id,
+            "editable": fact_editable,
+        }
+        if include_auto_dream_fields:
+            fact_payload.update({
+                "writer": fact.writer,
+                "fact_key": fact.fact_key,
+                "last_verified_at": fact.last_verified_at,
+                "updated_at": fact.updated_at,
+            })
+        active_facts.append(fact_payload)
+    payload: dict[str, Any] = {
+        "member_id": member.member_id,
+        "owner_scope": member.owner_scope,
+        "canonical_name": scrub_profile_text(member.canonical_name, sensitive_filter),
+        "qq_ids": list(member.qq_ids),
+        "aliases": [scrub_profile_text(alias, sensitive_filter) for alias in member.aliases],
+        "bio": scrub_profile_text(member.bio, sensitive_filter),
+        "version": member.version,
+        "locked_level": member.locked_level,
+        "editable_fields": editable_fields,
+        "locked_fields": locked_fields,
+        "facts": active_facts,
+    }
+    if include_auto_dream_fields:
+        payload["self_authored_required"] = self_authored_required
+    return payload
 
 
 def _validate_string_list(
@@ -320,12 +468,7 @@ def _validate_string_list(
     return result
 
 
-def _parse_optional_int(raw: Any, field_name: str) -> int | None:
-    if raw is None:
-        return None
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        raise ProfileValidationError(f"{field_name} 必须为整数")
-    return raw
+_parse_optional_int = parse_optional_int
 
 
 def _invoke_assert_write_allowed(
@@ -360,14 +503,9 @@ def build_archivist_system_prompt(
     *,
     group_id: str,
     actor_role_label: str,
-    writer: str = "archivist",
 ) -> str:
     """Build system prompt for the Archivist SubAgent with strict data fencing."""
-    role_scope_note = (
-        "当前以 auto-dream 后台静默模式运行，仅允许维护本群低粘滞事实条目。"
-        if writer == "auto_dream"
-        else f"当前群号：{group_id}；触发发言者角色：{actor_role_label}。"
-    )
+    role_scope_note = f"当前群号：{group_id}；触发发言者角色：{actor_role_label}。"
     return (
         "你是 QuickQuip 的成员档案整理员（Archivist），负责在本群安全、克制地维护成员档案。\n"
         f"{role_scope_note}\n"
@@ -431,25 +569,14 @@ class ArchivistToolset:
         self._conflict_counts: dict[str, int] = {}
 
     @property
-    def is_auto_dream(self) -> bool:
-        return self.deps.writer == "auto_dream"
-
-    @property
     def is_admin_actor(self) -> bool:
-        return (not self.is_auto_dream) and self._parsed_role >= ActorRole.GROUP_ADMIN
+        return self._parsed_role >= ActorRole.GROUP_ADMIN
 
     def _effective_self_bio_enabled(self) -> bool:
         flags = self.deps.profile_service.resolve_effective_flags(self._group_id, self._config)
         return bool(flags.enabled and flags.self_bio_enabled)
 
     def _make_actor(self, *, is_self: bool = False) -> ProfileActor:
-        if self.is_auto_dream:
-            return ProfileActor(
-                user_id="",
-                tier=ProfileStickyLevel.AUTO_DREAM,
-                writer="auto_dream",
-                source_kind="history_evidence",
-            )
         tier = actor_role_to_sticky_level(self._parsed_role, is_self=is_self)
         source_kind = "self_claim" if tier == ProfileStickyLevel.SELF else "chat_evidence"
         return ProfileActor(
@@ -484,59 +611,16 @@ class ArchivistToolset:
     def _serialize_member(self, member: EffectiveMember) -> dict[str, Any]:
         is_self = self._is_target_self(member)
         actor = self._make_actor(is_self=is_self)
-        editable_fields, locked_fields = self.deps.profile_service.get_editable_fields(
+        return serialize_member_for_tools(
+            self.deps.profile_service,
             self._group_id,
-            member.member_id,
-            actor,
+            member,
+            actor=actor,
             config=self._config,
+            sensitive_filter=self.deps.sensitive_filter,
+            is_target_self=is_self,
+            include_auto_dream_fields=False,
         )
-        # In Archivist mode, non-admins can never modify lock/canonical_name/qq_ids/aliases.
-        if self.is_auto_dream:
-            editable_fields = ["fact_add"]
-            locked_fields = ["canonical_name", "bio", "qq_ids", "aliases", "lock"]
-        floor = self.deps.profile_service.target_privilege_floor(
-            account_kind=member.account_kind,
-            qq_ids=member.qq_ids,
-            scope_key=self._group_id,
-        )
-        active_facts = []
-        for fact in member.facts:
-            if fact.status != "active":
-                continue
-            fact_editable = can_edit_fact(
-                actor,
-                fact,
-                scope_key=self._group_id,
-                target_floor=floor,
-                locked_level=member.locked_level,
-                is_target_self=is_self,
-            )
-            active_facts.append({
-                "fact_id": fact.id,
-                "version": fact.version,
-                "category": fact.category,
-                "content": _scrub_text(fact.content, self.deps.sensitive_filter),
-                "owner_user_id": fact.owner_user_id,
-                "sticky_level": fact.sticky_level,
-                "source_message_id": fact.source_message_id,
-                "editable": fact_editable,
-            })
-        return {
-            "member_id": member.member_id,
-            "owner_scope": member.owner_scope,
-            "canonical_name": _scrub_text(member.canonical_name, self.deps.sensitive_filter),
-            "qq_ids": list(member.qq_ids),
-            "aliases": [
-                _scrub_text(alias, self.deps.sensitive_filter)
-                for alias in member.aliases
-            ],
-            "bio": _scrub_text(member.bio, self.deps.sensitive_filter),
-            "version": member.version,
-            "locked_level": member.locked_level,
-            "editable_fields": editable_fields,
-            "locked_fields": locked_fields,
-            "facts": active_facts,
-        }
 
     def _conflict_response(self, target_key: str, member_id: str, exc: ProfileConflictError) -> str:
         count = self._conflict_counts.get(target_key, 0) + 1
@@ -608,8 +692,6 @@ class ArchivistToolset:
         def _check_single_ref(mid: str) -> None:
             if not mid:
                 return
-            if self.is_auto_dream and mid.startswith("hr1:"):
-                return
             if known_sources:
                 source_meta = known_sources.get(mid)
                 if source_meta is None and mid != trigger_mid:
@@ -626,7 +708,7 @@ class ArchivistToolset:
                         raise ProfilePermissionError(
                             "普通成员自助写入事实时仅可引用本人发言作为证据来源"
                         )
-            elif trigger_mid and mid != trigger_mid and not self.is_auto_dream:
+            elif trigger_mid and mid != trigger_mid:
                 raise ProfileValidationError(
                     f"证据消息 ID {mid!r} 不匹配当轮触发消息 ID"
                 )
@@ -656,19 +738,13 @@ class ArchivistToolset:
         except ProfileValidationError as exc:
             return _json_dumps({"ok": False, "error": "validation_error", "message": str(exc)})
         limit = max(1, min(limit_raw if limit_raw is not None else 5, 10))
-        matches = self.deps.profile_service.search_members(self._group_id, query, limit=limit)
-        items = [
-            {
-                "member_id": m.member_id,
-                "canonical_name": _scrub_text(m.canonical_name, self.deps.sensitive_filter),
-                "qq_ids": list(m.qq_ids),
-                "aliases": [_scrub_text(a, self.deps.sensitive_filter) for a in m.aliases],
-                "bio": _scrub_text(m.bio, self.deps.sensitive_filter),
-                "version": m.version,
-                "locked_level": m.locked_level,
-            }
-            for m in matches
-        ]
+        items = search_members_payload(
+            self.deps.profile_service,
+            self._group_id,
+            query,
+            limit=limit,
+            sensitive_filter=self.deps.sensitive_filter,
+        )
         return _json_dumps({"ok": True, "count": len(items), "items": items})
 
     async def handle_get_member(
@@ -702,12 +778,6 @@ class ArchivistToolset:
     async def handle_upsert_member(
         self, arguments: dict[str, Any], _context: ToolExecutionContext
     ) -> str:
-        if self.is_auto_dream:
-            return _json_dumps({
-                "ok": False,
-                "error": "permission_denied",
-                "message": "auto-dream 禁止修改成员基础档案字段",
-            })
         member_id = str(arguments.get("member_id") or "").strip()
         try:
             expected_version = _parse_optional_int(
@@ -992,6 +1062,7 @@ class ArchivistToolset:
             })
         is_self = self._is_target_self(existing)
         actor = self._make_actor(is_self=is_self)
+        fact_key = str(arguments.get("fact_key") or "").strip()[:64]
 
         try:
             source_mid, evidence_refs = self._validate_evidence_refs(
@@ -1017,6 +1088,7 @@ class ArchivistToolset:
                 fact_id=fact_id,
                 expected_version=expected_version,
                 category=category,
+                fact_key=fact_key,
                 source_message_id=source_mid,
                 evidence_refs=evidence_refs,
                 config=self._config,
@@ -1053,12 +1125,6 @@ class ArchivistToolset:
     async def handle_delete_item(
         self, arguments: dict[str, Any], _context: ToolExecutionContext
     ) -> str:
-        if self.is_auto_dream:
-            return _json_dumps({
-                "ok": False,
-                "error": "permission_denied",
-                "message": "auto-dream 禁止删除成员档案条目",
-            })
         target_type = str(arguments.get("target_type") or "").strip()
         member_id = str(arguments.get("member_id") or "").strip()
         if target_type not in {"fact", "alias", "group_override"} or not member_id:
@@ -1230,10 +1296,6 @@ class ArchivistToolset:
             (get_spec, self.handle_get_member),
         ]
 
-        if self.is_auto_dream:
-            pairs.append((upsert_fact_spec, self.handle_upsert_fact))
-            return pairs
-
         if self.is_admin_actor:
             upsert_member_spec = LLMToolSpec(
                 name=ARCHIVIST_UPSERT_MEMBER_TOOL,
@@ -1389,9 +1451,14 @@ __all__ = [
     "MIN_UPDATE_INSTRUCTION_CHARS",
     "build_archivist_system_prompt",
     "build_archivist_user_prompt",
+    "fact_to_snapshot",
     "format_member_profile_lookup_identities",
     "format_member_profile_lookup_members",
     "is_pure_lookup_instruction",
+    "parse_optional_int",
     "redact_member_profile_arguments",
+    "scrub_profile_text",
+    "search_members_payload",
+    "serialize_member_for_tools",
     "summarize_archivist_receipt",
 ]

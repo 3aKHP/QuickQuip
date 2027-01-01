@@ -588,20 +588,6 @@ def test_archivist_toolset_dynamic_role_pruning(tmp_path: Path):
     ).build_registry()
     assert not no_bio_reg.has_tool(ARCHIVIST_UPSERT_MEMBER_TOOL)
 
-    # auto_dream only gets search, get, upsert_fact
-    dream_reg = ArchivistToolset(
-        ArchivistDeps(
-            profile_service=profile_svc,
-            group_id="1001",
-            writer="auto_dream",
-        )
-    ).build_registry()
-    assert {s.name for s in dream_reg.list_specs()} == {
-        ARCHIVIST_SEARCH_MEMBERS_TOOL,
-        ARCHIVIST_GET_MEMBER_TOOL,
-        ARCHIVIST_UPSERT_FACT_TOOL,
-    }
-
 
 def test_archivist_tools_crud_editable_fields_trusted_qqs_and_conflict_cap(tmp_path: Path):
     profile_svc = _make_profile_service(

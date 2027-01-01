@@ -13,6 +13,10 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from quickquip.llm.auto_dream.config import (
+    AUTO_DREAM_RANGES as AUTO_DREAM_RANGES,
+    AutoDreamConfig as AutoDreamConfig,
+)
 from quickquip.llm.epoch import EpochParams
 from quickquip.profiles.config import MemberProfilesConfig as MemberProfilesConfig
 from quickquip.stickers.config import (
@@ -489,6 +493,7 @@ class LLMConfig:
     stickers: StickersConfig = field(default_factory=StickersConfig)
     subagents: SubAgentsConfig = field(default_factory=SubAgentsConfig)
     member_profiles: MemberProfilesConfig = field(default_factory=MemberProfilesConfig)
+    auto_dream: AutoDreamConfig = field(default_factory=AutoDreamConfig)
     mcp: MCPConfig = field(default_factory=MCPConfig)
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
     personas: dict[str, PersonaConfig] = field(default_factory=dict)

@@ -41,6 +41,7 @@ from quickquip.app.message_pipeline import (
     get_sender_name,
     message_deduper,
     offline_message_store,
+    profile_store,
     rate_limiter,
     recent_messages,
     record_chat_message,
@@ -54,6 +55,28 @@ from quickquip.stickers.curator import ObservedMediaItem
 
 logger = logging.getLogger(__name__)
 _DEFAULT_EXTRACT_FORWARD_CONTENT = extract_forward_content
+
+# Passive role & bot_self_id observation delegates to ProfileStore's bounded lock-guarded cache.
+
+
+def _observe_group_role_cache(event) -> None:
+    """Passively forward bot_self_id and sender role into ProfileStore's bounded cache."""
+    gid = str(getattr(event, "group_id", "") or "").strip()
+    if not gid or not gid.isdigit():
+        return
+    bot_id = str(getattr(event, "self_id", "") or "").strip()
+    uid = str(getattr(event, "user_id", "") or "").strip()
+    sender = getattr(event, "sender", None)
+    raw_role = str(getattr(sender, "role", "") or "").strip().lower()
+    try:
+        profile_store.observe_group_member_role(gid, bot_id, uid, raw_role)
+    except Exception:
+        logger.debug(
+            "group_messages: failed to observe role cache group=%s user=%s",
+            gid,
+            uid,
+            exc_info=True,
+        )
 
 
 def _remember_recent_message(
@@ -219,6 +242,7 @@ def register_message_matcher(on_message, Message, MessageSegment):
             return
 
         _ensure_llm_bindings()
+        _observe_group_role_cache(event)
         svc = get_llm_service()
 
         message = event.get_message()

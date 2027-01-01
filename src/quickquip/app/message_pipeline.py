@@ -232,12 +232,52 @@ class _AppObservedQQChecker:
 sticker_recall_checker = _AppRecallChecker()
 profile_recall_checker = sticker_recall_checker
 profile_observed_qq_checker = _AppObservedQQChecker()
+
+
+def _profile_store_ready() -> bool:
+    return profile_store._store is not None or MEMBER_PROFILES_DB_PATH.is_file()
+
+
+def _cached_bot_self_id() -> str:
+    if not _profile_store_ready():
+        return ""
+    try:
+        return profile_store.get_bot_self_id()
+    except Exception:
+        return ""
+
+
+def _cached_group_owners(group_id: str) -> set[str]:
+    if not _profile_store_ready():
+        return set()
+    try:
+        owners, _ = profile_store.get_group_roles(group_id)
+        return owners
+    except Exception:
+        return set()
+
+
+def _cached_group_admins(group_id: str) -> set[str]:
+    if not _profile_store_ready():
+        return set()
+    try:
+        _, admins = profile_store.get_group_roles(group_id)
+        return admins
+    except Exception:
+        return set()
+
+
 profile_service = ProfileService(
     profile_store,
     recall_checker=profile_recall_checker,
     observed_qq_checker=profile_observed_qq_checker,
+    bot_self_id_provider=_cached_bot_self_id,
     global_admins_provider=get_global_admin_qqs,
+    group_owner_provider=_cached_group_owners,
+    group_admin_provider=_cached_group_admins,
 )
+auto_dream_service = None
+auto_dream_scheduler = None
 sticker_curator = StickerCurator(
     sticker_service,
     get_config=lambda: get_llm_service().config.stickers,
@@ -338,6 +378,26 @@ def _ensure_llm_bindings() -> None:
             "member_profile_write", uid, group_id=scope_key
         ),
     )
+    global auto_dream_service, auto_dream_scheduler
+    from quickquip.llm.auto_dream import AutoDreamScheduler, AutoDreamService
+
+    if auto_dream_service is None:
+        auto_dream_service = AutoDreamService(
+            get_config=lambda: get_llm_service().config,
+            get_store=lambda: get_llm_service().store,
+            chat_archive=chat_archive,
+            history_query=group_history_service,
+            subagent_runner=svc.subagent_runner,
+            get_profile_service=lambda: profile_service,
+            get_memory_enabled=lambda gid: bool(
+                get_llm_service().get_group_settings(gid).memory_enabled
+            ),
+            get_identity_index=lambda gid: get_llm_service().group_identities(gid),
+            recall_checker=profile_recall_checker,
+        )
+    if auto_dream_scheduler is None:
+        auto_dream_scheduler = AutoDreamScheduler(auto_dream_service)
+    svc.bind_auto_dream(auto_dream_service, auto_dream_scheduler)
     _llm_bindings_done = True
 
 

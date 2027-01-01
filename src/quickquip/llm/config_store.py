@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from quickquip.configuration.database import DOMAIN_SCHEMA, SCHEMA_VERSION
-from quickquip.llm.config import SubAgentsConfig
+from quickquip.llm.config import AutoDreamConfig, SubAgentsConfig
 from quickquip.profiles.config import MemberProfilesConfig
 from quickquip.stickers.config import StickersConfig
 
@@ -43,6 +43,7 @@ DOCUMENT_ONLY_SETTINGS = {
     "stickers": frozenset(f.name for f in dataclass_fields(StickersConfig)),
     "subagents": frozenset(f.name for f in dataclass_fields(SubAgentsConfig)),
     "member_profiles": frozenset(f.name for f in dataclass_fields(MemberProfilesConfig)),
+    "auto_dream": frozenset(f.name for f in dataclass_fields(AutoDreamConfig)),
     "capability_packs": frozenset({
         "enabled", "provider_id", "model", "timeout_seconds", "max_model_calls",
         "max_tool_calls", "max_input_tokens", "max_total_tokens", "max_concurrent_global",

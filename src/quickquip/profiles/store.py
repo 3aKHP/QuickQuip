@@ -14,12 +14,14 @@ Concurrency & lock-ordering contract:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 import json
 import logging
 from pathlib import Path
 import sqlite3
+import threading
 import time
 from typing import Any
 import uuid
@@ -766,6 +768,9 @@ def query_effective_members(
     return result
 
 
+_MAX_CACHED_ROLE_GROUPS = 256
+
+
 class ProfileStore:
     """SQLite WAL store for ``data/member_profiles.db``."""
 
@@ -773,6 +778,9 @@ class ProfileStore:
         self.db_path = Path(db_path)
         self._init_retry = SqliteInitRetry(cooldown_seconds=30.0)
         self._initialized = False
+        self._role_cache_lock = threading.Lock()
+        self._cached_bot_self_id: str | None = None
+        self._group_role_cache: OrderedDict[str, dict[str, str]] = OrderedDict()
         self._try_init()
 
     def _connect(self, *, autocommit: bool = True) -> sqlite3.Connection:
@@ -1140,12 +1148,83 @@ class ProfileStore:
         val = self.get_meta("bot_self_id")
         return str(val or "").strip()
 
+    def _put_cached_group_roles(self, gid: str, role_map: dict[str, str]) -> None:
+        with self._role_cache_lock:
+            self._group_role_cache[gid] = dict(role_map)
+            self._group_role_cache.move_to_end(gid)
+            while len(self._group_role_cache) > _MAX_CACHED_ROLE_GROUPS:
+                self._group_role_cache.popitem(last=False)
+
+    def _get_or_load_cached_group_roles(self, gid: str) -> dict[str, str]:
+        with self._role_cache_lock:
+            cached = self._group_role_cache.get(gid)
+            if cached is not None:
+                self._group_role_cache.move_to_end(gid)
+                return dict(cached)
+        owners, admins = self.get_group_roles(gid)
+        role_map: dict[str, str] = {}
+        for uid in admins:
+            role_map[uid] = "admin"
+        for uid in owners:
+            role_map[uid] = "owner"
+        self._put_cached_group_roles(gid, role_map)
+        return role_map
+
     def set_bot_self_id(self, bot_id: int | str) -> None:
         """Persist Bot QQ ID in ``profile_meta``."""
         clean = str(bot_id or "").strip()
         if not clean:
             return
         self.set_meta("bot_self_id", clean)
+        with self._role_cache_lock:
+            self._cached_bot_self_id = clean
+
+    def observe_group_member_role(
+        self,
+        group_id: int | str,
+        self_id: int | str,
+        user_id: int | str,
+        role: str,
+    ) -> bool:
+        """Passively cache ``bot_self_id`` and ``owner``/``admin`` role transitions.
+
+        Lazily seeds per-group known roles from SQLite on first observation (handling
+        process restarts cleanly) and stays synchronized with ``replace_group_roles()``.
+        Ordinary unchanged member messages perform zero SQLite writes.
+        Returns True if any SQLite write occurred.
+        """
+        gid = normalize_scope_key(group_id)
+        if gid == GLOBAL_SCOPE_KEY:
+            return False
+        wrote = False
+        bot_id = str(self_id or "").strip()
+        if bot_id:
+            with self._role_cache_lock:
+                cached_bot = self._cached_bot_self_id
+            if cached_bot is None:
+                cached_bot = self.get_bot_self_id()
+                with self._role_cache_lock:
+                    self._cached_bot_self_id = cached_bot
+            if bot_id != cached_bot:
+                self.set_bot_self_id(bot_id)
+                wrote = True
+
+        uid = str(user_id or "").strip()
+        norm_role = str(role or "").strip().lower()
+        if not uid or uid == bot_id or not norm_role:
+            return wrote
+
+        known = self._get_or_load_cached_group_roles(gid)
+        prev_role = known.get(uid)
+        if norm_role in ("owner", "admin"):
+            if prev_role != norm_role:
+                self.upsert_group_member_role(gid, uid, norm_role, source="event")
+                wrote = True
+        elif norm_role == "member":
+            if prev_role in ("owner", "admin"):
+                self.upsert_group_member_role(gid, uid, "member", source="event")
+                wrote = True
+        return wrote
 
     def get_group_roles(self, group_id: int | str) -> tuple[set[str], set[str]]:
         """Return ``(owners_set, admins_set)`` cached for ``group_id``."""
@@ -1205,6 +1284,14 @@ class ProfileStore:
                     "DELETE FROM group_role_cache WHERE group_id = ? AND user_id = ?",
                     (gid, uid),
                 )
+        with self._role_cache_lock:
+            cached = self._group_role_cache.get(gid)
+            if cached is not None:
+                if norm_role in ("owner", "admin"):
+                    cached[uid] = norm_role
+                else:
+                    cached.pop(uid, None)
+                self._group_role_cache.move_to_end(gid)
 
     def replace_group_roles(
         self,
@@ -1249,6 +1336,10 @@ class ProfileStore:
                 """,
                 (gid, ts),
             )
+        new_map: dict[str, str] = {uid: "admin" for uid in admin_set}
+        for uid in owner_set:
+            new_map[uid] = "owner"
+        self._put_cached_group_roles(gid, new_map)
 
     def get_group_role_sync_time(self, group_id: int | str) -> float | None:
         """Return last full API refresh timestamp for ``group_id``, or ``None``."""

@@ -13,6 +13,7 @@ _worker_task: asyncio.Task | None = None
 
 def replace_report_schedules(old, new):
     from nonebot_plugin_apscheduler import scheduler
+    from quickquip.adapters.nonebot import auto_dream_jobs
     from quickquip.adapters.nonebot import daily_briefing_plugin as briefing
     from quickquip.adapters.nonebot import daily_summary_plugin as summary
 
@@ -25,10 +26,21 @@ def replace_report_schedules(old, new):
                           partial(summary._register_period_jobs, period_types=("weekly",))),
         "monthly_report": (["monthly_report_generate", "monthly_report_publish"],
                            partial(summary._register_period_jobs, period_types=("monthly",))),
+        "auto_dream": (
+            ["auto_dream_scan"],
+            partial(
+                auto_dream_jobs.register_auto_dream_scan_job,
+                new.auto_dream.tick_interval_minutes,
+            ),
+        ),
     }
     changed = []
     for name in groups:
         previous, target = getattr(old, name), getattr(new, name)
+        if name == "auto_dream":
+            if previous.tick_interval_minutes != target.tick_interval_minutes:
+                changed.append(name)
+            continue
         attributes = ["enabled", *(k for k in previous.__dataclass_fields__ if k.endswith("_cron"))]
         if any(getattr(previous, k) != getattr(target, k) for k in attributes):
             changed.append(name)

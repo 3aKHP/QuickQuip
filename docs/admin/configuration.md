@@ -354,6 +354,27 @@
 | `envelope_max_tokens` | 当轮信封成员卡段总 Token 软上限 | `250` |
 | `max_facts_per_member` / `max_self_facts_per_member` | 单成员总活跃事实条数上限与普通成员自助写入事实条数上限 | `20` / `10` |
 
+---
+
+### `settings.auto_dream` — 后台静默记忆与档案整理
+
+控制群聊空闲时的后台静默整理（`auto_dream` SubAgent 角色）触发门槛、扫描窗口、日配额、遗忘墓碑保护与运行记录保留周期；全局默认关闭，按群三态开关优先于全局 `enabled`，私聊固定不参与整理。模型与预算覆盖配置在 `settings.subagents.roles.auto_dream`。
+
+| 键名 | 说明 | 默认值 |
+|----|------|--------|
+| `enabled` | 后台静默整理全局默认总开关 | `false` |
+| `tick_interval_minutes` | 调度器扫描周期分钟数（范围 `5`～`1440`） | `15` |
+| `min_new_messages` | 触发定时整理所需的有效人类增量消息最少条数（范围 `5`～`500`） | `25` |
+| `idle_minutes` | 群聊触发定时整理前需满足的最近静默分钟数（范围 `1`～`720`） | `20` |
+| `min_interval_hours` | 单群两次定时整理之间的最小间隔小时数（范围 `1`～`168`） | `12` |
+| `max_scan_messages` | 单次运行尾部锚定增量窗口最多读取的消息条数（范围 `20`～`1000`） | `300` |
+| `max_group_runs_per_day` | 单群每日（按北京时间自然日计）定时整理次数上限（范围 `1`～`24`） | `2` |
+| `max_global_runs_per_day` | 全局每日（按北京时间自然日计）定时整理总次数上限（范围 `1`～`100`） | `10` |
+| `idle_consolidation_enabled` | 增量消息不足 `min_new_messages` 时是否仍允许发起存量复核整理 | `false` |
+| `tombstone_ttl_days` | 人工遗忘记忆写入墓碑的保护天数（范围 `7`～`365`） | `90` |
+| `tombstone_prompt_limit` | 单次整理提示词最多注入的近期遗忘墓碑条数（范围 `0`～`100`，设为 `0` 不注入提示词但仍保留写时硬拦截） | `50` |
+| `run_retention_days` | 已结束整理运行记录及其变更明细在库内的保留天数（范围 `7`～`365`） | `90` |
+
 <a id="settingstools--工具调用"></a>
 
 ### `settings.tools` — 主面工具名单与预算

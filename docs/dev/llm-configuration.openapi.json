@@ -913,6 +913,68 @@
           "settings": {
             "additionalProperties": false,
             "properties": {
+              "auto_dream": {
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "idle_consolidation_enabled": {
+                    "type": "boolean"
+                  },
+                  "idle_minutes": {
+                    "maximum": 720,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "max_global_runs_per_day": {
+                    "maximum": 100,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "max_group_runs_per_day": {
+                    "maximum": 24,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "max_scan_messages": {
+                    "maximum": 1000,
+                    "minimum": 20,
+                    "type": "integer"
+                  },
+                  "min_interval_hours": {
+                    "maximum": 168,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "min_new_messages": {
+                    "maximum": 500,
+                    "minimum": 5,
+                    "type": "integer"
+                  },
+                  "run_retention_days": {
+                    "maximum": 365,
+                    "minimum": 7,
+                    "type": "integer"
+                  },
+                  "tick_interval_minutes": {
+                    "maximum": 1440,
+                    "minimum": 5,
+                    "type": "integer"
+                  },
+                  "tombstone_prompt_limit": {
+                    "maximum": 100,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "tombstone_ttl_days": {
+                    "maximum": 365,
+                    "minimum": 7,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
               "auto_search": {
                 "additionalProperties": false,
                 "properties": {
@@ -2788,6 +2850,68 @@
               "settings": {
                 "additionalProperties": false,
                 "properties": {
+                  "auto_dream": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "enabled": {
+                        "type": "boolean"
+                      },
+                      "idle_consolidation_enabled": {
+                        "type": "boolean"
+                      },
+                      "idle_minutes": {
+                        "maximum": 720,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "max_global_runs_per_day": {
+                        "maximum": 100,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "max_group_runs_per_day": {
+                        "maximum": 24,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "max_scan_messages": {
+                        "maximum": 1000,
+                        "minimum": 20,
+                        "type": "integer"
+                      },
+                      "min_interval_hours": {
+                        "maximum": 168,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "min_new_messages": {
+                        "maximum": 500,
+                        "minimum": 5,
+                        "type": "integer"
+                      },
+                      "run_retention_days": {
+                        "maximum": 365,
+                        "minimum": 7,
+                        "type": "integer"
+                      },
+                      "tick_interval_minutes": {
+                        "maximum": 1440,
+                        "minimum": 5,
+                        "type": "integer"
+                      },
+                      "tombstone_prompt_limit": {
+                        "maximum": 100,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "tombstone_ttl_days": {
+                        "maximum": 365,
+                        "minimum": 7,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
                   "auto_search": {
                     "additionalProperties": false,
                     "properties": {

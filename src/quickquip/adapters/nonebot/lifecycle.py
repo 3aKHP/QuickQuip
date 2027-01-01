@@ -8,6 +8,7 @@ from pathlib import Path
 
 from quickquip.app.message_pipeline import (
     STATS_PATH,
+    _ensure_llm_bindings,
     close_persistent_stores,
     ensure_profiles_initialized,
     get_llm_service,
@@ -22,6 +23,10 @@ from quickquip.app.message_pipeline import (
     sticker_curator,
     tieba_service,
 )
+from quickquip.adapters.nonebot.auto_dream_jobs import (
+    _fetch_group_role_roster,
+    register_auto_dream_scan_job,
+)
 from quickquip.adapters.nonebot.awakening_plugin import (
     boredom_enabled_groups,
     get_state as get_awakening_state,
@@ -30,6 +35,7 @@ from quickquip.adapters.nonebot.awakening_plugin import (
     reload_boredom_groups,
 )
 from quickquip.adapters.nonebot.web_admin_actions import (
+    BOOT_ID,
     process_web_admin_actions,
     recover_stale_actions_on_startup,
 )
@@ -215,7 +221,12 @@ def register_lifecycle(driver) -> None:
     @driver.on_startup
     async def _startup_llm_runtime():
         ensure_profiles_initialized()
+        _ensure_llm_bindings()
         svc = get_llm_service()
+        dream_service = getattr(svc, "auto_dream_service", None)
+        if dream_service is not None:
+            dream_service.boot_id = BOOT_ID
+            dream_service.set_role_roster_fetcher(_fetch_group_role_roster)
         await svc.startup(background=True)
         from quickquip.adapters.nonebot.config_control import start_configuration_control
         start_configuration_control(svc)
@@ -223,8 +234,8 @@ def register_lifecycle(driver) -> None:
             recover_stale_actions_on_startup()
         except Exception:
             logger.exception("web admin action recovery failed")
-        # 崩溃恢复（§5.5）：新 Bot 进程补齐未关闭 Loop 的缺失终态；
-        # Web 只做迁移/查询，不代替 Bot 宣判活跃 Loop。
+        # 崩溃恢复（§5.5）：新 Bot 进程补齐未关闭 Loop 与中断的 auto_dream Run；
+        # Web 只做迁移/查询，不代替 Bot 宣判活跃任务。
         if svc.store is not None:
             try:
                 report = svc.store.recover_unfinished_loops()
@@ -239,6 +250,21 @@ def register_lifecycle(driver) -> None:
                     )
             except Exception:
                 logger.exception("agent loop recovery failed")
+            try:
+                dream_recovery = svc.store.recover_unfinished_runs(BOOT_ID)
+                if dream_recovery.get("recovered_runs"):
+                    logger.info(
+                        "auto_dream recovery closed %d orphaned run(s) "
+                        "(indeterminate_mutations=%d)",
+                        dream_recovery["recovered_runs"],
+                        dream_recovery.get("indeterminate_mutations", 0),
+                    )
+            except Exception:
+                logger.exception("auto_dream run recovery failed")
+        try:
+            register_auto_dream_scan_job()
+        except Exception:
+            logger.exception("auto_dream_scan job registration failed")
         await tieba_service.startup()
         await sticker_curator.startup()
         _init_mtimes()
@@ -263,6 +289,12 @@ def register_lifecycle(driver) -> None:
                 await sticker_curator.shutdown(timeout=3.0)
             except Exception:
                 logger.exception("sticker_curator.shutdown failed")
+            dream_scheduler = getattr(svc, "auto_dream_scheduler", None)
+            if dream_scheduler is not None:
+                try:
+                    await dream_scheduler.shutdown(timeout=3.0)
+                except Exception:
+                    logger.exception("auto_dream_scheduler.shutdown failed")
             try:
                 await _shutdown_llm_service(svc, timeout=6.0)
             except asyncio.TimeoutError:
