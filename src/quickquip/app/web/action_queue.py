@@ -39,6 +39,9 @@ def _ttl_seconds_for(action_type: str) -> int:
 
 
 def _is_coalesced_action(action_type: str) -> bool:
+    # Scoped actions such as ``clear_context``, ``auto_dream_cancel_scope``, and
+    # ``auto_dream_now`` carry per-group payloads and MUST NOT be coalesced because
+    # deduplication keys solely on ``action_type``.
     return action_type == "epoch_snapshot" or action_type.endswith("_reload")
 
 

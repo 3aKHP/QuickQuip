@@ -222,7 +222,7 @@ data/
 ├── rule_switch.json                # 群规则开关状态
 ├── pending_scheduled_messages.json # 一次性定时消息待办队列
 ├── client_identity.json            # 部署级随机客户端安装身份
-├── llm.db                          # LLM 对话历史、会话身份、长期记忆、Agent 执行记录（schema 7）与群历史查询开关（SQLite）
+├── llm.db                          # LLM 对话历史、会话身份、长期记忆与遗忘墓碑、Agent 执行记录（schema 7）、群历史查询开关及后台整理状态／变更账本（SQLite）
 ├── daily_summaries.db              # 每日群聊总结存档（SQLite）
 ├── period_reports.db               # 周期报告（周报/月报）存档（SQLite）
 ├── daily_summary_groups.json       # 已启用每日总结的群列表

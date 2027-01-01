@@ -245,11 +245,11 @@ class HistoryQueryService:
         if len(parts) != 3 or parts[0] != self.REF_PREFIX:
             return None
         _, uuid_prefix, row_digits = parts
-        if not row_digits.isdigit():
+        if not uuid_prefix or not row_digits.isdigit():
             return None
-        if not self.archive.archive_uuid or not self.archive.archive_uuid.startswith(
-            uuid_prefix
-        ):
+        read_uuid = getattr(self.archive, "read_archive_uuid", None)
+        active_uuid = read_uuid() if callable(read_uuid) else self.archive.archive_uuid
+        if not active_uuid or uuid_prefix != active_uuid[:8]:
             return None
         row_id = int(row_digits)
         return row_id if row_id > 0 else None
@@ -328,6 +328,7 @@ class HistoryQueryService:
         speaker_user_ids: list[str] | None = None,
         max_hits: int = 5,
         include_recalled: bool = True,
+        min_row_id: int = 0,
     ) -> SearchOutcome:
         """按词项或成员搜索当前群归档窗口（新→旧）。续页走 ``search_continue``。"""
         gid = self._try_group(group_id)
@@ -354,6 +355,7 @@ class HistoryQueryService:
             "end": float(end_ts),
             "speaker_ids": speaker_ids,
             "snapshot_max_id": snapshot,
+            "min_row_id": max(0, int(min_row_id)),
             "last_key": None,
             "max_hits": int(max_hits),
             "include_recalled": bool(include_recalled),
@@ -528,6 +530,9 @@ class HistoryQueryService:
                     keyset_clause = " AND (m.ts < ? OR (m.ts = ? AND m.id < ?))"
                     keyset_params = [last_key[0], last_key[0], last_key[1]]
                 include_recalled = bool(state.get("include_recalled", True))
+                min_row_id = max(0, int(state.get("min_row_id") or 0))
+                min_row_clause = " AND m.id > ?" if min_row_id > 0 else ""
+                min_row_params: list[Any] = [min_row_id] if min_row_id > 0 else []
                 recall_clause = (
                     ""
                     if include_recalled
@@ -547,7 +552,8 @@ class HistoryQueryService:
                       ON rj.group_id = m.group_id AND rj.message_id = m.message_id
                     WHERE m.group_id = ?
                       AND m.ts >= ? AND m.ts < ?
-                      AND m.id <= ?{recall_clause}{speaker_clause}{keyset_clause}{term_clause}
+                      AND m.id <= ?{min_row_clause}{recall_clause}
+                      {speaker_clause}{keyset_clause}{term_clause}
                     ORDER BY m.ts DESC, m.id DESC
                     LIMIT ?
                     """,
@@ -556,6 +562,7 @@ class HistoryQueryService:
                         state["start"],
                         state["end"],
                         state["snapshot_max_id"],
+                        *min_row_params,
                         *speaker_ids,
                         *keyset_params,
                         *like_params,
@@ -675,6 +682,7 @@ class HistoryQueryService:
         max_messages: int = 12,
         max_chars: int = 1600,
         include_recalled: bool = True,
+        min_row_id: int = 0,
     ) -> ReadOutcome:
         """按来源引用展开命中附近消息。direction ∈ around|before|after。
 
@@ -693,8 +701,15 @@ class HistoryQueryService:
         snapshot = self._current_snapshot()
         if snapshot is None:
             return ReadOutcome(status=QueryStatus.UNAVAILABLE, detail="archive_unavailable")
+        eff_min_row_id = max(0, int(min_row_id))
         try:
-            anchor = self._fetch_row(gid, row_id, snapshot, include_recalled=include_recalled)
+            anchor = self._fetch_row(
+                gid,
+                row_id,
+                snapshot,
+                include_recalled=include_recalled,
+                min_row_id=eff_min_row_id,
+            )
         except _QueryUnavailable:
             return ReadOutcome(status=QueryStatus.UNAVAILABLE, detail="database_error")
         if anchor is None:
@@ -711,6 +726,7 @@ class HistoryQueryService:
                 older, older_more = self._fetch_side(
                     gid, snapshot, key, "older", want_before + 1,
                     include_recalled=include_recalled,
+                    min_row_id=eff_min_row_id,
                 )
             else:
                 older, older_more = [], True
@@ -718,6 +734,7 @@ class HistoryQueryService:
                 newer, newer_more = self._fetch_side(
                     gid, snapshot, key, "newer", want_after + 1,
                     include_recalled=include_recalled,
+                    min_row_id=eff_min_row_id,
                 )
             else:
                 newer, newer_more = [], True
@@ -735,6 +752,7 @@ class HistoryQueryService:
             max_messages=max_messages,
             max_chars=max_chars,
             include_recalled=include_recalled,
+            min_row_id=eff_min_row_id,
         )
 
     def read_range(
@@ -747,6 +765,7 @@ class HistoryQueryService:
         max_messages: int = 12,
         max_chars: int = 1600,
         include_recalled: bool = True,
+        min_row_id: int = 0,
     ) -> ReadOutcome:
         """按时间区间升序阅读（从区间起点开始）。
 
@@ -763,10 +782,12 @@ class HistoryQueryService:
         snapshot = self._current_snapshot()
         if snapshot is None:
             return ReadOutcome(status=QueryStatus.UNAVAILABLE, detail="archive_unavailable")
+        eff_min_row_id = max(0, int(min_row_id))
         try:
             rows = self._fetch_range(
                 gid, snapshot, start_ts, end_ts, max_messages + 1,
                 include_recalled=include_recalled,
+                min_row_id=eff_min_row_id,
             )
         except _QueryUnavailable:
             return ReadOutcome(status=QueryStatus.UNAVAILABLE, detail="database_error")
@@ -780,10 +801,16 @@ class HistoryQueryService:
             max_chars=max_chars,
             window=(start_ts, end_ts),
             include_recalled=include_recalled,
+            min_row_id=eff_min_row_id,
         )
 
     def read_continue(
-        self, group_id: int | str, session: HistorySession, *, cursor_token: str
+        self,
+        group_id: int | str,
+        session: HistorySession,
+        *,
+        cursor_token: str,
+        min_row_id: int = 0,
     ) -> ReadOutcome:
         """续读：方向/位置/片段偏移来自游标状态，不可修改。"""
         gid = self._try_group(group_id)
@@ -805,6 +832,10 @@ class HistoryQueryService:
         resume_row_id = state.get("resume_row_id")
         char_offset = int(state.get("char_offset", 0) or 0)
         last_key = state.get("last_key")
+        eff_min_row_id = max(
+            max(0, int(min_row_id)),
+            max(0, int(state.get("min_row_id") or 0)),
+        )
 
         # 片段续读：先把该行剩余正文作为首条输出
         prefix: list[ArchivedMessage] = []
@@ -813,7 +844,11 @@ class HistoryQueryService:
         try:
             row = (
                 self._fetch_row(
-                    gid, int(resume_row_id), snapshot, include_recalled=include_recalled
+                    gid,
+                    int(resume_row_id),
+                    snapshot,
+                    include_recalled=include_recalled,
+                    min_row_id=eff_min_row_id,
                 )
                 if resume_row_id is not None else None
             )
@@ -854,6 +889,7 @@ class HistoryQueryService:
                     gid, snapshot, key, "newer", max_messages + 1,
                     bound_ts=window[1] if window else None,
                     include_recalled=include_recalled,
+                    min_row_id=eff_min_row_id,
                 )
                 if more:
                     rows = rows[:-1]
@@ -863,6 +899,7 @@ class HistoryQueryService:
                     gid, snapshot, key, "older", max_messages + 1,
                     bound_ts=window[0] if window else None,
                     include_recalled=include_recalled,
+                    min_row_id=eff_min_row_id,
                 )
                 if more:
                     rows = rows[:-1]
@@ -885,6 +922,7 @@ class HistoryQueryService:
             ),
             window=window,
             include_recalled=include_recalled,
+            min_row_id=eff_min_row_id,
         )
 
     # ------------------------------------------------------------------
@@ -912,11 +950,19 @@ class HistoryQueryService:
             conn.close()
 
     def _fetch_row(
-        self, gid: str, row_id: int, snapshot: int, *, include_recalled: bool = True
+        self,
+        gid: str,
+        row_id: int,
+        snapshot: int,
+        *,
+        include_recalled: bool = True,
+        min_row_id: int = 0,
     ) -> ArchivedMessage | None:
         conn = self.archive.query_connection()
         if conn is None:
             return None
+        min_row_clause = " AND m.id > ?" if min_row_id > 0 else ""
+        min_row_params: list[Any] = [min_row_id] if min_row_id > 0 else []
         recall_clause = (
             ""
             if include_recalled
@@ -935,9 +981,9 @@ class HistoryQueryService:
                 FROM archive_messages m
                 LEFT JOIN recalled_messages rj
                   ON rj.group_id = m.group_id AND rj.message_id = m.message_id
-                WHERE m.id = ? AND m.group_id = ? AND m.id <= ?{recall_clause}
+                WHERE m.id = ? AND m.group_id = ? AND m.id <= ?{min_row_clause}{recall_clause}
                 """,
-                (row_id, gid, snapshot),
+                (row_id, gid, snapshot, *min_row_params),
             ).fetchone()
             return self._row_to_message(row) if row is not None else None
         except sqlite3.Error as exc:
@@ -948,6 +994,7 @@ class HistoryQueryService:
     def _fetch_side(
         self, gid: str, snapshot: int, key: _KEY, side: str, limit: int,
         *, bound_ts: float | None = None, include_recalled: bool = True,
+        min_row_id: int = 0,
     ) -> tuple[list[ArchivedMessage], bool]:
         """keyset 单侧取数（严格大于/小于 key，不含 key 行本身）。
         older 返回新→旧序（调用方自行反转）；newer 返回升序。
@@ -966,6 +1013,7 @@ class HistoryQueryService:
             clause = "(m.ts > ? OR (m.ts = ? AND m.id > ?))"
             order = "m.ts ASC, m.id ASC"
             bound_clause = " AND m.ts < ?" if bound_ts is not None else ""
+        min_row_clause = " AND m.id > ?" if min_row_id > 0 else ""
         recall_clause = (
             ""
             if include_recalled
@@ -976,7 +1024,10 @@ class HistoryQueryService:
                         AND r.message_id = m.message_id
                   )"""
         )
-        params: list[Any] = [gid, snapshot, key[0], key[0], key[1]]
+        params: list[Any] = [gid, snapshot]
+        if min_row_id > 0:
+            params.append(min_row_id)
+        params.extend([key[0], key[0], key[1]])
         if bound_ts is not None:
             params.append(bound_ts)
         try:
@@ -988,7 +1039,7 @@ class HistoryQueryService:
                 LEFT JOIN recalled_messages rj
                   ON rj.group_id = m.group_id AND rj.message_id = m.message_id
                 WHERE m.group_id = ?
-                  AND m.id <= ?
+                  AND m.id <= ?{min_row_clause}
                   AND {clause}{bound_clause}{recall_clause}
                 ORDER BY {order}
                 LIMIT ?
@@ -1004,11 +1055,13 @@ class HistoryQueryService:
 
     def _fetch_range(
         self, gid: str, snapshot: int, start_ts: float, end_ts: float, limit: int,
-        *, include_recalled: bool = True,
+        *, include_recalled: bool = True, min_row_id: int = 0,
     ) -> list[ArchivedMessage]:
         conn = self.archive.query_connection()
         if conn is None:
             return []
+        min_row_clause = " AND m.id > ?" if min_row_id > 0 else ""
+        min_row_params: list[Any] = [min_row_id] if min_row_id > 0 else []
         recall_clause = (
             ""
             if include_recalled
@@ -1027,11 +1080,12 @@ class HistoryQueryService:
                 FROM archive_messages m
                 LEFT JOIN recalled_messages rj
                   ON rj.group_id = m.group_id AND rj.message_id = m.message_id
-                WHERE m.group_id = ? AND m.ts >= ? AND m.ts < ? AND m.id <= ?{recall_clause}
+                WHERE m.group_id = ? AND m.ts >= ? AND m.ts < ?
+                  AND m.id <= ?{min_row_clause}{recall_clause}
                 ORDER BY m.ts ASC, m.id ASC
                 LIMIT ?
                 """,
-                (gid, start_ts, end_ts, snapshot, limit),
+                (gid, start_ts, end_ts, snapshot, *min_row_params, limit),
             ).fetchall()
             return [self._row_to_message(r) for r in rows]
         except sqlite3.Error as exc:
@@ -1053,6 +1107,7 @@ class HistoryQueryService:
         fragment_start: tuple[int, int, int] | None = None,
         window: tuple[float, float] | None = None,
         include_recalled: bool = True,
+        min_row_id: int = 0,
     ) -> ReadOutcome:
         """消息帽 + 字符帽装配（升序遍历）。
 
@@ -1115,6 +1170,7 @@ class HistoryQueryService:
                 "group_id": gid,
                 "direction": "older",
                 "snapshot_max_id": snapshot,
+                "min_row_id": max(0, int(min_row_id)),
                 "last_key": [boundary.ts, boundary.row_id],
                 "resume_row_id": None,
                 "char_offset": 0,
@@ -1145,6 +1201,7 @@ class HistoryQueryService:
                 "group_id": gid,
                 "direction": "newer",
                 "snapshot_max_id": snapshot,
+                "min_row_id": max(0, int(min_row_id)),
                 "last_key": [last.ts, last.row_id],
                 "resume_row_id": resume_row_id,
                 "char_offset": char_offset,

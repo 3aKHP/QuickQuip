@@ -41,6 +41,8 @@ from quickquip.profiles.permissions import (
     check_scope_write_permission,
     compute_editable_fields,
     compute_target_privilege_floor,
+    is_protected_non_human,
+    is_self_authored_evidence_required,
     ratchet_sticky_level,
     validate_lock_level,
 )
@@ -89,6 +91,7 @@ class ProfileService:
         bot_self_id_provider: Callable[[], str] | None = None,
         global_admins_provider: Callable[[], Collection[str]] | None = None,
         group_owner_provider: Callable[[str], Collection[str]] | None = None,
+        group_admin_provider: Callable[[str], Collection[str]] | None = None,
         sensitive_filter: SensitiveFilter | None = None,
     ) -> None:
         self.store = store
@@ -97,15 +100,21 @@ class ProfileService:
         self._bot_self_id_provider = bot_self_id_provider
         self._global_admins_provider = global_admins_provider
         self._group_owner_provider = group_owner_provider
+        self._group_admin_provider = group_admin_provider
         self._sensitive_filter = sensitive_filter
 
     # ── Privilege & Trust Helpers ────────────────────────────────────────────
 
     def _bot_self_id(self) -> str:
-        if self._bot_self_id_provider is None:
-            return ""
+        if self._bot_self_id_provider is not None:
+            try:
+                provided = str(self._bot_self_id_provider() or "").strip()
+                if provided:
+                    return provided
+            except Exception:
+                pass
         try:
-            return str(self._bot_self_id_provider() or "").strip()
+            return self.store.get_bot_self_id()
         except Exception:
             return ""
 
@@ -118,12 +127,48 @@ class ProfileService:
             return ()
 
     def _group_owner_qqs(self, scope_key: str) -> Collection[str]:
-        if scope_key == GLOBAL_SCOPE_KEY or self._group_owner_provider is None:
+        if scope_key == GLOBAL_SCOPE_KEY:
             return ()
+        if self._group_owner_provider is not None:
+            try:
+                provided = self._group_owner_provider(scope_key)
+                if provided:
+                    return provided
+            except Exception:
+                pass
         try:
-            return self._group_owner_provider(scope_key)
+            owners, _ = self.store.get_group_roles(scope_key)
+            return owners
         except Exception:
             return ()
+
+    def _group_admin_qqs(self, scope_key: str) -> Collection[str]:
+        if scope_key == GLOBAL_SCOPE_KEY:
+            return ()
+        if self._group_admin_provider is not None:
+            try:
+                provided = self._group_admin_provider(scope_key)
+                if provided:
+                    return provided
+            except Exception:
+                pass
+        try:
+            _, admins = self.store.get_group_roles(scope_key)
+            return admins
+        except Exception:
+            return ()
+
+    def is_target_protected_non_human(
+        self,
+        *,
+        account_kind: str,
+        qq_ids: Iterable[str],
+    ) -> bool:
+        return is_protected_non_human(
+            account_kind=account_kind,
+            target_qq_ids=qq_ids,
+            bot_self_id=self._bot_self_id(),
+        )
 
     def target_privilege_floor(
         self,
@@ -138,6 +183,7 @@ class ProfileService:
             bot_self_id=self._bot_self_id(),
             global_admin_qqs=self._global_admin_qqs(),
             group_owner_qqs=self._group_owner_qqs(scope_key),
+            group_admin_qqs=self._group_admin_qqs(scope_key),
         )
 
     def is_qq_trusted_for_group(
@@ -334,6 +380,10 @@ class ProfileService:
             qq_ids=member.qq_ids,
             scope_key=norm_scope,
         )
+        protected_non_human = self.is_target_protected_non_human(
+            account_kind=member.account_kind,
+            qq_ids=member.qq_ids,
+        )
         cfg = config or MemberProfilesConfig()
         return compute_editable_fields(
             actor,
@@ -341,6 +391,39 @@ class ProfileService:
             scope_key=norm_scope,
             target_floor=floor,
             self_bio_enabled=cfg.self_bio_enabled,
+            is_protected_non_human=protected_non_human,
+        )
+
+    def is_self_authored_required(
+        self,
+        scope_key: int | str,
+        member: EffectiveMember | str,
+        actor: ProfileActor,
+    ) -> bool:
+        """Return True when ``actor`` (``AUTO_DREAM``) needs self-authored evidence for target."""
+        norm_scope = normalize_scope_key(scope_key)
+        if isinstance(member, str):
+            resolved = self.get_member(norm_scope, member, include_hidden=True)
+            if resolved is None:
+                raise ProfileNotFoundError(f"成员档案不存在：{member}")
+            target = resolved
+        else:
+            target = member
+        floor = self.target_privilege_floor(
+            account_kind=target.account_kind,
+            qq_ids=target.qq_ids,
+            scope_key=norm_scope,
+        )
+        protected_non_human = self.is_target_protected_non_human(
+            account_kind=target.account_kind,
+            qq_ids=target.qq_ids,
+        )
+        return is_self_authored_evidence_required(
+            actor,
+            scope_key=norm_scope,
+            target_floor=floor,
+            is_protected_non_human=protected_non_human,
+            locked_level=target.locked_level,
         )
 
     # ── Group Flags ──────────────────────────────────────────────────────────
@@ -1192,6 +1275,7 @@ class ProfileService:
         assert_write_allowed: Callable[[], None] | None = None,
         assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
         check_sensitive: bool = True,
+        self_authored_evidence_verified: bool = False,
     ) -> MemberFactRecord:
         norm_scope = normalize_scope_key(scope_key)
         cfg = config or MemberProfilesConfig()
@@ -1270,6 +1354,10 @@ class ProfileService:
                 )
                 else 0
             )
+            protected_non_human = self.is_target_protected_non_human(
+                account_kind=eff.account_kind,
+                qq_ids=eff.qq_ids,
+            )
             check_field_permission(
                 actor,
                 scope_key=norm_scope,
@@ -1279,6 +1367,10 @@ class ProfileService:
                 field_sticky=fact_sticky,
                 is_target_self=is_self,
                 fact_owner_user_id=existing_fact.owner_user_id if existing_fact else "",
+                is_protected_non_human=protected_non_human,
+                fact_writer=existing_fact.writer if existing_fact else "",
+                fact_scope_key=existing_fact.scope_key if existing_fact else "",
+                self_authored_evidence_verified=self_authored_evidence_verified,
             )
 
             active_facts = [f for f in eff.facts if f.status == "active"]
@@ -1339,6 +1431,133 @@ class ProfileService:
             )
             ProfileStore.bump_scope_revision(conn, norm_scope, now)
             return fact_rec
+
+    def retire_auto_dream_fact(
+        self,
+        scope_key: int | str,
+        member_id: str,
+        fact_id: int,
+        *,
+        actor: ProfileActor,
+        expected_version: int,
+        status: Literal["superseded", "deleted"] = "superseded",
+        guarded_message_ids: Iterable[str] = (),
+        before_commit_check: Callable[[], None] | None = None,
+        assert_write_allowed: Callable[[], None] | None = None,
+        assert_target_allowed: Callable[[EffectiveMember], None] | None = None,
+    ) -> tuple[MemberFactRecord, MemberFactRecord]:
+        """Retire (``superseded`` or ``deleted``) a group-scoped ``auto_dream`` fact.
+
+        Returns ``(before_record, after_record)`` for Mutation Ledger snapshots.
+        """
+        norm_scope = normalize_scope_key(scope_key)
+        if actor.tier != ProfileStickyLevel.AUTO_DREAM:
+            raise ProfilePermissionError("retire_auto_dream_fact 仅允许 auto_dream 角色调用")
+        if status not in ("superseded", "deleted"):
+            raise ProfileValidationError(f"非法的退役状态：{status!r}（仅允许 superseded/deleted）")
+        if expected_version is None or int(expected_version) < 1:
+            raise ProfileValidationError("退役事实必须提供正整数 expected_version")
+        guard = self._build_recall_guard(
+            norm_scope, guarded_message_ids, before_commit_check, assert_write_allowed
+        )
+        now = time.time()
+        with self.store.write_tx(before_commit_check=guard) as conn:
+            eff_list = query_effective_members(
+                conn, norm_scope, member_id=member_id, include_hidden=True
+            )
+            if not eff_list:
+                raise ProfileNotFoundError(f"成员档案不存在：{member_id}")
+            eff = eff_list[0]
+            if assert_target_allowed is not None:
+                assert_target_allowed(eff)
+            existing = next((f for f in eff.facts if f.id == int(fact_id)), None)
+            if existing is None:
+                raw_fact = ProfileStore.get_fact_record_tx(conn, int(fact_id))
+                if raw_fact is None or raw_fact.member_id != member_id:
+                    raise ProfileNotFoundError(f"事实条目不存在：#{fact_id}")
+                if raw_fact.scope_key != norm_scope:
+                    raise ProfilePermissionError("auto_dream 仅允许操作本群自写的低粘滞事实")
+                if raw_fact.status != "active":
+                    raise ProfileConflictError(
+                        f"事实条目 #{fact_id} 当前状态为 {raw_fact.status}，无法退役",
+                        code="state_conflict",
+                        expected_version=int(expected_version),
+                        actual_version=raw_fact.version,
+                    )
+                existing = raw_fact
+            if existing.scope_key != norm_scope:
+                raise ProfilePermissionError("auto_dream 仅允许操作本群自写的低粘滞事实")
+            is_self = bool(actor.user_id and actor.user_id in eff.qq_ids)
+            floor = self.target_privilege_floor(
+                account_kind=eff.account_kind,
+                qq_ids=eff.qq_ids,
+                scope_key=norm_scope,
+            )
+            protected_non_human = self.is_target_protected_non_human(
+                account_kind=eff.account_kind,
+                qq_ids=eff.qq_ids,
+            )
+            check_field_permission(
+                actor,
+                scope_key=norm_scope,
+                field_name="fact_retire",
+                target_floor=floor,
+                locked_level=eff.locked_level,
+                field_sticky=existing.sticky_level,
+                is_target_self=is_self,
+                fact_owner_user_id=existing.owner_user_id,
+                is_protected_non_human=protected_non_human,
+                fact_writer=existing.writer,
+                fact_scope_key=existing.scope_key,
+            )
+            updated = ProfileStore.upsert_fact_tx(
+                conn,
+                member_id=member_id,
+                scope_key=norm_scope,
+                content=existing.content,
+                fact_id=existing.id,
+                expected_version=int(expected_version),
+                category=existing.category,
+                fact_key=existing.fact_key,
+                confidence=existing.confidence,
+                status=status,
+                sticky_level=ratchet_sticky_level(existing.sticky_level, actor.tier),
+                source_message_id=existing.source_message_id,
+                writer=actor.writer,
+                source_kind=actor.source_kind,
+                owner_user_id=existing.owner_user_id,
+                evidence_refs=existing.evidence_refs,
+                last_verified_at=existing.last_verified_at,
+                now=now,
+            )
+            ProfileStore.bump_scope_revision(conn, norm_scope, now)
+            return existing, updated
+
+    def revert_fact_mutation(
+        self,
+        scope_key: int | str,
+        fact_id: int,
+        *,
+        action: str,
+        expected_version: int,
+        before_snapshot: dict[str, Any] | None = None,
+        restored_evidence_refs: Sequence[str] | None = None,
+        restored_source_message_id: str | None = None,
+        before_commit_check: Callable[[], None] | None = None,
+    ) -> MemberFactRecord:
+        """Atomically revert a single ``member_facts`` mutation (design-spec §7)."""
+        norm_scope = normalize_scope_key(scope_key)
+        with self.store.write_tx(before_commit_check=before_commit_check) as conn:
+            return ProfileStore.revert_fact_mutation_tx(
+                conn,
+                fact_id=fact_id,
+                scope_key=norm_scope,
+                action=action,
+                expected_version=expected_version,
+                before_snapshot=before_snapshot,
+                restored_evidence_refs=restored_evidence_refs,
+                restored_source_message_id=restored_source_message_id,
+            )
 
     def delete_fact(
         self,

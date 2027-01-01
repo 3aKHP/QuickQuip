@@ -121,6 +121,7 @@ class _StoreBase:
                 )
             self._ensure_schema()
             self._ensure_agent_schema()
+            self._ensure_auto_dream_schema()
             from quickquip.common.record_storage import migrate
             with closing(self._connect()) as conn, conn:
                 migrate(conn, "memories")

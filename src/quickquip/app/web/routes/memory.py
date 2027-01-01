@@ -8,8 +8,10 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, model_validator
 from typing import Annotated, Literal
 
+from quickquip.app.web.action_queue import action_queue
 from quickquip.app.web.audit import audit_logger
-from quickquip.common.paths import LLM_DB_PATH
+from quickquip.chat.archive import read_group_head_readonly
+from quickquip.common.paths import CHAT_ARCHIVE_DB_PATH, LLM_DB_PATH
 from quickquip.llm.store import LLMStore, MemoryConflict
 from quickquip.llm.config_service import get_config_service
 from quickquip.llm.memory_content import DEFAULT_CAPACITY
@@ -20,6 +22,7 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 _DB = LLM_DB_PATH
+_CHAT_ARCHIVE_DB_PATH = CHAT_ARCHIVE_DB_PATH
 _LLM_STORE_LOCK = threading.Lock()
 _LLM_STORE_CACHE: dict[tuple[str, int, int], LLMStore] = {}
 
@@ -125,6 +128,7 @@ def create_memory(group_id: str, body: MemoryCreate, request: Request):
             source="manual",
             confidence=body.confidence,
             content_parts=parts,
+            clear_tombstone=(not group_id.startswith("private:")),
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -172,7 +176,7 @@ def delete_memory(group_id: str, mem_id: int, request: Request,
     _validate_group_id(group_id)
     store = _store()
     try:
-        store.delete_memory(group_id, mem_id, version=version)
+        store.delete_memory(group_id, mem_id, version=version, deleted_by="web")
     except MemoryConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -186,7 +190,19 @@ def delete_memory(group_id: str, mem_id: int, request: Request,
 def clear_memories(group_id: str, request: Request):
     _validate_group_id(group_id)
     store = _store()
-    count = store.clear_memories(group_id)
+    if not group_id.startswith("private:"):
+        archive_head = read_group_head_readonly(_CHAT_ARCHIVE_DB_PATH, group_id)
+        count = store.clear_memories(group_id, archive_head=archive_head)
+        try:
+            action_queue.enqueue("auto_dream_cancel_scope", {"group_id": group_id})
+        except Exception as exc:
+            logger.warning(
+                "auto_dream_cancel_scope enqueue failed for group %s: %s",
+                group_id,
+                exc,
+            )
+    else:
+        count = store.clear_memories(group_id)
     logger.warning("memory cleared: group=%s deleted=%d", group_id, count)
     audit_logger.log(
         request,

@@ -144,6 +144,14 @@ async def _execute_runtime_action(action: WebAdminAction) -> dict[str, Any]:
                             raise
         return {"deleted": bool(deleted)}
 
+    if action.action_type == "auto_dream_cancel_scope":
+        group_id = str(action.payload.get("group_id") or "").strip()
+        if not group_id.isdigit():
+            raise ValueError("group_id is required")
+        runner = getattr(svc, "subagent_runner", None)
+        cancelled = runner.cancel_for_scope(group_id) if runner is not None else 0
+        return {"ok": True, "group_id": group_id, "cancelled": int(cancelled or 0)}
+
     if action.action_type == "sticker_auto_tag":
         return await _execute_sticker_auto_tag(svc, action.payload)
 

@@ -121,7 +121,7 @@ class MemoryTools:
             origin=origin,
         ):
             raise ValueError("无权修改或删除该记忆条目")
-        if actor_role == ActorRole.MEMBER and writer != "model":
+        if actor_role == ActorRole.MEMBER and writer not in ("model", "auto_dream"):
             raise ValueError("普通成员仅可修改或删除自己经对话写入的记忆条目")
         return actor_role
 
@@ -157,6 +157,8 @@ class MemoryTools:
             if scan_and_log(text, channel="memory_write", scope=scope).blocked:
                 raise ValueError("记忆内容被敏感词规则拦截，未保存")
         values.update(content=content, title=title, description=description)
+        msg_id = str(context.message_id or "").strip()
+        msg_refs = [msg_id] if msg_id else []
         if "id" not in args:
             per_owner_cap = (
                 _MAX_MEMBER_MEMORIES_PER_GROUP
@@ -170,6 +172,8 @@ class MemoryTools:
                 source="model",
                 max_items=self.capacity(),
                 max_items_per_owner=per_owner_cap,
+                evidence_refs=msg_refs,
+                clear_tombstone=False,
             )
             item = {"id": memory_id, "version": 1}
         else:
@@ -190,7 +194,12 @@ class MemoryTools:
             provenance["owner_user_id"] = str(current.get("owner_user_id") or actor_user_id)
             provenance["origin_group_id"] = str(current.get("origin_group_id") or context.group_id)
             item = self.store.update_memory(
-                scope, args["id"], version=args["version"], provenance=provenance, **values
+                scope,
+                args["id"],
+                version=args["version"],
+                provenance=provenance,
+                evidence_refs=msg_refs or None,
+                **values,
             )
         # 回执只包含提交结果，展示字段通过 read_memory 按需读取。
         return json.dumps({"saved": True, "id": item["id"], "version": item["version"]})
@@ -201,7 +210,9 @@ class MemoryTools:
         scope = self.scope(context, "delete_memory")
         current = self.store.read_memory(scope, args["id"])
         self._check_group_mutation_allowed(current, context)
-        count = self.store.delete_memory(scope, args["id"], version=args["version"])
+        count = self.store.delete_memory(
+            scope, args["id"], version=args["version"], deleted_by="model"
+        )
         return json.dumps({"deleted": count})
 
 

@@ -82,5 +82,16 @@ def register_recall_handlers(on_notice):
                     scope_key,
                     message_id,
                 )
+            if getattr(svc, "store", None) is not None:
+                try:
+                    await asyncio.to_thread(
+                        svc.store.recall_memories_by_message_id, scope_key, message_id
+                    )
+                except Exception:
+                    logger.exception(
+                        "store.recall_memories_by_message_id failed scope=%s message_id=%s",
+                        scope_key,
+                        message_id,
+                    )
 
     return recall_matcher
