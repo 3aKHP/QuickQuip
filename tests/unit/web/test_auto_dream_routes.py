@@ -437,3 +437,27 @@ def test_tombstones_list_single_delete_and_sudo_clear_preserves_watermark(tmp_pa
     assert store.count_active_tombstones("10001", now=time.time()) == 0
     assert store.get_auto_dream_state("10001")["cleared_before_archive_id"] == 77
     assert audit_calls[-1]["action"] == "clear"
+
+
+def test_profile_service_none_fails_closed_for_groups_and_trigger(tmp_path, monkeypatch):
+    """Regression: when member_profiles.db is absent (profile_service=None), fail closed."""
+    client, cfg, _q, _audit, llm_db, _archive_db, _profiles_db, _psvc = _build_client(
+        tmp_path, monkeypatch, create_dbs=False
+    )
+    cfg.runtime.memory_enabled = False
+    cfg.member_profiles.enabled = True
+    cfg.member_profiles.archivist_write_enabled = True
+
+    store = LLMStore(llm_db)
+    store.set_auto_dream_group_flag("10001", True)
+
+    resp_groups = client.get("/ops/api/auto-dream/groups")
+    assert resp_groups.status_code == 200
+    g1 = next(g for g in resp_groups.json()["groups"] if g["group_id"] == "10001")
+    assert g1["can_write_memory"] is False
+    assert g1["can_write_profiles"] is False
+
+    resp_trigger = client.post("/ops/api/auto-dream/10001/trigger", json={"dry_run": True})
+    assert resp_trigger.status_code == 409
+    assert resp_trigger.json()["status"] == "disabled"
+

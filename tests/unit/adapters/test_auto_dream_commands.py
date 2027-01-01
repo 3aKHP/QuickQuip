@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from quickquip.adapters.nonebot import web_admin_actions
+from quickquip.adapters.nonebot.command_parts import auto_dream as auto_dream_cmd_mod
 from quickquip.adapters.nonebot.command_parts import llm as llm_cmd_mod
 from quickquip.app.web.action_queue import WebAdminAction, WebAdminActionQueue
 from quickquip.chat.archive import ChatArchive
@@ -281,7 +282,7 @@ async def test_dream_run_global_admin_only_and_sends_brief_receipt(tmp_path, mon
             side_effect=lambda **kw: sent_receipts.append((kw["group_id"], kw["message"]))
         )
     )
-    monkeypatch.setattr(llm_cmd_mod, "_get_bot", lambda: fake_bot)
+    monkeypatch.setattr(auto_dream_cmd_mod, "_get_bot", lambda: fake_bot)
 
     async def _fake_background():
         await done_event.wait()
@@ -328,7 +329,7 @@ async def test_dream_run_global_admin_only_and_sends_brief_receipt(tmp_path, mon
 
     # Complete background run and flush receipt task
     done_event.set()
-    await asyncio.gather(*list(llm_cmd_mod._DREAM_RECEIPT_TASKS))
+    await asyncio.gather(*list(auto_dream_cmd_mod._DREAM_RECEIPT_TASKS))
     assert len(sent_receipts) == 1
     gid, receipt = sent_receipts[0]
     assert gid == 10001

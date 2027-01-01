@@ -52,6 +52,31 @@ class ResolvedEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class AutoDreamGroupStatusSnapshot:
+    """Read-only status projection for a single numeric group (zero DB writes)."""
+
+    group_id: str
+    effective_enabled: bool
+    explicit_flag: bool | None
+    can_write_memory: bool
+    can_write_profiles: bool
+    last_archive_id: int = 0
+    cleared_before_archive_id: int = 0
+    archive_max_row_id: int = 0
+    archive_uuid_drifted: bool = False
+    last_run_at: float = 0.0
+    last_run_id: str = ""
+    last_status: str = ""
+    latest_run: dict[str, Any] | None = None
+    daily_runs: int = 0
+    max_group_runs_per_day: int = 2
+    global_daily_runs: int = 0
+    max_global_runs_per_day: int = 10
+    pending_new_messages: int | None = None
+    min_new_messages_threshold: int = 25
+
+
+@dataclass(frozen=True, slots=True)
 class AutoDreamGroupState:
     """Typed projection of an ``auto_dream_state`` row."""
 

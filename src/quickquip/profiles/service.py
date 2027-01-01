@@ -118,6 +118,10 @@ class ProfileService:
         except Exception:
             return ""
 
+    def bot_self_id(self) -> str:
+        """Public accessor for the cached Bot self QQ ID."""
+        return self._bot_self_id()
+
     def _global_admin_qqs(self) -> Collection[str]:
         if self._global_admins_provider is not None:
             return self._global_admins_provider()

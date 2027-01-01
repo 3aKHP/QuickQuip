@@ -270,7 +270,7 @@ const AUTO_DREAM_BUDGET_FIELDS: Array<{ field: string; placeholder: string; meta
   { field: 'max_total_tokens', placeholder: '默认 96000 token', meta: { type: 'integer', nullable: true, minimum: 2048, maximum: 2000000 } },
 ]
 
-const DEFAULT_ARCHIVIST_ROLE: JsonObject = {
+const DEFAULT_EMPTY_ROLE_CONFIG: JsonObject = {
   enabled: true,
   provider_id: '',
   model: '',
@@ -302,26 +302,26 @@ const rolesMap = computed<JsonObject>(() =>
 
 const archivistRole = computed<JsonObject>(() => {
   const raw = rolesMap.value.archivist
-  return isObject(raw) ? { ...DEFAULT_ARCHIVIST_ROLE, ...raw } : { ...DEFAULT_ARCHIVIST_ROLE }
+  return isObject(raw) ? { ...DEFAULT_EMPTY_ROLE_CONFIG, ...raw } : { ...DEFAULT_EMPTY_ROLE_CONFIG }
 })
 
 const hasArchivistOverrides = computed(() => {
   const raw = rolesMap.value.archivist
   if (!isObject(raw)) return false
-  return Object.entries(DEFAULT_ARCHIVIST_ROLE).some(
+  return Object.entries(DEFAULT_EMPTY_ROLE_CONFIG).some(
     ([key, def]) => raw[key] !== undefined && raw[key] !== def,
   )
 })
 
 const autoDreamRole = computed<JsonObject>(() => {
   const raw = rolesMap.value.auto_dream
-  return isObject(raw) ? { ...DEFAULT_ARCHIVIST_ROLE, ...raw } : { ...DEFAULT_ARCHIVIST_ROLE }
+  return isObject(raw) ? { ...DEFAULT_EMPTY_ROLE_CONFIG, ...raw } : { ...DEFAULT_EMPTY_ROLE_CONFIG }
 })
 
 const hasAutoDreamOverrides = computed(() => {
   const raw = rolesMap.value.auto_dream
   if (!isObject(raw)) return false
-  return Object.entries(DEFAULT_ARCHIVIST_ROLE).some(
+  return Object.entries(DEFAULT_EMPTY_ROLE_CONFIG).some(
     ([key, def]) => raw[key] !== undefined && raw[key] !== def,
   )
 })

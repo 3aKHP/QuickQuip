@@ -5,6 +5,7 @@ import AutoDreamView from '@/views/AutoDreamView.vue'
 import GroupSettingsView from '@/views/GroupSettingsView.vue'
 import AutoDreamConfigPanel from '@/components/llm-config/AutoDreamConfigPanel.vue'
 import SubAgentsConfigPanel from '@/components/llm-config/SubAgentsConfigPanel.vue'
+import { useAutoDreamPolling } from '@/composables/useAutoDreamPolling'
 import { provideLlmConfigStore, type LlmConfigStore } from '@/composables/useLlmConfigStore'
 import type { JsonObject } from '@/lib/llmConfig'
 
@@ -202,7 +203,7 @@ describe('AutoDream UI & Config Panels', () => {
           action: {
             id: 'act_999',
             action_type: 'auto_dream_now',
-            status: 'completed',
+            status: 'succeeded',
             result: {
               ok: true,
               run_id: 'dr_0123456789abcdef01234567',
@@ -304,6 +305,123 @@ describe('AutoDream UI & Config Panels', () => {
 
     expect(wrapper.text()).toContain('当前群暂无未过期遗忘墓碑')
     wrapper.unmount()
+  })
+
+  it('useAutoDreamPolling handles succeeded busy rejection, concurrent multi-group timers, and unmount cancellation', async () => {
+    vi.useFakeTimers()
+    try {
+      const actionAttempts: Record<string, number> = { act_1: 0, act_2: 0 }
+      const finishedRuns: string[] = []
+      const notifications: Array<{ msg: string; kind: 'info' | 'error' }> = []
+
+      fetchMock.mockImplementation(async (url: string) => {
+        const u = String(url)
+        if (u.endsWith('/api/llm-runtime/actions/act_busy')) {
+          return jsonResponse({
+            action: {
+              id: 'act_busy',
+              action_type: 'auto_dream_now',
+              status: 'succeeded',
+              result: { ok: false, status: 'busy', error: '本群已有进行中的整理任务' },
+            },
+          })
+        }
+        if (u.endsWith('/api/llm-runtime/actions/act_1')) {
+          actionAttempts.act_1 += 1
+          if (actionAttempts.act_1 === 1) {
+            return jsonResponse({
+              action: { id: 'act_1', action_type: 'auto_dream_now', status: 'queued', result: null },
+            })
+          }
+          return jsonResponse({
+            action: {
+              id: 'act_1',
+              action_type: 'auto_dream_now',
+              status: 'succeeded',
+              result: { ok: true, run_id: 'dr_group1', status: 'started', dry_run: true },
+            },
+          })
+        }
+        if (u.endsWith('/api/llm-runtime/actions/act_2')) {
+          actionAttempts.act_2 += 1
+          if (actionAttempts.act_2 === 1) {
+            return jsonResponse({
+              action: { id: 'act_2', action_type: 'auto_dream_now', status: 'running', result: null },
+            })
+          }
+          return jsonResponse({
+            action: {
+              id: 'act_2',
+              action_type: 'auto_dream_now',
+              status: 'succeeded',
+              result: { ok: true, run_id: 'dr_group2', status: 'started', dry_run: false },
+            },
+          })
+        }
+        if (u.endsWith('/api/auto-dream/runs/dr_group1')) {
+          return jsonResponse({
+            ...sampleRunDetailEnvelope(),
+            run: { ...sampleRunDetailEnvelope().run, id: 'dr_group1', group_id: '10001', status: 'completed' },
+          })
+        }
+        if (u.endsWith('/api/auto-dream/runs/dr_group2')) {
+          return jsonResponse({
+            ...sampleRunDetailEnvelope(),
+            run: { ...sampleRunDetailEnvelope().run, id: 'dr_group2', group_id: '10002', status: 'completed' },
+          })
+        }
+        if (u.endsWith('/api/llm-runtime/actions/act_forever')) {
+          return jsonResponse({
+            action: { id: 'act_forever', action_type: 'auto_dream_now', status: 'queued', result: null },
+          })
+        }
+        return jsonResponse({}, 404)
+      })
+
+      let poller!: ReturnType<typeof useAutoDreamPolling>
+      const Host = defineComponent({
+        setup() {
+          poller = useAutoDreamPolling(
+            {
+              onGroupsRefresh: async () => {},
+              onRunFinished: detail => {
+                finishedRuns.push(detail.run.id)
+              },
+              onNotify: (msg, kind) => {
+                notifications.push({ msg, kind })
+              },
+            },
+            { actionPollMs: 50, runPollMs: 50, maxActionAttempts: 5, maxRunAttempts: 5 },
+          )
+          return () => h('div', poller.activePollNotice.value)
+        },
+      })
+
+      const wrapper = mount(Host)
+
+      // 1. Succeeded action with ok=false surfaces busy error cleanly
+      await poller.pollActionAndRun('act_busy', '10009', true)
+      expect(notifications).toContainEqual({ msg: '本群已有进行中的整理任务', kind: 'error' })
+
+      // 2. Concurrent multi-group polling tracks both groups independently
+      const p1 = poller.pollActionAndRun('act_1', '10001', true)
+      const p2 = poller.pollActionAndRun('act_2', '10002', false)
+      await Promise.resolve()
+      await vi.advanceTimersByTimeAsync(120)
+      await Promise.all([p1, p2])
+      expect(finishedRuns.sort()).toEqual(['dr_group1', 'dr_group2'])
+      expect(poller.activeGroupCount.value).toBe(0)
+
+      // 3. Unmount cancels pending timers so no further fetch calls occur
+      void poller.pollActionAndRun('act_forever', '10003', true)
+      await Promise.resolve()
+      const callsBeforeUnmount = fetchMock.mock.calls.length
+      wrapper.unmount()
+      await vi.advanceTimersByTimeAsync(500)
+      expect(fetchMock.mock.calls.length).toBe(callsBeforeUnmount)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('AutoDreamConfigPanel renders all 12 fields, warns on min_new_messages > max_scan_messages, and resets defaults', async () => {

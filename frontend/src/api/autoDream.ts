@@ -1,4 +1,7 @@
 import { request } from './index'
+import type { RuntimeActionStatus } from './llmRuntime'
+
+export type { RuntimeActionStatus }
 
 export type AutoDreamRunStatus =
   | 'running'
@@ -146,7 +149,7 @@ export interface TriggerAutoDreamResponse {
 export interface RuntimeActionRecord {
   id: string
   action_type: string
-  status: 'pending' | 'running' | 'completed' | 'failed' | string
+  status: RuntimeActionStatus | string
   result?: Record<string, unknown> | null
   error?: string
   created_at?: string

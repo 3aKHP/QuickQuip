@@ -54,6 +54,30 @@ def is_valid_group_scope(group_id: int | str) -> bool:
     return bool(gid) and gid.isascii() and gid.isdigit()
 
 
+def resolve_auto_dream_write_domains(
+    cfg: LLMConfig,
+    group_id: int | str,
+    *,
+    memory_enabled: bool,
+    profile_service: ProfileService | None,
+) -> tuple[bool, bool]:
+    """Single source of truth for auto-dream dual-domain write gating.
+
+    Fail-closed: when ``profile_service`` is ``None`` or ``group_id`` is not a
+    numeric group scope, ``can_write_profiles`` is always ``False``.
+    """
+    if not is_valid_group_scope(group_id):
+        return False, False
+    gid = str(group_id).strip()
+    can_memory = bool(memory_enabled)
+    if profile_service is None:
+        can_profiles = False
+    else:
+        flags = profile_service.resolve_effective_flags(gid, cfg.member_profiles)
+        can_profiles = bool(flags.enabled and flags.archivist_write_enabled)
+    return can_memory, can_profiles
+
+
 def generate_run_id() -> str:
     return f"dr_{secrets.token_hex(12)}"
 
@@ -164,22 +188,21 @@ class AutoDreamService:
         gid = str(group_id).strip()
         cfg = self.config
         if self._get_memory_enabled is not None:
-            can_memory = bool(self._get_memory_enabled(gid))
+            memory_enabled = bool(self._get_memory_enabled(gid))
         else:
-            can_memory = bool(cfg.runtime.memory_enabled)
-        psvc = self.profile_service
-        if psvc is None:
-            can_profiles = False
-        else:
-            flags = psvc.resolve_effective_flags(gid, cfg.member_profiles)
-            can_profiles = bool(flags.enabled and flags.archivist_write_enabled)
-        return can_memory, can_profiles
+            memory_enabled = bool(cfg.runtime.memory_enabled)
+        return resolve_auto_dream_write_domains(
+            cfg,
+            gid,
+            memory_enabled=memory_enabled,
+            profile_service=self.profile_service,
+        )
 
     def get_bot_self_id(self) -> str:
         psvc = self.profile_service
         if psvc is not None:
             try:
-                return psvc._bot_self_id()
+                return psvc.bot_self_id()
             except Exception:
                 pass
         return ""
@@ -716,4 +739,5 @@ __all__ = [
     "beijing_date_str",
     "generate_run_id",
     "is_valid_group_scope",
+    "resolve_auto_dream_write_domains",
 ]

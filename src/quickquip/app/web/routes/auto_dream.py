@@ -31,6 +31,7 @@ from quickquip.llm.auto_dream.config import AUTO_DREAM_RANGES, AUTO_DREAM_ROLE_I
 from quickquip.llm.auto_dream.context_builder import beijing_date_str
 from quickquip.llm.auto_dream.models import RevertError
 from quickquip.llm.auto_dream.revert import revert_run
+from quickquip.llm.auto_dream.service import resolve_auto_dream_write_domains
 from quickquip.llm.config_document import compile_published_document
 from quickquip.llm.config_service import get_config_service
 from quickquip.llm.store import LLMStore
@@ -248,18 +249,15 @@ def _resolve_write_domains_for_group(
     profile_service: ProfileService | None = None,
 ) -> tuple[bool, bool]:
     if scope_row is not None and scope_row["memory_enabled"] is not None:
-        can_memory = bool(scope_row["memory_enabled"])
+        memory_enabled = bool(scope_row["memory_enabled"])
     else:
-        can_memory = bool(cfg.runtime.memory_enabled)
-
-    if profile_service is not None:
-        flags = profile_service.resolve_effective_flags(group_id, cfg.member_profiles)
-        can_profiles = bool(flags.enabled and flags.archivist_write_enabled)
-    else:
-        can_profiles = bool(
-            cfg.member_profiles.enabled and cfg.member_profiles.archivist_write_enabled
-        )
-    return can_memory, can_profiles
+        memory_enabled = bool(cfg.runtime.memory_enabled)
+    return resolve_auto_dream_write_domains(
+        cfg,
+        group_id,
+        memory_enabled=memory_enabled,
+        profile_service=profile_service,
+    )
 
 
 class TriggerAutoDreamBody(BaseModel):

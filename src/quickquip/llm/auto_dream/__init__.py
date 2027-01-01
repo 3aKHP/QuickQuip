@@ -19,6 +19,7 @@ from quickquip.llm.auto_dream.config import (
 )
 from quickquip.llm.auto_dream.models import (
     AutoDreamGroupState,
+    AutoDreamGroupStatusSnapshot,
     AutoDreamMutation,
     AutoDreamRun,
     EvidenceResolutionError,
@@ -61,7 +62,9 @@ if TYPE_CHECKING:
         beijing_date_str,
         generate_run_id,
         is_valid_group_scope,
+        resolve_auto_dream_write_domains,
     )
+    from quickquip.llm.auto_dream.status import build_auto_dream_group_status
     from quickquip.llm.auto_dream.tombstone import (
         format_tombstones_for_prompt,
         normalize_tombstone_text,
@@ -118,6 +121,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AutoDreamService": ("quickquip.llm.auto_dream.service", "AutoDreamService"),
     "assert_auto_dream_fence": ("quickquip.llm.auto_dream.fence", "assert_auto_dream_fence"),
     "beijing_date_str": ("quickquip.llm.auto_dream.service", "beijing_date_str"),
+    "build_auto_dream_group_status": (
+        "quickquip.llm.auto_dream.status",
+        "build_auto_dream_group_status",
+    ),
+    "resolve_auto_dream_write_domains": (
+        "quickquip.llm.auto_dream.service",
+        "resolve_auto_dream_write_domains",
+    ),
     "check_auto_dream_fence": ("quickquip.llm.auto_dream.fence", "check_auto_dream_fence"),
     "generate_run_id": ("quickquip.llm.auto_dream.service", "generate_run_id"),
     "is_valid_group_scope": ("quickquip.llm.auto_dream.service", "is_valid_group_scope"),
@@ -154,6 +165,7 @@ __all__ = [
     "AutoDreamConfig",
     "AutoDreamFence",
     "AutoDreamGroupState",
+    "AutoDreamGroupStatusSnapshot",
     "AutoDreamMemoryToolset",
     "AutoDreamMemoryToolsetDeps",
     "AutoDreamMutation",
@@ -178,6 +190,7 @@ __all__ = [
     "RevertReport",
     "assert_auto_dream_fence",
     "beijing_date_str",
+    "build_auto_dream_group_status",
     "build_auto_dream_system_prompt",
     "build_auto_dream_user_prompt",
     "check_auto_dream_fence",
@@ -187,6 +200,7 @@ __all__ = [
     "is_memory_auto_dream_mutable",
     "is_valid_group_scope",
     "normalize_tombstone_text",
+    "resolve_auto_dream_write_domains",
     "revert_run",
     "single_line_truncate",
     "tombstone_sha256",
