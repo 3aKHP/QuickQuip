@@ -127,6 +127,7 @@ def restore_runtime_defaults(document: dict) -> None:
     settings.setdefault("stickers", asdict(c.StickersConfig()))
     settings.setdefault("subagents", asdict(c.SubAgentsConfig()))
     settings.setdefault("member_profiles", asdict(c.MemberProfilesConfig()))
+    settings.setdefault("auto_dream", asdict(c.AutoDreamConfig()))
     settings.setdefault("capability_packs", asdict(c.CapabilityPacksConfig()))
 
 

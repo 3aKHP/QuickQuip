@@ -1,0 +1,318 @@
+"""Unit tests for Format-3 settings.auto_dream configuration, qqconf, OpenAPI & schemas."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import asdict
+import json
+from pathlib import Path
+import time
+
+import pytest
+
+from quickquip.chat.archive import ChatArchive
+from quickquip.chat.history_query import HistoryQueryService
+from quickquip.config_workspace.layout import workspace_files
+from quickquip.config_workspace.service import Workspace
+from quickquip.llm.auto_dream import (
+    AUTO_DREAM_RANGES,
+    AutoDreamConfig,
+    AutoDreamRunLedger,
+    AutoDreamToolset,
+    AutoDreamToolsetDeps,
+    EvidenceResolver,
+    parse_auto_dream,
+)
+from quickquip.llm.config import LLMConfig
+from quickquip.llm.config_document import (
+    ConfigError,
+    compile_document,
+    empty_document,
+    validate_document,
+)
+from quickquip.llm.config_fields import SETTINGS, field_registry
+from quickquip.llm.config_preflight import validate_runtime_configuration
+from quickquip.llm.config_service import ConfigService
+from quickquip.llm.config_store import (
+    DOCUMENT_ONLY_SETTINGS,
+    SCHEMA_VERSION,
+    declared_schema,
+    dumps,
+    expected_schema_objects,
+    projection_consistent,
+)
+from quickquip.llm.config_validation import validation_report
+from quickquip.llm.provider.base import sanitize_gemini_schema
+from quickquip.llm.store import LLMStore
+from quickquip.profiles.service import ProfileService
+from quickquip.profiles.store import ProfileStore
+
+
+def _doc_with_provider():
+    doc = empty_document()
+    doc["providers"] = [
+        {
+            "id": "p1",
+            "protocol": "openai",
+            "base_url": "https://api1.example.test/v1",
+            "api_key_env": "P1_KEY",
+            "default_model": "m1",
+            "models": [{"model": "m1"}, {"model": "m1-disabled", "enabled": False}],
+        },
+        {
+            "id": "p2",
+            "protocol": "openai",
+            "base_url": "https://api2.example.test/v1",
+            "api_key_env": "P2_KEY",
+            "default_model": "m2",
+            "models": [{"model": "m2"}],
+        },
+    ]
+    return doc
+
+
+def test_auto_dream_zero_schema_projection_and_field_registry(monkeypatch):
+    assert SCHEMA_VERSION == 4
+    assert DOCUMENT_ONLY_SETTINGS["auto_dream"] == asdict(AutoDreamConfig()).keys()
+    assert len(DOCUMENT_ONLY_SETTINGS["auto_dream"]) == 12
+
+    current_schema = declared_schema()
+    current_objects = expected_schema_objects()
+    expected_schema_objects.cache_clear()
+    try:
+        with monkeypatch.context() as patch:
+            patch.delitem(SETTINGS, "auto_dream")
+            assert declared_schema() == current_schema
+            assert expected_schema_objects() == current_objects
+    finally:
+        expected_schema_objects.cache_clear()
+
+    registry = field_registry()
+    ad_fields = registry["settings"]["auto_dream"]
+    assert set(ad_fields.keys()) == asdict(AutoDreamConfig()).keys()
+    for field_name, (low, high) in AUTO_DREAM_RANGES.items():
+        assert ad_fields[field_name]["minimum"] == low
+        assert ad_fields[field_name]["maximum"] == high
+
+
+def test_parse_auto_dream_defaults_types_and_ranges():
+    default_cfg = parse_auto_dream({})
+    assert default_cfg == AutoDreamConfig()
+    assert default_cfg.enabled is False
+    assert default_cfg.tick_interval_minutes == 15
+    assert default_cfg.min_new_messages == 25
+    assert default_cfg.idle_minutes == 20
+    assert default_cfg.min_interval_hours == 12
+    assert default_cfg.max_scan_messages == 300
+    assert default_cfg.max_group_runs_per_day == 2
+    assert default_cfg.max_global_runs_per_day == 10
+    assert default_cfg.idle_consolidation_enabled is False
+    assert default_cfg.tombstone_ttl_days == 90
+    assert default_cfg.tombstone_prompt_limit == 50
+    assert default_cfg.run_retention_days == 90
+
+    with pytest.raises(ConfigError) as exc_non_dict:
+        parse_auto_dream(["bad"])
+    assert exc_non_dict.value.field_path == "settings.auto_dream"
+
+    with pytest.raises(ConfigError) as exc_unknown:
+        parse_auto_dream({"unknown_field": 1})
+    assert exc_unknown.value.field_path == "settings.auto_dream.unknown_field"
+
+    with pytest.raises(ConfigError) as exc_bool_as_int:
+        parse_auto_dream({"tick_interval_minutes": True})
+    assert exc_bool_as_int.value.field_path == "settings.auto_dream.tick_interval_minutes"
+
+    with pytest.raises(ConfigError) as exc_int_as_bool:
+        parse_auto_dream({"enabled": 1})
+    assert exc_int_as_bool.value.field_path == "settings.auto_dream.enabled"
+
+    for field_name, (low, high) in AUTO_DREAM_RANGES.items():
+        assert getattr(parse_auto_dream({field_name: low}), field_name) == low
+        assert getattr(parse_auto_dream({field_name: high}), field_name) == high
+        with pytest.raises(ConfigError) as exc_low:
+            parse_auto_dream({field_name: low - 1})
+        assert exc_low.value.field_path == f"settings.auto_dream.{field_name}"
+        with pytest.raises(ConfigError) as exc_high:
+            parse_auto_dream({field_name: high + 1})
+        assert exc_high.value.field_path == f"settings.auto_dream.{field_name}"
+
+
+def test_validate_compile_warnings_reschedule_and_preflight(tmp_path):
+    base = validate_document(_doc_with_provider())
+    updated = deepcopy(base)
+    updated["settings"]["auto_dream"].update({
+        "enabled": True,
+        "tick_interval_minutes": 30,
+        "min_new_messages": 100,
+        "max_scan_messages": 50,
+    })
+    updated["settings"]["subagents"]["roles"]["auto_dream"] = {
+        "enabled": True,
+        "provider_id": "p2",
+        "model": "m2",
+    }
+
+    report = validation_report(updated, before=base)
+    assert report["valid"] is True
+    assert "auto_dream" in report["components"]["reschedule"]
+    assert any(w["code"] == "auto_dream_threshold_clamped" for w in report["warnings"])
+
+    compiled = compile_document(updated, tmp_path)
+    assert isinstance(compiled, LLMConfig)
+    assert compiled.auto_dream.enabled is True
+    assert compiled.auto_dream.tick_interval_minutes == 30
+
+    # Preflight checks roles.auto_dream env key and disabled model
+    with pytest.raises(ConfigError) as exc_env:
+        validate_runtime_configuration(compiled, updated, environment={"P1_KEY": "ok"})
+    assert exc_env.value.code == "missing_environment"
+    assert "P2_KEY" in exc_env.value.details["variables"]
+
+    validate_runtime_configuration(
+        compiled, updated, environment={"P1_KEY": "ok", "P2_KEY": "ok"}
+    )
+
+    bad_role = deepcopy(updated)
+    bad_role["settings"]["subagents"]["roles"]["auto_dream"] = {
+        "enabled": True,
+        "provider_id": "p1",
+        "model": "m1-disabled",
+    }
+    compiled_bad = compile_document(bad_role, tmp_path)
+    with pytest.raises(ConfigError) as exc_disabled:
+        validate_runtime_configuration(
+            compiled_bad, bad_role, environment={"P1_KEY": "ok", "P2_KEY": "ok"}
+        )
+    assert exc_disabled.value.code == "disabled_model"
+    assert exc_disabled.value.field_path == "settings.subagents.roles.auto_dream"
+
+
+def test_openapi_includes_auto_dream_and_matches_artifact():
+    from quickquip.app.web.llm_configuration_schema import configuration_openapi
+
+    artifact = Path(__file__).resolve().parents[3] / "docs/dev/llm-configuration.openapi.json"
+    expected = json.loads(artifact.read_text(encoding="utf-8"))
+    generated = json.loads(json.dumps(configuration_openapi()))
+    assert generated == expected
+
+    ad_schema = generated["components"]["schemas"]["ConfigDocument"]["properties"]["settings"][
+        "properties"
+    ]["auto_dream"]
+    assert ad_schema["additionalProperties"] is False
+    assert set(ad_schema["properties"].keys()) == asdict(AutoDreamConfig()).keys()
+    assert ad_schema["properties"]["tick_interval_minutes"] == {
+        "type": "integer",
+        "minimum": 5,
+        "maximum": 1440,
+    }
+
+
+def test_legacy_config_db_without_auto_dream_causes_zero_qqconf_pseudo_dirty(tmp_path):
+    root = tmp_path / "project"
+    (root / "config/personas").mkdir(parents=True)
+    (root / "config/personas/default.toml").write_text(
+        'id = "default"\ndisplay_name = "Default"\nsystem_prompt = "hi"\n',
+        encoding="utf-8",
+    )
+    (root / ".env").write_text(
+        "QUICKQUIP_DEPLOY_LOCATION=cloud\nQUICKQUIP_DEPLOY_RUNTIME=source\nP1_KEY=synthetic\n",
+        encoding="utf-8",
+    )
+
+    service = ConfigService(root / "config/managed/config.db", config_dir=root / "config")
+    prior = validate_document(_doc_with_provider())
+    prior["providers"] = prior["providers"][:1]
+    prior["settings"].pop("auto_dream")
+    service.store.create(prior)
+    service.execution.create(1, dumps(prior), time.time())
+
+    initialized = service.initialize()
+    assert "auto_dream" not in initialized["document"]["settings"]
+    with service.store.connect() as conn:
+        projection_consistent(conn)
+
+    compiled = compile_document(service.read("published")["document"], root / "config")
+    assert compiled.auto_dream == AutoDreamConfig()
+
+    ws_dir = tmp_path / "ws"
+    ws = Workspace(ws_dir, root)
+    ws.unpack()
+    refresh_1 = ws.refresh()
+    assert refresh_1["conflicts"] == []
+    assert refresh_1["workspace_changes"] == []
+    assert refresh_1["source_changes"] == []
+    assert ws.pack()["phase"] == "unchanged"
+
+    # Older workspace state lacking settings.auto_dream also remains clean
+    state = ws.storage.state()
+    old_state = deepcopy(state)
+    for key in ("base", "packed"):
+        if key in old_state:
+            old_state[key]["document"]["settings"].pop("auto_dream", None)
+    ws.storage.save(
+        workspace_files(state["base"]),
+        workspace_files(old_state["base"]),
+        old_state,
+    )
+    refresh_2 = ws.refresh()
+    assert refresh_2["conflicts"] == []
+    assert refresh_2["workspace_changes"] == []
+    assert refresh_2["source_changes"] == []
+
+
+def test_auto_dream_tool_schemas_are_strictly_flat_and_gemini_compatible(tmp_path):
+    store = LLMStore(tmp_path / "llm.db")
+    archive = ChatArchive(tmp_path / "chat_archive.db")
+    hq = HistoryQueryService(archive)
+    p_service = ProfileService(ProfileStore(tmp_path / "member_profiles.db"))
+    ledger = AutoDreamRunLedger(run_id="dr_schema_test", group_id="10001", store=store)
+    resolver = EvidenceResolver(
+        group_id="10001",
+        chat_archive=archive,
+        history_query=hq,
+        initial_archive_uuid=archive.archive_uuid,
+    )
+    toolset = AutoDreamToolset(
+        AutoDreamToolsetDeps(
+            group_id="10001",
+            store=store,
+            chat_archive=archive,
+            history_query=hq,
+            evidence_resolver=resolver,
+            ledger=ledger,
+            initial_archive_uuid=archive.archive_uuid,
+            initial_cleared_before_archive_id=0,
+            can_write_memory=True,
+            can_write_profiles=True,
+            profile_service=p_service,
+        )
+    )
+
+    def _assert_flat(node):
+        if isinstance(node, dict):
+            for forbidden in ("oneOf", "anyOf", "allOf", "additionalProperties"):
+                assert forbidden not in node
+            for val in node.values():
+                _assert_flat(val)
+        elif isinstance(node, list):
+            for item in node:
+                _assert_flat(item)
+
+    specs = [spec for spec, _ in toolset.build_tool_specs()]
+    assert {s.name for s in specs} == {
+        "list_memories",
+        "read_memory",
+        "write_memory",
+        "delete_memory",
+        "archivist_search_members",
+        "archivist_get_member",
+        "archivist_upsert_fact",
+        "archivist_retire_fact",
+        "search_group_history",
+        "read_group_history",
+    }
+    for spec in specs:
+        _assert_flat(spec.input_schema)
+        sanitized = sanitize_gemini_schema(spec.input_schema)
+        assert sanitized["type"] == "object"

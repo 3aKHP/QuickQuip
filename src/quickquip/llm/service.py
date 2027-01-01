@@ -271,8 +271,10 @@ class LLMService(
         self.profile_service = None
         self._profile_recall_checker = None
         self._profile_write_rate_limiter = None
-        # v1.18 薄型 SubAgent 运行器
+        # v1.18 薄型 SubAgent 运行器与 auto-dream 后台静默整理服务/调度器
         self.subagent_runner = SubAgentRunner()
+        self._auto_dream_service = None
+        self._auto_dream_scheduler = None
         self._init_mcp_lifecycle()
         self._session_presets: dict[str, str] = {}
         # 会话纪元锚点表（进程内）：进程重启 = 冷一次缓存，首请求按 CTX 跨度懒初始化
@@ -351,8 +353,35 @@ class LLMService(
 
         self._group_vocabs: OrderedDict[str, VocabIndex] = OrderedDict()
 
+    def bind_auto_dream(self, service, scheduler=None) -> None:
+        """注入后台静默整理服务与调度器（app 层惰性装配）。"""
+        self._auto_dream_service = service
+        self._auto_dream_scheduler = scheduler
+
+    @property
+    def auto_dream_service(self):
+        return getattr(self, "_auto_dream_service", None)
+
+    @property
+    def auto_dream_scheduler(self):
+        return getattr(self, "_auto_dream_scheduler", None)
+
     async def shutdown(self, *, timeout: float | None = None) -> None:
         started = monotonic()
+        dream_scheduler = getattr(self, "_auto_dream_scheduler", None)
+        dream_service = getattr(self, "_auto_dream_service", None)
+        if dream_scheduler is not None:
+            dream_timeout = None if timeout is None else min(timeout, 3.0)
+            try:
+                await dream_scheduler.shutdown(timeout=dream_timeout)
+            except Exception:
+                logger.exception("auto_dream_scheduler.shutdown failed")
+        elif dream_service is not None:
+            dream_timeout = None if timeout is None else min(timeout, 3.0)
+            try:
+                await dream_service.shutdown(timeout=dream_timeout)
+            except Exception:
+                logger.exception("auto_dream_service.shutdown failed")
         runner = getattr(self, "subagent_runner", None)
         if runner is not None:
             subagent_timeout = None if timeout is None else min(timeout, 3.0)
@@ -2259,6 +2288,8 @@ def _degraded_llm_service(error: Exception) -> LLMService:
     service._profile_recall_checker = None
     service._profile_write_rate_limiter = None
     service.subagent_runner = SubAgentRunner()
+    service._auto_dream_service = None
+    service._auto_dream_scheduler = None
     service._init_mcp_lifecycle()
     service._configuration_gate = asyncio.Lock()
     service._session_presets = {}

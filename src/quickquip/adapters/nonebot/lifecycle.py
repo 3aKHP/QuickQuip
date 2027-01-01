@@ -8,6 +8,7 @@ from pathlib import Path
 
 from quickquip.app.message_pipeline import (
     STATS_PATH,
+    _ensure_llm_bindings,
     close_persistent_stores,
     ensure_profiles_initialized,
     get_llm_service,
@@ -30,6 +31,7 @@ from quickquip.adapters.nonebot.awakening_plugin import (
     reload_boredom_groups,
 )
 from quickquip.adapters.nonebot.web_admin_actions import (
+    BOOT_ID,
     process_web_admin_actions,
     recover_stale_actions_on_startup,
 )
@@ -204,6 +206,85 @@ def _apply_state_snapshot(updates: list[tuple[str, str, tuple[int, int, int], ob
             logger.warning("failed to reload %s", key, exc_info=True)
 
 
+async def _fetch_group_role_roster(
+    group_id: str,
+) -> tuple[set[str], set[str], str] | None:
+    """Refresh group owner/admin roster and bot_self_id via OneBot get_group_member_list."""
+    try:
+        import nonebot
+
+        bot = nonebot.get_bot()
+    except Exception:
+        return None
+    try:
+        members = await bot.get_group_member_list(group_id=int(group_id))
+    except Exception:
+        logger.warning(
+            "auto_dream: get_group_member_list failed for group=%s", group_id, exc_info=True
+        )
+        return None
+    owners: set[str] = set()
+    admins: set[str] = set()
+    for item in members or ():
+        if not isinstance(item, dict):
+            continue
+        uid = str(item.get("user_id") or "").strip()
+        role = str(item.get("role") or "").strip().lower()
+        if not uid:
+            continue
+        if role == "owner":
+            owners.add(uid)
+        elif role == "admin":
+            admins.add(uid)
+    bot_self_id = str(getattr(bot, "self_id", "") or "").strip()
+    return owners, admins, bot_self_id
+
+
+async def _run_auto_dream_scan() -> None:
+    from quickquip.adapters.nonebot.scheduler_plugin import record_job_result
+
+    try:
+        _ensure_llm_bindings()
+        svc = get_llm_service()
+        dream_scheduler = getattr(svc, "auto_dream_scheduler", None)
+        if dream_scheduler is not None:
+            await dream_scheduler.tick()
+        try:
+            record_job_result("auto_dream_scan", True)
+        except Exception:
+            pass
+    except Exception as exc:
+        try:
+            record_job_result("auto_dream_scan", False, str(exc)[:500])
+        except Exception:
+            pass
+        raise
+
+
+def register_auto_dream_scan_job(interval_minutes: int | None = None) -> int | None:
+    """Register or reschedule the APScheduler interval job ``auto_dream_scan``."""
+    try:
+        from nonebot_plugin_apscheduler import scheduler
+    except ModuleNotFoundError:
+        return None
+    if interval_minutes is None:
+        svc = get_llm_service()
+        cfg = getattr(getattr(svc, "config", None), "auto_dream", None)
+        minutes = int(getattr(cfg, "tick_interval_minutes", 15) or 15)
+    else:
+        minutes = int(interval_minutes)
+    minutes = max(5, min(minutes, 1440))
+    scheduler.add_job(
+        _run_auto_dream_scan,
+        "interval",
+        minutes=minutes,
+        id="auto_dream_scan",
+        name="auto_dream_scan",
+        replace_existing=True,
+    )
+    return minutes
+
+
 async def _shutdown_llm_service(svc, *, timeout: float = 6.0) -> None:
     try:
         await svc.shutdown(timeout=timeout)
@@ -215,7 +296,12 @@ def register_lifecycle(driver) -> None:
     @driver.on_startup
     async def _startup_llm_runtime():
         ensure_profiles_initialized()
+        _ensure_llm_bindings()
         svc = get_llm_service()
+        dream_service = getattr(svc, "auto_dream_service", None)
+        if dream_service is not None:
+            dream_service.boot_id = BOOT_ID
+            dream_service.set_role_roster_fetcher(_fetch_group_role_roster)
         await svc.startup(background=True)
         from quickquip.adapters.nonebot.config_control import start_configuration_control
         start_configuration_control(svc)
@@ -223,8 +309,8 @@ def register_lifecycle(driver) -> None:
             recover_stale_actions_on_startup()
         except Exception:
             logger.exception("web admin action recovery failed")
-        # 崩溃恢复（§5.5）：新 Bot 进程补齐未关闭 Loop 的缺失终态；
-        # Web 只做迁移/查询，不代替 Bot 宣判活跃 Loop。
+        # 崩溃恢复（§5.5）：新 Bot 进程补齐未关闭 Loop 与中断的 auto_dream Run；
+        # Web 只做迁移/查询，不代替 Bot 宣判活跃任务。
         if svc.store is not None:
             try:
                 report = svc.store.recover_unfinished_loops()
@@ -239,6 +325,21 @@ def register_lifecycle(driver) -> None:
                     )
             except Exception:
                 logger.exception("agent loop recovery failed")
+            try:
+                dream_recovery = svc.store.recover_unfinished_runs(BOOT_ID)
+                if dream_recovery.get("recovered_runs"):
+                    logger.info(
+                        "auto_dream recovery closed %d orphaned run(s) "
+                        "(indeterminate_mutations=%d)",
+                        dream_recovery["recovered_runs"],
+                        dream_recovery.get("indeterminate_mutations", 0),
+                    )
+            except Exception:
+                logger.exception("auto_dream run recovery failed")
+        try:
+            register_auto_dream_scan_job()
+        except Exception:
+            logger.exception("auto_dream_scan job registration failed")
         await tieba_service.startup()
         await sticker_curator.startup()
         _init_mtimes()
@@ -263,6 +364,12 @@ def register_lifecycle(driver) -> None:
                 await sticker_curator.shutdown(timeout=3.0)
             except Exception:
                 logger.exception("sticker_curator.shutdown failed")
+            dream_scheduler = getattr(svc, "auto_dream_scheduler", None)
+            if dream_scheduler is not None:
+                try:
+                    await dream_scheduler.shutdown(timeout=3.0)
+                except Exception:
+                    logger.exception("auto_dream_scheduler.shutdown failed")
             try:
                 await _shutdown_llm_service(svc, timeout=6.0)
             except asyncio.TimeoutError:
