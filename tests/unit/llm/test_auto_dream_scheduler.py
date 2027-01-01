@@ -259,6 +259,50 @@ async def test_scheduler_daily_cleanup_and_manual_run_non_blocking_exclusivity(t
 
 
 @pytest.mark.asyncio
+async def test_manual_run_gate_rejection_after_preclaim_releases_lock_and_closes_run(
+    tmp_path: Path,
+):
+    """If config toggles off between start_manual_run() pre-claim and task execution,
+    both the in-memory group claim and the pre-created running row must be cleaned up."""
+    store = LLMStore(tmp_path / "llm.db")
+    archive = ChatArchive(tmp_path / "chat_archive.db")
+    hq = HistoryQueryService(archive)
+    cfg = _make_config(enabled=True)
+    runner = SubAgentRunner()
+
+    svc = AutoDreamService(
+        get_config=lambda: cfg,
+        get_store=lambda: store,
+        chat_archive=archive,
+        history_query=hq,
+        subagent_runner=runner,
+        get_memory_enabled=lambda _gid: True,
+    )
+
+    started = svc.start_manual_run(G1)
+    assert started.ok is True and started.status == "started"
+    assert store.has_running_auto_dream_run(G1) is True
+
+    # Simulate hot-reload disabling subagents BEFORE the scheduled task runs its first step
+    cfg.subagents.enabled = False
+    pending = list(svc._managed_tasks)
+    assert len(pending) == 1
+    result = await pending[0]
+    assert result["ok"] is False
+    assert result["error_code"] == "subagents_disabled"
+    assert store.has_running_auto_dream_run(G1) is False
+    closed = store.get_auto_dream_run(started.run_id)
+    assert closed is not None
+    assert closed["status"] == "failed"
+    assert closed["error_code"] == "subagents_disabled"
+
+    # Re-enabling allows immediate re-claim (no leaked _running_groups lock)
+    cfg.subagents.enabled = True
+    assert svc._try_claim_group(G1) is True
+    svc._release_group(G1)
+
+
+@pytest.mark.asyncio
 async def test_llm_service_shutdown_order_and_adapter_wiring(tmp_path: Path, monkeypatch):
     # 1. LLMService.shutdown drains auto_dream_scheduler BEFORE subagent_runner
     order: list[str] = []

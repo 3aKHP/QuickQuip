@@ -342,8 +342,30 @@ class AutoDreamService:
         _run_row_created: bool = False,
     ) -> dict[str, Any]:
         """Execute one complete auto-dream consolidation run for ``group_id``."""
+        raw_gid = str(group_id).strip()
         gate = self._validate_run_gate(group_id)
         if isinstance(gate, dict):
+            try:
+                if _run_row_created and run_id:
+                    store_fallback = self._get_store()
+                    if store_fallback is not None:
+                        try:
+                            store_fallback.update_auto_dream_run(
+                                run_id,
+                                status="failed",
+                                error_code=str(gate.get("error_code") or "gate_rejected"),
+                                error_message=str(gate.get("error") or ""),
+                                finished_at=self._now_fn(),
+                            )
+                        except Exception:
+                            logger.debug(
+                                "auto_dream: failed to close pre-created run %s on gate reject",
+                                run_id,
+                                exc_info=True,
+                            )
+            finally:
+                if _already_claimed:
+                    self._release_group(raw_gid)
             return gate
         gid, config, store, can_write_memory, can_write_profiles = gate
 
