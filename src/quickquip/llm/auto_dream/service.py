@@ -289,6 +289,9 @@ class AutoDreamService:
                 sensitive_filter=self.sensitive_filter,
                 dry_run=dry_run,
                 force_self_authored_for_all=ctx.force_self_authored_for_all,
+                auto_create_members=config.auto_dream.auto_create_members,
+                auto_create_max_per_run=config.auto_dream.auto_create_max_per_run,
+                unregistered_candidates=ctx.unregistered_candidates,
                 now_fn=self._now_fn,
             )
         )
@@ -296,6 +299,8 @@ class AutoDreamService:
             group_id=gid,
             can_write_memory=can_write_memory,
             can_write_profiles=can_write_profiles,
+            can_create_members=bool(can_write_profiles and config.auto_dream.auto_create_members),
+            auto_create_max_per_run=config.auto_dream.auto_create_max_per_run,
             dry_run=dry_run,
             force_self_authored_for_all=ctx.force_self_authored_for_all,
         )
@@ -308,6 +313,7 @@ class AutoDreamService:
             memories=ctx.memories,
             can_write_memory=can_write_memory,
             active_members=ctx.active_members,
+            unregistered_candidates=ctx.unregistered_candidates,
             can_write_profiles=can_write_profiles,
             tombstones=ctx.tombstones,
             tombstone_prompt_limit=config.auto_dream.tombstone_prompt_limit,

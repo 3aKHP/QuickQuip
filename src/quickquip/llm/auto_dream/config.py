@@ -33,6 +33,8 @@ AUTO_DREAM_RANGES: dict[str, tuple[int, int]] = {
     "tombstone_ttl_days": (7, 365),
     "tombstone_prompt_limit": (0, 100),
     "run_retention_days": (7, 365),
+    "auto_create_min_messages": (1, 500),
+    "auto_create_max_per_run": (1, 20),
 }
 
 
@@ -56,6 +58,9 @@ class AutoDreamConfig:
     tombstone_ttl_days: int = 90
     tombstone_prompt_limit: int = 50
     run_retention_days: int = 90
+    auto_create_members: bool = True
+    auto_create_min_messages: int = 10
+    auto_create_max_per_run: int = 3
 
 
 __all__ = [

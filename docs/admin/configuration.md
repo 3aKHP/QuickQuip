@@ -336,7 +336,7 @@
 | `max_model_calls` / `max_tool_calls` | 单次运行模型调用次数与工具调用次数上限 | `5` / `10` |
 | `max_input_tokens` / `max_total_tokens` | 单次模型请求输入预算与累计总 Token 预算上限 | `24000` / `64000` |
 | `max_concurrent_global` / `max_concurrent_per_scope` | 全局与单会话同时在途 SubAgent 数量上限 | `4` / `1` |
-| `roles.<id>` | 角色级覆写对象，支持 `enabled`、`provider_id`、`model`、`reasoning_effort` 与上述 5 项预算整数覆写 | `{}` |
+| `roles.<id>` | 角色级覆写对象，支持 `enabled`、`provider_id`、`model`、`reasoning_effort` 与上述 5 项预算整数覆写（内置 `auto_dream` 角色默认预算为 `120` 秒 / `12` 次模型 / `24` 次工具 / `64000` 输入 Token / `256000` 总 Token） | `{}` |
 
 ---
 
@@ -374,6 +374,9 @@
 | `tombstone_ttl_days` | 人工遗忘记忆写入墓碑的保护天数（范围 `7`～`365`） | `90` |
 | `tombstone_prompt_limit` | 单次整理提示词最多注入的近期遗忘墓碑条数（范围 `0`～`100`，设为 `0` 不注入提示词但仍保留写时硬拦截） | `50` |
 | `run_retention_days` | 已结束整理运行记录及其变更明细在库内的保留天数（范围 `7`～`365`） | `90` |
+| `auto_create_members` | 是否允许后台整理为本群累计有效发言达标的活跃未建档新人自动创建群级成员档案（须含本人亲口发言证据，高权目标须全部本人证据，支持随运行一键逆序回滚） | `true` |
+| `auto_create_min_messages` | 未建档群友在本群清空水位之后进入自动建档候选名单所需的累计未撤回有效发言条数门槛（范围 `1`～`500`） | `10` |
+| `auto_create_max_per_run` | 单次后台整理最多自动创建的新成员档案人数上限（范围 `1`～`20`） | `3` |
 
 <a id="settingstools--工具调用"></a>
 

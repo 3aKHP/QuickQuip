@@ -12,7 +12,7 @@ export type AutoDreamRunStatus =
   | 'cancelled'
 
 export type AutoDreamTriggerKind = 'scheduled' | 'manual'
-export type AutoDreamTargetDomain = 'memory' | 'member_fact'
+export type AutoDreamTargetDomain = 'memory' | 'member_fact' | 'member'
 export type AutoDreamMutationAction = 'create' | 'update' | 'delete' | 'retire'
 export type AutoDreamRevertStatus =
   | 'none'
@@ -37,6 +37,7 @@ export interface AutoDreamRunSummary {
   memory_created: number
   memory_updated: number
   memory_deleted: number
+  member_created: number
   fact_created: number
   fact_updated: number
   fact_retired: number

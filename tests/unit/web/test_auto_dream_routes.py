@@ -176,6 +176,7 @@ def test_runs_list_and_detail_with_indeterminate_mutations(tmp_path, monkeypatch
     store.update_auto_dream_run(
         "dr_run00000000000000000001",
         status="failed",
+        member_created=1,
         summary_text="整理了 1 条",
         error_code="interrupted_by_restart",
         finished_at=1010.0,
@@ -221,6 +222,7 @@ def test_runs_list_and_detail_with_indeterminate_mutations(tmp_path, monkeypatch
     res_detail = client.get("/ops/api/auto-dream/runs/dr_run00000000000000000001")
     assert res_detail.status_code == 200
     payload = res_detail.json()
+    assert payload["run"]["member_created"] == 1
     assert payload["indeterminate_mutations"] == 1
     assert len(payload["mutations"]) == 2
     assert payload["mutations"][0]["after"]["content"] == "群约"

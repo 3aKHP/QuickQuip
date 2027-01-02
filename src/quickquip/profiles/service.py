@@ -491,11 +491,13 @@ class ProfileService:
         qq_ids: Sequence[str] = (),
         aliases: Sequence[str] = (),
         locked_level: int = 0,
+        evidence_refs: Sequence[str] = (),
         ring1_qqs: Collection[str] = (),
         enforce_trusted_qqs: bool = False,
         guarded_message_ids: Iterable[str] = (),
         before_commit_check: Callable[[], None] | None = None,
         assert_write_allowed: Callable[[], None] | None = None,
+        self_authored_evidence_verified: bool = False,
         check_sensitive: bool = True,
     ) -> EffectiveMember:
         norm_scope = normalize_scope_key(scope_key)
@@ -553,13 +555,24 @@ class ProfileService:
         floor = self.target_privilege_floor(
             account_kind=account_kind, qq_ids=clean_qqs, scope_key=norm_scope
         )
+        protected_non_human = self.is_target_protected_non_human(
+            account_kind=account_kind, qq_ids=clean_qqs
+        )
         check_field_permission(
             actor,
             scope_key=norm_scope,
             field_name="create_member",
             target_floor=floor,
+            locked_level=validated_lock,
             is_target_registered=False,
+            is_protected_non_human=protected_non_human,
+            self_authored_evidence_verified=self_authored_evidence_verified,
         )
+        if actor.tier == ProfileStickyLevel.AUTO_DREAM:
+            if account_kind != "person":
+                raise ProfilePermissionError("auto-dream 仅允许创建普通成员档案")
+            if len(clean_qqs) != 1:
+                raise ProfileValidationError("auto-dream 自动建档必须且仅允许绑定 1 个 QQ 号")
         for qq in clean_qqs:
             self._require_trusted_qq_if_needed(
                 actor,
@@ -574,6 +587,34 @@ class ProfileService:
         )
         now = time.time()
         with self.store.write_tx(before_commit_check=guard) as conn:
+            if actor.tier == ProfileStickyLevel.AUTO_DREAM:
+                target_qq = clean_qqs[0]
+                conflict_row = conn.execute(
+                    """
+                    SELECT m.id, m.account_kind
+                    FROM member_qq_bindings b
+                    JOIN members m ON m.id = b.member_id
+                    WHERE b.qq_id = ?
+                      AND b.status = 'active'
+                      AND m.status = 'active'
+                      AND (
+                          b.scope_key IN ('global', ?)
+                          OR m.account_kind = 'special_account'
+                      )
+                    LIMIT 1
+                    """,
+                    (target_qq, norm_scope),
+                ).fetchone()
+                if conflict_row is not None:
+                    if str(conflict_row["account_kind"]) == "special_account":
+                        raise ProfilePermissionError(
+                            f"QQ {target_qq} 属于受保护特殊账号，auto-dream 禁止建档"
+                        )
+                    raise ProfileConflictError(
+                        f"QQ {target_qq} 在本群或全局已有成员档案（含已隐藏条目），"
+                        "auto-dream 禁止重复建档",
+                        code="qq_already_exists",
+                    )
             rec = ProfileStore.insert_member_tx(
                 conn,
                 owner_scope=norm_scope,
@@ -586,6 +627,7 @@ class ProfileService:
                 writer=actor.writer,
                 source_kind=actor.source_kind,
                 owner_user_id=actor.user_id,
+                evidence_refs=evidence_refs,
                 now=now,
             )
             for idx, qq in enumerate(clean_qqs):
@@ -600,6 +642,7 @@ class ProfileService:
                     writer=actor.writer,
                     source_kind=actor.source_kind,
                     owner_user_id=actor.user_id,
+                    evidence_refs=evidence_refs,
                     now=now,
                 )
             for alias in clean_aliases:
@@ -613,6 +656,7 @@ class ProfileService:
                     writer=actor.writer,
                     source_kind=actor.source_kind,
                     owner_user_id=actor.user_id,
+                    evidence_refs=evidence_refs,
                     now=now,
                 )
             ProfileStore.bump_scope_revision(conn, norm_scope, now)
@@ -1561,6 +1605,24 @@ class ProfileService:
                 before_snapshot=before_snapshot,
                 restored_evidence_refs=restored_evidence_refs,
                 restored_source_message_id=restored_source_message_id,
+            )
+
+    def revert_member_create(
+        self,
+        scope_key: int | str,
+        member_id: str,
+        *,
+        expected_version: int,
+        before_commit_check: Callable[[], None] | None = None,
+    ):
+        """Atomically revert an ``auto_dream`` member creation in ``scope_key``."""
+        norm_scope = normalize_scope_key(scope_key)
+        with self.store.write_tx(before_commit_check=before_commit_check) as conn:
+            return ProfileStore.revert_member_create_tx(
+                conn,
+                member_id=member_id,
+                scope_key=norm_scope,
+                expected_version=expected_version,
             )
 
     def delete_fact(

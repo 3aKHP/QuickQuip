@@ -916,6 +916,19 @@
               "auto_dream": {
                 "additionalProperties": false,
                 "properties": {
+                  "auto_create_max_per_run": {
+                    "maximum": 20,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "auto_create_members": {
+                    "type": "boolean"
+                  },
+                  "auto_create_min_messages": {
+                    "maximum": 500,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
                   "enabled": {
                     "type": "boolean"
                   },
@@ -2853,6 +2866,19 @@
                   "auto_dream": {
                     "additionalProperties": false,
                     "properties": {
+                      "auto_create_max_per_run": {
+                        "maximum": 20,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "auto_create_members": {
+                        "type": "boolean"
+                      },
+                      "auto_create_min_messages": {
+                        "maximum": 500,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
                       "enabled": {
                         "type": "boolean"
                       },

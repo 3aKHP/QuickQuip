@@ -174,8 +174,8 @@
 | `skills` | Skill 总开关、自定义目录路径及目录／读取／检索／脚本超时与输出字节上限（Skill 包文件本身在独立“Skill”页面查看管理） |
 | `stickers` | 表情包子系统总开关、旁路自动采集范围与热度门槛、后台打标视觉模型路由与超时、单域／公共池容量及负库上限、主对话候选预算与发送冷却限频（表情资产与负库条目在独立“表情包”页面查看管理） |
 | `member_profiles` | 成员档案全局总开关、对话期 Archivist 自动写入开关、群友自助修改简介开关、Turn Envelope 在场成员卡人数／摘要字数／Token 预算与单人事实上限（成员数据在独立“成员档案”页面管理） |
-| `auto_dream` | 后台静默整理全局默认开关、巡检间隔、触发新消息门槛、静默空闲时长、同群冷却间隔、最大扫描窗口（面板提示 `min_new_messages <= max_scan_messages`）、单群／全局每日定时上限、空跑复核开关、遗忘墓碑保留天数与注入上限及运行记录保留天数（群状态、试跑、Diff 回滚与墓碑在独立“后台整理”页面管理） |
-| `subagents` | SubAgent 底座总开关、全局默认路由／思考档位／单次预算与并发上限，以及 `roles.archivist` 与 `roles.auto_dream`（默认提示 `120s / 12 model / 24 tool / 32k in / 96k total`）两张角色覆盖卡片 |
+| `auto_dream` | 后台静默整理全局默认开关、巡检间隔、触发新消息门槛、静默空闲时长、同群冷却间隔、最大扫描窗口（面板提示 `min_new_messages <= max_scan_messages`）、单群／全局每日定时上限、空跑复核开关、遗忘墓碑保留天数与注入上限、运行记录保留天数，以及活跃未建档新人自动建档开关、累计发言门槛与单次建档上限（群状态、试跑、Diff 回滚与墓碑在独立“后台整理”页面管理） |
+| `subagents` | SubAgent 底座总开关、全局默认路由／思考档位／单次预算与并发上限，以及 `roles.archivist` 与 `roles.auto_dream`（默认提示 `120s / 12 model / 24 tool / 64k in / 256k total`）两张角色覆盖卡片 |
 | `mcp` | MCP 总开关与服务列表（按 `stdio` / `docker` / `http` / `sse` 动态切换连接表单、工具过滤名单与 `legacy` / `auto` / `modern` 版本协商字段） |
 | 四类报告子域 | `daily_summary`、`daily_briefing`、`weekly_report`、`monthly_report` 各自的开关、生成／发布五段 Cron 表达式、最少消息门槛与篇幅预算 |
 

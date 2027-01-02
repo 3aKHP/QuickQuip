@@ -93,7 +93,10 @@
           </td>
           <td class="mono">
             记忆 +{{ r.memory_created }}/~{{ r.memory_updated }}/-{{ r.memory_deleted }}
-            ｜ 档案 +{{ r.fact_created }}/~{{ r.fact_updated }}/-{{ r.fact_retired }}
+            ｜ 档案 +{{ r.fact_created }}/~{{ r.fact_updated }}/-{{ r.fact_retired }}<template
+              v-if="r.member_created > 0"
+            >
+              ｜ 建档 +{{ r.member_created }}</template>
           </td>
           <td class="mono">{{ r.scanned_messages }} 条 / {{ r.total_tokens }} tok</td>
           <td>

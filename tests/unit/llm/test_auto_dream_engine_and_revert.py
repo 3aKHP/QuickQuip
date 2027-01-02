@@ -1093,3 +1093,397 @@ async def test_auto_dream_usage_run_id_and_epoch_series_no_ghost_sawtooth(
     assert events[0]["epoch_history_rows"] is None
     # epoch_series MUST remain empty (zero ghost sawtooth from subagent:auto_dream!)
     assert usage_db.epoch_series(cutoff=cutoff, group_id=G1) == []
+
+
+# ── 7. Active Unregistered Member Auto-Creation, Dry-Run & Chained Revert ────
+
+
+@pytest.mark.asyncio
+async def test_auto_dream_active_member_creation_guards_dry_run_and_chained_revert(
+    tmp_path: Path,
+):
+    from quickquip.llm.auto_dream.context_builder import select_unregistered_candidates
+    from quickquip.llm.auto_dream.prompt import build_auto_dream_user_prompt
+    from quickquip.profiles.config import GLOBAL_SCOPE_KEY
+
+    recall = _MutableRecallChecker()
+    store = LLMStore(tmp_path / "llm.db")
+    archive = ChatArchive(tmp_path / "chat_archive.db")
+    hq = HistoryQueryService(archive)
+    p_store, p_svc, _seeded = _seed_profiles(tmp_path, recall_checker=recall)
+    gadmin_actor = ProfileActor(
+        user_id=GADMIN_QQ, tier=ProfileStickyLevel.GLOBAL_ADMIN, writer="web"
+    )
+    group_admin_actor = ProfileActor(
+        user_id=ADMIN_QQ, tier=ProfileStickyLevel.GROUP_ADMIN, writer="command"
+    )
+    p_svc.create_member(
+        GLOBAL_SCOPE_KEY,
+        actor=gadmin_actor,
+        canonical_name="全局系统账号",
+        account_kind="special_account",
+        qq_ids=["500001"],
+    )
+
+    # Seed a hidden global member (tombstoned in G1) -> MUST be excluded from candidates!
+    HIDDEN_QQ = "300010"
+    hidden_m = p_svc.create_member(
+        GLOBAL_SCOPE_KEY, actor=gadmin_actor, canonical_name="已隐藏成员", qq_ids=[HIDDEN_QQ]
+    )
+    p_svc.delete_member(G1, hidden_m.member_id, actor=group_admin_actor)
+
+    # Seed a second unregistered group admin (high-privilege candidate)
+    UNREG_ADMIN_QQ = "800099"
+    p_store.replace_group_roles(
+        G1, owners=[OWNER_QQ], admins=[ADMIN_QQ, UNREG_ADMIN_QQ], now=10_000.0
+    )
+
+    NEW1_QQ = "300001"  # >= 3 valid msgs -> eligible normal candidate
+    NEW2_QQ = "300002"  # >= 3 valid msgs -> eligible normal candidate (for max_per_run cap)
+    LOW_QQ = "300003"   # only 2 valid msgs -> below threshold 3
+
+    # Record chat history (all > cleared_before_archive_id=0)
+    ts = 5000.0
+    for i in range(4):
+        ts += 10
+        archive.record(
+            G1, "小新人", f"大家好我是阿星，日常写 Go {i}", ts=ts, user_id=NEW1_QQ,
+            message_id=f"mn1_{i}",
+        )
+    for i in range(3):
+        ts += 10
+        archive.record(
+            G1, "二号新人", f"叫我阿月就行 {i}", ts=ts, user_id=NEW2_QQ,
+            message_id=f"mn2_{i}",
+        )
+    for i in range(2):
+        ts += 10
+        archive.record(
+            G1, "路人甲", f"路过冒泡 {i}", ts=ts, user_id=LOW_QQ,
+            message_id=f"mlow_{i}",
+        )
+    for i in range(4):
+        ts += 10
+        archive.record(
+            G1, "隐藏人", f"虽然发言多但我被隐藏了 {i}", ts=ts, user_id=HIDDEN_QQ,
+            message_id=f"mhid_{i}",
+        )
+    for i in range(4):
+        ts += 10
+        archive.record(
+            G1, "机器人", f"Bot 回复 {i}", ts=ts, user_id=BOT_ID,
+            message_id=f"mbot_{i}",
+        )
+    for i in range(4):
+        ts += 10
+        archive.record(
+            G1, "系统号", f"系统播报 {i}", ts=ts, user_id="500001",
+            message_id=f"mspec_{i}",
+        )
+    for i in range(3):
+        ts += 10
+        archive.record(
+            G1, "新群管", f"我是新任群管阿凯 {i}", ts=ts, user_id=UNREG_ADMIN_QQ,
+            message_id=f"madm_{i}",
+        )
+    ts += 10
+    archive.record(
+        G1, "爱丽丝", "阿星是后端大佬，新群管阿凯管纪律", ts=ts, user_id=ALICE_QQ,
+        message_id="malice_ref",
+    )
+
+    window_rows = archive.fetch_incremental_window(G1, 0, limit=100)
+    candidates = select_unregistered_candidates(
+        p_svc,
+        archive,
+        G1,
+        window_rows,
+        min_messages=3,
+        after_row_id=0,
+        bot_self_id=BOT_ID,
+        force_self_authored_for_all=False,
+    )
+    cand_map = {c.qq_id: c for c in candidates}
+    assert set(cand_map.keys()) == {NEW1_QQ, NEW2_QQ, UNREG_ADMIN_QQ}
+    assert cand_map[NEW1_QQ].message_count == 4
+    assert cand_map[NEW1_QQ].self_authored_required is False
+    assert cand_map[UNREG_ADMIN_QQ].self_authored_required is True
+
+    # Prompt renders <unregistered_active_speakers>
+    prompt_text = build_auto_dream_user_prompt(
+        group_id=G1,
+        window_rows=window_rows,
+        history_query=hq,
+        bot_self_id=BOT_ID,
+        unregistered_candidates=candidates,
+        can_write_profiles=True,
+    )
+    assert "<unregistered_active_speakers>" in prompt_text
+    unreg_section = prompt_text.split("<unregistered_active_speakers>", 1)[1].split(
+        "</unregistered_active_speakers>", 1
+    )[0]
+    assert NEW1_QQ in unreg_section
+    assert UNREG_ADMIN_QQ in unreg_section
+    assert LOW_QQ not in unreg_section
+    assert HIDDEN_QQ not in unreg_section
+
+    # Resolve hr1 refs for specific rows
+    ref_by_mid = {row["message_id"]: hq.encode_ref(row["row_id"]) for row in window_rows}
+    ref_n1 = ref_by_mid["mn1_0"]
+    ref_n2 = ref_by_mid["mn2_0"]
+    ref_adm = ref_by_mid["madm_0"]
+    ref_alice = ref_by_mid["malice_ref"]
+
+    # 1) Toolset guardrails & dry-run preview (create member + follow-up fact preview)
+    store.create_auto_dream_run(
+        run_id="dr_dry_create", group_id=G1, trigger_kind="manual", dry_run=True
+    )
+    dry_ledger = AutoDreamRunLedger(run_id="dr_dry_create", group_id=G1, store=store, dry_run=True)
+    resolver = EvidenceResolver(
+        group_id=G1,
+        chat_archive=archive,
+        history_query=hq,
+        initial_archive_uuid=archive.archive_uuid,
+        bot_self_id=BOT_ID,
+        recall_checker=recall,
+    )
+    dry_tools = AutoDreamProfileToolset(
+        AutoDreamProfileToolsetDeps(
+            profile_service=p_svc,
+            group_id=G1,
+            evidence_resolver=resolver,
+            ledger=dry_ledger,
+            dry_run=True,
+            auto_create_members=True,
+            auto_create_max_per_run=1,
+            unregistered_candidates=candidates,
+        )
+    )
+
+    # Non-candidate (below threshold / hidden) rejected
+    res_low = json.loads(
+        await dry_tools.handle_create_member(
+            {
+                "qq_id": LOW_QQ,
+                "canonical_name": "路人甲",
+                "evidence_refs": [ref_alice],
+                "reason": "test",
+            },
+            _dummy_ctx(),
+        )
+    )
+    assert res_low["ok"] is False and res_low["error"] == "candidate_not_eligible"
+
+    # Normal candidate with only third-party evidence (no self-authored row) rejected
+    res_no_self = json.loads(
+        await dry_tools.handle_create_member(
+            {
+                "qq_id": NEW1_QQ,
+                "canonical_name": "阿星",
+                "evidence_refs": [ref_alice],
+                "reason": "他人转述",
+            },
+            _dummy_ctx(),
+        )
+    )
+    assert res_no_self["ok"] is False and res_no_self["error"] == "self_authored_evidence_required"
+
+    # High-privilege candidate with mixed (self + third-party) evidence rejected
+    res_adm_mixed = json.loads(
+        await dry_tools.handle_create_member(
+            {
+                "qq_id": UNREG_ADMIN_QQ,
+                "canonical_name": "阿凯",
+                "evidence_refs": [ref_adm, ref_alice],
+                "reason": "混合证据",
+            },
+            _dummy_ctx(),
+        )
+    )
+    assert res_adm_mixed["ok"] is False
+    assert res_adm_mixed["error"] == "self_authored_evidence_required"
+
+    # Valid dry-run create succeeds with zero DB writes, and follow-up dry fact works!
+    res_dry_ok = json.loads(
+        await dry_tools.handle_create_member(
+            {
+                "qq_id": NEW1_QQ,
+                "canonical_name": "阿星",
+                "bio": "Go 开发者",
+                "aliases": ["星星"],
+                "evidence_refs": [ref_n1, ref_alice],
+                "reason": "活跃新人自报称呼",
+            },
+            _dummy_ctx(),
+        )
+    )
+    assert res_dry_ok["ok"] is True and res_dry_ok["dry_run"] is True
+    dry_mid = res_dry_ok["member"]["member_id"]
+    assert dry_mid.startswith("dry:member:new:")
+    assert p_svc.get_member_by_qq(G1, NEW1_QQ) is None  # zero DB write!
+
+    res_dry_fact = json.loads(
+        await dry_tools.handle_upsert_fact(
+            {
+                "member_id": dry_mid,
+                "content": "日常开发主力语言是 Go",
+                "category": "interest",
+                "evidence_refs": [ref_n1],
+                "reason": "本人自述",
+            },
+            _dummy_ctx(),
+        )
+    )
+    assert res_dry_fact["ok"] is True and res_dry_fact["dry_run"] is True
+
+    # auto_create_max_per_run=1 cap enforced on second create
+    res_cap = json.loads(
+        await dry_tools.handle_create_member(
+            {
+                "qq_id": NEW2_QQ,
+                "canonical_name": "阿月",
+                "evidence_refs": [ref_n2],
+                "reason": "超上限",
+            },
+            _dummy_ctx(),
+        )
+    )
+    assert res_cap["ok"] is False and res_cap["error"] == "create_member_limit_reached"
+    assert dry_ledger.counts_dict()["member_created"] == 1
+    assert dry_ledger.counts_dict()["fact_created"] == 1
+    store.update_auto_dream_run("dr_dry_create", status="completed", finished_at=10_100.0)
+
+    # 2) Live end-to-end Run via AutoDreamService: create 2 members + add facts -> chained revert
+    class _CreateAndFactClient:
+        def __init__(self):
+            self.step = 0
+            self.created_ids: dict[str, str] = {}
+
+        async def complete(self, request):
+            self.step += 1
+            if self.step == 1:
+                return LLMResponse(
+                    text="",
+                    model="m1",
+                    tool_calls=[
+                        LLMToolCall(
+                            id="c_m1",
+                            name="archivist_create_member",
+                            arguments_json=json.dumps({
+                                "qq_id": NEW1_QQ,
+                                "canonical_name": "阿星",
+                                "bio": "后端开发",
+                                "aliases": ["星星"],
+                                "evidence_refs": [ref_n1],
+                                "reason": "新人自报称呼",
+                            }),
+                        ),
+                        LLMToolCall(
+                            id="c_adm",
+                            name="archivist_create_member",
+                            arguments_json=json.dumps({
+                                "qq_id": UNREG_ADMIN_QQ,
+                                "canonical_name": "阿凯",
+                                "evidence_refs": [ref_adm],
+                                "reason": "群管本人自报称呼",
+                            }),
+                        ),
+                    ],
+                )
+            if self.step == 2:
+                m1 = p_svc.get_member_by_qq(G1, NEW1_QQ)
+                m2 = p_svc.get_member_by_qq(G1, UNREG_ADMIN_QQ)
+                assert m1 is not None and m2 is not None
+                self.created_ids[NEW1_QQ] = m1.member_id
+                self.created_ids[UNREG_ADMIN_QQ] = m2.member_id
+                return LLMResponse(
+                    text="",
+                    model="m1",
+                    tool_calls=[
+                        LLMToolCall(
+                            id="c_f1",
+                            name="archivist_upsert_fact",
+                            arguments_json=json.dumps({
+                                "member_id": m1.member_id,
+                                "content": "日常写 Go",
+                                "category": "interest",
+                                "evidence_refs": [ref_n1],
+                                "reason": "本人发言提及",
+                            }),
+                        ),
+                        LLMToolCall(
+                            id="c_f2",
+                            name="archivist_upsert_fact",
+                            arguments_json=json.dumps({
+                                "member_id": m2.member_id,
+                                "content": "负责群内纪律维护",
+                                "category": "role",
+                                "evidence_refs": [ref_adm],
+                                "reason": "群管本人说明",
+                            }),
+                        ),
+                    ],
+                )
+            return LLMResponse(text="已为 2 位活跃新人建档并补充事实。", model="m1")
+
+    cfg = _make_config()
+    cfg.auto_dream.auto_create_members = True
+    cfg.auto_dream.auto_create_min_messages = 3
+    cfg.auto_dream.auto_create_max_per_run = 3
+    client = _CreateAndFactClient()
+    svc = AutoDreamService(
+        get_config=lambda: cfg,
+        get_store=lambda: store,
+        chat_archive=archive,
+        history_query=hq,
+        subagent_runner=SubAgentRunner(),
+        get_profile_service=lambda: p_svc,
+        recall_checker=recall,
+        build_provider_client_fn=lambda provider, **kw: client,
+        now_fn=lambda: 10_500.0,
+    )
+    out = await svc.run_group_once(G1, trigger_kind="manual", dry_run=False)
+    assert out["ok"] is True
+    assert out["member_created"] == 2
+    assert out["fact_created"] == 2
+    run_id = out["run_id"]
+    run_row = store.get_auto_dream_run(run_id)
+    assert run_row is not None and run_row["member_created"] == 2
+
+    m2_id = client.created_ids[UNREG_ADMIN_QQ]
+    m2_live = p_svc.get_member(G1, m2_id)
+    assert m2_live is not None and len(m2_live.facts) == 1
+
+    # Simulate admin editing m2's fact before revert -> m2's fact conflicts & blocks m2 deletion,
+    # while m1 (untouched) is cleanly soft-deleted and NEW1_QQ is released!
+    p_svc.upsert_fact(
+        G1,
+        m2_id,
+        actor=group_admin_actor,
+        fact_id=m2_live.facts[0].id,
+        expected_version=m2_live.facts[0].version,
+        content="人工核实：群纪律管理员",
+    )
+
+    rep = revert_run(
+        run_id,
+        store=store,
+        profile_service=p_svc,
+        recall_checker=recall,
+        actor_label="web_admin",
+    )
+    assert rep.reverted == 2          # m1's fact + m1 member creation
+    assert rep.skipped_conflict == 2  # m2's edited fact + chained m2 member creation
+    assert rep.failed == 0
+
+    # m1 is soft-deleted & NEW1_QQ released
+    assert p_svc.get_member_by_qq(G1, NEW1_QQ, include_hidden=True) is None
+    # m2 is preserved with admin's edited fact intact
+    m2_after = p_svc.get_member(G1, m2_id)
+    assert m2_after is not None
+    assert m2_after.facts[0].content == "人工核实：群纪律管理员"
+    m2_outcome = next(
+        o for o in rep.outcomes if o.target_domain == "member" and o.target_id == m2_id
+    )
+    assert m2_outcome.status == "skipped_conflict"
+    assert m2_outcome.detail == "chained_after_conflict"

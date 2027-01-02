@@ -127,7 +127,16 @@ def restore_runtime_defaults(document: dict) -> None:
     settings.setdefault("stickers", asdict(c.StickersConfig()))
     settings.setdefault("subagents", asdict(c.SubAgentsConfig()))
     settings.setdefault("member_profiles", asdict(c.MemberProfilesConfig()))
-    settings.setdefault("auto_dream", asdict(c.AutoDreamConfig()))
+    auto_dream_defaults = asdict(c.AutoDreamConfig())
+    auto_dream = settings.setdefault("auto_dream", auto_dream_defaults)
+    if isinstance(auto_dream, dict):
+        auto_dream.setdefault("auto_create_members", auto_dream_defaults["auto_create_members"])
+        auto_dream.setdefault(
+            "auto_create_min_messages", auto_dream_defaults["auto_create_min_messages"]
+        )
+        auto_dream.setdefault(
+            "auto_create_max_per_run", auto_dream_defaults["auto_create_max_per_run"]
+        )
     settings.setdefault("capability_packs", asdict(c.CapabilityPacksConfig()))
 
 

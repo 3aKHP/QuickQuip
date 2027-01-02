@@ -121,12 +121,14 @@ def format_dream_history(svc, group_id: int | str, limit: int = 5) -> str:
         mc = int(row.get("memory_created") or 0)
         mu = int(row.get("memory_updated") or 0)
         md = int(row.get("memory_deleted") or 0)
+        mbc = int(row.get("member_created") or 0)
         fc = int(row.get("fact_created") or 0)
         fu = int(row.get("fact_updated") or 0)
         fr = int(row.get("fact_retired") or 0)
+        member_part = f" ｜ 新建成员 {mbc}" if mbc > 0 else ""
         lines.append(
             f"- {short_id} [{trigger}/{mode}] {status}{reverted} ({dur}) "
-            f"记忆 +{mc}/~{mu}/-{md} ｜ 档案 +{fc}/~{fu}/-{fr}"
+            f"记忆 +{mc}/~{mu}/-{md} ｜ 档案 +{fc}/~{fu}/-{fr}{member_part}"
         )
     return "\n".join(lines)
 
@@ -147,12 +149,14 @@ def _format_dream_receipt(
     mc = int(result.get("memory_created") or 0)
     mu = int(result.get("memory_updated") or 0)
     md = int(result.get("memory_deleted") or 0)
+    mbc = int(result.get("member_created") or 0)
     fc = int(result.get("fact_created") or 0)
     fu = int(result.get("fact_updated") or 0)
     fr = int(result.get("fact_retired") or 0)
+    member_part = f" ｜ 新建成员 {mbc}" if mbc > 0 else ""
     return (
         f"后台整理已结束（{mode}）｜Run {short_id}｜状态：{status}\n"
-        f"记忆：+{mc} / ~{mu} / -{md} ｜ 成员档案：+{fc} / ~{fu} / -{fr}"
+        f"记忆：+{mc} / ~{mu} / -{md} ｜ 成员档案：+{fc} / ~{fu} / -{fr}{member_part}"
     )
 
 

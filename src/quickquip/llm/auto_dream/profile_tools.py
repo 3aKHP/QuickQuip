@@ -20,10 +20,21 @@ from quickquip.llm.archivist_tools import (
 )
 from quickquip.llm.auto_dream.evidence import EvidenceResolver
 from quickquip.llm.auto_dream.ledger import AutoDreamRunLedger
-from quickquip.llm.auto_dream.models import EvidenceResolutionError
+from quickquip.llm.auto_dream.models import (
+    EvidenceResolutionError,
+    UnregisteredSpeakerCandidate,
+)
 from quickquip.llm.session import ParentCancelled
 from quickquip.llm.tools import LLMToolSpec, ToolExecutionContext
-from quickquip.profiles.config import FACT_MAX_LENGTH, MemberProfilesConfig
+from quickquip.profiles.config import (
+    ALIAS_MAX_LENGTH,
+    BIO_MAX_LENGTH,
+    FACT_MAX_LENGTH,
+    GLOBAL_SCOPE_KEY,
+    MAX_ALIASES_PER_MEMBER,
+    MemberProfilesConfig,
+    NAME_MAX_LENGTH,
+)
 from quickquip.profiles.models import (
     EffectiveMember,
     MemberFactRecord,
@@ -39,9 +50,16 @@ from quickquip.profiles.permissions import (
     ProfileStickyLevel,
     check_field_permission,
 )
-from quickquip.profiles.sanitize import validate_fact_content
+from quickquip.profiles.sanitize import (
+    validate_alias,
+    validate_bio,
+    validate_canonical_name,
+    validate_fact_content,
+    validate_qq_id,
+)
 from quickquip.profiles.service import ProfileService
 
+ARCHIVIST_CREATE_MEMBER_TOOL = "archivist_create_member"
 ARCHIVIST_RETIRE_FACT_TOOL = "archivist_retire_fact"
 _FACT_CATEGORIES_LIST = sorted(VALID_FACT_CATEGORIES)
 _MAX_VERSION_CONFLICT_RETRIES = 1
@@ -49,6 +67,21 @@ _MAX_VERSION_CONFLICT_RETRIES = 1
 
 def _json_dumps(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
+
+
+def _member_to_snapshot(member: EffectiveMember) -> dict[str, Any]:
+    return {
+        "member_id": member.member_id,
+        "owner_scope": member.owner_scope,
+        "account_kind": member.account_kind,
+        "canonical_name": member.canonical_name,
+        "bio": member.bio,
+        "qq_ids": list(member.qq_ids),
+        "aliases": list(member.aliases),
+        "status": member.status,
+        "version": member.version,
+        "writer": "auto_dream",
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,16 +97,24 @@ class AutoDreamProfileToolsetDeps:
     sensitive_filter: SensitiveFilter | None = None
     dry_run: bool = False
     force_self_authored_for_all: bool = False
+    auto_create_members: bool = False
+    auto_create_max_per_run: int = 3
+    unregistered_candidates: tuple[UnregisteredSpeakerCandidate, ...] = ()
 
 
 class AutoDreamProfileToolset:
-    """Auto-dream member-profile lookup, upsert_fact, and retire_fact tools."""
+    """Auto-dream member-profile lookup, create_member, upsert_fact, and retire_fact tools."""
 
     def __init__(self, deps: AutoDreamProfileToolsetDeps) -> None:
         self.deps = deps
         self._group_id = str(deps.group_id).strip()
         self._config = deps.profiles_config or MemberProfilesConfig()
         self._conflict_counts: dict[str, int] = {}
+        self._candidates_by_qq: dict[str, UnregisteredSpeakerCandidate] = {
+            c.qq_id: c for c in deps.unregistered_candidates
+        }
+        self._created_qqs: set[str] = set()
+        self._dry_created_members: dict[str, EffectiveMember] = {}
         self._actor = ProfileActor(
             user_id="",
             tier=ProfileStickyLevel.AUTO_DREAM,
@@ -245,6 +286,8 @@ class AutoDreamProfileToolset:
         existing = self.deps.profile_service.get_member(
             self._group_id, member_id, include_hidden=False
         )
+        if existing is None and self.deps.dry_run:
+            existing = self._dry_created_members.get(member_id)
         if existing is None:
             return _json_dumps({
                 "ok": False,
@@ -546,6 +589,8 @@ class AutoDreamProfileToolset:
         existing = self.deps.profile_service.get_member(
             self._group_id, member_id, include_hidden=False
         )
+        if existing is None and self.deps.dry_run:
+            existing = self._dry_created_members.get(member_id)
         if existing is None:
             return _json_dumps({
                 "ok": False,
@@ -730,8 +775,309 @@ class AutoDreamProfileToolset:
             },
         })
 
+    def _parse_create_member_args(
+        self, arguments: dict[str, Any]
+    ) -> tuple[str, str, str, list[str], str]:
+        raw_qq = arguments.get("qq_id")
+        raw_name = arguments.get("canonical_name")
+        if not isinstance(raw_qq, str) or not raw_qq.strip():
+            raise ProfileValidationError("qq_id 必须为非空字符串")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ProfileValidationError("canonical_name 必须为非空字符串")
+        qq_id = validate_qq_id(raw_qq)
+        clean_name = validate_canonical_name(
+            raw_name,
+            scope_key=self._group_id,
+            is_admin=False,
+            check_sensitive=True,
+            sensitive_filter=self.deps.sensitive_filter,
+        )
+        raw_bio = arguments.get("bio")
+        if raw_bio is None:
+            clean_bio = ""
+        elif isinstance(raw_bio, str):
+            clean_bio = validate_bio(
+                raw_bio,
+                scope_key=self._group_id,
+                is_admin=False,
+                check_sensitive=True,
+                sensitive_filter=self.deps.sensitive_filter,
+            )
+        else:
+            raise ProfileValidationError("bio 必须为字符串")
+
+        raw_aliases = arguments.get("aliases")
+        clean_aliases: list[str] = []
+        if raw_aliases is not None:
+            if not isinstance(raw_aliases, list):
+                raise ProfileValidationError("aliases 必须为字符串数组")
+            seen_aliases: set[str] = {clean_name.casefold()}
+            for item in raw_aliases:
+                if not isinstance(item, str) or isinstance(item, bool):
+                    raise ProfileValidationError("aliases 中的元素必须为字符串")
+                cleaned = validate_alias(
+                    item,
+                    scope_key=self._group_id,
+                    is_admin=False,
+                    check_sensitive=True,
+                    sensitive_filter=self.deps.sensitive_filter,
+                )
+                if cleaned.casefold() not in seen_aliases:
+                    seen_aliases.add(cleaned.casefold())
+                    clean_aliases.append(cleaned)
+            if len(clean_aliases) > MAX_ALIASES_PER_MEMBER:
+                raise ProfileValidationError(
+                    f"单个成员最多保留 {MAX_ALIASES_PER_MEMBER} 个别名"
+                )
+        reason = str(arguments.get("reason") or "").strip()[:120]
+        return qq_id, clean_name, clean_bio, clean_aliases, reason
+
+    def _is_qq_already_claimed(self, qq_id: str) -> bool:
+        for scope in (self._group_id, GLOBAL_SCOPE_KEY):
+            for member in self.deps.profile_service.list_members(scope, include_hidden=True):
+                if qq_id in member.qq_ids:
+                    return True
+        return False
+
+    async def handle_create_member(
+        self, arguments: dict[str, Any], _context: ToolExecutionContext
+    ) -> str:
+        if not self.deps.auto_create_members:
+            return _json_dumps({
+                "ok": False,
+                "error": "permission_denied",
+                "message": "当前配置未开启后台整理自动建档功能",
+            })
+        if self.deps.ledger.create_member_count >= max(1, int(self.deps.auto_create_max_per_run)):
+            return _json_dumps({
+                "ok": False,
+                "error": "create_member_limit_reached",
+                "message": (
+                    f"单次运行自动建档上限（{self.deps.auto_create_max_per_run} 名）已满，"
+                    "请停止继续建档"
+                ),
+            })
+
+        try:
+            qq_id, clean_name, clean_bio, clean_aliases, reason = (
+                self._parse_create_member_args(arguments)
+            )
+        except ProfileValidationError as exc:
+            return _json_dumps({"ok": False, "error": "validation_error", "message": str(exc)})
+
+        if qq_id not in self._candidates_by_qq:
+            return _json_dumps({
+                "ok": False,
+                "error": "candidate_not_eligible",
+                "message": (
+                    f"QQ {qq_id} 不在本轮活跃未建档候选名单内"
+                    "（未达发言门槛、已建档/已隐藏或属受保护账号）"
+                ),
+            })
+        if qq_id in self._created_qqs:
+            return _json_dumps({
+                "ok": False,
+                "error": "duplicate_member_create",
+                "message": f"本次运行已为 QQ {qq_id} 建档，无需重复创建",
+            })
+
+        floor = self.deps.profile_service.target_privilege_floor(
+            account_kind="person",
+            qq_ids=[qq_id],
+            scope_key=self._group_id,
+        )
+        protected_non_human = self.deps.profile_service.is_target_protected_non_human(
+            account_kind="person",
+            qq_ids=[qq_id],
+        )
+        require_all_self = bool(
+            self.deps.force_self_authored_for_all or floor >= ProfileStickyLevel.GROUP_ADMIN
+        )
+
+        try:
+            resolved = self.deps.evidence_resolver.resolve(
+                arguments.get("evidence_refs"),
+                target_qq_ids=[qq_id],
+                require_self_authored=require_all_self,
+                reject_bot_only=True,
+            )
+        except EvidenceResolutionError as exc:
+            if exc.code == "source_recalled":
+                self.deps.ledger.record_skip("recalled")
+            return _json_dumps({"ok": False, "error": exc.code, "message": exc.message})
+
+        if not any(row.user_id == qq_id for row in resolved.rows):
+            return _json_dumps({
+                "ok": False,
+                "error": "self_authored_evidence_required",
+                "message": "自动建档至少需要包含 1 条目标成员本人亲口发送的证据消息",
+            })
+
+        try:
+            check_field_permission(
+                self._actor,
+                scope_key=self._group_id,
+                field_name="create_member",
+                target_floor=floor,
+                locked_level=0,
+                is_target_registered=False,
+                is_protected_non_human=protected_non_human,
+                self_authored_evidence_verified=resolved.all_self_authored,
+            )
+        except ProfilePermissionError as exc:
+            return _json_dumps({"ok": False, "error": "permission_denied", "message": str(exc)})
+
+        platform_refs = list(resolved.platform_message_ids)
+        before_commit = self._make_before_commit_check(platform_refs)
+
+        if self.deps.dry_run:
+            return self._simulate_create_member(
+                qq_id=qq_id,
+                clean_name=clean_name,
+                clean_bio=clean_bio,
+                clean_aliases=clean_aliases,
+                resolved=resolved,
+                before_commit=before_commit,
+                reason=reason,
+            )
+
+        intent_id = self.deps.ledger.begin_member_mutation(
+            evidence_refs=resolved.raw_refs,
+            reason=reason,
+        )
+        try:
+            created = self.deps.profile_service.create_member(
+                self._group_id,
+                actor=self._actor,
+                canonical_name=clean_name,
+                account_kind="person",
+                bio=clean_bio,
+                qq_ids=[qq_id],
+                aliases=clean_aliases,
+                locked_level=0,
+                evidence_refs=platform_refs,
+                guarded_message_ids=platform_refs,
+                before_commit_check=before_commit,
+                self_authored_evidence_verified=resolved.all_self_authored,
+                check_sensitive=True,
+            )
+        except ParentCancelled:
+            self.deps.ledger.abort_member_mutation(intent_id)
+            raise
+        except ProfileRecallBlockedError as exc:
+            self.deps.ledger.abort_member_mutation(intent_id)
+            self.deps.ledger.record_skip("recalled")
+            return _json_dumps({"ok": False, "error": "source_recalled", "message": str(exc)})
+        except ProfileConflictError as exc:
+            self.deps.ledger.abort_member_mutation(intent_id)
+            self.deps.ledger.record_skip("conflict")
+            return _json_dumps({"ok": False, "error": exc.code or "conflict", "message": str(exc)})
+        except ProfilePermissionError as exc:
+            self.deps.ledger.abort_member_mutation(intent_id)
+            return _json_dumps({"ok": False, "error": "permission_denied", "message": str(exc)})
+        except ProfileValidationError as exc:
+            self.deps.ledger.abort_member_mutation(intent_id)
+            return _json_dumps({"ok": False, "error": "validation_error", "message": str(exc)})
+        except BaseException:
+            self.deps.ledger.abort_member_mutation(intent_id)
+            raise
+
+        self._created_qqs.add(qq_id)
+        self.deps.ledger.confirm_member_mutation(
+            intent_id,
+            member_id=created.member_id,
+            after_json=_json_dumps(_member_to_snapshot(created)),
+        )
+        return _json_dumps({"ok": True, "member": self._serialize_member(created)})
+
+    def _simulate_create_member(
+        self,
+        *,
+        qq_id: str,
+        clean_name: str,
+        clean_bio: str,
+        clean_aliases: list[str],
+        resolved: Any,
+        before_commit: Callable[[], None],
+        reason: str,
+    ) -> str:
+        try:
+            if self._is_qq_already_claimed(qq_id):
+                raise ProfileConflictError(
+                    f"QQ {qq_id} 在本群或全局已有成员档案（含已隐藏条目），auto-dream 禁止重复建档",
+                    code="qq_already_exists",
+                )
+            before_commit()
+        except ParentCancelled:
+            raise
+        except ProfileRecallBlockedError as exc:
+            self.deps.ledger.record_skip("recalled")
+            return _json_dumps({"ok": False, "error": "source_recalled", "message": str(exc)})
+        except ProfileConflictError as exc:
+            self.deps.ledger.record_skip("conflict")
+            return _json_dumps({"ok": False, "error": exc.code or "conflict", "message": str(exc)})
+
+        dry_member_id = f"dry:member:new:{self.deps.ledger.peek_next_seq()}"
+        after_snap = {
+            "member_id": dry_member_id,
+            "owner_scope": self._group_id,
+            "account_kind": "person",
+            "canonical_name": clean_name,
+            "bio": clean_bio,
+            "qq_ids": [qq_id],
+            "aliases": list(clean_aliases),
+            "status": "active",
+            "version": 1,
+            "writer": "auto_dream",
+        }
+        self.deps.ledger.record_dry_run_mutation(
+            target_domain="member",
+            action="create",
+            target_id=dry_member_id,
+            member_id=dry_member_id,
+            before_json=None,
+            after_json=_json_dumps(after_snap),
+            evidence_refs=resolved.raw_refs,
+            reason=reason,
+        )
+        self._created_qqs.add(qq_id)
+        self._dry_created_members[dry_member_id] = EffectiveMember(
+            member_id=dry_member_id,
+            owner_scope=self._group_id,
+            effective_scope=self._group_id,
+            account_kind="person",
+            canonical_name=clean_name,
+            bio=clean_bio,
+            qq_ids=(qq_id,),
+            qq_bindings=(),
+            aliases=tuple(clean_aliases),
+            alias_records=(),
+            facts=(),
+            version=1,
+            base_version=1,
+            override_version=None,
+            name_sticky_level=0,
+            bio_sticky_level=0,
+            locked_level=0,
+            status="active",
+        )
+        return _json_dumps({
+            "ok": True,
+            "dry_run": True,
+            "member": {
+                "member_id": dry_member_id,
+                "canonical_name": scrub_profile_text(clean_name, self.deps.sensitive_filter),
+                "qq_ids": [qq_id],
+                "aliases": [
+                    scrub_profile_text(a, self.deps.sensitive_filter) for a in clean_aliases
+                ],
+                "bio": scrub_profile_text(clean_bio, self.deps.sensitive_filter),
+                "version": 1,
+            },
+        })
+
     def build_tool_specs(self) -> list[tuple[LLMToolSpec, Any]]:
-        return [
+        specs: list[tuple[LLMToolSpec, Any]] = [
             (
                 LLMToolSpec(
                     name=ARCHIVIST_SEARCH_MEMBERS_TOOL,
@@ -851,9 +1197,63 @@ class AutoDreamProfileToolset:
                 self.handle_retire_fact,
             ),
         ]
+        if self.deps.auto_create_members:
+            specs.append((
+                LLMToolSpec(
+                    name=ARCHIVIST_CREATE_MEMBER_TOOL,
+                    description=(
+                        "为 <unregistered_active_speakers> 候选名单中的活跃未建档新人"
+                        "创建本群成员档案。"
+                        "仅在增量窗口明确展现其称呼或身份线索时调用，严禁编造或给路人建档。"
+                        "必须提供 1-8 条真实 hr1. 证据引用（至少 1 条由该新人本人发送；"
+                        "高权或冷启保守模式下须全部由本人发送）与简短理由。"
+                    ),
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "qq_id": {
+                                "type": "string",
+                                "description": "目标新人的 QQ 号（必须位于候选名单内）。",
+                            },
+                            "canonical_name": {
+                                "type": "string",
+                                "description": f"简洁客观的标准称呼（<={NAME_MAX_LENGTH} 字）。",
+                            },
+                            "bio": {
+                                "type": "string",
+                                "description": (
+                                    f"可选：极简客观个人简介（<={BIO_MAX_LENGTH} 字），"
+                                    "无明确信息留空。"
+                                ),
+                            },
+                            "aliases": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": (
+                                    f"可选：窗口中明确出现的常用别名列表"
+                                    f"（单项 <={ALIAS_MAX_LENGTH} 字）。"
+                                ),
+                            },
+                            "evidence_refs": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "必填：1-8 条真实 hr1.<uuid8>.<row_id> 证据引用。",
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "本次自动建档的简短整理理由（<=120 字）。",
+                            },
+                        },
+                        "required": ["qq_id", "canonical_name", "evidence_refs", "reason"],
+                    },
+                ),
+                self.handle_create_member,
+            ))
+        return specs
 
 
 __all__ = [
+    "ARCHIVIST_CREATE_MEMBER_TOOL",
     "ARCHIVIST_RETIRE_FACT_TOOL",
     "AutoDreamProfileToolset",
     "AutoDreamProfileToolsetDeps",

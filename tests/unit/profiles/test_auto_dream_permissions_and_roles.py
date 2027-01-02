@@ -184,8 +184,31 @@ def test_decision_3_full_permission_matrix_for_auto_dream(tmp_path: Path):
         svc.add_alias(GID, normal_m.member_id, "新别名", actor=dream)
     with pytest.raises(ProfilePermissionError):
         svc.add_qq_binding(GID, normal_m.member_id, "100099", actor=dream)
+    # create_member by AUTO_DREAM: 0-QQ / multi-QQ / global / special / bot / existing / high-priv
+    with pytest.raises(ProfileValidationError):
+        svc.create_member(GID, actor=dream, canonical_name="无QQ建档")
+    with pytest.raises(ProfileValidationError):
+        svc.create_member(GID, actor=dream, canonical_name="多QQ建档", qq_ids=["100081", "100082"])
     with pytest.raises(ProfilePermissionError):
-        svc.create_member(GID, actor=dream, canonical_name="禁止建档")
+        svc.create_member(
+            GLOBAL_SCOPE_KEY, actor=dream, canonical_name="全局建档", qq_ids=["100083"]
+        )
+    with pytest.raises(ProfilePermissionError):
+        svc.create_member(
+            GID,
+            actor=dream,
+            canonical_name="特殊建档",
+            account_kind="special_account",
+            qq_ids=["100084"],
+        )
+    with pytest.raises(ProfilePermissionError):
+        svc.create_member(GID, actor=dream, canonical_name="Bot建档", qq_ids=[BOT_QQ])
+    with pytest.raises(ProfileConflictError):
+        svc.create_member(GID, actor=dream, canonical_name="重复普通建档", qq_ids=[MEMBER_QQ])
+    with pytest.raises(ProfilePermissionError):
+        svc.create_member(
+            GID, actor=dream, canonical_name="重复特殊建档", qq_ids=["555001"]
+        )
 
     # 5. Human target_floor >= 3 (GROUP_ADMIN / GROUP_OWNER / GLOBAL_ADMIN):
     #    requires self_authored_evidence_verified=True for add/edit, allows retire without it
@@ -481,3 +504,86 @@ def test_retire_and_revert_fact_mutation_primitives(tmp_path: Path):
             action="create",
             expected_version=reverted_create.version,
         )
+
+
+def test_auto_dream_create_member_guards_and_revert_member_create(tmp_path: Path):
+    store = ProfileStore(tmp_path / "member_profiles.db")
+    store.set_bot_self_id(BOT_QQ)
+    store.replace_group_roles(GID, [OWNER_QQ], [ADMIN_QQ], now=500.0)
+    svc = ProfileService(store, global_admins_provider=lambda: {GLOBAL_ADMIN_QQ})
+    gadmin = ProfileActor(user_id=GLOBAL_ADMIN_QQ, tier=ProfileStickyLevel.GLOBAL_ADMIN)
+    group_admin = ProfileActor(user_id=ADMIN_QQ, tier=ProfileStickyLevel.GROUP_ADMIN)
+    dream = _auto_dream_actor()
+
+    # Global member tombstoned/hidden in GID must STILL block auto-dream creation for its QQ
+    hidden_global = svc.create_member(
+        GLOBAL_SCOPE_KEY, actor=gadmin, canonical_name="隐藏全局成员", qq_ids=["200010"]
+    )
+    svc.delete_member(GID, hidden_global.member_id, actor=group_admin)
+    assert svc.get_member_by_qq(GID, "200010", include_hidden=False) is None
+    with pytest.raises(ProfileConflictError):
+        svc.create_member(
+            GID, actor=dream, canonical_name="试图覆盖隐藏成员", qq_ids=["200010"]
+        )
+
+    # High-privilege unregistered target requires self_authored_evidence_verified=True
+    with pytest.raises(ProfilePermissionError, match="本人亲口发言"):
+        svc.create_member(
+            GID,
+            actor=dream,
+            canonical_name="未建档群管",
+            qq_ids=[ADMIN_QQ],
+            self_authored_evidence_verified=False,
+        )
+    created_admin = svc.create_member(
+        GID,
+        actor=dream,
+        canonical_name="未建档群管",
+        qq_ids=[ADMIN_QQ],
+        aliases=["管哥"],
+        self_authored_evidence_verified=True,
+    )
+    assert created_admin.version == 1
+    assert created_admin.name_sticky_level == 0
+    assert created_admin.qq_ids == (ADMIN_QQ,)
+    assert created_admin.aliases == ("管哥",)
+
+    # Revert fails when an active fact still exists on the member
+    fact = svc.upsert_fact(
+        GID,
+        created_admin.member_id,
+        actor=dream,
+        content="本人说过喜欢喝美式",
+        self_authored_evidence_verified=True,
+    )
+    with pytest.raises(ProfileConflictError):
+        svc.revert_member_create(GID, created_admin.member_id, expected_version=1)
+
+    # Soft-delete the fact, then add an external alias -> still conflicts
+    svc.revert_fact_mutation(GID, fact.id, action="create", expected_version=fact.version)
+    svc.add_alias(GID, created_admin.member_id, "人工加别名", actor=group_admin)
+    with pytest.raises(ProfileConflictError):
+        svc.revert_member_create(GID, created_admin.member_id, expected_version=1)
+
+    # Clean create -> clean revert soft-deletes member, releases QQ & aliases, bumps revision
+    new_m = svc.create_member(
+        GID,
+        actor=dream,
+        canonical_name="活跃新人小周",
+        bio="周末打羽毛球",
+        qq_ids=["200099"],
+        aliases=["小周"],
+        evidence_refs=["m_self_99"],
+    )
+    rev_before = store.get_scope_revision(GID)
+    reverted = svc.revert_member_create(GID, new_m.member_id, expected_version=new_m.version)
+    assert reverted.status == "deleted"
+    assert reverted.version == 2
+    assert store.get_scope_revision(GID) > rev_before
+    assert svc.get_member_by_qq(GID, "200099", include_hidden=True) is None
+
+    # Released QQ can now be cleanly re-created
+    recreated = svc.create_member(
+        GID, actor=dream, canonical_name="活跃新人小周二号", qq_ids=["200099"]
+    )
+    assert recreated.qq_ids == ("200099",)

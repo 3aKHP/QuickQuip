@@ -14,6 +14,11 @@
             整理参数配置
           </UiButton>
         </router-link>
+        <router-link to="/llm-config?section=subagents" custom v-slot="{ navigate }">
+          <UiButton variant="ghost" size="sm" icon="Route" @click="navigate">
+            模型与预算路由
+          </UiButton>
+        </router-link>
         <UiButton icon="RefreshCw" :loading="loading" :disabled="loading" @click="refreshCurrentTab">
           刷新
         </UiButton>
@@ -345,7 +350,7 @@ async function onRevertSelectedRun() {
   if (!run) return
   if (
     !window.confirm(
-      `确认对 Run ${run.id} 执行一键逆序回滚？\n将按逆序还原本次写入的长期记忆与成员事实（需验证 TOTP Sudo，且不会回退扫描游标）。`,
+      `确认对 Run ${run.id} 执行一键逆序回滚？\n将按逆序还原本次写入的长期记忆、成员事实与自动新建成员档案（需验证 TOTP Sudo，且不会回退扫描游标）。`,
     )
   ) {
     return

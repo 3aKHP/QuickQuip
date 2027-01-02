@@ -81,7 +81,7 @@ import {
 const router = useRouter()
 const store = injectLlmConfigStore()
 
-const SWITCH_FIELDS = ['enabled', 'idle_consolidation_enabled'] as const
+const SWITCH_FIELDS = ['enabled', 'idle_consolidation_enabled', 'auto_create_members'] as const
 
 const NUMERIC_FIELDS = [
   'tick_interval_minutes',
@@ -94,6 +94,8 @@ const NUMERIC_FIELDS = [
   'tombstone_ttl_days',
   'tombstone_prompt_limit',
   'run_retention_days',
+  'auto_create_min_messages',
+  'auto_create_max_per_run',
 ] as const
 
 const DEFAULT_VALUES: JsonObject = {
@@ -109,6 +111,9 @@ const DEFAULT_VALUES: JsonObject = {
   tombstone_ttl_days: 90,
   tombstone_prompt_limit: 50,
   run_retention_days: 90,
+  auto_create_members: true,
+  auto_create_min_messages: 10,
+  auto_create_max_per_run: 3,
 }
 
 const FALLBACK_META: Record<string, FieldMetadata> = {
@@ -124,6 +129,9 @@ const FALLBACK_META: Record<string, FieldMetadata> = {
   tombstone_ttl_days: { type: 'integer', minimum: 7, maximum: 365, default: 90 },
   tombstone_prompt_limit: { type: 'integer', minimum: 0, maximum: 100, default: 50 },
   run_retention_days: { type: 'integer', minimum: 7, maximum: 365, default: 90 },
+  auto_create_members: { type: 'boolean', default: true },
+  auto_create_min_messages: { type: 'integer', minimum: 1, maximum: 500, default: 10 },
+  auto_create_max_per_run: { type: 'integer', minimum: 1, maximum: 20, default: 3 },
 }
 
 const data = computed<JsonObject>(() => {

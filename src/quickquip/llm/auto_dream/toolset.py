@@ -18,6 +18,7 @@ from quickquip.llm.auto_dream.memory_tools import (
     AutoDreamMemoryToolset,
     AutoDreamMemoryToolsetDeps,
 )
+from quickquip.llm.auto_dream.models import UnregisteredSpeakerCandidate
 from quickquip.llm.auto_dream.profile_tools import (
     AutoDreamProfileToolset,
     AutoDreamProfileToolsetDeps,
@@ -103,6 +104,9 @@ class AutoDreamToolsetDeps:
     sensitive_filter: SensitiveFilter | None = None
     dry_run: bool = False
     force_self_authored_for_all: bool = False
+    auto_create_members: bool = False
+    auto_create_max_per_run: int = 3
+    unregistered_candidates: tuple[UnregisteredSpeakerCandidate, ...] = ()
     max_deletes_per_run: int = MAX_DELETES_PER_RUN
     now_fn: Callable[[], float] = time.time
 
@@ -156,6 +160,9 @@ class AutoDreamToolset:
                     sensitive_filter=deps.sensitive_filter,
                     dry_run=deps.dry_run,
                     force_self_authored_for_all=deps.force_self_authored_for_all,
+                    auto_create_members=deps.auto_create_members,
+                    auto_create_max_per_run=deps.auto_create_max_per_run,
+                    unregistered_candidates=deps.unregistered_candidates,
                 )
             )
             if deps.can_write_profiles and deps.profile_service is not None

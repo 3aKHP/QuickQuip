@@ -73,6 +73,7 @@ function sampleGroupsEnvelope() {
           memory_created: 1,
           memory_updated: 0,
           memory_deleted: 0,
+          member_created: 1,
           fact_created: 1,
           fact_updated: 0,
           fact_retired: 0,
@@ -102,6 +103,33 @@ function sampleRunDetailEnvelope(revertedAt: number | null = null) {
     },
     indeterminate_mutations: 1,
     mutations: [
+      {
+        id: 100,
+        run_id: 'dr_0123456789abcdef01234567',
+        seq: 0,
+        group_id: '10001',
+        target_domain: 'member',
+        action: 'create',
+        target_id: 'm_new_001',
+        member_id: 'm_new_001',
+        before: null,
+        after: {
+          canonical_name: '阿星',
+          qq_ids: ['300001'],
+          aliases: ['星星'],
+          bio: 'Go 开发者',
+          version: 1,
+          writer: 'auto_dream',
+        },
+        evidence_refs: ['hr1.abcd1234.50'],
+        reason: '活跃新人自报称呼',
+        dry_run: false,
+        applied: true,
+        revert_status: revertedAt ? 'reverted' : 'none',
+        revert_detail: '',
+        indeterminate: false,
+        created_at: 1700000092,
+      },
       {
         id: 101,
         run_id: 'dr_0123456789abcdef01234567',
@@ -260,9 +288,25 @@ describe('AutoDream UI & Config Panels', () => {
     })
 
     const wrapper = mount(AutoDreamView, {
-      global: { stubs: { UiPageHeader: true, RouterLink: true } },
+      global: {
+        stubs: {
+          UiPageHeader: {
+            template: '<div><slot name="actions" /></div>',
+          },
+          RouterLink: {
+            props: ['to'],
+            template: '<a :data-to="to"><slot :navigate="() => {}" /></a>',
+          },
+        },
+      },
     })
     await flushPromises()
+
+    // Header exposes quick links to both auto_dream params and subagents model/budget routing
+    const links = wrapper.findAll('a[data-to]').map(a => a.attributes('data-to'))
+    expect(links).toContain('/llm-config?section=auto_dream')
+    expect(links).toContain('/llm-config?section=subagents')
+    expect(wrapper.text()).toContain('模型与预算路由')
 
     // Tab 1: Group status renders cursor, watermark, drift badge, and quota
     expect(wrapper.text()).toContain('10001')
@@ -270,12 +314,27 @@ describe('AutoDream UI & Config Panels', () => {
     expect(wrapper.text()).toContain('游标 120 / 头 160')
     expect(wrapper.text()).toContain('清空水位 10')
 
+    // Switch to Runs tab and verify member_created badge renders
+    const runsTab = wrapper.findAll('button[role="tab"]').find(b => b.text().includes('运行记录'))!
+    await runsTab.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('建档 +1')
+
+    // Switch back to Groups tab to trigger Dry-Run
+    const groupsTab = wrapper.findAll('button[role="tab"]').find(b => b.text().includes('群状态'))!
+    await groupsTab.trigger('click')
+    await flushPromises()
+
     // Trigger Dry-Run -> polls action -> polls run detail -> opens drawer
     const dryRunBtn = wrapper.findAll('button').find(b => b.text().includes('试跑（Dry-Run）'))!
     await dryRunBtn.trigger('click')
     await flushPromises()
 
     expect(wrapper.text()).toContain('跨库回写中断·状态未确认')
+    expect(wrapper.text()).toContain('成员档案')
+    expect(wrapper.text()).toContain('阿星')
+    expect(wrapper.text()).toContain('300001')
+    expect(wrapper.text()).toContain('Go 开发者')
     expect(wrapper.text()).toContain('hr1.abcd1234.55')
     expect(wrapper.text()).toContain('每周五打团')
 
@@ -424,7 +483,7 @@ describe('AutoDream UI & Config Panels', () => {
     }
   })
 
-  it('AutoDreamConfigPanel renders all 12 fields, warns on min_new_messages > max_scan_messages, and resets defaults', async () => {
+  it('AutoDreamConfigPanel renders all 15 fields, warns on min_new_messages > max_scan_messages, and resets defaults', async () => {
     const doc = ref<JsonObject>({
       settings: {
         auto_dream: {
@@ -440,6 +499,9 @@ describe('AutoDream UI & Config Panels', () => {
           tombstone_ttl_days: 90,
           tombstone_prompt_limit: 50,
           run_retention_days: 90,
+          auto_create_members: false,
+          auto_create_min_messages: 20,
+          auto_create_max_per_run: 5,
         },
       },
     })
@@ -465,12 +527,22 @@ describe('AutoDream UI & Config Panels', () => {
     expect(wrapper.text()).toContain('建议保持')
     expect(wrapper.text()).toContain('巡检调度间隔')
     expect(wrapper.text()).toContain('运行记录保留天数')
+    expect(wrapper.text()).toContain('允许自动为活跃未建档新人建档')
+    expect(wrapper.text()).toContain('自动建档累计有效发言门槛')
+    expect(wrapper.text()).toContain('单次整理最多新建成员数')
 
     const resetBtn = wrapper.findAll('button').find(b => b.text().includes('重置默认'))!
     await resetBtn.trigger('click')
     expect(updateSettingsSection).toHaveBeenCalledWith(
       'auto_dream',
-      expect.objectContaining({ enabled: false, min_new_messages: 25, max_scan_messages: 300 }),
+      expect.objectContaining({
+        enabled: false,
+        min_new_messages: 25,
+        max_scan_messages: 300,
+        auto_create_members: true,
+        auto_create_min_messages: 10,
+        auto_create_max_per_run: 3,
+      }),
     )
     wrapper.unmount()
   })
@@ -512,7 +584,7 @@ describe('AutoDream UI & Config Panels', () => {
     const wrapper = mount(Host)
 
     expect(wrapper.text()).toContain('roles.auto_dream')
-    expect(wrapper.text()).toContain('120s / 12 model / 24 tool / 32k in / 96k total')
+    expect(wrapper.text()).toContain('120s / 12 model / 24 tool / 64k in / 256k total')
 
     const resetButtons = wrapper.findAll('button').filter(b => b.text().includes('恢复默认'))
     expect(resetButtons.length).toBeGreaterThan(0)

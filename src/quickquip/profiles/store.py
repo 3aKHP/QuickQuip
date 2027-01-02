@@ -2389,6 +2389,134 @@ class ProfileStore:
         assert updated is not None
         return _row_to_fact(updated)
 
+    @staticmethod
+    def revert_member_create_tx(
+        conn: sqlite3.Connection,
+        *,
+        member_id: str,
+        scope_key: str,
+        expected_version: int,
+        now: float | None = None,
+    ) -> MemberRecord:
+        """Atomically revert an ``auto_dream`` member creation in ``scope_key``.
+
+        Validates that the member is still active, owned by ``scope_key``, written by
+        ``auto_dream`` at ``expected_version``, has no remaining active facts, and has no
+        non-``auto_dream`` active aliases or extra QQ bindings. Soft-deletes the member,
+        releases its QQ bindings and aliases, and bumps ``scope_revisions``.
+        """
+        ts = time.time() if now is None else float(now)
+        norm_scope = normalize_scope_key(scope_key)
+        row = _fetchone_closed(conn, "SELECT * FROM members WHERE id = ?", (str(member_id),))
+        if row is None:
+            raise ProfileConflictError(
+                f"成员档案不存在：{member_id}",
+                code="version_conflict",
+                expected_version=int(expected_version),
+            )
+        current = _row_to_member(row)
+        if (
+            current.owner_scope != norm_scope
+            or current.writer != "auto_dream"
+            or current.status != "active"
+            or current.version != int(expected_version)
+        ):
+            raise ProfileConflictError(
+                f"成员档案已被外部修改或版本冲突（期望 v{expected_version}，"
+                f"实际 v{current.version} / status={current.status} / writer={current.writer}）",
+                code="version_conflict",
+                expected_version=int(expected_version),
+                actual_version=current.version,
+            )
+
+        active_fact = _fetchone_closed(
+            conn,
+            "SELECT 1 FROM member_facts WHERE member_id = ? AND status = 'active' LIMIT 1",
+            (current.id,),
+        )
+        if active_fact is not None:
+            raise ProfileConflictError(
+                "成员档案存在活跃事实条目（可能已被人工补充或先前事实回滚冲突），跳过建档回滚",
+                code="version_conflict",
+                expected_version=int(expected_version),
+                actual_version=current.version,
+            )
+
+        external_alias = _fetchone_closed(
+            conn,
+            """
+            SELECT 1 FROM member_aliases
+            WHERE member_id = ? AND status = 'active'
+              AND (writer != 'auto_dream' OR scope_key != ?)
+            LIMIT 1
+            """,
+            (current.id, norm_scope),
+        )
+        if external_alias is not None:
+            raise ProfileConflictError(
+                "成员档案存在非 auto_dream 写入的活跃别名，跳过建档回滚",
+                code="version_conflict",
+                expected_version=int(expected_version),
+                actual_version=current.version,
+            )
+
+        active_qq_rows = _fetchall_closed(
+            conn,
+            "SELECT scope_key, writer FROM member_qq_bindings "
+            "WHERE member_id = ? AND status = 'active'",
+            (current.id,),
+        )
+        if len(active_qq_rows) > 1 or any(
+            str(q["writer"]) != "auto_dream" or str(q["scope_key"]) != norm_scope
+            for q in active_qq_rows
+        ):
+            raise ProfileConflictError(
+                "成员档案存在外部修改或额外的活跃 QQ 绑定，跳过建档回滚",
+                code="version_conflict",
+                expected_version=int(expected_version),
+                actual_version=current.version,
+            )
+
+        cur = conn.execute(
+            """
+            UPDATE members
+            SET status = 'deleted',
+                version = version + 1,
+                updated_at = ?
+            WHERE id = ? AND owner_scope = ? AND status = 'active' AND version = ?
+            """,
+            (ts, current.id, norm_scope, current.version),
+        )
+        if cur.rowcount == 0:
+            raise ProfileConflictError(
+                "成员档案已被并发修改，回滚中止",
+                code="version_conflict",
+                expected_version=int(expected_version),
+            )
+        conn.execute(
+            """
+            UPDATE member_qq_bindings
+            SET status = 'deleted',
+                is_primary = 0,
+                updated_at = ?
+            WHERE member_id = ? AND status = 'active'
+            """,
+            (ts, current.id),
+        )
+        conn.execute(
+            """
+            UPDATE member_aliases
+            SET status = 'deleted',
+                updated_at = ?
+            WHERE member_id = ? AND status = 'active'
+            """,
+            (ts, current.id),
+        )
+        ProfileStore.bump_scope_revision(conn, norm_scope, ts)
+        updated = _fetchone_closed(conn, "SELECT * FROM members WHERE id = ?", (current.id,))
+        assert updated is not None
+        return _row_to_member(updated)
+
     # ── Linearized Recall Invalidation (design-spec §5.4) ────────────────────
 
     def notify_recall(self, scope_key: str, message_id: int | str) -> RecallResult:
