@@ -31,12 +31,18 @@ class AutoDreamRunLedger:
         self.memory_created = 0
         self.memory_updated = 0
         self.memory_deleted = 0
+        self.member_created = 0
         self.fact_created = 0
         self.fact_updated = 0
         self.fact_retired = 0
         self.skipped_conflict = 0
         self.skipped_tombstone = 0
         self.skipped_recalled = 0
+
+    @property
+    def create_member_count(self) -> int:
+        with self._lock:
+            return self.member_created
 
     def next_seq(self) -> int:
         with self._lock:
@@ -109,7 +115,56 @@ class AutoDreamRunLedger:
                     self.fact_updated += 1
                 elif action == "retire":
                     self.fact_retired += 1
+            elif target_domain == "member":
+                if action == "create":
+                    self.member_created += 1
         return mut_id
+
+    def begin_member_mutation(
+        self,
+        *,
+        evidence_refs: Sequence[str],
+        reason: str,
+    ) -> int:
+        seq = self.next_seq()
+        return self.store.create_auto_dream_mutation(
+            run_id=self.run_id,
+            seq=seq,
+            group_id=self.group_id,
+            target_domain="member",
+            action="create",
+            target_id="pending",
+            member_id="",
+            before_json=None,
+            after_json=None,
+            evidence_refs=evidence_refs,
+            reason=reason,
+            dry_run=False,
+            applied=False,
+            created_at=self._now_fn(),
+        )
+
+    def confirm_member_mutation(
+        self,
+        mutation_id: int,
+        *,
+        member_id: str,
+        after_json: str,
+    ) -> None:
+        self.store.confirm_auto_dream_mutation(
+            mutation_id,
+            target_id=member_id,
+            member_id=member_id,
+            after_json=after_json,
+        )
+        with self._lock:
+            self.member_created += 1
+
+    def abort_member_mutation(self, mutation_id: int) -> None:
+        try:
+            self.store.delete_auto_dream_mutation(mutation_id)
+        except Exception:
+            pass
 
     def begin_fact_mutation(
         self,
@@ -172,6 +227,7 @@ class AutoDreamRunLedger:
                 "memory_created": self.memory_created,
                 "memory_updated": self.memory_updated,
                 "memory_deleted": self.memory_deleted,
+                "member_created": self.member_created,
                 "fact_created": self.fact_created,
                 "fact_updated": self.fact_updated,
                 "fact_retired": self.fact_retired,

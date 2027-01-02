@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS auto_dream_runs (
     memory_created    INTEGER NOT NULL DEFAULT 0,
     memory_updated    INTEGER NOT NULL DEFAULT 0,
     memory_deleted    INTEGER NOT NULL DEFAULT 0,
+    member_created    INTEGER NOT NULL DEFAULT 0,
     fact_created      INTEGER NOT NULL DEFAULT 0,
     fact_updated      INTEGER NOT NULL DEFAULT 0,
     fact_retired      INTEGER NOT NULL DEFAULT 0,
@@ -103,7 +104,9 @@ CREATE TABLE IF NOT EXISTS auto_dream_mutations (
     run_id             TEXT    NOT NULL REFERENCES auto_dream_runs(id) ON DELETE CASCADE,
     seq                INTEGER NOT NULL,
     group_id           TEXT    NOT NULL,
-    target_domain      TEXT    NOT NULL CHECK (target_domain IN ('memory', 'member_fact')),
+    target_domain      TEXT    NOT NULL CHECK (
+                                   target_domain IN ('memory', 'member_fact', 'member')
+                               ),
     action             TEXT    NOT NULL CHECK (action IN ('create', 'update', 'delete', 'retire')),
     target_id          TEXT    NOT NULL,
     member_id          TEXT    NOT NULL DEFAULT '',
@@ -141,6 +144,7 @@ _RUN_UPDATABLE_COLUMNS: frozenset[str] = frozenset(
         "memory_created",
         "memory_updated",
         "memory_deleted",
+        "member_created",
         "fact_created",
         "fact_updated",
         "fact_retired",
@@ -328,12 +332,100 @@ def sync_archive_uuid_in_tx(
     return dict(updated) if updated is not None else None
 
 
+_AUTO_DREAM_MUTATIONS_V2_DDL = """
+CREATE TABLE auto_dream_mutations_v2 (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id             TEXT    NOT NULL REFERENCES auto_dream_runs(id) ON DELETE CASCADE,
+    seq                INTEGER NOT NULL,
+    group_id           TEXT    NOT NULL,
+    target_domain      TEXT    NOT NULL CHECK (
+                                   target_domain IN ('memory', 'member_fact', 'member')
+                               ),
+    action             TEXT    NOT NULL CHECK (action IN ('create', 'update', 'delete', 'retire')),
+    target_id          TEXT    NOT NULL,
+    member_id          TEXT    NOT NULL DEFAULT '',
+    before_json        TEXT,
+    after_json         TEXT,
+    evidence_refs_json TEXT    NOT NULL DEFAULT '[]',
+    reason             TEXT    NOT NULL DEFAULT '',
+    dry_run            INTEGER NOT NULL DEFAULT 0 CHECK (dry_run IN (0, 1)),
+    applied            INTEGER NOT NULL DEFAULT 0 CHECK (applied IN (0, 1)),
+    revert_status      TEXT    NOT NULL DEFAULT 'none'
+                               CHECK (
+                                   revert_status IN (
+                                       'none', 'reverted', 'skipped_conflict',
+                                       'skipped_recalled', 'failed'
+                                   )
+                               ),
+    revert_detail      TEXT    NOT NULL DEFAULT '',
+    created_at         REAL    NOT NULL,
+    UNIQUE (run_id, seq)
+)
+"""
+
+_AUTO_DREAM_MUTATIONS_COLUMNS = (
+    "id, run_id, seq, group_id, target_domain, action, target_id, member_id, "
+    "before_json, after_json, evidence_refs_json, reason, dry_run, applied, "
+    "revert_status, revert_detail, created_at"
+)
+
+
 class AutoDreamStoreMixin:
     """auto-dream 运行状态、开关、墓碑与变更账本存储域。"""
 
     def _ensure_auto_dream_schema(self) -> None:
-        with closing(self._connect()) as conn, conn:
+        with closing(self._connect()) as conn:
             conn.executescript(_AUTO_DREAM_SCHEMA_DDL)
+            run_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(auto_dream_runs)").fetchall()
+            }
+            mut_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='auto_dream_mutations'"
+            ).fetchone()
+            mut_sql = str(mut_row["sql"] or "") if mut_row is not None else ""
+            need_member_created = "member_created" not in run_cols
+            need_mut_rebuild = bool(mut_sql) and "'member'" not in mut_sql
+            if not need_member_created and not need_mut_rebuild:
+                return
+
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur_run_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(auto_dream_runs)").fetchall()
+                }
+                if "member_created" not in cur_run_cols:
+                    conn.execute(
+                        "ALTER TABLE auto_dream_runs "
+                        "ADD COLUMN member_created INTEGER NOT NULL DEFAULT 0"
+                    )
+                cur_mut_row = conn.execute(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type='table' AND name='auto_dream_mutations'"
+                ).fetchone()
+                cur_mut_sql = str(cur_mut_row["sql"] or "") if cur_mut_row is not None else ""
+                if cur_mut_sql and "'member'" not in cur_mut_sql:
+                    conn.execute("DROP TABLE IF EXISTS auto_dream_mutations_v2")
+                    conn.execute(_AUTO_DREAM_MUTATIONS_V2_DDL)
+                    conn.execute(
+                        f"INSERT INTO auto_dream_mutations_v2 ({_AUTO_DREAM_MUTATIONS_COLUMNS}) "
+                        f"SELECT {_AUTO_DREAM_MUTATIONS_COLUMNS} FROM auto_dream_mutations"
+                    )
+                    conn.execute("DROP TABLE auto_dream_mutations")
+                    conn.execute(
+                        "ALTER TABLE auto_dream_mutations_v2 RENAME TO auto_dream_mutations"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_auto_dream_mutations_run_seq "
+                        "ON auto_dream_mutations(run_id, seq)"
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
 
     # ── 群级三态开关（auto_dream_group_flags） ────────────────────────────
 
@@ -884,6 +976,7 @@ class AutoDreamStoreMixin:
         mutation_id: int,
         *,
         target_id: int | str | None = None,
+        member_id: str | None = None,
         after_json: str | None = None,
     ) -> bool:
         if self._unavailable:
@@ -893,6 +986,9 @@ class AutoDreamStoreMixin:
         if target_id is not None:
             updates.append("target_id = ?")
             params.append(str(target_id))
+        if member_id is not None:
+            updates.append("member_id = ?")
+            params.append(str(member_id))
         if after_json is not None:
             updates.append("after_json = ?")
             params.append(after_json)

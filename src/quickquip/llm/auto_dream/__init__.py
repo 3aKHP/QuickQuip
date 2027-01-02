@@ -30,6 +30,7 @@ from quickquip.llm.auto_dream.models import (
     RevertError,
     RevertMutationOutcome,
     RevertReport,
+    UnregisteredSpeakerCandidate,
 )
 
 if TYPE_CHECKING:
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
         AutoDreamMemoryToolsetDeps,
     )
     from quickquip.llm.auto_dream.profile_tools import (
+        ARCHIVIST_CREATE_MEMBER_TOOL,
         ARCHIVIST_RETIRE_FACT_TOOL,
         AutoDreamProfileToolset,
         AutoDreamProfileToolsetDeps,
@@ -80,6 +82,10 @@ if TYPE_CHECKING:
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ARCHIVIST_CREATE_MEMBER_TOOL": (
+        "quickquip.llm.auto_dream.profile_tools",
+        "ARCHIVIST_CREATE_MEMBER_TOOL",
+    ),
     "ARCHIVIST_RETIRE_FACT_TOOL": (
         "quickquip.llm.auto_dream.profile_tools",
         "ARCHIVIST_RETIRE_FACT_TOOL",
@@ -166,6 +172,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "ARCHIVIST_CREATE_MEMBER_TOOL",
     "ARCHIVIST_RETIRE_FACT_TOOL",
     "AUTO_DREAM_RANGES",
     "AUTO_DREAM_ROLE_ID",
@@ -195,6 +202,7 @@ __all__ = [
     "RevertError",
     "RevertMutationOutcome",
     "RevertReport",
+    "UnregisteredSpeakerCandidate",
     "assert_auto_dream_fence",
     "beijing_date_str",
     "build_auto_dream_group_status",

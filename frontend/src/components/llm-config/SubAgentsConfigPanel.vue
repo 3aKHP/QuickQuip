@@ -134,10 +134,10 @@
           <h3 class="sa-card__title">
             Auto-Dream 角色覆盖（后台静默整理）
             <UiTag size="sm" variant="info">roles.auto_dream</UiTag>
-            <UiInfoTip text="后台静默整理群长期记忆与低粘滞成员事实使用的 SubAgent 角色覆盖。预算字段留空时采用角色内置默认（120s / 12 model / 24 tool / 32k in / 96k total）。" />
+            <UiInfoTip text="后台静默整理群长期记忆、活跃新人建档与低粘滞成员事实使用的 SubAgent 角色覆盖。预算字段留空时采用角色内置默认（120s / 12 model / 24 tool / 64k in / 256k total）。" />
           </h3>
           <p class="sa-card__desc">
-            默认预算：120s / 12 model / 24 tool / 32k in / 96k total；留空即继承默认路由与内置预算。
+            默认预算：120s / 12 model / 24 tool / 64k in / 256k total；留空即继承默认路由与内置预算。
           </p>
         </div>
         <UiButton
@@ -266,8 +266,8 @@ const AUTO_DREAM_BUDGET_FIELDS: Array<{ field: string; placeholder: string; meta
   { field: 'timeout_seconds', placeholder: '默认 120 秒', meta: { type: 'integer', nullable: true, minimum: 1, maximum: 600 } },
   { field: 'max_model_calls', placeholder: '默认 12 次', meta: { type: 'integer', nullable: true, minimum: 1, maximum: 32 } },
   { field: 'max_tool_calls', placeholder: '默认 24 次', meta: { type: 'integer', nullable: true, minimum: 1, maximum: 128 } },
-  { field: 'max_input_tokens', placeholder: '默认 32000 token', meta: { type: 'integer', nullable: true, minimum: 1024, maximum: 262144 } },
-  { field: 'max_total_tokens', placeholder: '默认 96000 token', meta: { type: 'integer', nullable: true, minimum: 2048, maximum: 2000000 } },
+  { field: 'max_input_tokens', placeholder: '默认 64000 token', meta: { type: 'integer', nullable: true, minimum: 1024, maximum: 262144 } },
+  { field: 'max_total_tokens', placeholder: '默认 256000 token', meta: { type: 'integer', nullable: true, minimum: 2048, maximum: 2000000 } },
 ]
 
 const DEFAULT_EMPTY_ROLE_CONFIG: JsonObject = {

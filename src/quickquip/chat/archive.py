@@ -27,7 +27,7 @@ import os
 import sqlite3
 import threading
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -548,6 +548,62 @@ class ChatArchive:
                 "chat_archive: failed to fetch incremental window for %s: %s", gid, exc
             )
             return []
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def count_valid_messages_by_users(
+        self,
+        group_id: int | str,
+        user_ids: Sequence[str],
+        *,
+        after_row_id: int = 0,
+    ) -> dict[str, int]:
+        """统计指定候选用户集合在本群 ``id > after_row_id`` 且未撤回的有效消息数。
+
+        空候选集合直接返回 ``{}``，仅对候选 ``user_ids`` 精确聚合，避免全表扫描。
+        """
+        gid = _safe_group_id(group_id)
+        uids = sorted({str(u).strip() for u in user_ids if str(u).strip()})
+        if not uids:
+            return {}
+        if self._unavailable:
+            self._maybe_retry_init()
+            if self._unavailable:
+                return {}
+        floor_id = max(0, int(after_row_id or 0))
+        counts: dict[str, int] = {uid: 0 for uid in uids}
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            chunk_size = 500
+            for start in range(0, len(uids), chunk_size):
+                chunk = uids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT m.user_id, COUNT(*) AS cnt
+                    FROM archive_messages m
+                    LEFT JOIN recalled_messages r
+                      ON r.group_id = m.group_id AND r.message_id = m.message_id
+                    WHERE m.group_id = ?
+                      AND m.user_id IN ({placeholders})
+                      AND m.id > ?
+                      AND r.message_id IS NULL
+                    GROUP BY m.user_id
+                    """,
+                    (gid, *chunk, floor_id),
+                ).fetchall()
+                for row in rows:
+                    counts[str(row["user_id"])] = int(row["cnt"])
+            return counts
+        except sqlite3.Error as exc:
+            logger.warning(
+                "chat_archive: failed to count valid messages by users for %s: %s",
+                gid,
+                exc,
+            )
+            return {}
         finally:
             if conn is not None:
                 conn.close()

@@ -179,9 +179,9 @@ def check_field_permission(
             raise ProfilePermissionError(
                 f"目标档案已锁定（等级 {locked_level}），auto-dream 禁止写入"
             )
-        if field_name not in {"fact_add", "fact_edit", "fact_retire"}:
+        if field_name not in {"fact_add", "fact_edit", "fact_retire", "create_member"}:
             raise ProfilePermissionError(
-                f"auto-dream 仅允许维护本群低粘滞事实，禁止操作 {field_name}"
+                f"auto-dream 仅允许维护本群低粘滞事实或新建本群成员档案，禁止操作 {field_name}"
             )
         if field_name in {"fact_edit", "fact_retire"}:
             if (
@@ -194,10 +194,10 @@ def check_field_permission(
                 )
         if (
             target_floor >= ProfileStickyLevel.GROUP_ADMIN
-            and field_name in {"fact_add", "fact_edit"}
+            and field_name in {"fact_add", "fact_edit", "create_member"}
             and not self_authored_evidence_verified
         ):
-            raise ProfilePermissionError("高权成员事实仅允许采信本人亲口发言作为证据")
+            raise ProfilePermissionError("高权成员建档与事实仅允许采信本人亲口发言作为证据")
         return
 
     # Target Privilege Floor and member-level lock apply to every mutation.

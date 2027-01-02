@@ -242,3 +242,25 @@ def test_is_recalled_readonly_and_list_group_ids_readonly_zero_create(tmp_path):
     assert is_recalled_readonly(db, G1, "m2") is True
     assert is_recalled_readonly(db, G1, "") is False
     assert is_recalled_readonly(db, "private:10001", "m2") is False
+
+
+def test_count_valid_messages_by_users_respects_watermark_recall_and_group(tmp_path: Path):
+    archive = ChatArchive(tmp_path / "chat_archive.db")
+    assert archive.count_valid_messages_by_users(G1, []) == {}
+
+    # Seed messages across two users & two groups
+    archive.record(G1, "NewA", "before clear", ts=BASE_TS + 1, user_id="20001", message_id="m1")
+    archive.record(G1, "NewA", "valid 1", ts=BASE_TS + 2, user_id="20001", message_id="m2")
+    archive.record(G1, "NewA", "recalled", ts=BASE_TS + 3, user_id="20001", message_id="m3")
+    archive.record(G1, "NewA", "valid 2", ts=BASE_TS + 4, user_id="20001", message_id="m4")
+    archive.record(G1, "NewB", "valid b", ts=BASE_TS + 5, user_id="20002", message_id="m5")
+    archive.record(G2, "NewA", "other group", ts=BASE_TS + 6, user_id="20001", message_id="m6")
+    archive.record_recall(G1, "m3")
+
+    counts_all = archive.count_valid_messages_by_users(G1, ["20001", "20002", "20003"])
+    assert counts_all == {"20001": 3, "20002": 1, "20003": 0}
+
+    counts_after = archive.count_valid_messages_by_users(
+        G1, ["20001", "20002", "20003"], after_row_id=1
+    )
+    assert counts_after == {"20001": 2, "20002": 1, "20003": 0}

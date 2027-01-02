@@ -113,6 +113,7 @@ def revert_run(
     expected_version_map: dict[tuple[str, str], int] = {}
     id_remap: dict[tuple[str, str], str] = {}
     conflicted_targets: set[tuple[str, str]] = set()
+    conflicted_member_ids: set[str] = set()
 
     report = RevertReport(
         run_id=run_id,
@@ -129,6 +130,9 @@ def revert_run(
         key = (domain, orig_id)
 
         if key in conflicted_targets:
+            mut_member_id = str(mut.get("member_id") or "").strip()
+            if domain == "member_fact" and mut_member_id:
+                conflicted_member_ids.add(mut_member_id)
             store.update_auto_dream_mutation_revert(
                 mut_id,
                 revert_status="skipped_conflict",
@@ -191,6 +195,7 @@ def revert_run(
                 action=action,
                 orig_id=orig_id,
                 effective_id=effective_id,
+                member_id=str(mut.get("member_id") or "").strip(),
                 expected_ver=expected_ver,
                 before_snap=before_snap,
                 key=key,
@@ -200,6 +205,24 @@ def revert_run(
                 before_commit_check=before_commit_check,
                 expected_version_map=expected_version_map,
                 conflicted_targets=conflicted_targets,
+                conflicted_member_ids=conflicted_member_ids,
+                report=report,
+            )
+        elif domain == "member":
+            _revert_member_step(
+                mut_id=mut_id,
+                seq=seq,
+                group_id=group_id,
+                action=action,
+                orig_id=orig_id,
+                member_id=str(mut.get("member_id") or orig_id).strip(),
+                expected_ver=expected_ver,
+                key=key,
+                store=store,
+                profile_service=profile_service,
+                before_commit_check=before_commit_check,
+                conflicted_targets=conflicted_targets,
+                conflicted_member_ids=conflicted_member_ids,
                 report=report,
             )
         else:
@@ -355,6 +378,7 @@ def _revert_fact_step(
     action: str,
     orig_id: str,
     effective_id: str,
+    member_id: str,
     expected_ver: int,
     before_snap: dict[str, Any] | None,
     key: tuple[str, str],
@@ -364,6 +388,7 @@ def _revert_fact_step(
     before_commit_check: Callable[[], None] | None,
     expected_version_map: dict[tuple[str, str], int],
     conflicted_targets: set[tuple[str, str]],
+    conflicted_member_ids: set[str],
     report: RevertReport,
 ) -> None:
     if profile_service is None:
@@ -371,6 +396,8 @@ def _revert_fact_step(
             mut_id, revert_status="failed", revert_detail="profile_service_unavailable"
         )
         conflicted_targets.add(key)
+        if member_id:
+            conflicted_member_ids.add(member_id)
         report.failed += 1
         report.outcomes.append(
             RevertMutationOutcome(
@@ -391,6 +418,8 @@ def _revert_fact_step(
             mut_id, revert_status="failed", revert_detail="invalid_fact_id"
         )
         conflicted_targets.add(key)
+        if member_id:
+            conflicted_member_ids.add(member_id)
         report.failed += 1
         report.outcomes.append(
             RevertMutationOutcome(
@@ -414,6 +443,8 @@ def _revert_fact_step(
                 revert_detail="evidence_recalled",
             )
             conflicted_targets.add(key)
+            if member_id:
+                conflicted_member_ids.add(member_id)
             report.skipped_recalled += 1
             report.outcomes.append(
                 RevertMutationOutcome(
@@ -446,6 +477,8 @@ def _revert_fact_step(
             revert_detail=str(exc)[:120],
         )
         conflicted_targets.add(key)
+        if member_id:
+            conflicted_member_ids.add(member_id)
         report.skipped_conflict += 1
         report.outcomes.append(
             RevertMutationOutcome(
@@ -463,6 +496,101 @@ def _revert_fact_step(
     report.reverted += 1
     report.outcomes.append(
         RevertMutationOutcome(mut_id, seq, "member_fact", action, orig_id, "reverted")
+    )
+
+
+def _revert_member_step(
+    *,
+    mut_id: int,
+    seq: int,
+    group_id: str,
+    action: str,
+    orig_id: str,
+    member_id: str,
+    expected_ver: int,
+    key: tuple[str, str],
+    store: LLMStore,
+    profile_service: ProfileService | None,
+    before_commit_check: Callable[[], None] | None,
+    conflicted_targets: set[tuple[str, str]],
+    conflicted_member_ids: set[str],
+    report: RevertReport,
+) -> None:
+    if action != "create":
+        store.update_auto_dream_mutation_revert(
+            mut_id, revert_status="failed", revert_detail=f"unsupported_member_action:{action}"
+        )
+        conflicted_targets.add(key)
+        report.failed += 1
+        report.outcomes.append(
+            RevertMutationOutcome(
+                mut_id, seq, "member", action, orig_id, "failed",
+                f"unsupported_member_action:{action}",
+            )
+        )
+        return
+
+    if member_id in conflicted_member_ids:
+        store.update_auto_dream_mutation_revert(
+            mut_id,
+            revert_status="skipped_conflict",
+            revert_detail="chained_after_conflict",
+        )
+        conflicted_targets.add(key)
+        report.skipped_conflict += 1
+        report.outcomes.append(
+            RevertMutationOutcome(
+                mut_id, seq, "member", action, orig_id, "skipped_conflict",
+                "chained_after_conflict",
+            )
+        )
+        return
+
+    if profile_service is None:
+        store.update_auto_dream_mutation_revert(
+            mut_id, revert_status="failed", revert_detail="profile_service_unavailable"
+        )
+        conflicted_targets.add(key)
+        report.failed += 1
+        report.outcomes.append(
+            RevertMutationOutcome(
+                mut_id, seq, "member", action, orig_id, "failed", "profile_service_unavailable"
+            )
+        )
+        return
+
+    try:
+        profile_service.revert_member_create(
+            group_id,
+            member_id,
+            expected_version=expected_ver,
+            before_commit_check=before_commit_check,
+        )
+    except (ProfileConflictError, ProfileNotFoundError) as exc:
+        store.update_auto_dream_mutation_revert(
+            mut_id,
+            revert_status="skipped_conflict",
+            revert_detail=str(exc)[:120],
+        )
+        conflicted_targets.add(key)
+        if member_id:
+            conflicted_member_ids.add(member_id)
+        report.skipped_conflict += 1
+        report.outcomes.append(
+            RevertMutationOutcome(
+                mut_id, seq, "member", action, orig_id, "skipped_conflict", str(exc)[:120]
+            )
+        )
+        return
+
+    store.update_auto_dream_mutation_revert(
+        mut_id,
+        revert_status="reverted",
+        revert_detail="",
+    )
+    report.reverted += 1
+    report.outcomes.append(
+        RevertMutationOutcome(mut_id, seq, "member", action, orig_id, "reverted")
     )
 
 

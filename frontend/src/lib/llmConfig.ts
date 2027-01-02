@@ -451,6 +451,20 @@ export const SETTINGS_FIELD_LABELS: Record<string, Record<string, FieldLabel>> =
       unit: '天',
       hint: '后台整理运行记录与变更账本（Diff）的保留天数（默认 90 天，范围 7–365）。',
     },
+    auto_create_members: {
+      label: '允许自动为活跃未建档新人建档',
+      hint: '开启后，后台整理可为本群累计有效发言达到门槛且尚未建档的活跃群友自动新建群级成员档案（须含本人亲口发言证据，高权成员须全部本人证据，支持一键逆序回滚）。',
+    },
+    auto_create_min_messages: {
+      label: '自动建档累计有效发言门槛',
+      unit: '条',
+      hint: '未建档群友在本群清空水位之后的累计未撤回有效发言至少达到该条数，才会进入候选建档名单（默认 10 条，范围 1–500）。',
+    },
+    auto_create_max_per_run: {
+      label: '单次整理最多新建成员数',
+      unit: '人',
+      hint: '单次后台整理最多自动创建的新成员档案人数上限（默认 3 人，范围 1–20）。',
+    },
   },
   subagents: {
     enabled: {

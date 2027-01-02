@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -697,3 +698,131 @@ async def test_web_admin_action_auto_dream_cancel_scope_and_recall_handler(
         )
     )
     assert store.read_memory(PRIV, priv_mem_id)["content"] == "私聊不清理"
+
+
+def test_legacy_llm_db_auto_dream_schema_idempotent_migration(tmp_path: Path):
+    """Existing llm.db (old CHECK without 'member' & missing member_created) migrates losslessly."""
+    db_path = tmp_path / "legacy_llm.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE auto_dream_runs (
+                id                TEXT    PRIMARY KEY,
+                group_id          TEXT    NOT NULL,
+                trigger_kind      TEXT    NOT NULL CHECK (trigger_kind IN ('scheduled', 'manual')),
+                dry_run           INTEGER NOT NULL DEFAULT 0 CHECK (dry_run IN (0, 1)),
+                status            TEXT    NOT NULL CHECK (
+                    status IN ('running', 'completed', 'partial', 'failed', 'timeout', 'cancelled')
+                ),
+                cursor_start_id   INTEGER NOT NULL DEFAULT 0,
+                cursor_end_id     INTEGER NOT NULL DEFAULT 0,
+                scanned_messages  INTEGER NOT NULL DEFAULT 0,
+                skipped_older     INTEGER NOT NULL DEFAULT 0,
+                model_calls       INTEGER NOT NULL DEFAULT 0,
+                tool_calls        INTEGER NOT NULL DEFAULT 0,
+                total_tokens      INTEGER NOT NULL DEFAULT 0,
+                memory_created    INTEGER NOT NULL DEFAULT 0,
+                memory_updated    INTEGER NOT NULL DEFAULT 0,
+                memory_deleted    INTEGER NOT NULL DEFAULT 0,
+                fact_created      INTEGER NOT NULL DEFAULT 0,
+                fact_updated      INTEGER NOT NULL DEFAULT 0,
+                fact_retired      INTEGER NOT NULL DEFAULT 0,
+                skipped_conflict  INTEGER NOT NULL DEFAULT 0,
+                skipped_tombstone INTEGER NOT NULL DEFAULT 0,
+                skipped_recalled  INTEGER NOT NULL DEFAULT 0,
+                summary_text      TEXT    NOT NULL DEFAULT '',
+                error_code        TEXT    NOT NULL DEFAULT '',
+                error_message     TEXT    NOT NULL DEFAULT '',
+                started_at        REAL    NOT NULL,
+                finished_at       REAL,
+                reverted_at       REAL,
+                reverted_by       TEXT    NOT NULL DEFAULT '',
+                boot_id           TEXT    NOT NULL DEFAULT ''
+            );
+            CREATE TABLE auto_dream_mutations (
+                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id             TEXT    NOT NULL REFERENCES auto_dream_runs(id)
+                                           ON DELETE CASCADE,
+                seq                INTEGER NOT NULL,
+                group_id           TEXT    NOT NULL,
+                target_domain      TEXT    NOT NULL CHECK (
+                    target_domain IN ('memory', 'member_fact')
+                ),
+                action             TEXT    NOT NULL CHECK (
+                    action IN ('create', 'update', 'delete', 'retire')
+                ),
+                target_id          TEXT    NOT NULL,
+                member_id          TEXT    NOT NULL DEFAULT '',
+                before_json        TEXT,
+                after_json         TEXT,
+                evidence_refs_json TEXT    NOT NULL DEFAULT '[]',
+                reason             TEXT    NOT NULL DEFAULT '',
+                dry_run            INTEGER NOT NULL DEFAULT 0 CHECK (dry_run IN (0, 1)),
+                applied            INTEGER NOT NULL DEFAULT 0 CHECK (applied IN (0, 1)),
+                revert_status      TEXT    NOT NULL DEFAULT 'none' CHECK (
+                    revert_status IN (
+                        'none', 'reverted', 'skipped_conflict', 'skipped_recalled', 'failed'
+                    )
+                ),
+                revert_detail      TEXT    NOT NULL DEFAULT '',
+                created_at         REAL    NOT NULL,
+                UNIQUE (run_id, seq)
+            );
+            INSERT INTO auto_dream_runs (
+                id, group_id, trigger_kind, status, memory_created, started_at, finished_at
+            ) VALUES ('dr_legacy_1', '10001', 'manual', 'completed', 2, 1000.0, 1010.0);
+            INSERT INTO auto_dream_mutations (
+                run_id, seq, group_id, target_domain, action, target_id,
+                after_json, evidence_refs_json, reason, applied, created_at
+            ) VALUES (
+                'dr_legacy_1', 1, '10001', 'memory', 'create', '42',
+                '{"content":"历史遗留记忆"}', '["hr1.abcd1234.1"]', '历史原因', 1, 1005.0
+            );
+            """
+        )
+        # Verify old constraint rejects 'member' before migration
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO auto_dream_mutations (
+                    run_id, seq, group_id, target_domain, action, target_id, created_at
+                ) VALUES ('dr_legacy_1', 2, '10001', 'member', 'create', 'm_1', 1006.0)
+                """
+            )
+    finally:
+        conn.close()
+
+    # Opening LLMStore triggers automatic atomic migration
+    store = LLMStore(db_path)
+    legacy_run = store.get_auto_dream_run("dr_legacy_1")
+    assert legacy_run is not None
+    assert legacy_run["memory_created"] == 2
+    assert legacy_run["member_created"] == 0
+
+    legacy_muts = store.list_auto_dream_mutations("dr_legacy_1")
+    assert len(legacy_muts) == 1
+    assert legacy_muts[0]["target_domain"] == "memory"
+    assert legacy_muts[0]["reason"] == "历史原因"
+    old_mut_id = legacy_muts[0]["id"]
+
+    # New 'member' mutation and member_created update succeed
+    new_mut_id = store.create_auto_dream_mutation(
+        run_id="dr_legacy_1",
+        seq=2,
+        group_id=G1,
+        target_domain="member",
+        action="create",
+        target_id="m_new_1",
+        member_id="m_new_1",
+        applied=True,
+    )
+    assert new_mut_id > old_mut_id
+    updated_run = store.update_auto_dream_run("dr_legacy_1", member_created=1)
+    assert updated_run is not None and updated_run["member_created"] == 1
+
+    # Re-opening LLMStore a second time is idempotent and preserves all rows
+    store2 = LLMStore(db_path)
+    assert len(store2.list_auto_dream_mutations("dr_legacy_1")) == 2
+    assert store2.get_auto_dream_run("dr_legacy_1")["member_created"] == 1

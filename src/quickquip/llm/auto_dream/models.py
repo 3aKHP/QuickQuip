@@ -52,6 +52,16 @@ class ResolvedEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class UnregisteredSpeakerCandidate:
+    """Active unregistered group speaker eligible for auto-dream member creation."""
+
+    qq_id: str
+    sender_name: str
+    message_count: int
+    self_authored_required: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class AutoDreamGroupStatusSnapshot:
     """Read-only status projection for a single numeric group (zero DB writes)."""
 
@@ -130,6 +140,7 @@ class AutoDreamRun:
     memory_created: int = 0
     memory_updated: int = 0
     memory_deleted: int = 0
+    member_created: int = 0
     fact_created: int = 0
     fact_updated: int = 0
     fact_retired: int = 0
@@ -163,6 +174,7 @@ class AutoDreamRun:
             memory_created=int(row.get("memory_created") or 0),
             memory_updated=int(row.get("memory_updated") or 0),
             memory_deleted=int(row.get("memory_deleted") or 0),
+            member_created=int(row.get("member_created") or 0),
             fact_created=int(row.get("fact_created") or 0),
             fact_updated=int(row.get("fact_updated") or 0),
             fact_retired=int(row.get("fact_retired") or 0),
@@ -296,4 +308,5 @@ __all__ = [
     "RevertError",
     "RevertMutationOutcome",
     "RevertReport",
+    "UnregisteredSpeakerCandidate",
 ]

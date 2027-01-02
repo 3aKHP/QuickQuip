@@ -27,8 +27,10 @@ from quickquip.llm.config_document import (
     ConfigError,
     compile_document,
     empty_document,
+    restore_runtime_defaults,
     validate_document,
 )
+from quickquip.llm.subagents.definition import AUTO_DREAM_SPEC
 from quickquip.llm.config_fields import SETTINGS, field_registry
 from quickquip.llm.config_preflight import validate_runtime_configuration
 from quickquip.llm.config_service import ConfigService
@@ -73,6 +75,11 @@ def _doc_with_provider():
 def test_auto_dream_zero_schema_projection_and_field_registry(monkeypatch):
     assert SCHEMA_VERSION == 4
     assert DOCUMENT_ONLY_SETTINGS["auto_dream"] == asdict(AutoDreamConfig()).keys()
+    assert AUTO_DREAM_SPEC.default_budget.timeout_seconds == 120
+    assert AUTO_DREAM_SPEC.default_budget.max_model_calls == 12
+    assert AUTO_DREAM_SPEC.default_budget.max_tool_calls == 24
+    assert AUTO_DREAM_SPEC.default_budget.max_input_tokens == 64_000
+    assert AUTO_DREAM_SPEC.default_budget.max_total_tokens == 256_000
 
     current_schema = declared_schema()
     current_objects = expected_schema_objects()
@@ -272,6 +279,83 @@ def test_legacy_config_db_without_auto_dream_causes_zero_qqconf_pseudo_dirty(tmp
     assert refresh_2["source_changes"] == []
 
 
+def test_v118_dev2_config_db_partial_auto_dream_backfills_new_keys_zero_pseudo_dirty(tmp_path):
+    """Existing 1.18.0-dev.2 config.db with 12-field auto_dream backfills 3 new keys cleanly."""
+    root = tmp_path / "project"
+    (root / "config/personas").mkdir(parents=True)
+    (root / "config/personas/default.toml").write_text(
+        'id = "default"\ndisplay_name = "Default"\nsystem_prompt = "hi"\n',
+        encoding="utf-8",
+    )
+    (root / ".env").write_text(
+        "QUICKQUIP_DEPLOY_LOCATION=cloud\nQUICKQUIP_DEPLOY_RUNTIME=source\nP1_KEY=synthetic\n",
+        encoding="utf-8",
+    )
+
+    service = ConfigService(root / "config/managed/config.db", config_dir=root / "config")
+    prior = validate_document(_doc_with_provider())
+    prior["providers"] = prior["providers"][:1]
+    for new_key in ("auto_create_members", "auto_create_min_messages", "auto_create_max_per_run"):
+        prior["settings"]["auto_dream"].pop(new_key)
+
+    # restore_runtime_defaults fills only the 3 missing keys without clobbering existing ones
+    prior["settings"]["auto_dream"]["enabled"] = True
+    prior["settings"]["auto_dream"]["min_new_messages"] = 40
+    restored_copy = deepcopy(prior)
+    restore_runtime_defaults(restored_copy)
+    assert restored_copy["settings"]["auto_dream"]["enabled"] is True
+    assert restored_copy["settings"]["auto_dream"]["min_new_messages"] == 40
+    assert restored_copy["settings"]["auto_dream"]["auto_create_members"] is True
+    assert restored_copy["settings"]["auto_dream"]["auto_create_min_messages"] == 10
+    assert restored_copy["settings"]["auto_dream"]["auto_create_max_per_run"] == 3
+    validated = validate_document(restored_copy)
+    assert validated["settings"]["auto_dream"]["auto_create_max_per_run"] == 3
+
+    service.store.create(prior)
+    service.execution.create(1, dumps(prior), time.time())
+    service.initialize()
+    with service.store.connect() as conn:
+        projection_consistent(conn)
+
+    compiled = compile_document(service.read("published")["document"], root / "config")
+    assert compiled.auto_dream.enabled is True
+    assert compiled.auto_dream.min_new_messages == 40
+    assert compiled.auto_dream.auto_create_members is True
+    assert compiled.auto_dream.auto_create_min_messages == 10
+    assert compiled.auto_dream.auto_create_max_per_run == 3
+
+    ws = Workspace(tmp_path / "ws", root)
+    ws.unpack()
+    refresh_1 = ws.refresh()
+    assert refresh_1["conflicts"] == []
+    assert refresh_1["workspace_changes"] == []
+    assert refresh_1["source_changes"] == []
+    assert ws.pack()["phase"] == "unchanged"
+
+    # Older workspace state lacking the 3 new auto_create_* keys also stays clean
+    state = ws.storage.state()
+    old_state = deepcopy(state)
+    for key in ("base", "packed"):
+        if key in old_state:
+            ad = old_state[key]["document"]["settings"].get("auto_dream")
+            if isinstance(ad, dict):
+                for new_key in (
+                    "auto_create_members",
+                    "auto_create_min_messages",
+                    "auto_create_max_per_run",
+                ):
+                    ad.pop(new_key, None)
+    ws.storage.save(
+        workspace_files(state["base"]),
+        workspace_files(old_state["base"]),
+        old_state,
+    )
+    refresh_2 = ws.refresh()
+    assert refresh_2["conflicts"] == []
+    assert refresh_2["workspace_changes"] == []
+    assert refresh_2["source_changes"] == []
+
+
 def test_auto_dream_tool_schemas_are_strictly_flat_and_gemini_compatible(tmp_path):
     store = LLMStore(tmp_path / "llm.db")
     archive = ChatArchive(tmp_path / "chat_archive.db")
@@ -324,6 +408,30 @@ def test_auto_dream_tool_schemas_are_strictly_flat_and_gemini_compatible(tmp_pat
         "read_group_history",
     }
     for spec in specs:
+        _assert_flat(spec.input_schema)
+        sanitized = sanitize_gemini_schema(spec.input_schema)
+        assert sanitized["type"] == "object"
+
+    # When auto_create_members=True, archivist_create_member is registered & strictly flat
+    toolset_with_create = AutoDreamToolset(
+        AutoDreamToolsetDeps(
+            group_id="10001",
+            store=store,
+            chat_archive=archive,
+            history_query=hq,
+            evidence_resolver=resolver,
+            ledger=ledger,
+            initial_archive_uuid=archive.archive_uuid,
+            initial_cleared_before_archive_id=0,
+            can_write_memory=True,
+            can_write_profiles=True,
+            profile_service=p_service,
+            auto_create_members=True,
+        )
+    )
+    specs_create = [spec for spec, _ in toolset_with_create.build_tool_specs()]
+    assert "archivist_create_member" in {s.name for s in specs_create}
+    for spec in specs_create:
         _assert_flat(spec.input_schema)
         sanitized = sanitize_gemini_schema(spec.input_schema)
         assert sanitized["type"] == "object"

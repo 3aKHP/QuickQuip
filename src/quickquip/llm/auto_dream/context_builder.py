@@ -26,12 +26,14 @@ from quickquip.llm.auto_dream.config import (
     ROLE_SYNC_STALE_FAIL_CLOSED_SECONDS,
 )
 from quickquip.llm.auto_dream.fence import AutoDreamFence
+from quickquip.llm.auto_dream.models import UnregisteredSpeakerCandidate
+from quickquip.llm.auto_dream.prompt import is_meaningful_human_message
 from quickquip.llm.config import LLMConfig
 from quickquip.llm.store import LLMStore
-from quickquip.profiles.config import MemberProfilesConfig
+from quickquip.profiles.config import GLOBAL_SCOPE_KEY, MemberProfilesConfig
 from quickquip.profiles.models import EffectiveMember
 from quickquip.profiles.permissions import ProfileActor, ProfileStickyLevel
-from quickquip.profiles.sanitize import neutralize_profile_text
+from quickquip.profiles.sanitize import QQ_PATTERN, neutralize_profile_text
 from quickquip.profiles.service import ProfileService
 
 logger = logging.getLogger(__name__)
@@ -76,6 +78,7 @@ class AutoDreamRunContext:
     tombstones: list[dict[str, Any]]
     active_members: list[tuple[EffectiveMember, str, bool]]
     identity_index: Any
+    unregistered_candidates: tuple[UnregisteredSpeakerCandidate, ...] = ()
 
 
 async def ensure_group_roles_fresh(
@@ -209,6 +212,80 @@ def select_active_members(
     return annotated
 
 
+def select_unregistered_candidates(
+    profile_service: ProfileService | None,
+    chat_archive: ChatArchive,
+    group_id: str,
+    window_rows: Sequence[Mapping[str, Any]],
+    *,
+    min_messages: int,
+    after_row_id: int = 0,
+    bot_self_id: str = "",
+    force_self_authored_for_all: bool = False,
+    limit: int = 10,
+) -> tuple[UnregisteredSpeakerCandidate, ...]:
+    """Select Top-N active unregistered group speakers eligible for auto-dream creation.
+
+    Excludes ``bot_self_id``, all group members (including tombstoned/hidden global
+    members), and all global members / ``special_account`` QQs.
+    """
+    if profile_service is None or limit <= 0:
+        return ()
+    bot_key = str(bot_self_id or "").strip()
+    latest_names: dict[str, str] = {}
+    for row in window_rows:
+        if not is_meaningful_human_message(row, bot_self_id=bot_key):
+            continue
+        uid = str(row.get("user_id") or "").strip()
+        if not uid or not QQ_PATTERN.fullmatch(uid):
+            continue
+        if bot_key and uid == bot_key:
+            continue
+        sender = str(row.get("sender_name") or "").strip()
+        latest_names[uid] = sender or latest_names.get(uid, "")
+
+    if not latest_names:
+        return ()
+
+    excluded_qqs: set[str] = set()
+    if bot_key:
+        excluded_qqs.add(bot_key)
+    for scope in (group_id, GLOBAL_SCOPE_KEY):
+        for member in profile_service.list_members(scope, include_hidden=True):
+            excluded_qqs.update(member.qq_ids)
+
+    candidate_qqs = [qq for qq in latest_names if qq not in excluded_qqs]
+    if not candidate_qqs:
+        return ()
+
+    counts = chat_archive.count_valid_messages_by_users(
+        group_id, candidate_qqs, after_row_id=after_row_id
+    )
+    threshold = max(1, int(min_messages))
+    qualified: list[UnregisteredSpeakerCandidate] = []
+    for qq in candidate_qqs:
+        msg_count = int(counts.get(qq, 0))
+        if msg_count < threshold:
+            continue
+        floor = profile_service.target_privilege_floor(
+            account_kind="person",
+            qq_ids=[qq],
+            scope_key=group_id,
+        )
+        self_req = bool(force_self_authored_for_all or floor >= ProfileStickyLevel.GROUP_ADMIN)
+        qualified.append(
+            UnregisteredSpeakerCandidate(
+                qq_id=qq,
+                sender_name=latest_names.get(qq) or qq,
+                message_count=msg_count,
+                self_authored_required=self_req,
+            )
+        )
+
+    qualified.sort(key=lambda item: (-item.message_count, item.qq_id))
+    return tuple(qualified[:limit])
+
+
 async def prepare_run_context(
     *,
     group_id: str,
@@ -292,6 +369,21 @@ async def prepare_run_context(
         if can_write_profiles
         else []
     )
+    unregistered_candidates: tuple[UnregisteredSpeakerCandidate, ...] = (
+        await asyncio.to_thread(
+            select_unregistered_candidates,
+            profile_service,
+            chat_archive,
+            group_id,
+            window_rows,
+            min_messages=config.auto_dream.auto_create_min_messages,
+            after_row_id=initial_cleared,
+            bot_self_id=bot_self_id,
+            force_self_authored_for_all=force_self_authored_for_all,
+        )
+        if (can_write_profiles and config.auto_dream.auto_create_members)
+        else ()
+    )
     identity_index = (
         get_identity_index(group_id)
         if get_identity_index is not None
@@ -315,6 +407,7 @@ async def prepare_run_context(
         tombstones=tombstones,
         active_members=active_members,
         identity_index=identity_index,
+        unregistered_candidates=unregistered_candidates,
     )
 
 
@@ -392,4 +485,5 @@ __all__ = [
     "prepare_run_context",
     "sanitize_summary",
     "select_active_members",
+    "select_unregistered_candidates",
 ]

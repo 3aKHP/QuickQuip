@@ -113,8 +113,8 @@
                 <div class="mutation-card__head">
                   <div class="cell-row">
                     <span class="mono seq-badge">#{{ m.seq }}</span>
-                    <UiTag size="sm" :variant="m.target_domain === 'memory' ? 'info' : 'accent'">
-                      {{ m.target_domain === 'memory' ? '长期记忆' : '成员事实' }}
+                    <UiTag size="sm" :variant="domainTagVariant(m.target_domain)">
+                      {{ domainLabel(m.target_domain) }}
                     </UiTag>
                     <UiTag size="sm" :variant="actionTagVariant(m.action)">
                       {{ actionLabel(m.action) }}
@@ -180,6 +180,8 @@ import type { AutoDreamRunDetailResponse, RevertAutoDreamResponse } from '../../
 import {
   actionLabel,
   actionTagVariant,
+  domainLabel,
+  domainTagVariant,
   formatSnapshot,
   revertStatusLabel,
   revertTagVariant,

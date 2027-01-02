@@ -171,6 +171,7 @@ def _serialize_run(row: dict[str, Any]) -> dict[str, Any]:
         "memory_created": int(row.get("memory_created") or 0),
         "memory_updated": int(row.get("memory_updated") or 0),
         "memory_deleted": int(row.get("memory_deleted") or 0),
+        "member_created": int(row.get("member_created") or 0),
         "fact_created": int(row.get("fact_created") or 0),
         "fact_updated": int(row.get("fact_updated") or 0),
         "fact_retired": int(row.get("fact_retired") or 0),

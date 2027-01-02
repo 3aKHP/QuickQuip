@@ -231,6 +231,7 @@ async def test_dream_flag_switches_and_history_permissions(tmp_path, monkeypatch
             rid,
             status="completed",
             memory_created=1,
+            member_created=1 if idx == 5 else 0,
             fact_created=2,
             finished_at=1005.0 + idx * 10,
         )
@@ -241,6 +242,7 @@ async def test_dream_flag_switches_and_history_permissions(tmp_path, monkeypatch
     assert "最近 5 次" in hist_default
     assert "试跑" in hist_default
     assert "记忆 +1/~0/-0" in hist_default
+    assert "新建成员 1" in hist_default
 
     hist_all = await _invoke(
         matcher, _make_event("/llm dream history 99", group_id=10001, user_id=30001, role="admin")
@@ -293,6 +295,7 @@ async def test_dream_run_global_admin_only_and_sends_brief_receipt(tmp_path, mon
             "memory_created": 2,
             "memory_updated": 1,
             "memory_deleted": 0,
+            "member_created": 1,
             "fact_created": 1,
             "fact_updated": 0,
             "fact_retired": 0,
@@ -336,6 +339,7 @@ async def test_dream_run_global_admin_only_and_sends_brief_receipt(tmp_path, mon
     assert "dr_abcd1234" in receipt
     assert "试跑" in receipt
     assert "+2 / ~1 / -0" in receipt
+    assert "新建成员 1" in receipt
     assert "SECRET_DETAIL_SHOULD_NOT_LEAK" not in receipt
 
     # Busy rejection returns immediate prompt
